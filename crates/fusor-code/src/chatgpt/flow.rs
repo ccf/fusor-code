@@ -1052,6 +1052,18 @@ mod tests {
             abandon: bool,
             confirm: Option<Confirmation>,
         ) -> Option<Result<SignedIn, SignInError>> {
+            self.drive_with_clock(answer, during, abandon, confirm, self.clock.reader())
+                .await
+        }
+
+        async fn drive_with_clock(
+            &mut self,
+            answer: Browser<'_>,
+            during: impl FnOnce(&Path),
+            abandon: bool,
+            confirm: Option<Confirmation>,
+            now: impl Fn() -> Timestamp + Send + 'static,
+        ) -> Option<Result<SignedIn, SignInError>> {
             let mut limits = Limits::SPEC;
             if matches!(answer, Browser::WrongState) {
                 limits.wait = Duration::from_millis(100);
@@ -1086,14 +1098,7 @@ mod tests {
                 }
                 send.send(url.to_owned()).is_ok()
             };
-            let login = sign_in_within(
-                &ctx,
-                &options,
-                present,
-                confirm,
-                &limits,
-                self.clock.reader(),
-            );
+            let login = sign_in_within(&ctx, &options, present, confirm, &limits, now);
             let browser = async {
                 let url = recv.await.unwrap();
                 during(self.dir.path());
@@ -2313,21 +2318,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_storing_time_is_read_after_the_wait_for_the_lock() {
+    async fn the_storing_time_is_read_while_holding_the_record_lock() {
         let mut r = Rig::start(Some(signed_in())).await;
-        let (dir, clock) = (r.dir.path().to_owned(), r.clock.clone());
-        // Another process holds the record while the key set is on its way back.
-        let hold = move || {
-            let lock = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
-            let clock = clock.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(400));
-                clock.advance(1000);
-                drop(lock);
-            });
+        let dir = r.dir.path().to_owned();
+        // Only the sign-in can hold this lock. A timestamp sampled before
+        // acquiring it would still read the issue time.
+        let now = move || match store::lock_within(&dir, Duration::ZERO) {
+            Ok(_) => at(0),
+            Err(StoreError::LockTimeout { .. }) => at(1000),
+            Err(error) => panic!("{error}"),
         };
-        r.fake.key_set_answer_after(hold).await;
-        r.run(REUSE, |_| {}).await.unwrap();
+        r.drive_with_clock(REUSE, |_| {}, false, Some(accept()), now)
+            .await
+            .unwrap()
+            .unwrap();
         let t = r.record().tokens.unwrap();
         assert_eq!(t.refresh_issued_at, at(0));
         assert_eq!(t.expires_at, at(3600));

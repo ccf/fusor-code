@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use fusor_agent::ScanningProvider;
 use fusor_provider::Provider;
 use fusor_provider::openai::{OpenAiProvider, PlanStop, PlanTokenSource};
+use fusor_provider::retry::{Clock, SystemClock};
 use fusor_secrets::Scanner;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::oneshot;
@@ -52,6 +53,7 @@ struct Shared {
     // How long a drain waits, and how long before it says that it is waiting.
     drain: (Duration, Duration),
     cool_down: Duration,
+    clock: Arc<dyn Clock>,
     status: Mutex<Status>,
 }
 
@@ -100,6 +102,7 @@ impl PlanSource {
             draining: tokio::sync::Mutex::default(),
             drain: (DRAIN_WAIT, DRAIN_NOTICE),
             cool_down,
+            clock: Arc::new(SystemClock),
             status: Mutex::default(),
         }))
     }
@@ -285,7 +288,7 @@ impl Shared {
         if self
             .status()
             .cool_down_until
-            .is_some_and(|end| Instant::now() < end)
+            .is_some_and(|end| self.clock.now() < end)
         {
             match stored(ctx, sub) {
                 Err(error) => return (Err(error), None),
@@ -306,7 +309,7 @@ impl Shared {
             Err(_) => false,
         };
         if failed_for_now {
-            self.status().cool_down_until = Instant::now().checked_add(self.cool_down);
+            self.status().cool_down_until = self.clock.now().checked_add(self.cool_down);
         }
         (result, tail)
     }
@@ -428,7 +431,7 @@ mod tests {
     };
     use fusor_provider::errors::{RetryAction, retry_action};
     use fusor_provider::openai::{OpenAiProvider, PlanStop, PlanTokenSource};
-    use fusor_provider::retry::{FakeClock, RetryPolicy, with_retries};
+    use fusor_provider::retry::{Clock, FakeClock, RetryPolicy, with_retries};
     use fusor_provider::{
         ModelRequest, Provider, ProviderError, Providers, StreamEvent, SystemBlock,
     };
@@ -2265,12 +2268,18 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
 
     #[tokio::test]
     async fn the_cool_down_rechecks_the_account_and_expires_without_a_rejection() {
-        let r = Rig::start(DUE).await;
-        let source = r.with_cool_down(Duration::from_millis(300));
+        let mut r = Rig::start(DUE).await;
+        let clock = Arc::new(FakeClock::new());
+        Arc::get_mut(&mut r.source.0).unwrap().clock = clock.clone();
+        let source = &r.source;
         r.fake
             .token_answers(vec![ResponseTemplate::new(500), r.grant()])
             .await;
         token(source.current().await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+        // FakeClock advances immediately. Check both sides of the deadline.
+        let tick = Duration::from_nanos(1);
+        clock.sleep(COOL_DOWN - tick).await;
         let original = r.record();
         r.write(&other_account());
         assert!(matches!(source.current().await, Err(PlanStop::SignInEnded)));
@@ -2278,7 +2287,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
         r.write(&original);
         token(source.current().await, OLD_ACCESS);
         assert_eq!(r.refreshes().await, 1);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        clock.sleep(tick).await;
         token(source.current().await, ACCESS);
         assert_eq!(r.refreshes().await, 2);
     }
