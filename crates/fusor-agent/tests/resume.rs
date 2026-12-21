@@ -1734,6 +1734,90 @@ mod reviews {
     }
 
     #[test]
+    fn a_kill_during_preload_leaves_only_the_missing_receipts_for_the_next_resume() {
+        use fusor_protocol::{Billing, critic::Outcome};
+
+        for kept in [0, 1] {
+            let e = env();
+            let p = prepared(&e, "goal", "draft");
+            let s = open(&e);
+            let id = *s.id();
+            let rounds = s.reviews();
+            rounds.start(WORK, None, None, 1).unwrap();
+            let paid = claim(&s, &p).unwrap();
+            rounds
+                .fail(paid, "dropped", Some(usage()), Decimal::ONE, 12, true)
+                .unwrap();
+            let metered = rounds.retry(paid).unwrap().unwrap();
+            let task = Work::Task(TaskId(2));
+            rounds.start(task, None, None, 1).unwrap();
+            let plan = rounds
+                .claim(
+                    task,
+                    None,
+                    &p,
+                    Access::Plan,
+                    Effort::High,
+                    Limits::default(),
+                )
+                .unwrap()
+                .unwrap();
+            drop(s);
+
+            let preload = || {
+                let created = CreatedSession::reopen(&e.store, &id).unwrap();
+                created
+                    .task_critic(e.store.clone(), Arc::default(), true)
+                    .unwrap();
+                created
+            };
+            // Keep the actual committed prefix as if killed just after
+            // SessionResumed, or after the first of its two receipts.
+            let first = preload();
+            let (start, _) = first.preloaded_log_start().unwrap();
+            drop(first);
+            let path = e.store.log_path(&id);
+            let cut = start + 1 + kept;
+            let prefix: String = fs::read_to_string(&path)
+                .unwrap()
+                .split_inclusive('\n')
+                .take(cut)
+                .collect();
+            fs::write(&path, &prefix).unwrap();
+
+            let created = preload();
+            let log = events(&e.store, &id);
+            assert!(fs::read_to_string(&path).unwrap().starts_with(&prefix));
+            assert!(matches!(log[start], LogEvent::SessionResumed { .. }));
+            assert!(matches!(log[cut], LogEvent::SessionResumed { .. }));
+            // Compare raw events so deduplication cannot hide a second receipt.
+            let receipt = |request, billing| LogEvent::CriticFinished {
+                request,
+                billing,
+                cost_usd: None,
+                usage: None,
+                duration_ms: 0,
+                closed: true,
+                outcome: Outcome::Failure("interrupted".into()),
+            };
+            let expected = [receipt(metered, None), receipt(plan, Some(Billing::Plan))];
+            assert_eq!(log[start + 1..cut], expected[..kept]);
+            assert_eq!(log[cut + 1..], expected[kept..]);
+
+            let s = Session::resume(deps(&e, vec![], Some(created)).0, cfg()).unwrap();
+            assert_eq!(s.spend_usd(), Decimal::ONE);
+            assert_eq!(events(&e.store, &id), log);
+            let s = resume(&e, s);
+            assert_eq!(s.spend_usd(), Decimal::ONE);
+            assert!(claim(&s, &p).is_none());
+            assert!(matches!(
+                &events(&e.store, &id)[log.len()..],
+                [LogEvent::SessionResumed { .. }]
+            ));
+        }
+    }
+
+    #[test]
     fn a_previous_resume_without_a_receipt_stays_unknown_during_the_next_live_attempt() {
         let e = env();
         let p = prepared(&e, "goal", "draft");

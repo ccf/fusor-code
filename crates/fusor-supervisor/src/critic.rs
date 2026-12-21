@@ -77,6 +77,11 @@ impl Supervisor {
                     && advice.feedback.is_none()
                     && lock(&self.state).tasks[&task].delivered
                 {
+                    // Only the packet is redundant. The lead still needs
+                    // the ordinary restart event for an outstanding decision.
+                    if state == TaskState::LeadDecision {
+                        self.decision_after_restart(task);
+                    }
                     return;
                 }
             } else if critic.rounds.first(work) {

@@ -266,7 +266,7 @@ impl Supervisor {
                 continue;
             }
             match state {
-                S::LeadDecision => decisions.push((id, st.tasks[&id].cx.saved)),
+                S::LeadDecision => decisions.push(id),
                 S::Queued
                 | S::Setup
                 | S::Running
@@ -287,24 +287,37 @@ impl Supervisor {
         }
         self.sync_write_roots(&st);
         drop(st);
-        for (id, saved) in decisions {
-            let reason = if saved == Some(S::Running) {
-                "The retry for this attempt has already been used."
-            } else {
-                "The task was waiting for a lead decision when it was parked."
-            };
-            self.failure_event(
-                id,
-                S::LeadDecision,
-                "needs a decision after restart",
-                reason,
-            );
+        for id in decisions {
+            self.decision_after_restart(id);
         }
         for (id, state) in drivers {
             let sup = self.clone();
             self.spawn_driver(id, 0, async move { sup.resume_driver(id, state).await });
         }
         Ok(())
+    }
+
+    pub(super) fn decision_after_restart(&self, id: TaskId) {
+        let saved = {
+            let st = lock(&self.state);
+            let task = &st.tasks[&id];
+            // Restoring a critic report can take long enough for a cancel.
+            if task.state != S::LeadDecision {
+                return;
+            }
+            task.cx.saved
+        };
+        let reason = if saved == Some(S::Running) {
+            "The retry for this attempt has already been used."
+        } else {
+            "The task was waiting for a lead decision when it was parked."
+        };
+        self.failure_event(
+            id,
+            S::LeadDecision,
+            "needs a decision after restart",
+            reason,
+        );
     }
 
     /// Read the existing records without writing new ones. Reopen the marks of

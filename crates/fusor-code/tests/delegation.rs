@@ -2900,6 +2900,133 @@ fn trusted_astra_with_a_sidekick_still_refuses_context_before_any_request() {
 }
 
 #[test]
+fn p_releases_waiting_as_progress_after_skip_in_every_format() {
+    check_skipped_progress(&[], "completed", "done");
+}
+
+#[test]
+fn p_turn_limit_never_promotes_task_progress_to_a_fallback_answer() {
+    check_skipped_progress(
+        &["--max-turns", "4"],
+        "max_turns",
+        "the turn limit was reached",
+    );
+}
+
+#[test]
+fn p_budget_limit_never_promotes_task_progress_to_a_fallback_answer() {
+    check_skipped_progress(
+        &["--max-budget-usd", "0.01"],
+        "budget_reached",
+        "the spend limit was reached",
+    );
+}
+
+fn check_skipped_progress(flags: &[&str], kind: &str, result: &str) {
+    let limited = kind != "completed";
+    for format in ["text", "json", "stream-json"] {
+        let env = trusted_critic();
+        let mut query = brief(&["README.md"], &[], false);
+        query["kind"] = json!("query");
+        query["goal"] = json!("Read the greeting");
+        let lead = vec![
+            tool_call(
+                "skip",
+                "TaskReview",
+                json!({"action":"skip_critic"}),
+                cheap(),
+            )
+            .into(),
+            plan_add("p", "Check the greeting"),
+            delegate("d", "s1", &query),
+            end("waiting"),
+            end("done"),
+        ];
+        // The report arrives during the end-turn wait. In the budget case
+        // it spends the remaining allowance before another lead turn.
+        let usage = if kind == "budget_reached" {
+            usage(200_000, 0, 0, 5)
+        } else {
+            cheap()
+        };
+        let report = tool_call(
+            "report",
+            "Report",
+            json!({
+                "claimed_status":"done","findings":[],"open_questions":[],"notes":"greeting checked"
+            }),
+            usage,
+        );
+        env.script(vec![
+            (LEAD, lead),
+            (SIDEKICK, vec![delayed(report, Duration::from_millis(300))]),
+        ]);
+        let mut args = vec!["--critic-depth", "diff", "--output-format", format];
+        args.extend_from_slice(flags);
+        let out = reviewed_edit(&env, &args);
+        let err = stderr(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(if limited { 5 } else { 0 }),
+            "{}",
+            trace(&env, &out)
+        );
+        assert!(
+            err.contains("The lead skipped critic review for this request."),
+            "{err}"
+        );
+        assert!(
+            !err.contains("The lead did not finish checking the review."),
+            "{err}"
+        );
+        assert!(env.openai_requests().is_empty());
+        assert_eq!(env.requests_for(SIDEKICK).len(), 1);
+        let log = read_log(&env.lead_dir());
+        let released = events(&log, "reply_released");
+        assert_eq!(
+            released.len(),
+            if limited { 1 } else { 2 },
+            "{format}: {released:?}"
+        );
+        assert_eq!(released[0]["text"], "waiting");
+        assert_eq!(released[0]["progress"], true);
+        assert_eq!(events(&log, "session_ended")[0]["outcome"], kind);
+        if !limited {
+            assert_eq!(released[1]["text"], "done");
+            assert_ne!(released[1]["progress"], true);
+            assert!(
+                env.requests_for(LEAD)[4]["messages"]
+                    .to_string()
+                    .contains("greeting checked")
+            );
+        }
+        if format == "text" {
+            if limited {
+                assert!(out.stdout.is_empty(), "{out:?}");
+            } else {
+                assert_eq!(out.stdout, b"done\n");
+            }
+            continue;
+        }
+        let mut lines: Vec<_> = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(json_out)
+            .collect();
+        let last = lines.pop().unwrap();
+        if format == "stream-json" {
+            assert_eq!(lines, log);
+        } else {
+            assert!(lines.is_empty());
+        }
+        assert_eq!(last["result"], result);
+        assert_eq!(last["is_error"], limited);
+        assert_eq!(last["fusor"]["outcome"]["kind"], kind);
+    }
+}
+
+#[test]
 fn p_delivers_delegated_advice_before_explicit_acceptance_and_prints_one_answer() {
     check_delegated_advice(trusted_critic(), "text");
     let env = trusted_critic();

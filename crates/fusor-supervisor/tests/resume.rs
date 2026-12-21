@@ -368,11 +368,33 @@ mod resume {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn delegated_review_resume_does_not_repeat_a_complete_clean_result() {
+        check_clean_resume(CleanResult::Review).await;
+        check_clean_resume(CleanResult::MergeConflict).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_review_resume_reports_a_decision_for_a_clean_oversized_diff() {
+        check_clean_resume(CleanResult::Oversized).await;
+    }
+
+    enum CleanResult {
+        Review,
+        MergeConflict,
+        Oversized,
+    }
+
+    async fn check_clean_resume(case: CleanResult) {
         use fusor_protocol::LogEvent;
         let critic = critic_provider(&[NO_ISSUES]);
-        let options = || Opts {
-            critic: Some(critic.clone()),
-            ..Opts::default()
+        let options = || {
+            let mut opts = Opts {
+                critic: Some(critic.clone()),
+                ..Opts::default()
+            };
+            if matches!(case, CleanResult::Oversized) {
+                opts.limits.diff_max_lines = 0;
+            }
+            opts
         };
         let h = H::new(options()).await;
         drop(h.lead_session());
@@ -382,15 +404,61 @@ mod resume {
         let old = h.next_events().await.unwrap().remove(0);
         assert!(old.text.contains("Critic found no issues."), "{old:?}");
         assert!(old.review.is_none());
+        let state = match case {
+            CleanResult::Review => S::Review,
+            CleanResult::MergeConflict => {
+                // Advance integration with a competing addition, leaving
+                // t1's attempt and reviewed head untouched.
+                let name = h.sup.integration_ref();
+                let tip = h.repo.harness.resolve(name).unwrap().unwrap();
+                let commit = format!(
+                    "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {tip}\n\
+                     M 100644 inline done.txt\ndata 6\nother\n\n"
+                );
+                h.repo.harness.fast_import(commit.as_bytes()).unwrap();
+                let out = h
+                    .tool("TaskReview", json!({"action":"accept","task":"t1"}))
+                    .await;
+                assert!(!out.is_error, "{}", out.content);
+                h.until_state_within(1, S::LeadDecision, 60).await;
+                assert!(h.journal().iter().any(|e| matches!(
+                    e, J::TaskMoved { task: TaskId(1), event, .. } if event == "MergeConflict"
+                )));
+                S::LeadDecision
+            }
+            CleanResult::Oversized => {
+                assert!(old.text.contains("the diff is too large"), "{old:?}");
+                S::LeadDecision
+            }
+        };
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(state));
         assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
 
         let h = resume_with_opts(h, true, |_| {}, options()).await;
         let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
-        // Only the ordinary reminder is due. A clean review has no missing
-        // advice, and an absent delivery marker does not mean inputs changed.
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(state));
+        // No packet is due again, but Lead decision needs its own restart event.
         let events = h.next_events().await.unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
-        assert!(events[0].text.contains("kind=\"waiting\""), "{events:?}");
+        let event = &events[0];
+        if state == S::LeadDecision {
+            assert!(
+                event.text.contains("needs a decision after restart"),
+                "{event:?}"
+            );
+            assert!(
+                event
+                    .text
+                    .contains("The task was waiting for a lead decision when it was parked."),
+                "{event:?}"
+            );
+        } else {
+            assert!(event.text.contains("kind=\"waiting\""), "{event:?}");
+        }
+        assert!(
+            event.review.is_none() && !event.text.contains("already delivered"),
+            "{event:?}"
+        );
         assert_eq!(
             h.journal()
                 .iter()

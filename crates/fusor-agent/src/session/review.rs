@@ -100,9 +100,9 @@ impl Session {
         turn: u64,
         message: &Message,
     ) -> Result<bool, StoreError> {
-        // Waiting for a sidekick can still bring steering or task events
-        // belonging to this request. Once review is closed, let chat show
-        // the answer and enter its ordinary interruptible wait immediately.
+        // In unattended runs a task wake makes this progress, even after
+        // review closes. Only final checks may hold it as a fallback then.
+        // Chat can show a closed review's answer and wait for input at once.
         let review = self
             .changes
             .as_ref()
@@ -119,7 +119,7 @@ impl Session {
                 },
                 events = async {
                     let point = inbox.at_safe_point().await;
-                    if point.events.is_empty() && review.is_some() {
+                    if point.events.is_empty() && (self.policy.unattended || review.is_some()) {
                         inbox.before_review(&self.turn).await
                     } else {
                         point.events
