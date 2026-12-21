@@ -150,6 +150,8 @@ impl Supervisor {
     ) -> Result<(), SupervisorError> {
         let retired = match self.private.get() {
             Some(copy) => {
+                let owner = self.clone();
+                super::blocking(move || owner.release_stranded_previews()).await;
                 crate::reconcile::retired_copies(
                     journal.iter().map(|r| &r.entry),
                     &copy.user,

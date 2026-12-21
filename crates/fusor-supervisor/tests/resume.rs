@@ -1290,6 +1290,41 @@ mod resume {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn resume_removes_only_stranded_takeover_previews_in_this_session() {
+        let h = H::new(Opts::default()).await;
+        drop(h.lead_session());
+        edited_takeover(&h).await;
+        // A kill after capture can leave a pin even before the first
+        // CriticRequested record. Recovery must also work with review off.
+        let repo = h.repo.harness.clone();
+        let commit = repo.resolve(h.sup.integration_ref()).unwrap().unwrap();
+        let captures = format!("refs/fusor/capture/{}/t1", h.lead_id());
+        let preview = format!("{captures}/preview-0123456789abcdef");
+        let keep = [
+            format!("{captures}/1"),
+            format!("{captures}/preview-0123456789abcdef-extra"),
+            "refs/fusor/capture/another-session/t1/preview-0123456789abcdef".to_owned(),
+        ];
+        repo.pin(&preview, &commit).unwrap();
+        let companion = fusor_git::fusorignore::filtered_pin(&preview);
+        repo.pin(&companion, &commit).unwrap();
+        for name in &keep {
+            repo.pin(name, &commit).unwrap();
+        }
+        let h = reopen(h).await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+        assert!(repo.resolve(&preview).unwrap().is_none());
+        assert!(repo.resolve(&companion).unwrap().is_none());
+        for name in &keep {
+            assert_eq!(
+                repo.resolve(name).unwrap().as_ref(),
+                Some(&commit),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn resume_never_resends_an_in_flight_takeover_critic_attempt() {
         let held = critic_held_on_retry();
         let h = H::new(Opts {
@@ -1300,12 +1335,21 @@ mod resume {
         drop(h.lead_session());
         edited_takeover(&h).await;
         let finish = json!({"action":"finish_takeover","task":"t1"});
-        // Drop the live tool call before its retry receipt or a clean shutdown.
+        // Hold the call through the retry, then drop it without a receipt.
+        let mut call = Box::pin(h.tool("TaskReview", finish.clone()));
         tokio::select! {
             _ = held.wait_for(1) => (),
-            out = h.tool("TaskReview", finish.clone()) => panic!("unexpected finish: {out:?}"),
+            out = &mut call => panic!("unexpected finish: {out:?}"),
         }
+        let refs = h.preview_refs(1);
+        assert_eq!(refs.len(), 1);
+        drop(call);
+        assert!(h.preview_refs(1).is_empty());
+        // A killed process never ran Drop. Restore its exact ref and log state.
+        let (name, head) = &refs[0];
+        h.repo.harness.pin(name, head).unwrap();
         let (h, critic) = resume_crashed_review(h).await;
+        assert!(h.preview_refs(1).is_empty());
         assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
         assert_eq!(h.sup.takeover_spent(TaskId(1)), Some(Decimal::ZERO));
         let out = h.tool("TaskReview", finish).await;
@@ -1330,6 +1374,28 @@ mod resume {
             // The tool produced feedback, but the lead never flushed it to history.
             let original = h.tool("TaskReview", finish.clone()).await;
             assert!(original.content.contains("Missing timestamp"));
+            assert!(h.preview_refs(1).is_empty());
+            // With no worker or gates running, collect the preview in the
+            // fixture's private bare repo. Reopening must not read its SHA.
+            let revision = h
+                .repo
+                .store
+                .read_log(h.lead.id())
+                .unwrap()
+                .into_iter()
+                .find_map(|r| match r.event {
+                    fusor_protocol::LogEvent::CriticRequested { request } => request.revision,
+                    _ => None,
+                })
+                .unwrap();
+            let commit = format!("{revision}^{{commit}}");
+            assert!(h.repo.harness.resolve(&commit).unwrap().is_some());
+            crate::common::git(
+                &h.repo.home,
+                h.repo.harness.path(),
+                &["gc", "-q", "--prune=now"],
+            );
+            assert!(h.repo.harness.resolve(&commit).unwrap().is_none());
             let old = nonces_in(&original.content);
             assert_eq!(old.len(), 1);
             let h = resume_with_opts(h, true, |_| {}, options()).await;
@@ -1339,6 +1405,7 @@ mod resume {
             }
             let out = h.tool("TaskReview", finish).await;
             assert!(!out.is_error, "{out:?}");
+            assert!(h.preview_refs(1).is_empty());
             assert_eq!(critic.requests().len(), 1);
             assert_eq!(
                 out.content.contains("Missing timestamp"),

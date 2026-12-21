@@ -1043,6 +1043,16 @@ pub mod sup {
             self.lead.id().to_string()
         }
 
+        pub fn preview_refs(&self, task: u32) -> Vec<(String, fusor_protocol::task::GitSha)> {
+            self.repo
+                .harness
+                .for_each_ref(&format!("refs/fusor/capture/{}/t{task}/", self.lead_id()))
+                .unwrap()
+                .into_iter()
+                .filter(|(name, _)| name.contains("/preview-"))
+                .collect()
+        }
+
         pub fn journal(&self) -> Vec<JournalEntry> {
             self.repo.journal(&self.lead_id())
         }

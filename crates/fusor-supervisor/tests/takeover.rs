@@ -1936,6 +1936,11 @@ async fn finish(h: &H) -> fusor_tools::ToolOutput {
     out
 }
 
+fn assert_no_previews(h: &H) {
+    let refs = h.preview_refs(1);
+    assert!(refs.is_empty(), "leftover preview refs: {refs:?}");
+}
+
 async fn mark_fix(h: &H) -> fusor_tools::ToolOutput {
     review(h, "fixed", "t1", json!({"findings":[1]})).await
 }
@@ -1964,6 +1969,7 @@ async fn takeover_critic_previews_fixes_before_one_gate_cycle() {
                 assert!(!mark_fix(&h).await.is_error);
             }
             let out = finish(&h).await;
+            assert_no_previews(&h);
             assert_eq!(out.untrusted.as_deref(), Some("critic-feedback"), "{out:?}");
             let (_, report) = out
                 .content
@@ -2033,6 +2039,7 @@ async fn takeover_critic_needs_both_a_mark_and_a_changed_diff() {
             fs::write(path, original).unwrap();
         }
         let out = finish(&h).await;
+        assert_no_previews(&h);
         assert!(!out.content.contains("Missing timestamp"));
         assert!(one_event(&h).await.contains("self_reviewed"));
         assert_eq!(critic.requests().len(), 1 + usize::from(mark && change));
@@ -2057,6 +2064,7 @@ async fn takeover_critic_skip_failure_and_empty_findings_go_straight_to_gates() 
         take_over(&h, "t1").await;
         fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
         finish(&h).await;
+        assert_no_previews(&h);
         assert!(one_event(&h).await.contains("1=pass"));
         assert_eq!(critic.requests().len(), usize::from(!skip));
     }
@@ -2082,12 +2090,14 @@ async fn takeover_critic_wait_costs_the_step_neither_time_nor_money() {
         tokio::time::timeout(Duration::from_secs(10), critic.wait_for(0))
             .await
             .unwrap();
+        assert_eq!(h.preview_refs(1).len(), 1);
         h.clock.sleep(Duration::from_secs(700)).await;
         h.inbox.at_safe_point().await;
         assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
         critic.release_at(0);
     });
     assert!(out.content.contains("Missing timestamp"));
+    assert_no_previews(&h);
     assert!(h.meter.spent() > before);
     assert_eq!(
         h.sup.takeover_spent(TaskId(1)),
@@ -2161,6 +2171,7 @@ async fn interrupted_takeover_critic_closes_the_attempt_without_starting_gates()
         cancel.cancel();
     });
     assert_eq!(result, fusor_agent::TurnOutcome::Interrupted);
+    assert_no_previews(&h);
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
     let log = h.repo.store.read_log(h.lead.id()).unwrap();
     assert_eq!(
@@ -2230,6 +2241,7 @@ async fn takeover_critic_withholds_denied_paths_and_content() {
     let result = finish(&h).await;
     assert!(result.content.contains("Missing timestamp"));
     assert!(result.content.contains("withheld"));
+    assert_no_previews(&h);
     let sent = request_text(&critic.requests()[0]);
     assert!(
         sent.contains("done.txt") && sent.contains("withheld"),
@@ -2311,6 +2323,7 @@ async fn interrupt_before_delivery(in_supervisor: bool) {
     let mut lead = Session::new(deps, lead_cfg()).unwrap();
     lead.run("finish".into(), CancellationToken::new()).await;
     let requests = h.router.lead.requests();
+    assert_no_previews(&h);
     let (first, failed) = result_of(&requests, "first");
     assert!(failed && first.contains("interrupted"), "{first}");
     let (second, failed) = result_of(&requests, "again");
@@ -2340,4 +2353,201 @@ async fn escape_after_the_critic_reply_before_the_preview_is_returned() {
 #[tokio::test(flavor = "multi_thread")]
 async fn escape_after_the_critic_reply_before_the_session_queues_it() {
     interrupt_before_delivery(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_pin_is_released_on_timeout_and_task_cancel() {
+    for cancel in [false, true] {
+        let held = Arc::new(
+            fusor_agent::HeldProvider::indexed(vec![end(DONE_ISSUE)], vec![])
+                .with_id(fusor_protocol::ProviderId::OpenAi),
+        );
+        let h = H::new(Opts {
+            critic: Some(held.clone()),
+            critic_limits: fusor_protocol::critic::Limits {
+                timeout_seconds: if cancel { 60 } else { 3 },
+                ..Default::default()
+            },
+            ..Opts::default()
+        })
+        .await;
+        blocked_task(&h, "t1").await;
+        take_over(&h, "t1").await;
+        fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+        let (out, ()) = tokio::join!(review(&h, "finish_takeover", "t1", json!({})), async {
+            held.wait_for(0).await;
+            assert_eq!(h.preview_refs(1).len(), 1);
+            if cancel {
+                let cancelled = h
+                    .tool(
+                        "Delegate",
+                        json!({"action":"cancel", "task":"t1", "reason":"stop"}),
+                    )
+                    .await;
+                assert!(!cancelled.is_error, "{cancelled:?}");
+            }
+        });
+        assert_no_previews(&h);
+        assert_eq!(out.is_error, cancel, "{out:?}");
+        if cancel {
+            assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+        } else {
+            assert!(out.content.contains("takeover_gates"), "{out:?}");
+            assert!(one_event(&h).await.contains("1=pass"));
+        }
+        assert_eq!(held.requests().len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_pin_is_released_on_flag_error_or_skipped_preparation() {
+    for fail_flags in [true, false] {
+        let critic = critic_provider(&[]);
+        let h = H::new(Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        })
+        .await;
+        blocked_task(&h, "t1").await;
+        take_over(&h, "t1").await;
+        // With no edit the builder has no changes to send.
+        if fail_flags {
+            fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+            h.sup
+                .set_flags_fault(Some("flag computation failed".into()));
+        }
+        assert!(finish(&h).await.content.contains("takeover_gates"));
+        assert_no_previews(&h);
+        assert!(critic.requests().is_empty());
+        one_event(&h).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_preview_keeps_the_pin_until_the_blocking_reader_finishes() {
+    use fusor_tools::envelope::{NonceSource, OsNonces, RandomError};
+    use std::sync::{Mutex, mpsc};
+
+    // The last stage of the blocking input builder draws a nonce. Hold it
+    // there while dropping the future that was waiting for the evidence.
+    type Pause = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
+    struct Hold(Mutex<Option<Pause>>);
+    impl NonceSource for Hold {
+        fn draw(&self) -> Result<[u8; 16], RandomError> {
+            if let Some((started, release)) = self.0.lock().unwrap().take() {
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            OsNonces.draw()
+        }
+    }
+    let hold = Arc::new(Hold(Mutex::new(None)));
+    let critic = critic_provider(&[]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        nonces: Some(Arc::new(Nonces::new(hold.clone()))),
+        ..Opts::default()
+    })
+    .await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, done) = mpsc::channel();
+    *hold.0.lock().unwrap() = Some((started, done));
+    let mut call = Box::pin(finish(&h));
+    tokio::select! {
+        out = &mut call => panic!("premature takeover finish: {out:?}"),
+        started = tokio::time::timeout(Duration::from_secs(30), ready) => started.unwrap().unwrap(),
+    }
+    drop(call);
+    assert_eq!(h.preview_refs(1).len(), 1);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !h.preview_refs(1).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("late reader left its preview pinned");
+    assert!(critic.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_preview_capture_releases_its_own_refs_after_the_caller_drops() {
+    let critic = critic_provider(&[]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        ..Opts::default()
+    })
+    .await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    let (pause, mut paused) = tokio::sync::mpsc::unbounded_channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let limit = Duration::from_secs(30);
+    h.sup.set_preview_capture_hook(move || {
+        pause.send(()).unwrap();
+        resume.recv_timeout(limit).unwrap();
+    });
+    let mut call = Box::pin(finish(&h));
+    tokio::select! {
+        out = &mut call => panic!("premature takeover finish: {out:?}"),
+        entered = tokio::time::timeout(limit, paused.recv()) => entered.unwrap().unwrap(),
+    }
+    drop(call);
+    assert_no_previews(&h);
+    release.send(()).unwrap();
+    tokio::time::timeout(limit, paused.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let refs = h.preview_refs(1);
+    assert_eq!(refs.len(), 1);
+    let (name, head) = &refs[0];
+    // Exercise cleanup of a filtered companion without touching the task base.
+    let filtered = fusor_git::fusorignore::filtered_pin(name);
+    let repo = &h.repo.harness;
+    repo.pin(&filtered, head).unwrap();
+    release.send(()).unwrap();
+    assert!(
+        common::wait_for_process(|| {
+            h.preview_refs(1).is_empty() && repo.resolve(&filtered).unwrap().is_none()
+        })
+        .await,
+        "late capture left its refs behind"
+    );
+    assert!(critic.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_preview_release_does_not_hide_the_review() {
+    let critic = Arc::new(
+        fusor_agent::HeldProvider::indexed(vec![end(DONE_ISSUE)], vec![])
+            .with_id(fusor_protocol::ProviderId::OpenAi),
+    );
+    let h = H::folder(
+        Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        },
+        false,
+    )
+    .await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    let (out, lock) = tokio::join!(finish(&h), async {
+        critic.wait_for(0).await;
+        let (name, _) = h.preview_refs(1).pop().unwrap();
+        let lock = h.repo.harness.path().join(format!("{name}.lock"));
+        fs::File::create_new(&lock).unwrap();
+        critic.release_at(0);
+        lock
+    });
+    fs::remove_file(lock).unwrap();
+    assert_eq!(h.preview_refs(1).len(), 1);
+    assert!(out.content.contains("Missing timestamp"), "{out:?}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
 }

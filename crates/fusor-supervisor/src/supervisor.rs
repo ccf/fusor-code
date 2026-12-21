@@ -353,6 +353,8 @@ pub struct Supervisor {
     before_idle: Mutex<Option<IdleHook>>,
     /// Run by a driver before it captures a task's work, for tests.
     before_capture: Mutex<Option<IdleHook>>,
+    #[cfg(feature = "test-util")]
+    preview_capture_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Run between a task's move and its result reaching the lead (a Query's move to
     /// Delivered, an Edit's gates deciding, a changed patch ID's move to Review), for tests.
     pub(crate) before_delivery: Mutex<Option<IdleHook>>,
@@ -671,6 +673,8 @@ impl Supervisor {
             gate_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             before_idle: Mutex::new(None),
             before_capture: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            preview_capture_hook: Mutex::new(None),
             before_delivery: Mutex::new(None),
             flags_fault: Mutex::new(None),
             queue_wake: Arc::new(Notify::new()),
@@ -1028,6 +1032,12 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_before_capture(&self, hook: IdleHook) {
         *lock(&self.before_capture) = Some(hook);
+    }
+
+    /// Pause the next blocking preview worker just before and after capture.
+    #[cfg(feature = "test-util")]
+    pub fn set_preview_capture_hook(&self, hook: impl Fn() + Send + 'static) {
+        *lock(&self.preview_capture_hook) = Some(Box::new(hook));
     }
 
     /// Answers a parked task as the review queue will (M2's `UserAnswered`, dormant in plan
@@ -1719,6 +1729,7 @@ impl Supervisor {
                 sessions: Vec::new(),
                 taken_over: false,
                 takeover_captures: 0,
+                previews: 0,
                 gate_logs: Vec::new(),
                 checks: BTreeMap::new(),
                 kept_at: None,
@@ -3034,19 +3045,32 @@ impl Supervisor {
         brief: &TaskBrief,
         capture_flags: Vec<Flag>,
     ) -> Result<Vec<Flag>, String> {
-        if let Some(e) = lock(&self.flags_fault).clone() {
-            return Err(e);
-        }
-        let (h, user, b, hd, br, lim) = (
+        let check = self.flag_check(base, brief);
+        let head = head.clone();
+        blocking(move || check(&head, capture_flags))
+            .await
+            .unwrap_or_else(|| Err("the flag task panicked".into()))
+    }
+
+    /// A preview runs this in its capture worker so the pin covers both operations.
+    fn flag_check(
+        &self,
+        base: &GitSha,
+        brief: &TaskBrief,
+    ) -> impl FnOnce(&GitSha, Vec<Flag>) -> Result<Vec<Flag>, String> + use<> {
+        let fault = lock(&self.flags_fault).clone();
+        let (h, user, b, br, lim) = (
             self.private().harness.clone(),
             self.private().user.clone(),
             base.clone(),
-            head.clone(),
             brief.clone(),
             self.limits.clone(),
         );
-        blocking(move || -> Result<Vec<Flag>, String> {
-            let changes = diff::changes(&h, &b, &hd).map_err(|e| e.to_string())?;
+        move |head, capture_flags| {
+            if let Some(e) = fault {
+                return Err(e);
+            }
+            let changes = diff::changes(&h, &b, head).map_err(|e| e.to_string())?;
             let programs = user.program_paths().map_err(|e| e.to_string())?;
             let read = |sha: &str| GitSha::parse(sha).ok().and_then(|s| h.read_blob(&s).ok());
             Ok(flags::compute(
@@ -3057,9 +3081,7 @@ impl Supervisor {
                 &read,
                 &lim,
             ))
-        })
-        .await
-        .unwrap_or_else(|| Err("the flag task panicked".into()))
+        }
     }
 
     /// The packet, the result and the next step after a task's gates decided.

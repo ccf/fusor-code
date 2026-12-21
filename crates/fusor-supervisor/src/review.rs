@@ -621,14 +621,18 @@ impl Supervisor {
         }
     }
 
-    /// Waits up to a minute for task `id`'s driver to go idle; `false` if it has not.
+    /// Wait up to a minute for the driver and any detached preview readers.
     async fn wait_idle(&self, id: TaskId) -> bool {
         let end = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !lock(&self.state).tasks.get(&id).is_some_and(|t| t.busy) {
+            if !lock(&self.state)
+                .tasks
+                .get(&id)
+                .is_some_and(|t| t.busy || t.previews != 0)
+            {
                 return true;
             }
             tokio::select! {
