@@ -17,7 +17,7 @@ use crate::fusorignore::SessionIgnore;
 use crate::harness::HarnessRepo;
 use crate::lock::LandingLock;
 use crate::runner::GitError;
-use crate::user_repo::UserRepo;
+use crate::user_repo::{IgnoreSources, UserRepo};
 use crate::walk::Dir;
 
 mod source;
@@ -31,6 +31,71 @@ pub const STAGE_PATTERN: &str = "/.fusor-*.stage/";
 /// walk fails anyway.
 fn max_entries(caps: Caps) -> usize {
     usize::try_from(caps.entries).unwrap_or(usize::MAX)
+}
+
+fn attribute_error(file: &Path, e: std::io::Error) -> CaptureError {
+    std::io::Error::new(
+        e.kind(),
+        format!(
+            "{} {e}; its attribute macros cannot be checked, so nothing was captured",
+            file.display()
+        ),
+    )
+    .into()
+}
+
+/// Keep the sources used to make capture decisions until publication. A task
+/// uses the attributes copied at feed, but the user's live exclusions. Its
+/// own `.fusorignore` cannot hide edits from review.
+fn external_rules<'a>(
+    user: &'a UserRepo,
+    task: Option<&HarnessRepo>,
+    ignore: &'a SessionIgnore,
+    cap: u64,
+    redefined: &mut BTreeSet<String>,
+) -> Result<(IgnoreSources, impl Fn() -> Result<(), CaptureError> + 'a), CaptureError> {
+    let exclusions = ignore.capture_state().map_err(std::io::Error::other)?;
+    let configured = user.ignore_sources()?;
+    let mut src = configured.clone();
+    let files = if let Some(h) = task {
+        src.info_exclude.push(h.path().join("info/exclude"));
+        vec![h.path().join("info/attributes"), h.global_attributes(user)]
+    } else {
+        src.extra.push(STAGE_PATTERN.to_owned());
+        user.attribute_files()?
+    };
+    let mut attributes = Vec::new();
+    for path in &files {
+        let data = read_rules_file(path, cap).map_err(|e| attribute_error(path, e))?;
+        if let Some(bytes) = &data {
+            redefined.extend(macro_names(bytes));
+        }
+        attributes.push(data);
+    }
+    let live_attributes = task.is_none();
+    let validate = move || {
+        if user.ignore_sources()? != configured
+            || (live_attributes && user.attribute_files()? != files)
+        {
+            return Err(
+                std::io::Error::other("Git rules configuration changed during capture").into(),
+            );
+        }
+        for (file, expected) in files.iter().zip(&attributes) {
+            if read_rules_file(file, cap).map_err(|e| attribute_error(file, e))? != *expected {
+                return Err(std::io::Error::other(format!(
+                    "Git rules file {} changed during capture",
+                    file.display()
+                ))
+                .into());
+            }
+        }
+        if ignore.capture_state().map_err(std::io::Error::other)? != exclusions {
+            return Err(std::io::Error::other(".fusorignore rules changed during capture").into());
+        }
+        Ok(())
+    };
+    Ok((src, validate))
 }
 
 /// A snapshot commit: its parent is the user's `HEAD` as fed just before the walk.
@@ -91,11 +156,9 @@ fn take_capture(
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<crate::Capture, CaptureError> {
     lock.check(h, Some(user)).map_err(CaptureError::Io)?;
-    ignore.refresh().map_err(|e| {
-        CaptureError::Io(std::io::Error::other(format!(
-            "{e}; .fusorignore could not be read again, so nothing was captured"
-        )))
-    })?;
+    let cap = rules_cap(caps);
+    let mut redefined = BTreeSet::new();
+    let (src, validate) = external_rules(user, None, ignore, cap, &mut redefined)?;
     h.feed(user, lock)?;
     let head_ref = format!("refs/fusor/user/head/{}", user.worktree_hash());
     let base = h
@@ -105,7 +168,6 @@ fn take_capture(
     // Every macro name in force may stand for any attribute, so a changed `.gitattributes`
     // may not set one: the base's root `.gitattributes`, the work tree's, `info/attributes`
     // and the user's global attributes file.
-    let mut redefined = BTreeSet::new();
     if let Some(e) = entries
         .iter()
         .find(|e| e.path.as_os_str() == ".gitattributes")
@@ -115,27 +177,13 @@ fn take_capture(
     // Each is read bounded and without blocking; one that cannot be read safely fails the
     // snapshot, naming it, as an unreadable root `.gitignore` does: its macros cannot be
     // known, so no changed `.gitattributes` could be judged.
-    let cap = rules_cap(caps);
-    let refused = |file: &Path, e: std::io::Error| {
-        CaptureError::Io(std::io::Error::new(
-            e.kind(),
-            format!(
-                "{} {e}; its attribute macros cannot be checked, so nothing was captured",
-                file.display()
-            ),
-        ))
-    };
     let root_attrs = user.root().join(".gitattributes");
     let root = Dir::open_root(user.root()).map_err(CaptureError::Io)?;
     let dev = root.stat().map_err(CaptureError::Io)?.dev;
     redefined.extend(
-        root_macros(&root, cap, max_entries(caps), dev).map_err(|e| refused(&root_attrs, e))?,
+        root_macros(&root, cap, max_entries(caps), dev)
+            .map_err(|e| attribute_error(&root_attrs, e))?,
     );
-    for file in user.attribute_files()? {
-        if let Some(data) = read_rules_file(&file, cap).map_err(|e| refused(&file, e))? {
-            redefined.extend(macro_names(&data));
-        }
-    }
     let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
     let mut keep_base = user.conversion_attrs(&paths, &base)?;
     for p in paths.iter().filter(|p| ignore.matches(p, false)) {
@@ -143,8 +191,6 @@ fn take_capture(
             .entry(p.clone())
             .or_insert_with(|| crate::fusorignore::ATTR.to_owned());
     }
-    let mut src = user.ignore_sources()?;
-    src.extra.push(STAGE_PATTERN.to_owned());
     // New files are asked about too, before they are read: one under a filter rule (an
     // untracked file in a git-crypt directory) is left out and flagged, never streamed.
     let mut attrs = user.conversion_checker(&base)?;
@@ -162,6 +208,7 @@ fn take_capture(
         &mut |p| attrs.check(p),
         &redefined,
         &Listed {
+            validate: &validate,
             matches: &listed,
             links: &links,
             keep: &[],
@@ -216,33 +263,15 @@ pub fn capture_task(
         redefined.extend(macro_names(&h.read_blob(&e.sha)?));
     }
     let cap = rules_cap(caps);
-    let refused = |file: &Path, e: std::io::Error| {
-        CaptureError::Io(std::io::Error::new(
-            e.kind(),
-            format!(
-                "{} {e}; its attribute macros cannot be checked, so nothing was captured",
-                file.display()
-            ),
-        ))
-    };
+    let (src, validate) = external_rules(user, Some(h), ignore, cap, &mut redefined)?;
     let root = Dir::open_root(work).map_err(CaptureError::Io)?;
     let dev = root.stat().map_err(CaptureError::Io)?.dev;
     redefined.extend(
         root_macros(&root, cap, max_entries(caps), dev)
-            .map_err(|e| refused(&work.join(".gitattributes"), e))?,
+            .map_err(|e| attribute_error(&work.join(".gitattributes"), e))?,
     );
-    for file in [
-        h.path().join("info").join("attributes"),
-        h.global_attributes(user),
-    ] {
-        if let Some(data) = read_rules_file(&file, cap).map_err(|e| refused(&file, e))? {
-            redefined.extend(macro_names(&data));
-        }
-    }
     let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
     let keep_base = h.conversion_attrs(user, &paths, base)?;
-    let mut src = user.ignore_sources()?;
-    src.info_exclude.push(h.path().join("info").join("exclude"));
     let mut attrs = h.conversion_checker(user, base)?;
     let mut dropped = crate::fusorignore::checkout_drops(h, base, Some(ignore))?;
     if let Some(filtered) = h.resolve(&crate::fusorignore::filtered_pin(pin))? {
@@ -264,6 +293,7 @@ pub fn capture_task(
         &mut |p| attrs.check(p),
         &redefined,
         &Listed {
+            validate: &validate,
             matches: &listed,
             links: &links,
             keep: &dropped,

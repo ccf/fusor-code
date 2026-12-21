@@ -46,6 +46,8 @@ use crate::user_repo::IgnoreSources;
 use crate::walk::{self, Dir, Kind, Stat};
 
 pub(crate) mod private;
+mod rules;
+use rules::DirectoryRules;
 
 /// Size limits for one capture (Ruling 49).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +287,8 @@ pub(crate) type LinkListedFn<'a> = dyn Fn(&Path, &Path) -> bool + 'a;
 
 /// What `.fusorignore` (Ruling S13) takes out of a capture.
 pub(crate) struct Listed<'a> {
+    /// Recheck the sources read by the snapshot caller before committing.
+    pub validate: &'a dyn Fn() -> Result<(), CaptureError>,
     /// Whether a path is listed. A listed path the walk finds is left out, with every base
     /// entry under it kept, and never read.
     pub matches: &'a ListedFn<'a>,
@@ -454,6 +458,7 @@ fn run(
         too_many_flags: false,
         progress,
         counts: Progress::default(),
+        rule_checks: Vec::new(),
         charged: 0,
         root_dev,
         hook,
@@ -483,6 +488,11 @@ fn run(
             Skip::Refuse(r) => Fatal::Capture(CaptureError::Io(io::Error::other(r))),
         })?;
         w.report().map_err(|e| Fatal::Capture(e.into()))?;
+        if let Some(listed) = listed {
+            (listed.validate)().map_err(Fatal::Capture)?;
+        }
+        w.ignore.validate_external().map_err(Fatal::Capture)?;
+        rules::validate(&root, &w.rule_checks, caps).map_err(Fatal::Capture)?;
         let files = std::mem::take(&mut w.files);
         w.stream
             .commit(to_ref, msg, base, &deletes, &files)
@@ -594,6 +604,7 @@ struct Ignore {
     dirs: Vec<Gitignore>,
     info_exclude: Gitignore,
     excludes_file: Gitignore,
+    external: Vec<(PathBuf, Option<[u8; 32]>)>,
 }
 
 /// Bytes as text the `ignore` crate can take. Its matcher works on bytes, so valid UTF-8 is
@@ -633,18 +644,38 @@ pub(crate) fn add_rules(b: &mut GitignoreBuilder, data: &[u8], negations: bool) 
     }
 }
 
+fn rule_digest(data: &[u8]) -> [u8; 32] {
+    sha2::Sha256::digest(data).into()
+}
+
 impl Ignore {
     fn new(root: &Path, src: &IgnoreSources) -> Result<Ignore, CaptureError> {
-        let read = |p: &Path| match std::fs::read(p) {
-            Ok(d) => Ok(Some(d)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            // Dropping the user's rules would capture files they ignore.
-            Err(e) => Err(CaptureError::Io(io::Error::new(
-                e.kind(),
-                format!("{}: {e}", p.display()),
-            ))),
-        };
-        Self::with_reader(root, src, read)
+        let mut external = Vec::new();
+        let mut ignore = Self::with_reader(root, src, |path| {
+            let bytes = Self::read_external(path)?;
+            external.push((path.to_owned(), bytes.as_deref().map(rule_digest)));
+            Ok(bytes)
+        })?;
+        ignore.external = external;
+        Ok(ignore)
+    }
+
+    fn read_external(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        read_rules_file(path, MAX_IGNORE_FILE)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    }
+
+    fn validate_external(&self) -> Result<(), CaptureError> {
+        for (path, digest) in &self.external {
+            if Self::read_external(path)?.as_deref().map(rule_digest) != *digest {
+                return Err(io::Error::other(format!(
+                    "Git rules file {} changed during capture",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+        Ok(())
     }
 
     fn with_reader(
@@ -659,6 +690,7 @@ impl Ignore {
             dirs: Vec::new(),
             info_exclude: Gitignore::empty(),
             excludes_file: Gitignore::empty(),
+            external: Vec::new(),
         };
         let mut b = ig.builder(root);
         for line in &src.extra {
@@ -1000,6 +1032,7 @@ struct Walker<'a, 'h> {
     too_many_flags: bool,
     progress: &'h mut dyn FnMut(Progress) -> bool,
     counts: Progress,
+    rule_checks: Vec<DirectoryRules>,
     /// Bytes charged to the total cap: content plus each line's path and overhead.
     charged: u64,
     root_dev: u64,
@@ -1463,6 +1496,8 @@ impl Walker<'_, '_> {
         // are picked with the filesystems' own fold ([`fold::rules_fold_bytes`]: case, canonical
         // normalization and HFS+'s ignored code points), no wider, so a name no filesystem
         // serves as `.gitignore` (`\u{ff0e}gitignore`) cannot change what is captured.
+        let mut checks = DirectoryRules::new(dir, &path_buf(prefix), depth, &names)
+            .map_err(|e| Fatal::Capture(e.into()))?;
         let mut read = Vec::new();
         // An alias whose rules cannot be read safely leaves out every untracked path in this
         // directory, as if ignored: its rules are unknown, and keeping the directory at its
@@ -1473,7 +1508,7 @@ impl Walker<'_, '_> {
             .iter()
             .filter(|n| !in_ignored && fold::rules_fold_bytes(n) == ".gitignore");
         for name in ignore_files {
-            match self.read_gitignore(dir, prefix, name, &mut budget)? {
+            match self.read_gitignore(dir, prefix, name, &mut budget, &mut checks)? {
                 Rules::Read(gi) => read.push(gi),
                 Rules::None => {}
                 // Keeping the whole tree at its base would look like "no changes", so at the
@@ -1507,13 +1542,16 @@ impl Walker<'_, '_> {
                 .iter()
                 .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
             {
-                if let Some(reason) = self.check_attributes(dir, prefix, name, &mut budget)? {
+                if let Some(reason) =
+                    self.check_attributes(dir, prefix, name, &mut budget, &mut checks)?
+                {
                     self.attrs_taint.push(reason);
                     tainted = true;
                     break;
                 }
             }
         }
+        self.rule_checks.push(checks);
         let result = self.walk_names(dir, prefix, &names, in_ignored || unknown_rules, depth);
         if tainted {
             self.attrs_taint.pop();
@@ -1590,6 +1628,7 @@ impl Walker<'_, '_> {
         prefix: &[u8],
         name: &[u8],
         budget: &mut AliasBudget,
+        checks: &mut DirectoryRules,
     ) -> Result<Rules, Fatal> {
         let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
@@ -1603,6 +1642,7 @@ impl Walker<'_, '_> {
             };
             let st = dir.lstat(name).map_err(unreadable)?;
             if name != b".gitignore" && !matches!(st.kind, Kind::File | Kind::Symlink) {
+                checks.record(name, st, None);
                 self.refuse(&path, ALIAS_NOT_A_FILE);
                 return Ok(Rules::None);
             }
@@ -1615,6 +1655,7 @@ impl Walker<'_, '_> {
             match st.kind {
                 Kind::File => {}
                 Kind::Symlink => {
+                    checks.record(name, st, None);
                     self.flag(Flag::Symlink {
                         path: path_buf(&path),
                     });
@@ -1646,6 +1687,7 @@ impl Walker<'_, '_> {
             if !ok {
                 return Err(refuse("changed while being read"));
             }
+            checks.record(name, fst, Some(&data));
             let mut b = self
                 .ignore
                 .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
@@ -1683,6 +1725,7 @@ impl Walker<'_, '_> {
         prefix: &[u8],
         name: &[u8],
         budget: &mut AliasBudget,
+        checks: &mut DirectoryRules,
     ) -> Result<Option<String>, Fatal> {
         let path = join(prefix, name);
         let shown = String::from_utf8_lossy(&path).into_owned();
@@ -1691,6 +1734,7 @@ impl Walker<'_, '_> {
             let st = dir.lstat(name)?;
             // Only a directory: git reads a FIFO alias (`check-attr` gives its filter).
             if name != b".gitattributes" && st.kind == Kind::Dir {
+                checks.record(name, st, None);
                 self.refuse(&path, ALIAS_NOT_A_FILE);
                 return Ok(None);
             }
@@ -1699,7 +1743,10 @@ impl Walker<'_, '_> {
             }
             match st.kind {
                 Kind::File => {}
-                Kind::Symlink => return Ok(None),
+                Kind::Symlink => {
+                    checks.record(name, st, None);
+                    return Ok(None);
+                }
                 _ => return Err(Skip::Refuse("is not a regular file".into())),
             }
             if st.size > cap {
@@ -1721,6 +1768,7 @@ impl Walker<'_, '_> {
             })? {
                 return Err(Skip::Refuse("changed while being read".into()));
             }
+            checks.record(name, fst, Some(&data));
             let mut h = Hasher::blob(self.format, data.len() as u64);
             h.update(&data);
             // Only the exact name is exempt when committed: `check-attr --source=<base>` reads

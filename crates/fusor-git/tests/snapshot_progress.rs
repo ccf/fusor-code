@@ -30,6 +30,96 @@ fn source(fx: &Fixture, root: &Path) -> SnapshotSource {
 }
 
 #[test]
+fn a_committed_snapshot_rechecks_external_rules_before_publishing() {
+    let fx = Fixture::new();
+    let root = fx.user_repo("project");
+    let mut source = source(&fx, &root);
+    source.take(Caps::default(), |_| true).unwrap();
+    let repo = source.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    fs::write(root.join("draft"), "new work").unwrap();
+    fs::write(root.join("z-last"), vec![b'x'; 2 << 20]).unwrap();
+    let config = fx.home.join(".gitconfig");
+    fs::create_dir_all(fx.home.join(".config/git")).unwrap();
+    fs::write(fx.home.join("exclude"), "draft\n").unwrap();
+    fs::write(fx.home.join("attrs"), "draft filter=private\n").unwrap();
+    for (file, rule) in [
+        (root.join(".fusorignore"), "draft\n"),
+        (fx.fusor.join("fusorignore"), "draft\n"),
+        (root.join(".git/info/attributes"), "draft filter=private\n"),
+        (
+            fx.home.join(".config/git/attributes"),
+            "draft filter=private\n",
+        ),
+        (config.clone(), "[core]\nattributesFile = ~/attrs\n"),
+        (config, "[core]\nexcludesFile = ~/exclude\n"),
+        // The first change is already in the session's ignore generations.
+        // Check the bytes again even when the generation count stays fixed.
+        (root.join(".fusorignore"), "draft\n"),
+    ] {
+        let mut changed = false;
+        let result = source.take(Caps::default(), |p| {
+            if !changed && p.bytes_streamed >= 1 << 20 {
+                changed = true;
+                fs::write(&file, rule).unwrap();
+            }
+            true
+        });
+        assert!(changed);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("changed during capture"),
+            "{}: {error}",
+            file.display()
+        );
+        assert_eq!(fx.refs(&repo), refs);
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn task_capture_refreshes_the_users_exclusions_and_keeps_the_fed_attributes() {
+    let fx = Fixture::new();
+    let root = fx.user_repo("project");
+    fs::write(
+        root.join(".git/info/attributes"),
+        "converted filter=private\n",
+    )
+    .unwrap();
+    let mut source = source(&fx, &root);
+    let base = source.take(Caps::default(), |_| true).unwrap();
+    let h = source.repo().unwrap();
+    let ignore = fusor_git::fusorignore::SessionIgnore::load(&root, &fx.fusor, None, None).unwrap();
+    fs::write(root.join(".fusorignore"), "draft\n").unwrap();
+    fs::remove_file(root.join(".git/info/attributes")).unwrap();
+    let work = fx.root.join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join(".fusorignore"), "visible\n").unwrap();
+    for file in ["draft", "converted", "visible"] {
+        fs::write(work.join(file), "task edit").unwrap();
+    }
+    let capture = fusor_git::snapshot::capture_task(
+        h,
+        &fx.discover(&root),
+        &work,
+        &base.commit,
+        "refs/fusor/capture/s1/t1/1",
+        Caps::default(),
+        &ignore,
+        "refs/fusor/base/s1/t1",
+        &Scanner::empty(),
+    )
+    .unwrap();
+    let paths: Vec<_> = h
+        .ls_tree(&capture.tree)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(paths, [Path::new(".fusorignore"), Path::new("visible")]);
+}
+
+#[test]
 fn waiting_for_another_landing_can_be_cancelled_without_releasing_its_lock() {
     let fx = Fixture::new();
     let root = fx.user_repo("project");

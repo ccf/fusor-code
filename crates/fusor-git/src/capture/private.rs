@@ -15,9 +15,9 @@ use ignore::gitignore::Gitignore;
 use sha2::{Digest, Sha256};
 
 use super::{
-    AliasBudget, CHUNK, Capture, CaptureError, DataRef, FileLine, Hasher, Ignore, MAX_DEPTH,
-    MODE_EXEC, MODE_FILE, SecretScan, Stream, add_rules, check_capture_ref, fast_import_error,
-    quoted_len, read_whole, rules_cap,
+    AliasBudget, CHUNK, Capture, CaptureError, DataRef, DirectoryRules, FileLine, Hasher, Ignore,
+    MAX_DEPTH, MODE_EXEC, MODE_FILE, SecretScan, Stream, add_rules, check_capture_ref,
+    fast_import_error, quoted_len, read_whole, rules_cap,
 };
 use crate::fusorignore::{self, SessionIgnore, Sources};
 use crate::gitname::{self, GitName};
@@ -232,7 +232,9 @@ impl History {
             )
         })?;
         let mut out = io::BufWriter::new(&mut spool);
+        let mut rule_checks = Vec::new();
         let mut w = Walk {
+            rule_checks: &mut rule_checks,
             dev: root.stat()?.dev,
             rules: &mut generation,
             earlier: &self.generations,
@@ -264,9 +266,6 @@ impl History {
         drop(out);
         spool.rewind()?;
         validate()?;
-        if scanner.revision() != scan_revision {
-            return Err(io::Error::other("secret scan rules changed during snapshot").into());
-        }
         for (path, data) in external_rules {
             if git_rules(&path)? != data {
                 return Err(io::Error::other(format!(
@@ -275,6 +274,10 @@ impl History {
                 ))
                 .into());
             }
+        }
+        super::rules::validate(root, &rule_checks, request.caps)?;
+        if scanner.revision() != scan_revision {
+            return Err(io::Error::other("secret scan rules changed during snapshot").into());
         }
         if !self
             .generations
@@ -306,6 +309,7 @@ struct Walk<'a, 'b> {
     request: &'a mut Request<'b>,
     dev: u64,
     rules: &'a mut Generation,
+    rule_checks: &'a mut Vec<DirectoryRules>,
     earlier: &'a [Generation],
     attributes: Option<Attributes>,
     previous: BTreeSet<&'a GitSha>,
@@ -361,7 +365,16 @@ impl Walk<'_, '_> {
                 self.report()?;
             }
             Ok(())
-        })?;
+        });
+        let names = match names {
+            Err(e) if depth != 0 && e.kind() == io::ErrorKind::PermissionDenied => {
+                self.request
+                    .omissions
+                    .insert(path.to_owned(), Omission::CaptureRefused);
+                return Ok(());
+            }
+            result => result?,
+        };
         if self.counts.entries > cap {
             return Err(CaptureError::EntryCap { cap });
         }
@@ -374,7 +387,7 @@ impl Walk<'_, '_> {
         }
         let cap = rules_cap(self.request.caps);
         let mut aliases = AliasBudget::new(self.request.caps);
-        let mut rules = Vec::new();
+        let mut checks = DirectoryRules::new(dir, path, depth, &names)?;
         let mut has_attrs = false;
         for name in &names {
             let attr = match fold::rules_fold_bytes(name).as_str() {
@@ -409,7 +422,7 @@ impl Walk<'_, '_> {
                 .chain_update(&data)
                 .finalize()
                 .into();
-            rules.push((name, st));
+            checks.record(name, st, Some(&data));
             if attr {
                 if has_attrs {
                     return Err(io::Error::other("ambiguous .gitattributes files").into());
@@ -435,6 +448,7 @@ impl Walk<'_, '_> {
                     .push(builder.build().map_err(io::Error::other)?);
             }
         }
+        self.rule_checks.push(checks);
         for (i, name) in names.iter().enumerate() {
             if i % 256 == 255 {
                 self.report()?;
@@ -444,38 +458,24 @@ impl Walk<'_, '_> {
                 &child,
                 quoted_len(child.as_os_str().as_bytes()) + LINE_OVERHEAD,
             )?;
-            if let Some(why) = self.entry(dir, name, &child, depth)? {
-                if why == Omission::Converted {
-                    self.converted.insert(child.clone());
-                }
-                self.request.omissions.insert(child, why);
+            let start = self.files.len();
+            let why = match self.entry(dir, name, &child, depth) {
+                Ok(None) => continue,
+                Ok(Some(why)) | Err(EntryError::Omit(why)) => why,
+                Err(EntryError::Fatal(e)) => return Err(e),
+            };
+            // A final identity or access check can fail after walking children.
+            if self.files.len() != start {
+                self.files.truncate(start);
+                self.cache.retain(|p, _| !p.starts_with(&child));
             }
+            if why == Omission::Converted {
+                self.converted.insert(child.clone());
+            }
+            self.request.omissions.insert(child, why);
         }
         if depth == 0 {
             self.report()?;
-        }
-        for (name, stat) in &rules {
-            if !dir.lstat(name).is_ok_and(|now| stat.unchanged(&now)) {
-                let file = path.join(OsStr::from_bytes(name));
-                return Err(io::Error::other(format!(
-                    "Git rules file {} changed during snapshot",
-                    file.display()
-                ))
-                .into());
-            }
-        }
-        // A newly installed rules file is different from an editor's temp
-        // file. Ignoring it could publish content that just became private.
-        for rule in [".gitignore", ".gitattributes"] {
-            if !rules.iter().any(|(n, _)| fold::rules_fold_bytes(n) == rule)
-                && !matches!(dir.lstat(rule.as_bytes()), Err(e) if e.kind() == io::ErrorKind::NotFound)
-            {
-                return Err(io::Error::other(format!(
-                    "Git rules file {} changed during snapshot",
-                    path.join(rule).display()
-                ))
-                .into());
-            }
         }
         self.generation = parent_generation;
         Ok(())
@@ -487,7 +487,7 @@ impl Walk<'_, '_> {
         name: &[u8],
         path: &Path,
         depth: usize,
-    ) -> Result<Option<Omission>, CaptureError> {
+    ) -> Result<Option<Omission>, EntryError> {
         if metadata_name(name) {
             return Ok(Some(Omission::GitMetadata));
         }
@@ -498,9 +498,7 @@ impl Walk<'_, '_> {
         {
             return Ok(Some(Omission::SecretName));
         }
-        let Some(st) = entry_io(dir.lstat(name), path)? else {
-            return Ok(Some(Omission::Changed));
-        };
+        let st = entry_io(dir.lstat(name), path)?;
         let is_dir = st.kind == Kind::Dir;
         if depth == 0 && is_dir && name.starts_with(b".fusor-") && name.ends_with(b".stage") {
             return Ok(Some(Omission::LandingStage));
@@ -512,31 +510,23 @@ impl Walk<'_, '_> {
         {
             return Ok(Some(Omission::Ignored));
         }
-        match entry_io(dir.crosses_mount(name, self.dev, &st), path)? {
-            None => return Ok(Some(Omission::Changed)),
-            Some(true) => return Ok(Some(Omission::Mount)),
-            Some(false) => {}
+        if entry_io(dir.crosses_mount(name, self.dev, &st), path)? {
+            return Ok(Some(Omission::Mount));
         }
         match st.kind {
             Kind::Symlink => Ok(Some(Omission::Link)),
             Kind::Other => Ok(Some(Omission::SpecialFile)),
             Kind::Dir => {
-                let Some(sub) = entry_io(dir.open_dir(name), path)? else {
-                    return Ok(Some(Omission::Changed));
-                };
-                if !st.same_file(&sub.stat()?) {
+                let sub = entry_io(dir.open_dir(name), path)?;
+                if !st.same_file(&entry_io(sub.stat(), path)?) {
                     return Ok(Some(Omission::Changed));
                 }
-                if nested(&sub)? {
+                if entry_io(nested(&sub), path)? {
                     return Ok(Some(Omission::NestedRepository));
                 }
-                let start = self.files.len();
                 self.directory(&sub, path, depth + 1)?;
-                if !entry_io(dir.lstat(name), path)?.is_some_and(|now| st.same_file(&now))
-                    || nested(&sub)?
+                if !st.same_file(&entry_io(dir.lstat(name), path)?) || entry_io(nested(&sub), path)?
                 {
-                    self.files.truncate(start);
-                    self.cache.retain(|p, _| !p.starts_with(path));
                     return Ok(Some(Omission::Changed));
                 }
                 Ok(None)
@@ -544,7 +534,7 @@ impl Walk<'_, '_> {
             Kind::File if st.size > self.request.caps.per_file => Ok(Some(Omission::Oversize)),
             Kind::File => {
                 if let Some(attrs) = &mut self.attributes
-                    && attrs.converts(path)?
+                    && attrs.converts(path).map_err(CaptureError::from)?
                 {
                     return Ok(Some(Omission::Converted));
                 }
@@ -559,7 +549,7 @@ impl Walk<'_, '_> {
         name: &[u8],
         path: &Path,
         st: &Stat,
-    ) -> Result<Option<Omission>, CaptureError> {
+    ) -> Result<Option<Omission>, EntryError> {
         use std::io::Read;
         // Fake only the cache's timestamps. Keep the actual descriptor and
         // live entry checks in force while reading the file.
@@ -590,10 +580,8 @@ impl Walk<'_, '_> {
             self.add_file(path, st, DataRef::Object(blob.clone()));
             return Ok(None);
         }
-        let Some(mut f) = entry_io(dir.open_file(name), path)? else {
-            return Ok(Some(Omission::Changed));
-        };
-        if !st.unchanged(&walk::fstat(&f)?) {
+        let mut f = entry_io(dir.open_file(name), path)?;
+        if !st.unchanged(&entry_io(walk::fstat(&f), path)?) {
             return Ok(Some(Omission::Changed));
         }
         // One bounded buffer, scanned and hashed as it fills. A second read
@@ -602,9 +590,7 @@ impl Walk<'_, '_> {
         let mut scan = SecretScan::new(Some(self.request.scanner));
         let mut hasher = Hasher::blob(self.request.repo.hash_object_format(), st.size);
         for chunk in bytes.chunks_mut(CHUNK) {
-            if entry_io(f.read_exact(chunk), path)?.is_none() {
-                return Ok(Some(Omission::Changed));
-            }
+            entry_io(f.read_exact(chunk), path)?;
             scan.push(chunk);
             hasher.update(chunk);
             self.counts.bytes_read += chunk.len() as u64;
@@ -612,9 +598,9 @@ impl Walk<'_, '_> {
                 self.report()?;
             }
         }
-        if f.read(&mut [0])? != 0
-            || !st.unchanged(&walk::fstat(&f)?)
-            || !entry_io(dir.lstat(name), path)?.is_some_and(|now| st.unchanged(&now))
+        if entry_io(f.read(&mut [0]), path)? != 0
+            || !st.unchanged(&entry_io(walk::fstat(&f), path)?)
+            || !st.unchanged(&entry_io(dir.lstat(name), path)?)
         {
             return Ok(Some(Omission::Changed));
         }
@@ -660,27 +646,38 @@ impl Walk<'_, '_> {
     }
 }
 
-// Only the live entry may disappear. Storage failures, unsafe rules,
-// cancellation and descriptor exhaustion still abort the whole capture.
-fn entry_io<T>(result: io::Result<T>, path: &Path) -> io::Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::NotADirectory
-                    | io::ErrorKind::IsADirectory
-            ) || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ESTALE)) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(io::Error::new(
-            e.kind(),
-            format!("cannot capture {}: {e}", path.display()),
-        )),
+// Only explicitly marked reads of ordinary live entries can become
+// omissions. In particular an identical OS error from the spool, a rule
+// file, or the attribute checker must still abort the capture.
+enum EntryError {
+    Omit(Omission),
+    Fatal(CaptureError),
+}
+
+impl From<CaptureError> for EntryError {
+    fn from(e: CaptureError) -> Self {
+        Self::Fatal(e)
     }
+}
+
+impl From<io::Error> for EntryError {
+    fn from(e: io::Error) -> Self {
+        Self::Fatal(e.into())
+    }
+}
+
+fn entry_io<T>(result: io::Result<T>, path: &Path) -> Result<T, EntryError> {
+    result.map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => EntryError::Omit(Omission::CaptureRefused),
+        io::ErrorKind::NotFound
+        | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory => EntryError::Omit(Omission::Changed),
+        _ if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ESTALE)) => {
+            EntryError::Omit(Omission::Changed)
+        }
+        _ => io::Error::new(e.kind(), format!("cannot capture {}: {e}", path.display())).into(),
+    })
 }
 
 fn metadata_name(name: &[u8]) -> bool {

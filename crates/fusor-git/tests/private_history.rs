@@ -719,3 +719,166 @@ fn attributes_use_the_projects_case_setting_and_nested_precedence() {
         assert_eq!(items.contains_key(Path::new("maybe.TXT")), !icase);
     }
 }
+
+// The progress callback runs in z, after the rule and note in a/sub have
+// already been processed. No refused walk may leave a ref or even a blob.
+fn late_local_rule(committed: bool, name: &str, old: Option<&str>, new: &str) {
+    let fx = Fixture::new();
+    let root = if committed {
+        fx.user_repo("project")
+    } else {
+        let p = fx.root.join("project");
+        fs::create_dir(&p).unwrap();
+        p
+    };
+    let mut s = source(&fx, &root);
+    take(&mut s);
+    let repo = s.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    let objects = || {
+        fx.git_dir(
+            &repo,
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname)",
+            ],
+        )
+    };
+    let before = objects();
+    fs::create_dir_all(root.join("a/sub")).unwrap();
+    let rule = root.join("a/sub").join(name);
+    if let Some(data) = old {
+        fs::write(&rule, data).unwrap();
+    }
+    fs::write(root.join("a/sub/note"), "private after this save").unwrap();
+    fs::create_dir(root.join("z")).unwrap();
+    fs::write(root.join("z/last"), vec![b'z'; 1 << 20]).unwrap();
+    let mut changed = false;
+    let result = s.take(Caps::default(), |p| {
+        if !changed && p.bytes_read >= 1 << 20 {
+            changed = true;
+            fs::write(&rule, new).unwrap();
+        }
+        true
+    });
+    assert!(changed);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(name), "{error}");
+    assert_eq!(fx.refs(&repo), refs);
+    assert_eq!(objects(), before);
+    let next = take(&mut s);
+    let tree = files(&s, &next);
+    assert!(!tree.contains_key(Path::new("a/sub/note")));
+    assert!(tree.contains_key(Path::new("z/last")));
+}
+
+#[test]
+fn a_late_nested_ignore_change_refuses_the_private_snapshot() {
+    late_local_rule(false, ".gitignore", Some("#ote\n"), "note\n");
+}
+
+#[test]
+fn a_late_nested_attributes_change_refuses_the_private_snapshot() {
+    late_local_rule(
+        false,
+        ".gitattributes",
+        Some("#ote filter=private\n"),
+        "note filter=private\n",
+    );
+}
+
+#[test]
+fn a_late_new_rules_file_or_alias_refuses_the_private_snapshot() {
+    late_local_rule(false, ".gitignore", None, "note\n");
+    late_local_rule(false, ".GITIGNORE", None, "note\n");
+    late_local_rule(false, ".gitattributes", None, "note filter=private\n");
+}
+
+#[test]
+fn a_late_nested_ignore_change_refuses_the_committed_snapshot() {
+    late_local_rule(true, ".gitignore", Some("#ote\n"), "note\n");
+}
+
+#[test]
+fn a_late_nested_attributes_change_refuses_the_committed_snapshot() {
+    late_local_rule(
+        true,
+        ".gitattributes",
+        Some("#ote filter=private\n"),
+        "note filter=private\n",
+    );
+}
+
+#[test]
+fn a_changed_scanner_still_refuses_the_entire_snapshot() {
+    let fx = Fixture::new();
+    let root = fx.root.join("folder");
+    fs::create_dir(&root).unwrap();
+    let scanner = Scanner::empty();
+    let mut s = SnapshotSource::new_with_env(
+        &paths(&fx, &root),
+        TrustState::Trusted,
+        "scan",
+        &scanner,
+        UserEnv::isolated(&fx.home),
+    )
+    .unwrap();
+    take(&mut s);
+    let repo = s.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    let value = "fixture-learned-during-capture";
+    fs::write(root.join("note"), value).unwrap();
+    let result = s.take(Caps::default(), |p| {
+        if p.bytes_read > 0 {
+            scanner.learn("fixture", value);
+        }
+        true
+    });
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("secret scan rules")
+    );
+    assert_eq!(fx.refs(&repo), refs);
+    let next = take(&mut s);
+    assert_eq!(next.omissions[Path::new("note")], Omission::SecretContent);
+}
+
+#[test]
+fn a_late_parent_link_or_identical_rule_replacement_cannot_pass_validation() {
+    for swap_parent in [false, true] {
+        let fx = Fixture::new();
+        let root = fx.root.join("project");
+        let sub = root.join("a");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join(".gitignore"), "other\n").unwrap();
+        fs::write(sub.join("note"), "kept").unwrap();
+        let mut s = source(&fx, &root);
+        let mut probes = 0;
+        let result = s.take_with_space(
+            Caps::default(),
+            |_| true,
+            |dir| {
+                if dir == fx.fusor {
+                    probes += 1;
+                    if probes == 2 {
+                        if swap_parent {
+                            let moved = fx.root.join("moved");
+                            fs::rename(&sub, &moved).unwrap();
+                            symlink(&moved, &sub).unwrap();
+                        } else {
+                            let temp = fx.root.join("replacement");
+                            fs::write(&temp, "other\n").unwrap();
+                            fs::rename(temp, sub.join(".gitignore")).unwrap();
+                        }
+                    }
+                }
+                Ok(u64::MAX)
+            },
+        );
+        assert_eq!(probes, 2);
+        assert!(result.is_err(), "{result:?}");
+    }
+}

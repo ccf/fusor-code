@@ -188,6 +188,15 @@ impl SessionIgnore {
         Ok(())
     }
 
+    /// Compare both the current files and the session's matcher. Returning to
+    /// previously seen text does not add a generation, and another reader can
+    /// add a generation while a capture is in flight.
+    pub(crate) fn capture_state(&self) -> Result<(Sources, usize), FusorIgnoreError> {
+        let sources = read_sources(&self.user_root, &self.fusor_dir)?;
+        self.remember(sources.clone());
+        Ok((sources, self.generation_count()))
+    }
+
     pub(crate) fn remember(&self, sources: Sources) {
         if self.generations().iter().any(|g| g.sources == sources) {
             return;
