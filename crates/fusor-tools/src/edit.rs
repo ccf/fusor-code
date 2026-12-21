@@ -2,14 +2,13 @@
 
 use std::fs::File;
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt;
 
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file, replace_file};
+use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file};
 
 /// The largest file Edit loads; a ranged Read does not lift it.
 const MAX_EDIT_BYTES: u64 = crate::MAX_FILE_BYTES;
@@ -113,10 +112,13 @@ fn edit(ctx: &ToolCtx, path: &std::path::Path, input: &Input) -> Result<usize, S
     } else {
         text.replacen(&old, &new, 1)
     };
-    let written = replace_file(
+    let written = crate::write::replace_existing(
+        ctx,
+        path,
         &canonical,
+        &meta,
+        Some(text.as_bytes()),
         updated.as_bytes(),
-        Some(meta.permissions().mode() & 0o7777),
     )
     .map_err(|e| e.to_string())?;
     ctx.mark_read(canonical, &written);

@@ -620,6 +620,55 @@ fn moving_head_does_not_attribute_an_unchanged_local_edit_to_the_request() {
 }
 
 #[test]
+fn request_snapshots_survive_a_branch_switch_and_reversal_without_syncing() {
+    let fx = Fixture::new();
+    let root = fx.user_repo("project");
+    let main = fx.head(&root);
+    fx.git(&root, &["checkout", "-qb", "other"]);
+    let other = fx.commit(&root, "added", "new branch");
+    fx.git(&root, &["checkout", "-q", "main"]);
+    fs::write(root.join("README.md"), "staged").unwrap();
+    fx.git(&root, &["add", "README.md"]);
+    fs::write(root.join("README.md"), "local edit").unwrap();
+
+    let mut s = source(&fx, &root);
+    let lock = fusor_git::LandingLock::path(&fx.fusor, &fx.discover(&root));
+    let index = root.join(".git/index");
+    let snapshot = |s: &mut SnapshotSource| {
+        let staged = fs::read(&index).unwrap();
+        let snap = take(s);
+        fs::File::open(&lock).unwrap().try_lock().unwrap();
+        assert_eq!(fs::read(&index).unwrap(), staged);
+        snap
+    };
+    let before = snapshot(&mut s);
+    let integration = "refs/fusor/integration/test-session";
+    s.repo().unwrap().pin(integration, &main).unwrap();
+    fx.git(&root, &["checkout", "-q", "other"]);
+    let first = snapshot(&mut s);
+    let changes = s.changes(&before, &first).unwrap().changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, Path::new("added"));
+    assert!(changes[0].before.is_none());
+
+    // Undo the change in the working tree only. HEAD and the index still contain it.
+    fs::remove_file(root.join("added")).unwrap();
+    let fixed = snapshot(&mut s);
+    assert!(s.changes(&before, &fixed).unwrap().changes.is_empty());
+    assert_eq!(fx.head(&root), other);
+    let h = s.repo().unwrap();
+    for snap in [&first, &before, &fixed] {
+        assert_eq!(
+            h.resolve(&snap.reference).unwrap().as_ref(),
+            Some(&snap.commit)
+        );
+        h.unpin(&snap.reference).unwrap();
+        assert_eq!(h.resolve(&snap.reference).unwrap(), None);
+    }
+    assert_eq!(h.resolve(integration).unwrap(), Some(main));
+}
+
+#[test]
 fn refresh_rescans_bytes_before_reusing_an_object() {
     let fx = Fixture::new();
     let root = fx.root.join("folder");

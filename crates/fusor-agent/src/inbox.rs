@@ -15,6 +15,8 @@ pub struct LeadEvent {
     pub text: String,
     /// A human's message, sent as plain text. Runtime events are sent as given.
     pub human: bool,
+    /// A message queued while working, even if it arrived through an end-turn wait.
+    pub steering: bool,
 }
 
 impl LeadEvent {
@@ -23,6 +25,15 @@ impl LeadEvent {
         Self {
             text: text.into(),
             human: false,
+            steering: false,
+        }
+    }
+
+    /// Steering that caught up with a proposed answer.
+    pub fn steering(text: impl Into<String>) -> Self {
+        Self {
+            steering: true,
+            ..Self::human(text)
         }
     }
 
@@ -31,6 +42,7 @@ impl LeadEvent {
         Self {
             text: text.into(),
             human: true,
+            steering: false,
         }
     }
 }
@@ -142,6 +154,10 @@ pub trait Inbox: Send + Sync {
     /// up to date first: a policy change applies from the very next tool call, as Claude Code
     /// applies settings edits (Ruling 87). Does nothing by default.
     async fn before_call(&self) {}
+
+    /// Distinguish messages typed during the closing snapshot from steering
+    /// that was already queued for this turn. Called only for reviewed work.
+    fn set_request_closing(&self, _closing: bool) {}
 
     /// Called when the session would stop for `why`. `Some(events)` continues the session
     /// with them; `None` ends it with the outcome `why` names.

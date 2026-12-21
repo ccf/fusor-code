@@ -4,7 +4,6 @@
 
 use std::fs::File;
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -12,8 +11,9 @@ use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::edits::Original;
 use crate::patch::{apply_update, create_contents};
-use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file, replace_file};
+use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file};
 
 /// The largest file apply_patch loads, as for Edit.
 const MAX_PATCH_BYTES: u64 = crate::MAX_FILE_BYTES;
@@ -90,7 +90,7 @@ impl Tool for ApplyPatch {
         let done = match input.op {
             Op::Create => create(ctx, &path, &input.diff).map(|()| "Created"),
             Op::Update => update(ctx, &path, &input.diff).map(|()| "Updated"),
-            Op::Delete => delete(&path).map(|()| "Deleted"),
+            Op::Delete => delete(ctx, &path).map(|()| "Deleted"),
         };
         match done {
             Ok(verb) => ToolOutput::ok(format!("{verb} {}", input.path)),
@@ -121,17 +121,21 @@ fn update(ctx: &ToolCtx, path: &Path, diff: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8(bytes).map_err(|_| "the file is not valid UTF-8".to_string())?;
     let updated = apply_update(&text, diff)?;
-    let written = replace_file(
+    let written = crate::write::replace_existing(
+        ctx,
+        path,
         &canonical,
+        &meta,
+        Some(text.as_bytes()),
         updated.as_bytes(),
-        Some(meta.permissions().mode() & 0o7777),
     )
     .map_err(|e| e.to_string())?;
     ctx.mark_read(canonical, &written);
     Ok(())
 }
 
-fn delete(path: &Path) -> Result<(), String> {
+fn delete(ctx: &ToolCtx, path: &Path) -> Result<(), String> {
     regular_file(path)?;
-    std::fs::remove_file(path).map_err(|e| e.to_string())
+    ctx.with_edit(path, Original::Delete, None, || std::fs::remove_file(path))
+        .map_err(|e| e.to_string())
 }

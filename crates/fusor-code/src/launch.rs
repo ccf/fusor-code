@@ -1312,7 +1312,8 @@ async fn assemble(
         eprintln!("fusor: {note}");
     }
     left_out.extend(critic_notes);
-    if critic.map_err(stop)?.is_some() {
+    let critic = critic.map_err(stop)?;
+    if critic.is_some() {
         return Err(stop(critic::UNAVAILABLE.into()));
     }
     // Resolve the two effort requests separately. Provider builders apply each model's clamp.
@@ -1819,6 +1820,7 @@ async fn assemble(
             .then(|| OnDemand::for_trust(paths, &instructions, &launch.fs, trusted.tree)),
         first_run::Folder::Without => None,
     };
+    let lead_session = critic::snapshots::bind(lead_session, paths, state, critic.as_ref());
     let mut deps = SessionDeps {
         provider,
         tools,
@@ -3837,7 +3839,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn fake_lead(turns: usize) -> Arc<FakeProvider> {
+    pub(crate) fn fake_lead(turns: usize) -> Arc<FakeProvider> {
         fake_lead_at(ProviderId::Anthropic, turns)
     }
 

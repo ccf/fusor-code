@@ -113,6 +113,9 @@ pub struct LiveSnapshot {
     pub reference: String,
     pub flags: Vec<Flag>,
     pub omissions: BTreeMap<PathBuf, Omission>,
+    /// The committed-repository walk can skip Git-ignored untracked paths
+    /// without listing them in `omissions`. The private walk records them.
+    pub may_skip_ignored: bool,
     pub bytes_streamed: u64,
     repo: PathBuf,
 }
@@ -545,6 +548,7 @@ impl SnapshotSource {
             flags: captured.flags,
             reference,
             omissions,
+            may_skip_ignored: matches!(source, SourceRepo::Committed(_)),
             bytes_streamed: captured.bytes_streamed,
             repo: repo.path().to_owned(),
         };

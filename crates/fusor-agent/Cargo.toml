@@ -11,8 +11,10 @@ description = "Agent loop, prompts and context management for Fusor"
 test-rig = []
 
 [dependencies]
+aho-corasick.workspace = true
 async-trait.workspace = true
 fusor-config.workspace = true
+fusor-git.workspace = true
 fusor-policy.workspace = true
 fusor-protocol.workspace = true
 fusor-provider.workspace = true
@@ -23,11 +25,13 @@ futures.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+similar.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+fusor-git = { workspace = true, features = ["test-util"] }
 fusor-provider = { workspace = true, features = ["test-util"] }
 rustix.workspace = true
 tempfile.workspace = true

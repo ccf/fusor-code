@@ -281,9 +281,8 @@ fn session_deps(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> SessionDeps {
     }
 }
 
-/// On-demand instructions for the project, which load a nested `CLAUDE.md` on a read below it.
-fn on_demand(e: &Env) -> OnDemand {
-    let paths = ConfigPaths {
+fn paths(e: &Env) -> ConfigPaths {
+    ConfigPaths {
         home: e.base.join("home"),
         claude_dir: e.base.join("home/.claude"),
         fusor_dir: e.base.join("fusor"),
@@ -291,8 +290,12 @@ fn on_demand(e: &Env) -> OnDemand {
         cwd: e.root.clone(),
         project_root: e.root.clone(),
         tasks_dir: e.base.join("tasks"),
-    };
-    OnDemand::new(&paths, &[], &StdFs::new(&BTreeMap::new()))
+    }
+}
+
+/// On-demand instructions for the project, which load a nested `CLAUDE.md` on a read below it.
+fn on_demand(e: &Env) -> OnDemand {
+    OnDemand::new(&paths(e), &[], &StdFs::new(&BTreeMap::new()))
 }
 
 fn text(s: &str) -> ContentBlock {
@@ -2973,6 +2976,93 @@ async fn threshold_counts_a_large_result() {
     run(&e, compact_at(None, true, None), false).await;
     run(&e, Some(count + 1), false).await;
     run(&e, Some(count), true).await;
+}
+
+#[tokio::test]
+async fn replacing_history_keeps_the_request_id_goal_and_original_snapshot() {
+    use fusor_agent::{CreatedSession, changes::Revision};
+    use fusor_config::TrustState;
+    use fusor_protocol::{critic::Work, task::GitSha};
+
+    let e = env();
+    fs::remove_dir(e.root.join(".git")).unwrap();
+    let inbox = Arc::new(TwoTurns {
+        sent: true.into(), // No second request.
+        ..TwoTurns::default()
+    });
+    let file = e.root.join("f.txt");
+    inbox.then(move || fs::write(file, "edited before compaction").unwrap());
+    inbox.bring(vec![LeadEvent::steering("and verify")]);
+    let fake = Arc::new(FakeProvider::new(vec![
+        read("r", "f.txt", 2 * AT),
+        summary("summary without the goal", 2 * AT, 10),
+        end("done"),
+    ]));
+    let mut deps = session_deps(
+        &e,
+        fake.clone(),
+        Opts {
+            inbox: Some(inbox),
+            ..Opts::default()
+        },
+    );
+    let mut config = cfg(Some(AT));
+    config.compact_background = false;
+    let meta = config.meta(
+        &e.root,
+        &e.root,
+        false,
+        deps.clock.utc_now(),
+        AgentRole::Lead,
+        None,
+    );
+    deps.session = Some(
+        CreatedSession::lead(&e.store, meta)
+            .unwrap()
+            .with_snapshots(paths(&e), TrustState::Trusted, true),
+    );
+    let mut s = Session::new(deps, config).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    s.on_proposal(move |p| {
+        let Revision::Snapshots { repo, delta, .. } = p.revision else {
+            panic!()
+        };
+        let [change] = delta.changes.as_slice() else {
+            panic!()
+        };
+        assert_eq!(change.path, std::path::Path::new("f.txt"));
+        let (_, sha) = change.before.as_ref().unwrap();
+        let original = repo.read_blob(&GitSha::parse(sha).unwrap()).unwrap();
+        tx.send((p.work, p.goal.to_owned(), original)).unwrap();
+    });
+    assert_eq!(
+        s.run("update f.txt".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(
+        replaced(&events(&e.store, s.id())),
+        [(3, reqs[2].messages[0].clone())]
+    );
+    let id = e
+        .store
+        .read_log(s.id())
+        .unwrap()
+        .into_iter()
+        .find_map(|r| match r.event {
+            LogEvent::HistoryMessage { typed: Some(t), .. } => Some(Work::Request {
+                seq: r.seq,
+                block: *t.first()?,
+            }),
+            _ => None,
+        })
+        .unwrap();
+    let (work, goal, original) = rx.try_recv().unwrap();
+    assert_eq!(work, id);
+    assert_eq!(goal, "update f.txt\nand verify");
+    assert_eq!(original, b"content\n");
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]

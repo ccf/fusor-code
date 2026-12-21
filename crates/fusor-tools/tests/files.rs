@@ -105,6 +105,111 @@ fn sorted(xs: &[&str]) -> Vec<String> {
     v
 }
 
+#[tokio::test]
+async fn records_the_first_original_and_last_successful_write_only_when_requested() {
+    let mut f = fixture();
+    let write = |content: &str| json!({"file_path": "./text", "content": content});
+    assert!(!f.call("Write", write("old\r\n")).await.is_error);
+    assert!(f.ctx.edit_recording().is_none());
+
+    f.ctx.record_edits(true);
+    let recording = f.ctx.edit_recording().unwrap();
+    let edit = |old: &str, new: &str| json!({"file_path": f.path("text"), "old_string": old, "new_string": new});
+    assert!(!f.call("Edit", edit("old", "mid\nline")).await.is_error);
+    let edits = recording.recorded_edits();
+    let first = &edits[Path::new("text")];
+    assert_eq!(first.before.as_deref(), Some(&b"old\r\n"[..]));
+    assert_eq!(first.after.as_deref(), Some(&b"mid\r\nline\r\n"[..]));
+
+    assert!(!f.call("Write", write("last")).await.is_error);
+    f.write("text", "concurrent change");
+    assert!(f.call("Write", write("failed")).await.is_error);
+    let edits = recording.recorded_edits();
+    let last = &edits[Path::new("text")];
+    assert_eq!(last.before, first.before);
+    assert_eq!(last.after.as_deref(), Some(&b"last"[..]));
+
+    f.ctx.record_edits(true);
+    let next = f.ctx.edit_recording().unwrap();
+    assert!(next.recorded_edits().is_empty());
+    f.read_ok("text").await;
+    assert!(!f.call("Write", write("new")).await.is_error);
+    let edits = next.recorded_edits();
+    assert_eq!(
+        edits[Path::new("text")].before.as_deref(),
+        Some(&b"concurrent change"[..])
+    );
+    assert!(!f.call("Write", write("concurrent change")).await.is_error);
+    assert!(next.recorded_edits().is_empty());
+    f.ctx.record_edits(false);
+    assert!(!f.call("Write", write("off")).await.is_error);
+    assert!(f.ctx.edit_recording().is_none());
+    assert_eq!(
+        recording.recorded_edits()[Path::new("text")].after,
+        last.after
+    );
+}
+
+#[tokio::test]
+async fn recording_accepts_both_checkout_root_spellings_but_no_links_below_it() {
+    use std::os::unix::fs::symlink;
+
+    let mut f = fixture();
+    let alias = f.root.with_file_name("alias");
+    symlink(&f.root, &alias).unwrap();
+    f.ctx = ToolCtx::new(
+        alias.clone(),
+        f.ctx.home.clone(),
+        f.ctx.fusor_dir.clone(),
+        f.ctx.store.clone(),
+        f.ctx.lock.clone(),
+        CancellationToken::new(),
+    );
+    // A lead can start in an uncanonicalized subdirectory.
+    fs::create_dir(f.root.join("src")).unwrap();
+    *f.ctx.cwd.lock().unwrap() = alias.join("src");
+    f.ctx.record_edits(true);
+    let recording = f.ctx.edit_recording().unwrap();
+    f.write("src/existing", "old");
+    f.read_ok("src/existing").await;
+    for file in [
+        Path::new("existing").to_owned(),
+        alias.join("new"),
+        f.root.join("real"),
+    ] {
+        let out = f
+            .call("Write", json!({"file_path":file,"content":"updated"}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+    let files = recording.recorded_edits();
+    assert!(recording.omitted_edits().is_empty());
+    assert_eq!(
+        files[Path::new("src/existing")].before.as_deref(),
+        Some(b"old".as_slice())
+    );
+    for key in ["src/existing", "new", "real"] {
+        assert_eq!(
+            files[Path::new(key)].after.as_deref(),
+            Some(b"updated".as_slice())
+        );
+    }
+
+    symlink("src", f.root.join("inner")).unwrap();
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path":alias.join("inner/linked"),"content":"omit"}),
+        )
+        .await;
+    assert!(!out.is_error);
+    assert_eq!(recording.recorded_edits().len(), 3);
+    assert_eq!(
+        recording.omitted_edits(),
+        [Path::new("inner/linked"), Path::new("src/linked")]
+    );
+}
+
 #[test]
 fn tool_specs_use_documented_names_and_fields() {
     let specs = ToolRegistry::m0_default().specs();

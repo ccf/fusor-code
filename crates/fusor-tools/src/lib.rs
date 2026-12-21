@@ -18,6 +18,7 @@ mod bash;
 mod cap;
 pub mod cgroup;
 mod edit;
+mod edits;
 mod env;
 pub mod envelope;
 mod evidence;
@@ -32,6 +33,7 @@ mod read_stored;
 pub mod reap;
 mod registry;
 mod replace;
+pub mod review;
 pub mod stored;
 mod takeover;
 pub mod task_env;
@@ -42,6 +44,7 @@ pub(crate) use replace::replace_file;
 
 pub use cap::{Captured, cap_output};
 pub use edit::edit_strings;
+pub use edits::{EditRecording, RecordedEdit};
 pub use env::{child_env, is_secret_name};
 pub use evidence::EvidenceBook;
 pub use preview::{MAX_FILE_BYTES, file_before};
@@ -65,6 +68,9 @@ pub struct ToolCtx {
     /// The working directory relative paths resolve against.
     pub cwd: Arc<Mutex<PathBuf>>,
     pub project_root: PathBuf,
+    /// The checkout may itself use an alias such as macOS's /tmp. Compare
+    /// direct edits relative to this one resolved spelling throughout the run.
+    edit_root: Option<PathBuf>,
     pub store: Arc<SessionStore>,
     /// The session's live lock: tools write to the store through it and read through
     /// `lock.id()`.
@@ -75,6 +81,10 @@ pub struct ToolCtx {
     /// The modification time and length of each file in `read_files` when this session
     /// last read or wrote it, so Write and Edit refuse a file changed since.
     stamps: Arc<Mutex<HashMap<PathBuf, Stamp>>>,
+    /// Direct writes in this request, used only if a review snapshot fails.
+    edits: Option<EditRecording>,
+    /// Armed for a single Bash call only while reviewing a lead request.
+    bash_recording: Option<Box<review::BashRecording>>,
     pub cancel: CancellationToken,
     /// `ConfigPaths.home`: where the secret paths under home are.
     pub home: PathBuf,
@@ -140,11 +150,14 @@ impl ToolCtx {
             evidence: None,
             scout_search: None,
             cwd: Arc::new(Mutex::new(project_root.clone())),
+            edit_root: project_root.canonicalize().ok(),
             project_root,
             store,
             lock,
             read_files: Arc::new(Mutex::new(HashSet::new())),
             stamps: Arc::new(Mutex::new(HashMap::new())),
+            edits: None,
+            bash_recording: None,
             cancel,
             home,
             fusor_dir,

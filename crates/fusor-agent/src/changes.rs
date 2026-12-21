@@ -1,0 +1,347 @@
+//! The lead's local review inputs. The unit of work is a person's request,
+//! independent of model turns, compaction, task delivery and the live branch.
+//! Never log these raw inputs or pass them directly to a model.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use fusor_config::{ConfigPaths, TrustState};
+use fusor_git::snapshot::{LiveSnapshot, SnapshotChanges, SnapshotSource};
+use fusor_git::{Caps, CaptureError, HarnessRepo};
+use fusor_policy::Policy;
+use fusor_protocol::critic::Work;
+use fusor_protocol::task::{Flag, GitSha};
+use fusor_secrets::Scanner;
+use fusor_tools::review::RecordedCommand;
+use fusor_tools::{EditRecording, RecordedEdit, ToolCtx};
+use tokio_util::sync::CancellationToken;
+
+use crate::critic::Command;
+
+pub const REQUEST_LABEL: &str = "These files changed during the request. Some changes may be the user’s. Check the goal before attributing a change to the lead.";
+pub const FALLBACK: &str =
+    "Snapshot unavailable. Review covers recorded file edits only. Command changes may be missing.";
+
+/// A failed walk provides no reliable count of changed files. Preserve the
+/// cause without retaining paths or error text from Git.
+#[derive(Clone, Copy)]
+pub enum CaptureLimit {
+    Entries,
+    Bytes,
+    Flags,
+}
+
+impl CaptureLimit {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Entries => "Snapshot capture reached its entry limit.",
+            Self::Bytes => "Snapshot capture reached its byte limit.",
+            Self::Flags => "Snapshot capture reached its flag limit.",
+        }
+    }
+}
+
+fn take(
+    source: &mut SnapshotSource,
+    cancel: &CancellationToken,
+) -> Result<LiveSnapshot, Option<CaptureLimit>> {
+    source
+        .take(Caps::default(), |_| !cancel.is_cancelled())
+        .map_err(|error| match error {
+            CaptureError::EntryCap { .. } => Some(CaptureLimit::Entries),
+            CaptureError::TotalCap { .. } => Some(CaptureLimit::Bytes),
+            CaptureError::TooManyFlags { .. } => Some(CaptureLimit::Flags),
+            _ => None,
+        })
+}
+
+/// Borrowed while the references are pinned. A recorded edit cannot fill a
+/// hole in a successful snapshot comparison, which may have excluded that path.
+pub enum Revision<'a> {
+    /// The task's own checkout policy adds restrictions to the current lead policy.
+    Task {
+        repo: &'a HarnessRepo,
+        base: &'a GitSha,
+        head: &'a GitSha,
+        base_flags: &'a [Flag],
+        head_flags: &'a [Flag],
+        policy: &'a Policy,
+    },
+    Snapshots {
+        repo: &'a HarnessRepo,
+        before: &'a LiveSnapshot,
+        after: &'a LiveSnapshot,
+        delta: &'a SnapshotChanges,
+    },
+    Recorded {
+        /// Raw local writes. Omitted paths can still have bytes for copy checks.
+        edits: &'a BTreeMap<PathBuf, RecordedEdit>,
+        omitted: &'a [PathBuf],
+        limit: Option<CaptureLimit>,
+    },
+}
+
+impl Revision<'_> {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Snapshots { .. } => REQUEST_LABEL,
+            Self::Task { .. } => "Changes from the task base to the captured head.",
+            Self::Recorded { .. } => FALLBACK,
+        }
+    }
+}
+
+pub struct Proposal<'a> {
+    pub work: Work,
+    pub goal: &'a str,
+    pub revision: Revision<'a>,
+    /// Ordered local records, checked against the current files by Review.
+    pub commands: &'a [Command<'a>],
+    /// Current lead policy including session overrides as of this answer.
+    pub policy: &'a Policy,
+    pub scanner: &'a Scanner,
+}
+
+type Prepare = Box<dyn Fn(Proposal<'_>) + Send + Sync>;
+
+pub(crate) struct Tracker {
+    history: Option<Box<History>>,
+    work: Option<Work>,
+    goal: String,
+    warned: bool,
+}
+
+struct History {
+    paths: ConfigPaths,
+    trust: TrustState,
+    session: String,
+    scanner: Arc<Scanner>,
+    source: Option<SnapshotSource>,
+    before: Result<LiveSnapshot, Option<CaptureLimit>>,
+    answers: Vec<String>,
+    commands: Vec<RecordedCommand>,
+    prepare: Option<Prepare>,
+}
+
+impl History {
+    fn release(&mut self) {
+        self.commands.clear();
+        if let Some(repo) = self.source.as_ref().and_then(SnapshotSource::repo) {
+            for pin in self.answers.drain(..).chain(
+                std::mem::replace(&mut self.before, Err(None))
+                    .ok()
+                    .map(|b| b.reference),
+            ) {
+                if repo.unpin(&pin).is_err() {
+                    tracing::warn!("could not release a private review snapshot");
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, cancel: &CancellationToken) {
+        self.release();
+        if self.source.is_none() {
+            self.source =
+                SnapshotSource::new(&self.paths, self.trust, &self.session, &self.scanner).ok();
+        }
+        self.before = self
+            .source
+            .as_mut()
+            .ok_or(None)
+            .and_then(|s| take(s, cancel));
+    }
+
+    fn propose(
+        &mut self,
+        work: Work,
+        goal: &str,
+        cancel: &CancellationToken,
+        recording: EditRecording,
+        policy: &Policy,
+    ) -> bool {
+        // Even when the first walk failed, a successful second one can
+        // identify exclusions that must also apply to recorded writes.
+        let after = self
+            .source
+            .as_mut()
+            .ok_or(None)
+            .and_then(|s| take(s, cancel));
+        if let Ok(snapshot) = &after {
+            self.answers.push(snapshot.reference.clone());
+        }
+        let captured = (|| {
+            let source = self.source.as_ref()?;
+            let before = self.before.as_ref().ok()?;
+            let after = after.as_ref().ok()?;
+            let delta = source
+                .changes_with_progress(before, after, |_| !cancel.is_cancelled())
+                .ok()?;
+            Some((source.repo()?, before, after, delta))
+        })();
+        if !cancel.is_cancelled()
+            && let Some(prepare) = &self.prepare
+        {
+            let edits;
+            let mut omitted;
+            let revision = match &captured {
+                Some((repo, before, after, delta)) => Revision::Snapshots {
+                    repo,
+                    before,
+                    after,
+                    delta,
+                },
+                None => {
+                    edits = recording.recorded_edits();
+                    omitted = recording.omitted_edits();
+                    // Keep omitted originals local for copy detection. Only
+                    // recorded paths can be attributed to this partial review.
+                    for path in edits.keys() {
+                        if self
+                            .before
+                            .iter()
+                            .chain(after.iter())
+                            .any(|s| s.protects(path))
+                        {
+                            omitted.push(path.clone());
+                        }
+                    }
+                    let limit = self
+                        .before
+                        .as_ref()
+                        .err()
+                        .or_else(|| after.as_ref().err())
+                        .copied()
+                        .flatten();
+                    Revision::Recorded {
+                        edits: &edits,
+                        omitted: &omitted,
+                        limit,
+                    }
+                }
+            };
+            let commands: Vec<_> = self.commands.iter().map(Command::from).collect();
+            prepare(Proposal {
+                commands: &commands,
+                work,
+                goal,
+                revision,
+                policy,
+                scanner: &self.scanner,
+            });
+        }
+        captured.is_none()
+    }
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        // Also covers a dropped run or blocking task.
+        self.release();
+    }
+}
+
+impl Tracker {
+    pub(crate) fn new(
+        paths: ConfigPaths,
+        trust: TrustState,
+        session: String,
+        scanner: Arc<Scanner>,
+    ) -> Self {
+        Self {
+            history: Some(Box::new(History {
+                paths,
+                trust,
+                session,
+                scanner,
+                source: None,
+                before: Err(None),
+                answers: Vec::new(),
+                commands: Vec::new(),
+                prepare: None,
+            })),
+            work: None,
+            goal: String::new(),
+            warned: false,
+        }
+    }
+
+    pub(crate) fn prepare(&mut self, prepare: Prepare) {
+        if let Some(history) = &mut self.history {
+            history.prepare = Some(prepare);
+        }
+    }
+
+    pub(crate) fn record_command(&mut self, record: RecordedCommand) {
+        if let Some(history) = &mut self.history {
+            history.commands.push(record);
+        }
+    }
+
+    pub(crate) fn typed(&mut self, seq: u64, block: usize, text: &str) {
+        if self.work.is_some() {
+            self.goal.push('\n');
+        }
+        self.work.get_or_insert(Work::Request { seq, block });
+        self.goal.push_str(text);
+    }
+
+    // SnapshotSource owns exclusion history for the whole session. Move it to
+    // a blocking worker for each walk. No landing lock survives a take().
+    async fn blocking(&mut self, run: impl FnOnce(&mut History) -> bool + Send + 'static) -> bool {
+        let Some(mut history) = self.history.take() else {
+            return true;
+        };
+        match tokio::task::spawn_blocking(move || {
+            let failed = run(&mut history);
+            (history, failed)
+        })
+        .await
+        {
+            Ok((history, failed)) => {
+                self.history = Some(history);
+                failed
+            }
+            Err(_) => true,
+        }
+    }
+
+    pub(crate) async fn start(&mut self, ctx: &mut ToolCtx) -> bool {
+        self.work = None;
+        self.goal.clear();
+        ctx.record_edits(true);
+        let cancel = ctx.cancel.clone();
+        self.warned = self
+            .blocking(move |h| {
+                h.start(&cancel);
+                h.before.is_err()
+            })
+            .await;
+        self.warned
+    }
+
+    pub(crate) async fn propose(&mut self, ctx: &ToolCtx, policy: Policy) -> bool {
+        let Some(work) = self.work else { return false };
+        let goal = self.goal.clone();
+        let cancel = ctx.cancel.clone();
+        let recording = ctx.edit_recording().unwrap_or_default();
+        let failed = self
+            .blocking(move |h| h.propose(work, &goal, &cancel, recording, &policy))
+            .await;
+        let notify = failed && !self.warned;
+        self.warned |= failed;
+        notify
+    }
+
+    pub(crate) async fn release(&mut self, ctx: &mut ToolCtx) {
+        self.work = None;
+        self.goal.clear();
+        ctx.record_edits(false);
+        self.blocking(|h| {
+            h.release();
+            false
+        })
+        .await;
+    }
+}

@@ -65,6 +65,8 @@ pub enum LiveEvent {
     Context(ContextReading),
     /// Redraw the shared meter without ending a foreground response.
     SpendChanged,
+    /// Review can only see the request's recorded direct edits.
+    SnapshotUnavailable,
     /// An ordinary model turn finished and was charged.
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.

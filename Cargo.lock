@@ -865,8 +865,10 @@ dependencies = [
 name = "fusor-agent"
 version = "0.6.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "fusor-config",
+ "fusor-git",
  "fusor-policy",
  "fusor-protocol",
  "fusor-provider",
@@ -878,6 +880,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "time",
  "tokio",

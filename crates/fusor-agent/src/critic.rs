@@ -1,0 +1,195 @@
+//! Prepare one isolated message locally. No model client, tools, history or
+//! delivery decisions live here. A skipped review still carries coverage notes.
+
+mod access;
+mod files;
+mod input;
+mod reader;
+
+use aho_corasick::{AhoCorasick, MatchKind};
+use fusor_git::fusorignore::SessionIgnore;
+use fusor_policy::Policy;
+use fusor_protocol::critic::{Finding, ReplyLimits, SentLines};
+use fusor_protocol::{Message, ModelRef};
+use fusor_provider::SystemBlock;
+use fusor_provider::pricing::PriceTable;
+use fusor_secrets::Scanner;
+use fusor_tools::envelope::{Nonces, untrusted};
+
+use crate::changes::Revision;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Depth {
+    #[default]
+    Context,
+    Diff,
+}
+
+pub use fusor_tools::review::{BashInvocation, CommandStatus};
+
+/// Already collected command evidence.
+#[derive(Clone, Copy)]
+pub struct Command<'a> {
+    /// Absolute directory at invocation, before Bash can update the next call's cwd.
+    pub cwd: &'a std::path::Path,
+    pub command: &'a str,
+    pub status: CommandStatus,
+    pub output: &'a str,
+    /// Evidence captured immediately before spawning Bash. Without it the
+    /// command can still contribute its line and status, never its output.
+    pub invocation: Option<&'a BashInvocation>,
+}
+
+impl<'a> From<&'a fusor_tools::review::RecordedCommand> for Command<'a> {
+    fn from(record: &'a fusor_tools::review::RecordedCommand) -> Self {
+        Self {
+            cwd: record.invocation.cwd(),
+            command: record.invocation.command(),
+            status: record.status,
+            output: &record.output,
+            invocation: Some(&record.invocation),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Context<'a> {
+    pub draft: &'a str,
+    pub commands: &'a [Command<'a>],
+}
+
+/// Supply the effective policy at review time and the session's accumulating
+/// ignore matcher. Instructions are counted in the budget, never taken from the tree.
+pub struct Review<'a> {
+    pub model: &'a ModelRef,
+    pub prices: &'a PriceTable,
+    pub instructions: &'a [SystemBlock],
+    pub context_percent: u8,
+    pub depth: Depth,
+    pub policy: &'a Policy,
+    pub ignore: &'a SessionIgnore,
+    pub scanner: &'a Scanner,
+    pub nonces: &'a Nonces,
+}
+
+impl Review<'_> {
+    /// Run on a blocking thread with the revision pinned. Errors never echo
+    /// paths or untrusted bytes. No evidence means no message, even with a goal.
+    pub fn prepare(
+        &self,
+        goal: &str,
+        revision: Revision<'_>,
+        context: Context<'_>,
+    ) -> Result<Prepared, &'static str> {
+        if !(1..=99).contains(&self.context_percent) {
+            return Err("invalid critic input percentage");
+        }
+        let window = self
+            .prices
+            .lookup_ref(self.model)
+            .and_then(|price| price.context_window);
+        let label = revision.label();
+        let task = match &revision {
+            Revision::Task { policy, .. } => Some(*policy),
+            _ => None,
+        };
+        let access = access::Access::new(self.policy, task, self.ignore);
+        let files = files::collect(self, revision, &access)?;
+        input::pack(self, window, goal, label, files, context, &access)
+    }
+}
+
+pub struct Prepared {
+    pub message: Option<Message>,
+    /// Redacted coverage for the lead. Deliver only inside a new envelope.
+    pub notes: String,
+    pub tokens: u64,
+    pub window: u64,
+    sent: SentLines,
+    hidden: Hidden,
+    scanner: Scanner,
+}
+
+impl Prepared {
+    /// Check the exact sent lines first. Scan the decoded text, including
+    /// escapes, before the caller can log or display any finding.
+    pub fn findings(&self, reply: &str, limits: ReplyLimits) -> Result<Vec<Finding>, &'static str> {
+        if self.message.is_none() {
+            return Err("critic review was skipped");
+        }
+        let mut findings = self.sent.parse(reply, limits)?;
+        for finding in &mut findings {
+            if !self.scanner.scan(&finding.path).is_empty() {
+                return Err("sensitive finding location");
+            }
+            finding.problem = self
+                .hidden
+                .scrub(&self.scanner.redact(&finding.problem).text);
+        }
+        Ok(findings)
+    }
+
+    pub fn feedback(
+        &self,
+        reply: &str,
+        limits: ReplyLimits,
+        nonces: &Nonces,
+    ) -> Result<String, &'static str> {
+        let findings = self.findings(reply, limits)?;
+        let body = format!(
+            "{}\n{}",
+            serde_json::json!({"findings":findings}),
+            self.notes
+        );
+        if !self.scanner.scan(&body).is_empty() {
+            return Err("sensitive critic feedback");
+        }
+        wrap(nonces, "critic-feedback", &body)
+    }
+}
+
+fn wrap(nonces: &Nonces, source: &str, body: &str) -> Result<String, &'static str> {
+    untrusted(nonces, source, &[], body)
+        .map(|w| w.text)
+        .map_err(|_| "could not wrap critic evidence")
+}
+
+/// The same names may occur in a goal, another file or a quoted command.
+/// Match the full set in one pass even when capture excluded many paths.
+struct Hidden(Option<AhoCorasick>);
+
+impl Hidden {
+    fn new(names: &[&str]) -> Result<Self, &'static str> {
+        if names.is_empty() {
+            return Ok(Self(None));
+        }
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .ascii_case_insensitive(true)
+            .build(names)
+            .map(|m| Self(Some(m)))
+            .map_err(|_| "could not check withheld names")
+    }
+
+    fn scrub(&self, text: &str) -> String {
+        let Some(matcher) = &self.0 else {
+            return text.to_owned();
+        };
+        let mut out = String::new();
+        let mut last = 0;
+        for m in matcher.find_iter(text) {
+            // A short name like "a" must not erase every word containing it.
+            let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+            if text[..m.start()].chars().next_back().is_some_and(word)
+                || text[m.end()..].chars().next().is_some_and(word)
+            {
+                continue;
+            }
+            out.push_str(&text[last..m.start()]);
+            out.push_str("[withheld]");
+            last = m.end();
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+}

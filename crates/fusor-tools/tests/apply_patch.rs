@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use fusor_protocol::{ModelRef, ProviderId};
 use fusor_tools::ToolRegistry;
@@ -19,6 +20,72 @@ fn fixture() -> common::Fixture {
     let mut f = common::fixture();
     f.reg = ToolRegistry::sidekick_for(&luna());
     f
+}
+
+#[tokio::test]
+async fn records_patch_operations_including_binary_deletion_and_reversal() {
+    let mut f = fixture();
+    f.ctx.record_edits(true);
+    let recording = f.ctx.edit_recording().unwrap();
+    fs::write(f.root.join("existing"), b"old\n").unwrap();
+    fs::write(f.root.join("deleted"), [0xff, 0]).unwrap();
+    for (op, path, diff) in [
+        ("create_file", "src/new", "+new\n"),
+        ("update_file", "existing", "@@\n-old\n+updated\n"),
+        ("delete_file", "deleted", ""),
+    ] {
+        let out = f
+            .call("apply_patch", json!({"type":op, "path":path, "diff":diff}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+    let edits = recording.recorded_edits();
+    assert_eq!(edits.len(), 3);
+    let created = &edits[Path::new("src/new")];
+    assert_eq!(created.before, None);
+    assert_eq!(created.after.as_deref(), Some(&b"new\n"[..]));
+    let updated = &edits[Path::new("existing")];
+    assert_eq!(updated.before.as_deref(), Some(&b"old\n"[..]));
+    assert_eq!(updated.after.as_deref(), Some(&b"updated\n"[..]));
+    let deleted = &edits[Path::new("deleted")];
+    assert_eq!(deleted.before.as_deref(), Some(&[0xff, 0][..]));
+    assert_eq!(deleted.after, None);
+    let out = f
+        .call(
+            "apply_patch",
+            json!({"type":"delete_file", "path":"src/new"}),
+        )
+        .await;
+    assert!(!out.is_error);
+    assert_eq!(recording.recorded_edits().len(), 2);
+    assert!(recording.omitted_edits().is_empty());
+}
+
+#[tokio::test]
+async fn missing_originals_never_become_creations_or_later_edits() {
+    let mut f = fixture();
+    f.ctx.record_edits(true);
+    fs::File::create(f.root.join("large"))
+        .unwrap()
+        .set_len(fusor_git::Caps::default().per_file + 1)
+        .unwrap();
+    fs::write(f.root.join("target"), "old\n").unwrap();
+    std::os::unix::fs::symlink("target", f.root.join("link")).unwrap();
+    for input in [
+        json!({"type":"delete_file", "path":"large"}),
+        json!({"type":"create_file", "path":"large", "diff":"+new\n"}),
+        json!({"type":"update_file", "path":"link", "diff":"@@\n-old\n+mid\n"}),
+        json!({"type":"update_file", "path":"target", "diff":"@@\n-mid\n+new\n"}),
+    ] {
+        let out = f.call("apply_patch", input).await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+    let recording = f.ctx.edit_recording().unwrap();
+    assert!(recording.recorded_edits().is_empty());
+    assert_eq!(
+        recording.omitted_edits(),
+        ["large", "link", "target"].map(Path::new)
+    );
 }
 
 #[tokio::test]

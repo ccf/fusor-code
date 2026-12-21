@@ -20,6 +20,7 @@ use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+pub use fusor_git::diff::withheld;
 use fusor_git::{GitError, HarnessRepo, diff};
 use fusor_protocol::task::{Flag, GitSha, Hunk, HunkReason, Omitted, ReviewPacket, TaskBrief};
 use fusor_secrets::Scanner;
@@ -251,19 +252,6 @@ pub struct DiffPage {
     pub withheld: Option<String>,
 }
 
-/// The files whose diff is withheld whole, with the kind of the flag that withholds each:
-/// those `flags` mark [`Flag::SecretContent`] (Ruling S11). The capture scanned each one's
-/// whole blob, while the diff's redaction sees only the hunks git cut from it.
-pub fn withheld(flags: &[Flag]) -> BTreeMap<&Path, &'static str> {
-    flags
-        .iter()
-        .filter_map(|f| match f {
-            Flag::SecretContent { path, .. } => Some((path.as_path(), "secret_content")),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The page from `from` of `path`'s part of the diff `base..head` (every `diff --git`
 /// section for it, with headers and hunks: a type change has two), holding at most `budget` characters, as [`page`] cuts it (Ruling 84).
 /// The section is redacted with `scanner` as a whole before it is cut or paged, so `from`
@@ -378,7 +366,7 @@ fn sections(patch: &[u8], scanner: &Scanner) -> Result<Vec<Section>, GitError> {
             detail: String::from_utf8_lossy(first).into_owned(),
         })?;
         let raw_text = String::from_utf8_lossy(raw);
-        let text = scanner.redact(&raw_text).text;
+        let text = diff::redact_section(scanner, &raw_text).text;
         let count = |t: &str, f: fn(&str) -> bool| t.split_inclusive('\n').filter(|l| f(l)).count();
         // The path itself redacted, a hunk's `@@` line swallowed, or a binary marker (a binary
         // section has no hunks) swallowed: the section's hunks do not show the whole change.
