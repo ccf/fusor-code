@@ -70,6 +70,24 @@ fn open_creates_private_dirs_and_files() {
 }
 
 #[test]
+fn checking_liveness_never_cleans_a_scout_index_or_keeps_a_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let index = store
+        .log_path(&id)
+        .with_file_name("spill")
+        .join("scout-index-test");
+    fs::create_dir(&index).unwrap();
+    assert!(store.is_live(&id).unwrap());
+    drop(lock);
+    assert!(!store.is_live(&id).unwrap());
+    assert!(index.exists());
+    assert!(store.lock_session(&id).unwrap().is_some());
+    assert!(!index.exists());
+}
+
+#[test]
 fn migration_preserves_history_without_critic_delivery() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
@@ -135,6 +153,7 @@ fn a_schema_2_store_migrates_and_its_log_reads_unchanged() {
     let lock = store.lock_session(&id).unwrap().unwrap();
     let prefix = store.put_blob(&lock, b"prefix").unwrap();
     let turn = |max_tokens, billing| LogEvent::ModelTurn {
+        draft: None,
         model: session.model.model.clone(),
         request: RequestMeta {
             effort: session.effort,
@@ -174,7 +193,20 @@ fn a_schema_2_store_migrates_and_its_log_reads_unchanged() {
         event
     };
     let plan = Some(Billing::Plan);
+    let mut draft = turn(Some(1), None);
+    if let LogEvent::ModelTurn { draft: saved, .. } = &mut draft {
+        *saved = Some(prefix.clone());
+    }
     let events = [
+        (7, draft),
+        (
+            7,
+            LogEvent::ReplyReleased {
+                turn: 1,
+                text: "answer".into(),
+                progress: false,
+            },
+        ),
         (2, turn(Some(1), None)),
         (3, turn(Some(1), plan)),
         (3, turn(None, None)),

@@ -368,7 +368,20 @@ pub enum LogEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         typed: Option<Vec<usize>>,
     },
+    /// The visible answer, released only after review. The turn number
+    /// links back to the private message without charging it again.
+    ReplyReleased {
+        turn: u64,
+        text: String,
+        /// Steering continued the same request after this visible progress.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        progress: bool,
+    },
     ModelTurn {
+        /// When present, the assistant message is private until release.
+        /// The inline message is empty. Only history replay opens the blob.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<BlobRef>,
         model: String,
         request: RequestMeta,
         message: Message,

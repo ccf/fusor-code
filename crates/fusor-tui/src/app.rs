@@ -799,7 +799,7 @@ impl App {
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
             LiveEvent::SpendChanged => {}
-            LiveEvent::CriticNotice(notice) => self.transcript.aside_note(notice),
+            LiveEvent::CriticNotice(notice) => self.transcript.aside_note(&notice),
             LiveEvent::SnapshotUnavailable => {
                 self.transcript.aside_note(fusor_agent::changes::FALLBACK)
             }

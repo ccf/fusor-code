@@ -130,6 +130,7 @@ fn metered_records() -> [LogEvent; 2] {
     };
     [
         LogEvent::ModelTurn {
+            draft: None,
             model: "gpt-6-luna".into(),
             request: RequestMeta {
                 effort: Effort::Medium,
@@ -636,6 +637,7 @@ fn log_events_match_golden_lines() {
             typed: None,
         },
         LogEvent::ModelTurn {
+            draft: None,
             model: "claude-opus-5-5".into(),
             request: RequestMeta {
                 effort: Effort::XHigh,
@@ -1517,4 +1519,18 @@ fn the_start_of_a_folder_session_keeps_its_identity_and_reads_legacy_entries() {
     }
     let entry: JournalEntry = serde_json::from_value(old.clone()).unwrap();
     assert_eq!(serde_json::to_value(entry).unwrap(), old);
+}
+
+#[test]
+fn a_private_draft_and_its_release_round_trip_without_changing_ordinary_turns() {
+    let mut recorded = serde_json::to_value(&metered_records()[0]).unwrap();
+    assert!(recorded.get("draft").is_none());
+    recorded["draft"] = json!({"sha256":"ff", "len":123});
+    for event in [
+        recorded,
+        json!({"type":"reply_released","turn":3,"text":"finished"}),
+    ] {
+        let parsed: LogEvent = serde_json::from_value(event.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), event);
+    }
 }

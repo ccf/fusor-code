@@ -283,6 +283,7 @@ fn a_resumed_session_starts_with_metered_spend_only() {
         .put_blob(&lock, br#"{"tools":[],"system":[]}"#)
         .unwrap();
     let turn = |billing: Option<Billing>, cost_usd, message_count| LogEvent::ModelTurn {
+        draft: None,
         model: cfg.model.model.clone(),
         request: RequestMeta {
             effort: cfg.effort,
@@ -591,6 +592,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
     };
     for ev in [
         LogEvent::ModelTurn {
+            draft: None,
             model: MODEL.into(),
             request: RequestMeta {
                 effort: Effort::Medium,
@@ -1532,6 +1534,114 @@ mod reviews {
     }
 
     #[test]
+    fn resume_closes_only_unreceipted_attempts_and_keeps_their_payer() {
+        for access in [Access::Plan, Access::Metered] {
+            let e = env();
+            let p = prepared(&e, "goal", "draft");
+            let s = open(&e);
+            s.reviews().start(WORK, None, None, 1).unwrap();
+            let first = s
+                .reviews()
+                .claim(WORK, None, &p, access, Effort::High, Limits::default())
+                .unwrap()
+                .unwrap();
+            s.reviews()
+                .fail(first, "dropped", Some(usage()), Decimal::ONE, 12, true)
+                .unwrap();
+            let missing = s.reviews().retry(first).unwrap().unwrap();
+            let log = e.store.read_log(s.id()).unwrap();
+            assert_eq!(
+                fusor_agent::has_plan_records(&log[missing as usize..]),
+                access == Access::Plan
+            );
+            let s = resume(&e, s);
+            assert_eq!(s.reviews().interrupted().len(), 1);
+            let s = resume(&e, s);
+            assert!(s.reviews().interrupted().is_empty());
+            let log = e.store.read_log(s.id()).unwrap();
+            let plan = (access == Access::Plan).then_some(fusor_protocol::Billing::Plan);
+            let mut receipts = log
+                .iter()
+                .filter(|r| matches!(r.event, LogEvent::CriticFinished { .. }));
+            assert!(matches!(
+                receipts.next().unwrap().event,
+                LogEvent::CriticFinished {request, cost_usd, ..}
+                    if request == first && cost_usd == plan.is_none().then_some(Decimal::ONE)
+            ));
+            assert!(matches!(
+                &receipts.next().unwrap().event,
+                LogEvent::CriticFinished {
+                    request, usage: None, cost_usd: None, billing, closed: true,
+                    outcome: fusor_protocol::critic::Outcome::Failure(reason), ..
+                } if *request == missing && *billing == plan && reason == "interrupted"
+            ));
+            assert!(
+                receipts.next().is_none(),
+                "a second resume duplicated a receipt"
+            );
+            assert_eq!(
+                s.spend_usd(),
+                if plan.is_some() {
+                    Decimal::ZERO
+                } else {
+                    Decimal::ONE
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_previous_resume_without_a_receipt_stays_unknown_during_the_next_live_attempt() {
+        let e = env();
+        let p = prepared(&e, "goal", "draft");
+        let s = open(&e);
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let old = claim(&s, &p).unwrap();
+        // A crash right after logging SessionResumed can leave an older
+        // closed round without a receipt, even after the lock is taken again.
+        e.store
+            .append(
+                s.lock(),
+                &LogEvent::SessionResumed {
+                    model: cfg().model,
+                    fusor_version: "test".into(),
+                },
+            )
+            .unwrap();
+        let work = Work::Task(TaskId(2));
+        s.reviews().start(work, None, None, 1).unwrap();
+        let current = s
+            .reviews()
+            .claim(
+                work,
+                None,
+                &p,
+                Access::Metered,
+                Effort::High,
+                Limits::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let log = e.store.read_log(s.id()).unwrap();
+        let missing = |live| {
+            fusor_agent::unfinished_critic_requests(&log, live)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(missing(true), [old]);
+        assert_eq!(missing(false), [old, current]);
+        let s = resume(&e, s);
+        assert_eq!(s.reviews().interrupted().len(), 1);
+        let log = e.store.read_log(s.id()).unwrap();
+        assert_eq!(
+            fusor_agent::unfinished_critic_requests(&log, false).count(),
+            0
+        );
+        assert_eq!(fusor_agent::critic_receipts(&log).count(), 2);
+        assert_eq!(fusor_agent::critic_costs(&log).count(), 0);
+    }
+
+    #[test]
     fn resume_matches_unframed_inputs_and_requires_delivery_fix_and_changed_evidence() {
         let e = env();
         let p = prepared(&e, "goal", "draft");
@@ -2164,4 +2274,100 @@ async fn resume_keeps_the_pinned_baseline_and_steering_or_reports_partial_covera
             lost
         );
     }
+}
+
+#[tokio::test]
+async fn a_crash_during_review_restores_private_history_without_releasing_or_resending() {
+    use fusor_agent::{HeldProvider, critic::Client};
+    use fusor_git::fusorignore::SessionIgnore;
+    let e = env();
+    fs::remove_dir(e.root.join(".git")).unwrap();
+    let critic = Arc::new(HeldProvider::indexed(
+        vec![end(r#"{"findings":[]}"#)],
+        vec![],
+    ));
+    let with_critic = |created: CreatedSession, script| {
+        let model = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-fable-5-2".into(),
+        };
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let created = created.with_critic(Client {
+            model: model.clone(),
+            provider: critic.clone(),
+            ignore: Arc::new(ignore),
+            context_percent: 75,
+            limits: Default::default(),
+        });
+        let (mut d, fake) = deps(&e, script, Some(created));
+        d.policy.mode = PermissionMode::BypassPermissions;
+        d.prices
+            .models
+            .insert(model.to_string(), prices().models[MODEL].clone());
+        (d, fake)
+    };
+    let created = new_review_lead(&e);
+    let id = *created.id();
+    let (d, _) = with_critic(
+        created,
+        vec![
+            turn(
+                vec![tool_use(
+                    "write",
+                    "Write",
+                    json!({"file_path":"b.txt","content":"changed"}),
+                )],
+                StopReason::ToolUse,
+            ),
+            end("private proposal"),
+        ],
+    );
+    let mut first = Session::new(d, cfg()).unwrap();
+    tokio::select! {
+        _ = critic.wait_for(0) => (),
+        outcome = first.run("update".into(),CancellationToken::new()) => panic!("{outcome:?}"),
+    }
+    let paid = first.spend_usd();
+    drop(first);
+    let created = CreatedSession::reopen(&e.store, &id)
+        .unwrap()
+        .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, true);
+    let (d, lead) = with_critic(created, vec![end("finished")]);
+    let mut second = Session::resume(d, cfg()).unwrap();
+    assert_eq!(second.spend_usd(), paid);
+    assert_eq!(second.reviews().interrupted().len(), 1);
+    let answer = second
+        .run("continue".into(), CancellationToken::new())
+        .await;
+    assert_eq!(
+        answer,
+        TurnOutcome::Completed {
+            text: "finished".into()
+        }
+    );
+    assert_eq!(critic.requests().len(), 1);
+    assert!(
+        serde_json::to_string(&lead.requests()[0].messages)
+            .unwrap()
+            .contains("private proposal")
+    );
+    let log = events(&e.store, &id);
+    assert!(
+        !serde_json::to_string(&log)
+            .unwrap()
+            .contains("private proposal")
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|r| matches!(r, LogEvent::ReplyReleased { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|r| matches!(r, LogEvent::CriticStarted { .. }))
+            .count(),
+        1
+    );
+    assert!(log.iter().any(|r| matches!(r,LogEvent::ModelTurn{draft:Some(blob),..} if second.stored().get(&blob.sha256).is_none())));
 }

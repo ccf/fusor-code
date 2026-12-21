@@ -161,10 +161,6 @@ impl SnapshotSource {
         private::Destinations::new(h, project, &rules, &attrs, &self.scanner, None)
     }
 
-    pub(crate) fn excluded(&self, path: &Path) -> bool {
-        self.history.excluded(path) || self.ignore.matches_as_written(path, false)
-    }
-
     /// Check all the names, even after the first refusal. Each newly
     /// excluded name must stay protected if its rule disappears on resume.
     /// Inspecting a saved diff always leaves the history unchanged.
@@ -215,12 +211,10 @@ impl SnapshotSource {
     pub(crate) fn check_write(&mut self, path: &Path) -> Result<(), GitError> {
         let loc = &self.location;
         if self.repo.is_none() {
-            self.repo = Some(HarnessRepo::read_folder(
-                &loc.dirs.1,
-                &loc.dirs.0,
-                &self.session,
-                &loc.identity,
-            )?);
+            self.repo = Some(
+                HarnessRepo::read_folder(&loc.dirs.1, &loc.dirs.0, &self.session, &loc.identity)?
+                    .into(),
+            );
         }
         let h = self
             .repo()

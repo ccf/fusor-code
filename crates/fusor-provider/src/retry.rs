@@ -37,6 +37,12 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
+    /// Draw the wait for a backoff, numbered from one. A caller that owns
+    /// an absolute deadline can check this delay before committing to retry.
+    pub fn backoff(&self, n: u32) -> Duration {
+        full_jitter(self.ceiling(n))
+    }
+
     /// The ceiling of backoff number `n`, counted from 1: `min(cap, base * 2^(n-1))`.
     fn ceiling(&self, n: u32) -> Duration {
         let factor = 1u32.checked_shl(n.saturating_sub(1)).unwrap_or(u32::MAX);
@@ -210,7 +216,7 @@ where
             RetryAction::Backoff if backoffs >= p.max_backoff_attempts => return Err(e),
             RetryAction::Backoff => {
                 backoffs += 1;
-                full_jitter(p.ceiling(backoffs))
+                p.backoff(backoffs)
             }
         };
         tracing::debug!(attempt, class = ?e.class, ?wait, "retrying provider request");

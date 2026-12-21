@@ -1,11 +1,12 @@
 //! Rebuilding a session's requests, and its history, from its log.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+use fusor_protocol::critic::Request;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
-    AgentRole, BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, ModelRef,
+    Access, AgentRole, BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, ModelRef,
     RequestMeta, Role,
 };
 use fusor_provider::prefix::parse_prefix;
@@ -20,33 +21,64 @@ use crate::skill_history::SkillHistory;
 use crate::skill_index::{LAUNCH_TAG, insert_listing};
 use crate::{CompactionInfo, classify_compactions};
 
-/// Whether the log contains a turn or failed attempt covered by the plan.
+/// Whether the plan covers a recorded turn or attempt, including a critic
+/// request that never got a receipt.
 pub fn has_plan_records(log: &[LogRecord]) -> bool {
-    log.iter().any(|r| {
-        matches!(
-            r.event,
-            LogEvent::ModelTurn {
-                billing: Some(_),
-                ..
-            } | LogEvent::ProviderError {
-                billing: Some(_),
-                ..
+    log.iter().any(|r| match &r.event {
+        LogEvent::CriticRequested { request } => request.access == Access::Plan,
+        LogEvent::ModelTurn { billing, .. }
+        | LogEvent::CriticFinished { billing, .. }
+        | LogEvent::ProviderError { billing, .. } => billing.is_some(),
+        _ => false,
+    })
+}
+
+/// Claims with no receipt, by request sequence. Only the current run may
+/// still have a reply in flight. A resume or end closes the preceding run
+/// even when the same process already holds the lock for another run.
+pub fn unfinished_critic_requests(
+    log: &[LogRecord],
+    live: bool,
+) -> impl Iterator<Item = (u64, &Request)> {
+    let mut pending = BTreeMap::new();
+    let mut boundary = None;
+    for r in log {
+        match &r.event {
+            LogEvent::CriticRequested { request } => {
+                pending.insert(r.seq, request.as_ref());
             }
-        )
+            LogEvent::CriticFinished { request, .. } => {
+                pending.remove(request);
+            }
+            LogEvent::SessionEnded { .. } | LogEvent::SessionResumed { .. } => {
+                boundary = Some(r.seq);
+            }
+            _ => {}
+        }
+    }
+    pending
+        .into_iter()
+        .filter(move |(seq, _)| !live || boundary.is_some_and(|end| *seq < end))
+}
+
+/// The first receipt for each critic attempt, whether metered or covered by a plan.
+pub fn critic_receipts(log: &[LogRecord]) -> impl Iterator<Item = &LogRecord> {
+    let mut counted = std::collections::HashSet::new();
+    log.iter().filter(move |r| {
+        matches!(r.event, LogEvent::CriticFinished { request, .. } if counted.insert(request))
     })
 }
 
 /// A critic attempt is charged by its request sequence, independently of
-/// a lead or sidekick using the same model. Missing results incur no known cost.
+/// a lead or sidekick using the same model. This is the known part only:
+/// check [`unfinished_critic_requests`] and receipts before reporting a total.
 pub fn critic_costs(log: &[LogRecord]) -> impl Iterator<Item = Decimal> + '_ {
-    let mut counted = std::collections::HashSet::new();
-    log.iter().filter_map(move |r| match r.event {
+    critic_receipts(log).filter_map(|r| match r.event {
         LogEvent::CriticFinished {
-            request,
             cost_usd,
             billing: None,
             ..
-        } if counted.insert(request) => cost_usd,
+        } => cost_usd,
         _ => None,
     })
 }
@@ -119,7 +151,7 @@ pub fn rebuild_requests(
     let mut requests = Vec::new();
     for row in classify_compactions(&store.read_log(id)?) {
         let (record, info) = row?;
-        let Some(turn) = replay.step(record, info)? else {
+        let Some(turn) = replay.step(store, id, record, info)? else {
             continue;
         };
         let bytes = store.get_blob(id, &turn.request.prefix, None)?;
@@ -207,12 +239,16 @@ impl Replay {
             let answer = info.summary.is_none()
                 && matches!(
                     record.event,
-                    LogEvent::ModelTurn {
+                    LogEvent::ReplyReleased {
+                        progress: false,
+                        ..
+                    } | LogEvent::ModelTurn {
+                        draft: None,
                         stop: fusor_protocol::StopReason::EndTurn,
                         ..
                     }
                 );
-            replay.step(record, info)?;
+            replay.step(store, id, record, info)?;
             // An answer is durable before the session ends. A summary also
             // ends with EndTurn, and a paused exchange may still owe results.
             if answer
@@ -313,6 +349,8 @@ impl Replay {
     /// Takes in one record; for a `ModelTurn`, the request it rebuilds.
     fn step(
         &mut self,
+        store: &SessionStore,
+        id: &SessionId,
         record: &LogRecord,
         info: CompactionInfo<'_>,
     ) -> Result<Option<Turn>, StoreError> {
@@ -400,6 +438,7 @@ impl Replay {
                     .insert(id.clone(), (content.clone(), *is_error));
             }
             LogEvent::ModelTurn {
+                draft,
                 model,
                 request,
                 message,
@@ -428,7 +467,19 @@ impl Replay {
                         .lead
                         .as_ref()
                         .map(|lead| Destination::at(lead.provider, model));
-                    self.history.push(message.clone());
+                    let message = match draft {
+                        Some(blob) => {
+                            let bytes = store.get_blob(id, blob, None)?;
+                            let draft: Message = serde_json::from_slice(&bytes)
+                                .map_err(|_| StoreError::Corrupt("invalid private draft".into()))?;
+                            if draft.role != Role::Assistant || !message.content.is_empty() {
+                                return Err(StoreError::Corrupt("invalid draft turn".into()));
+                            }
+                            draft
+                        }
+                        None => message.clone(),
+                    };
+                    self.history.push(message);
                     self.origins.push(origin);
                     self.results.clear();
                     self.pending_activations.clear();

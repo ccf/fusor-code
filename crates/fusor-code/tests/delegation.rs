@@ -2868,6 +2868,8 @@ fn trusted_astra_with_a_sidekick_discloses_all_roles_without_a_request() {
             "opus",
             "--sidekick-model",
             "haiku",
+            "--critic-depth",
+            "diff",
         ])
         .output()
         .unwrap();
@@ -2876,7 +2878,7 @@ fn trusted_astra_with_a_sidekick_discloses_all_roles_without_a_request() {
 fusor: Sidekick  Haiku 5.5      --sidekick-model      Anthropic API key
 fusor: Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key
 fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"),"{err}");
-    assert!(err.contains("Critic review is not available in this build."));
+    assert!(err.contains("Delegated review is not available yet. Use --no-delegate."));
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty() && env.sessions().is_empty());
     assert!(env.requests().is_empty() && env.openai_requests().is_empty());

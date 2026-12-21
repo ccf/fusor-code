@@ -199,6 +199,107 @@ fn stats_text_of(env: &Env, id: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+#[test]
+fn critic_attempts_are_separate_on_a_shared_model_even_across_a_payer_change() {
+    use fusor_protocol::critic::{Depth, Limits, Outcome, Request, RoundKey, Work};
+    use fusor_protocol::{Access, Billing};
+
+    let env = Env::new();
+    let astra = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6.3-astra".into(),
+    };
+    let key = astra.to_string();
+    let id = write_log_on(&env, astra.clone(), |ts| {
+        let mut log = vec![turn_on(
+            &astra.model,
+            CacheTier::H12,
+            ts,
+            1,
+            prefix("a"),
+            Usage {
+                input: 1000,
+                ..Usage::default()
+            },
+        )];
+        for (attempt, paid, input) in [(1, true, 10), (2, true, 30), (1, false, 25), (2, false, 5)]
+        {
+            let request = log.len() as u64 + 1;
+            log.push((
+                ts,
+                LogEvent::CriticRequested {
+                    request: Box::new(Request {
+                        key: RoundKey {
+                            lead_session: "lead".into(),
+                            work: Work::Request {
+                                seq: if paid { 1 } else { 9 },
+                                block: 0,
+                            },
+                            round: 1,
+                        },
+                        attempt,
+                        depth: Depth::Diff,
+                        revision: None,
+                        limits: Limits::default(),
+                        context_percent: 75,
+                        window: 128_000,
+                        effort: Effort::High,
+                        model: astra.clone(),
+                        route: "openai".into(),
+                        access: if paid { Access::Metered } else { Access::Plan },
+                        omissions: String::new(),
+                        instructions: prefix("b"),
+                        message: prefix("c"),
+                        content_sha256: "c".repeat(64),
+                        evidence_sha256: "d".repeat(64),
+                    }),
+                },
+            ));
+            let receipt = LogEvent::CriticFinished {
+                request,
+                usage: Some(Usage {
+                    input,
+                    ..Usage::default()
+                }),
+                cost_usd: paid.then(|| Decimal::new(if attempt == 1 { 1 } else { 3 }, 2)),
+                billing: (!paid).then_some(Billing::Plan),
+                duration_ms: 10,
+                outcome: if attempt == 1 {
+                    Outcome::Failure("dropped".into())
+                } else {
+                    Outcome::Findings(vec![])
+                },
+                closed: attempt == 2,
+            };
+            log.push((ts, receipt.clone()));
+            log.push((ts, receipt));
+        }
+        log
+    });
+    let output = env.fusor().args(["stats", &id, "--json"]).output().unwrap();
+    let report = json_out(&output.stdout);
+    assert_eq!(report["turns"], 1);
+    assert_eq!(report["models"][&key]["input"], 1040);
+    assert_eq!(report["total"]["cost_usd"], "0.041");
+    assert_eq!(report["providers"]["openai"], report["total"]);
+    assert_eq!(report["critic_models"][&key]["cost_usd"], "0.04");
+    assert_eq!(report["critic_models"][&key]["input"], 40);
+    assert_eq!(report["plan_models"][&key]["input"], 30);
+    assert_eq!(report["critic_plan_models"][&key]["turns"], 1);
+    assert_eq!(report["critic_plan_models"][&key]["failed_attempts"], 1);
+    assert!(report["critic_plan_models"][&key].get("cost_usd").is_none());
+    assert_eq!(report["unexpected_misses"], json!([]));
+    let text = stats_text_of(&env, &id);
+    assert!(
+        text.contains("critic openai:gpt-6.3-astra $0.04 metered"),
+        "{text}"
+    );
+    assert!(
+        text.contains("critic openai:gpt-6.3-astra on your ChatGPT plan"),
+        "{text}"
+    );
+}
+
 fn assert_cache_writes(text: &str, tiers: &[&str], rows: &[(&str, &[&str])]) {
     let header = text.lines().find(|l| l.starts_with("model")).unwrap();
     let headings = tiers
@@ -861,6 +962,7 @@ fn turn_on(
     usage: Usage,
 ) -> (Timestamp, LogEvent) {
     let event = LogEvent::ModelTurn {
+        draft: None,
         model: model.into(),
         request: RequestMeta {
             effort: Effort::Medium,

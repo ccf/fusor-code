@@ -121,7 +121,7 @@ fn astra_starts_a_solo_chat_by_id_or_alias() {
 }
 
 #[test]
-fn a_trusted_repository_critic_stops_before_the_first_turn() {
+fn a_trusted_repository_critic_requires_diff_until_context_is_available() {
     let home = Rig::home(false, vec![]);
     trust::commit(&home);
     let project = home.path().join("project");
@@ -133,16 +133,77 @@ fn a_trusted_repository_critic_stops_before_the_first_turn() {
         &project,
         &["--trust", "--model", "opus", "--no-delegate"],
         &[KEY, ("OPENAI_API_KEY", "sk-FAKE-openai")],
-        "Critic review is not available in this build.",
+        "Context review is not available yet. Use --critic-depth diff.",
     );
     rig.wait_for_exit(2);
     rig.assert_no_chat();
     let (before, _) = rig
         .output
-        .split_once("Critic review is not available in this build.")
+        .split_once("Context review is not available yet. Use --critic-depth diff.")
         .unwrap();
     assert!(before.contains("Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key"));
     assert!(before.contains("sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"));
+}
+
+#[test]
+fn a_solo_critic_reviews_the_edit_before_the_answer_reaches_chat() {
+    let edit = |id, value| {
+        json!({"type":"tool_use", "id":id, "name":"Bash",
+        "input":{"command":format!("echo {value} > expiry.txt")}})
+    };
+    let home = Rig::home(
+        false,
+        vec![
+            edit("write", "expired"),
+            reply("private first draft"),
+            edit("fix", "fixed"),
+            reply("Checked the fix."),
+        ],
+    );
+    trust::commit(&home);
+    let dir = home.path().join("project/.fusor");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
+    let critic = home.path().join("critic.json");
+    let finding = json!({"findings":[{"path":"expiry.txt", "line":1,
+        "severity":"major", "problem":"Returns an expired entry."}]});
+    fs::write(
+        &critic,
+        serde_json::to_vec(&(false, vec![reply(&finding.to_string())])).unwrap(),
+    )
+    .unwrap();
+    let mut rig = repository_chat(
+        &home,
+        &[
+            "--model",
+            "opus",
+            "--no-delegate",
+            "--critic-depth",
+            "diff",
+            "--permission-mode",
+            "bypassPermissions",
+        ],
+        &[
+            KEY,
+            ("OPENAI_API_KEY", "sk-FAKE-openai"),
+            ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
+        ],
+    );
+    rig.assert_launch_row("Critic GPT-6.3 Astra .fusor/settings.json OpenAI API key");
+    rig.send("Fix the expiry check.\r");
+    rig.see("Checked the fix.");
+    rig.see(READY);
+    let history = rig.screen_with_history();
+    assert!(
+        history.contains("Critic found 1 major issue. The lead will check it."),
+        "{history}"
+    );
+    assert!(!rig.output.contains("private first draft"));
+    assert_eq!(
+        fs::read_to_string(rig.project.join("expiry.txt")).unwrap(),
+        "fixed\n"
+    );
+    rig.quit();
 }
 
 /// Leave room for the plan notice, a fallback explanation and all three roles.

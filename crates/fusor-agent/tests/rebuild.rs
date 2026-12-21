@@ -117,6 +117,7 @@ mod billing {
 
     fn turn(cost_usd: Decimal) -> LogEvent {
         LogEvent::ModelTurn {
+            draft: None,
             model: "gpt-6-luna".into(),
             request: RequestMeta {
                 effort: Effort::Medium,
@@ -480,6 +481,7 @@ mod origins {
                 typed: None,
             });
             append(&LogEvent::ModelTurn {
+                draft: None,
                 model: (*name).into(),
                 request: RequestMeta {
                     effort: Effort::Medium,
@@ -617,4 +619,7 @@ fn critic_charges_link_to_attempts_not_lead_turns_or_the_current_model() {
     let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
     assert_eq!(billed_costs(&log, &prices).count(), 0);
     assert_eq!(critic_costs(&[]).count(), 0);
+    assert!(fusor_agent::has_plan_records(&log[3..]));
+    assert!(!fusor_agent::has_plan_records(&log[..3]));
+    assert_eq!(fusor_agent::billed_attempts(&log, &prices).count(), 0);
 }

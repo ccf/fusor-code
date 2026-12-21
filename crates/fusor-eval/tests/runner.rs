@@ -551,6 +551,7 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
     let (id, lock) = store.create_session(&meta).unwrap();
     drop(lock);
     let turn = |cost: Decimal| LogEvent::ModelTurn {
+        draft: None,
         model: "claude-opus-5-5".into(),
         request: RequestMeta {
             effort: Effort::Medium,
@@ -2004,6 +2005,7 @@ fn write_events(dir: &Path, id: &str, meta: &SessionMeta, events: Vec<LogEvent>)
 
 fn model_turn(model: &str, cost: Decimal) -> LogEvent {
     LogEvent::ModelTurn {
+        draft: None,
         model: model.into(),
         request: RequestMeta {
             effort: Effort::Medium,
@@ -2069,6 +2071,148 @@ fn the_eval_sum_leaves_marked_records_out() {
     ];
     write_events(dir.path(), &id.to_string(), &meta, events);
     assert_eq!(logged_spend(dir.path()), Some(cost));
+}
+
+#[test]
+fn logged_spend_includes_each_metered_critic_attempt_once() {
+    use fusor_protocol::critic::Outcome;
+
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::open(dir.path()).unwrap();
+    let meta = meta_of("claude-opus-5-5", None);
+    let (id, _lock) = store.create_session(&meta).unwrap();
+    let receipt = |request, cost_usd: Option<Decimal>, billing| LogEvent::CriticFinished {
+        request,
+        usage: cost_usd.map(|_| Usage::default()),
+        cost_usd,
+        billing,
+        duration_ms: 100,
+        outcome: if request == 2 {
+            Outcome::Failure("connection dropped".into())
+        } else {
+            Outcome::Findings(vec![])
+        },
+        closed: request != 2,
+    };
+    let failed = receipt(2, Some(Decimal::new(1, 2)), None);
+    let mut events = vec![
+        model_turn(&meta.model.model, Decimal::new(25, 2)),
+        failed.clone(),
+        failed,
+        receipt(5, Some(Decimal::new(3, 2)), None),
+        receipt(7, None, Some(fusor_protocol::Billing::Plan)),
+    ];
+    write_events(dir.path(), &id.to_string(), &meta, events.clone());
+    assert_eq!(logged_spend(dir.path()), Some(Decimal::new(29, 2)));
+    events.push(receipt(9, None, None));
+    write_events(dir.path(), &id.to_string(), &meta, events);
+    assert_eq!(logged_spend(dir.path()), None);
+}
+
+fn pending_critic(id: &str, blob: &BlobRef, access: fusor_protocol::Access) -> LogEvent {
+    use fusor_protocol::critic::{Depth, Limits, Request, RoundKey, Work};
+
+    LogEvent::CriticRequested {
+        request: Box::new(Request {
+            key: RoundKey {
+                lead_session: id.to_string(),
+                work: Work::Request { seq: 1, block: 0 },
+                round: 1,
+            },
+            attempt: 1,
+            revision: None,
+            depth: Depth::Diff,
+            limits: Limits::default(),
+            context_percent: 75,
+            window: 128000,
+            effort: Effort::High,
+            model: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6.3-astra".into(),
+            },
+            route: "openai".into(),
+            access,
+            omissions: String::new(),
+            instructions: blob.clone(),
+            message: blob.clone(),
+            content_sha256: blob.sha256.clone(),
+            evidence_sha256: blob.sha256.clone(),
+        }),
+    }
+}
+
+#[test]
+fn eval_reports_known_charges_after_an_interrupted_critic_request() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    let sessions = h.path("sessions-template");
+    session_store_with_turn(&sessions, Decimal::new(25, 2));
+    let store = SessionStore::open(&sessions).unwrap();
+    let id = store.latest_lead().unwrap().unwrap();
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    let blob = store.put_blob(&lock, b"private").unwrap();
+    let pending = pending_critic(&id.to_string(), &blob, fusor_protocol::Access::Metered);
+    let request = store.append(&lock, &pending).unwrap();
+    store
+        .append(
+            &lock,
+            &LogEvent::CriticFinished {
+                request,
+                usage: Some(Usage::default()),
+                cost_usd: Some(Decimal::new(4, 2)),
+                billing: None,
+                duration_ms: 8,
+                outcome: fusor_protocol::critic::Outcome::Failure("dropped".into()),
+                closed: false,
+            },
+        )
+        .unwrap();
+    let LogEvent::CriticRequested { mut request } = pending else {
+        unreachable!()
+    };
+    request.attempt = 2;
+    store
+        .append(&lock, &LogEvent::CriticRequested { request })
+        .unwrap();
+    drop(lock);
+    h.run(
+        &[],
+        &[
+            ("STUB_BAD_OUTPUT", "1"),
+            ("STUB_SESSIONS_FROM", sessions.to_str().unwrap()),
+        ],
+    );
+    let row = &h.rows()[0];
+    assert_eq!(row["cost_usd"], Value::Null);
+    assert_eq!(row["known_cost_usd"], 0.29, "{row}");
+    let summary = h.summary();
+    assert_eq!(summary["known_cost_usd"], 0.29);
+    assert_eq!(summary["total_cost_usd"], Value::Null);
+    assert_eq!(summary["mean_cost_usd"], Value::Null);
+}
+
+#[test]
+fn logged_spend_is_unknown_only_for_unreceipted_metered_requests() {
+    use fusor_protocol::Access;
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::open(dir.path()).unwrap();
+    let meta = meta_of("claude-opus-5-5", None);
+    let (id, lock) = store.create_session(&meta).unwrap();
+    let blob = store.put_blob(&lock, b"private").unwrap();
+    drop(lock);
+    let cost = Decimal::new(25, 2);
+    for (access, expected) in [(Access::Metered, None), (Access::Plan, Some(cost))] {
+        write_events(
+            dir.path(),
+            &id.to_string(),
+            &meta,
+            vec![
+                model_turn(&meta.model.model, cost),
+                pending_critic(&id.to_string(), &blob, access),
+            ],
+        );
+        assert_eq!(logged_spend(dir.path()), expected);
+    }
 }
 
 #[test]

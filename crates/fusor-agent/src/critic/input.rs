@@ -416,20 +416,16 @@ pub(super) fn pack(
     let (draft, commands) = extra(review, context, &files, &mut notes, access);
     let mut out = Prepared {
         message: None,
+        partial: files.withheld + files.capture + files.oversize > 0 || files.limit.is_some(),
+        files: files.items.len(),
+        missed: 0,
         notes,
         tokens: 0,
         window,
         model: review.model.clone(),
         depth: review.depth,
         context_percent: review.context_percent,
-        instructions: serde_json::to_vec(
-            &review
-                .instructions
-                .iter()
-                .map(|block| (&block.text, block.cache))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|_| "cannot record critic instructions")?,
+        instructions: super::encode_instructions(review.instructions)?,
         content_sha256: String::new(),
         evidence_sha256: String::new(),
         sent: SentLines::default(),
@@ -491,6 +487,8 @@ pub(super) fn pack(
             reserve = cost(&report);
             continue;
         }
+        out.partial |= !report.is_empty();
+        out.missed = packed.missing.len();
         out.notes.push_str(&report);
         let body = format!("Goal\n{shown}\n{label}\n{}{}", packed.body, out.notes);
         let msg = message(wrap(review.nonces, "critic", &body)?);

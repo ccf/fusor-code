@@ -50,6 +50,8 @@ mod tests {
             "--no-delegate",
             "--model",
             "opus",
+            "--critic-depth",
+            "diff",
             "--critic-rounds",
             "2",
         ];
@@ -69,8 +71,7 @@ mod tests {
         .await
         .unwrap();
         assert!(run.sup.is_none());
-        // Active choices still stop at launch until review is available.
-        // Exercise the handoff directly with a scripted lead.
+        // Exercise snapshot capture alone with a scripted lead.
         let critic = Choice {
             selected: Some(Selected {
                 resolved: resolved(ModelRef {
@@ -117,6 +118,118 @@ mod tests {
                 fusor_protocol::LogEvent::CriticStarted { rounds: 2, .. }
             )));
         }
+    }
+
+    #[tokio::test]
+    async fn print_keeps_the_answer_and_failed_status_after_exhausting_lead_backoff() {
+        use crate::headless::{OutputFormat, drive};
+        use fusor_agent::{ScriptedTurn, critic::Client};
+        use fusor_git::fusorignore::SessionIgnore;
+        use fusor_protocol::{ContentBlock, ErrorClass, Message, Role, StopReason};
+        use fusor_provider::{ProviderError, retry::FakeClock};
+        use serde_json::{Value, json};
+
+        // Drive the real printer with a fake clock so even the last backoff
+        // costs no wall time. Capture stdout separately from diagnostics.
+        const CHILD: &str = "FUSOR_TEST_EXHAUSTED_BACKOFF";
+        let Ok(format) = std::env::var(CHILD) else {
+            for format in ["text", "json", "stream-json"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--nocapture",
+                    ])
+                    .env(CHILD, format)
+                    .output()
+                    .unwrap();
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert!(out.status.success(), "{err}");
+                assert!(
+                    err.contains("Showing its earlier answer.") && err.contains("failed (dropped)"),
+                    "{err}"
+                );
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                if format == "text" {
+                    assert_eq!(stdout.lines().filter(|s| *s == "earlier answer").count(), 1);
+                } else {
+                    let result = stdout
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find(|v| v["type"] == "result")
+                        .unwrap();
+                    assert_eq!(result["result"], "earlier answer");
+                    assert_eq!(result["is_error"], true);
+                    assert_eq!(result["fusor"]["outcome"]["error_class"], "dropped");
+                    assert_eq!(result["fusor"]["outcome"]["exit_code"], crate::exit::FAILED);
+                }
+            }
+            return;
+        };
+        let fixture = Fixture::new();
+        let (mut run, _) = solo(&fixture, LaunchMode::Print).await;
+        let turn = |block, stop| {
+            Ok(ScriptedTurn {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![block],
+                },
+                usage: Default::default(),
+                stop,
+            })
+        };
+        let end = |text: &str| {
+            turn(
+                ContentBlock::Text {
+                    text: text.into(),
+                    extra: Default::default(),
+                },
+                StopReason::EndTurn,
+            )
+        };
+        let write = ContentBlock::ToolUse {
+            id: "edit".into(),
+            name: "Write".into(),
+            input: json!({"file_path":"new.txt","content":"first"}),
+            extra: Default::default(),
+        };
+        let mut script = vec![turn(write, StopReason::ToolUse), end("earlier answer")];
+        let attempts = run.cfg.retry.max_backoff_attempts + 1;
+        script.extend((0..attempts).map(|_| {
+            Err(ProviderError {
+                class: ErrorClass::Dropped,
+                status: None,
+                message: "lost connection".into(),
+                usage: None,
+            })
+        }));
+        let fake = Arc::new(FakeProvider::new(script));
+        run.deps.provider = fake.clone();
+        run.deps.policy.mode = fusor_policy::PermissionMode::BypassPermissions;
+        run.deps.clock = Arc::new(FakeClock::new());
+        let paths = fixture.process().paths;
+        let ignore =
+            SessionIgnore::load(&paths.project_root, &paths.fusor_dir, None, None).unwrap();
+        let critic = Client {
+            provider: Arc::new(FakeProvider::new(vec![end(
+                r#"{"findings":[{"path":"new.txt","line":1,"severity":"major","problem":"Wrong value."}]}"#,
+            )])),
+            model: ModelRef {
+                provider: ProviderId::Anthropic,
+                model: "claude-fable-5-2".into(),
+            },
+            ignore: Arc::new(ignore),
+            context_percent: 75,
+            limits: Default::default(),
+        };
+        run.deps.session = Some(run.deps.session.take().unwrap().with_critic(critic));
+        let format = match format.as_str() {
+            "text" => OutputFormat::Text,
+            "json" => OutputFormat::Json,
+            _ => OutputFormat::StreamJson,
+        };
+        assert_eq!(drive(run, format).await, crate::exit::FAILED);
+        assert_eq!(fake.requests().len(), 2 + attempts as usize);
     }
 
     #[tokio::test]

@@ -3596,6 +3596,7 @@ mod plan_access {
 }
 
 mod request_changes {
+    mod review;
     use super::*;
     use fusor_agent::changes::{FALLBACK, REQUEST_LABEL, Revision};
     use fusor_agent::{CreatedSession, Inbox, LeadEvent, Pause, SafePoint};
@@ -3606,6 +3607,7 @@ mod request_changes {
     use std::sync::Mutex;
 
     type Between = Box<dyn FnOnce() -> Vec<LeadEvent> + Send>;
+    #[derive(Default)]
     struct Messages {
         between: Mutex<Option<Between>>,
         waits: Mutex<VecDeque<Vec<LeadEvent>>>,

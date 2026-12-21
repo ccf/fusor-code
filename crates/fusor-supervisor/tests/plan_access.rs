@@ -770,6 +770,7 @@ async fn a_restored_plan_step_keeps_its_mark() {
     // Only this child's metered turn contributes. The step checkpoint is zero.
     for (billing, cost_usd) in [(Some(Billing::Plan), Decimal::new(999, 2)), (None, paid)] {
         let event = LogEvent::ModelTurn {
+            draft: None,
             model: LUNA.into(),
             request: RequestMeta {
                 effort: Effort::Medium,

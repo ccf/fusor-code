@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use fusor_config::PROJECT_SETTINGS_FILES;
 use fusor_protocol::{LogEvent, Timestamp};
-use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
+use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 use fusor_store::SessionStore;
 use fusor_tools::child_env;
 use rust_decimal::Decimal;
@@ -533,12 +533,12 @@ pub fn run_agent(
         Exit::TimedOut => {
             // The session log has what it spent up to the kill; without it the spend is
             // unknown, not 0.
-            row.cost_usd = logged_spend(&logs.join("fusor-home"));
+            record_logged_spend(row, logs);
             row.error_class = Some("timeout".into());
             false
         }
         Exit::Interrupted => {
-            row.cost_usd = logged_spend(&logs.join("fusor-home"));
+            record_logged_spend(row, logs);
             row.error_class = Some("interrupted".into());
             false
         }
@@ -549,7 +549,7 @@ pub fn run_agent(
                 Some(v) => record_result(row, &v),
                 None => {
                     // It ran, so it may have spent: the log says how much.
-                    row.cost_usd = logged_spend(&logs.join("fusor-home"));
+                    record_logged_spend(row, logs);
                     row.error_class = Some("invalid_agent_output".into());
                 }
             }
@@ -560,11 +560,35 @@ pub fn run_agent(
 
 /// What the run in `fusor_home` spent, summed as `fusor stats` sums it (Ruling 35): the
 /// latest lead session and each of its sidekick sessions, each log on its own, with every
-/// metered turn at the `cost_usd` it logged and each billed failed attempt priced at its
-/// own model (the session model for older logs). `None` when there is no readable lead, a log
+/// metered turn and critic attempt at the `cost_usd` it logged. Billed failed lead and
+/// sidekick attempts use their own model's price (the session model for older logs).
+/// `None` when there is no readable lead, a log
 /// cannot be read, a session made after the lead cannot be read (it may be one of its
 /// sidekicks), an attempt has no price, or the sum overflows.
 pub fn logged_spend(fusor_home: &Path) -> Option<Decimal> {
+    log_spend(fusor_home)?.total()
+}
+
+struct LoggedSpend {
+    known: Decimal,
+    incomplete: bool,
+}
+
+impl LoggedSpend {
+    fn total(&self) -> Option<Decimal> {
+        (!self.incomplete).then_some(self.known)
+    }
+}
+
+fn record_logged_spend(row: &mut ResultRow, logs: &Path) {
+    let spend = log_spend(&logs.join("fusor-home"));
+    row.cost_usd = spend.as_ref().and_then(LoggedSpend::total);
+    row.known_cost_usd = spend
+        .filter(|s| s.incomplete && !s.known.is_zero())
+        .map(|s| s.known);
+}
+
+fn log_spend(fusor_home: &Path) -> Option<LoggedSpend> {
     let store = SessionStore::open(fusor_home).ok()?;
     let lead = store.latest_lead().ok()??;
     let children = store.children(&lead).ok()?;
@@ -572,42 +596,28 @@ pub fn logged_spend(fusor_home: &Path) -> Option<Decimal> {
         return None;
     }
     let prices = load_price_table(BUILTIN_PRICES, Some(&fusor_home.join("prices.json"))).ok()?;
-    std::iter::once(lead)
-        .chain(children.ids)
-        .try_fold(Decimal::ZERO, |total, id| {
-            let records = store.read_log(&id).ok()?;
-            total.checked_add(log_spend(&records, &prices)?)
-        })
-}
-
-/// One session log's spend, as [`logged_spend`] counts it.
-fn log_spend(
-    records: &[fusor_store::LogRecord],
-    prices: &fusor_provider::pricing::PriceTable,
-) -> Option<Decimal> {
-    let mut requested = None;
-    let mut total = Decimal::ZERO;
-    for r in records {
-        match &r.event {
-            LogEvent::SessionStarted { meta } => requested = Some(&meta.model),
-            LogEvent::ModelTurn {
-                cost_usd,
-                billing: None,
-                ..
-            } => total = total.checked_add(*cost_usd)?,
-            LogEvent::ProviderError {
-                model,
-                usage: Some(usage),
-                billing: None,
-                ..
-            } => {
-                let cost = turn_cost(prices.lookup_ref(model.as_ref().or(requested)?)?, usage);
-                total = total.checked_add(cost)?;
-            }
-            _ => {}
-        }
+    let mut known = Decimal::ZERO;
+    let mut incomplete = false;
+    for id in std::iter::once(lead).chain(children.ids) {
+        let records = store.read_log(&id).ok()?;
+        known = fusor_agent::billed_costs(&records, &prices)
+            .try_fold(known, |sum, cost| sum.checked_add(cost?))?;
+        known = fusor_agent::critic_costs(&records).try_fold(known, Decimal::checked_add)?;
+        // Eval reads these saved logs only after the agent has stopped.
+        incomplete |= fusor_agent::unfinished_critic_requests(&records, false)
+            .any(|(_, request)| request.access == fusor_protocol::Access::Metered)
+            || fusor_agent::critic_receipts(&records).any(|r| {
+                matches!(
+                    r.event,
+                    LogEvent::CriticFinished {
+                        billing: None,
+                        cost_usd: None,
+                        ..
+                    }
+                )
+            });
     }
-    Some(total)
+    Some(LoggedSpend { known, incomplete })
 }
 
 /// The version and optional commit printed by `fusor --version`.
@@ -642,6 +652,11 @@ fn record_result(row: &mut ResultRow, v: &Value) {
             .and_then(Value::as_f64)
             .and_then(|f| Decimal::from_str(&f.to_string()).ok()),
     };
+    row.known_cost_usd = fusor
+        .and_then(|f| f.get("known_cost_usd"))
+        .and_then(Value::as_str)
+        .and_then(|s| Decimal::from_str(s).ok())
+        .filter(|known| row.cost_usd.is_none() && !known.is_zero());
     row.num_turns = v.get("num_turns").and_then(Value::as_u64);
     if let Some(a) = fusor
         .and_then(|f| f.get("approve_exec_config"))
@@ -1047,6 +1062,25 @@ mod tests {
             Some(("0.1.0".into(), Some("0123456789ab".into())))
         );
         assert!(parse_version("fusor 0.1.0 (incomplete\n").is_none());
+    }
+
+    #[test]
+    fn a_partial_result_keeps_known_charges_separate_in_rows_and_summary() {
+        let mut partial = ResultRow::new("partial", "arm");
+        record_result(
+            &mut partial,
+            &json!({"fusor":{"total_cost_usd":null,"known_cost_usd":"0.29"}}),
+        );
+        let mut complete = ResultRow::new("complete", "arm");
+        record_result(&mut complete, &json!({"fusor":{"total_cost_usd":"0.10"}}));
+        assert_eq!(json!(partial)["cost_usd"], Value::Null);
+        assert_eq!(json!(partial)["known_cost_usd"], 0.29);
+        assert!(json!(complete).get("known_cost_usd").is_none());
+        let summary = crate::results::summarize("arm", &[partial, complete], Timestamp::now());
+        assert_eq!(summary["known_cost_usd"], 0.39);
+        assert_eq!(summary["total_cost_usd"], Value::Null);
+        assert_eq!(summary["mean_cost_usd"], Value::Null);
+        assert_eq!(summary["unknown_cost_rows"], 1);
     }
 
     #[test]

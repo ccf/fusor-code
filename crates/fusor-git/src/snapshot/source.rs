@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fusor_config::{ConfigPaths, TrustState};
 use fusor_protocol::journal::FileChange;
@@ -349,7 +350,7 @@ pub struct SnapshotSource {
     ignore: SessionIgnore,
     scanner: Scanner,
     history: private::History,
-    repo: Option<HarnessRepo>,
+    repo: Option<Arc<HarnessRepo>>,
 }
 
 impl SnapshotSource {
@@ -419,7 +420,19 @@ impl SnapshotSource {
     /// Read the pinned objects, or release a reference with [HarnessRepo::unpin]
     /// after its last use.
     pub fn repo(&self) -> Option<&HarnessRepo> {
-        self.repo.as_ref()
+        self.repo.as_deref()
+    }
+
+    /// Keep reading or releasing a pinned snapshot after giving the source
+    /// back to the session for its next walk.
+    pub fn shared_repo(&self) -> Option<Arc<HarnessRepo>> {
+        self.repo.clone()
+    }
+
+    /// Whether any remembered exclusion covers this project-relative path,
+    /// including when neither snapshot of the current request succeeded.
+    pub fn excluded(&self, path: &Path) -> bool {
+        self.history.excluded(path) || self.ignore.matches_as_written(path, false)
     }
 
     /// Override the private walk's clock and optionally the (mtime, ctime)
@@ -553,7 +566,7 @@ impl SnapshotSource {
             bytes_streamed: captured.bytes_streamed,
             repo: repo.path().to_owned(),
         };
-        self.repo = Some(repo);
+        self.repo = Some(Arc::new(repo));
         Ok(snapshot)
     }
 
@@ -613,9 +626,7 @@ impl SnapshotSource {
                 after: after.omission(&c.path).or_else(|| by_mode(&c.after)),
             };
             if reason.before.is_none() && reason.after.is_none() {
-                if !self.history.excluded(&c.path)
-                    && !self.ignore.matches_as_written(&c.path, false)
-                {
+                if !self.excluded(&c.path) {
                     changes.push(c);
                     return Ok(());
                 }

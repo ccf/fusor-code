@@ -1,7 +1,7 @@
 //! Review state belongs to the lead log, independent of the current model,
 //! task attempt and (possibly compacted) conversation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fusor_protocol::critic::{Finding, Limits, Outcome, Request, RoundKey, Work};
@@ -12,11 +12,14 @@ use fusor_store::{LiveLock, LogRecord, SessionStore, StoreError};
 use fusor_tools::envelope::Nonces;
 use rust_decimal::Decimal;
 
-use super::Prepared;
+use super::{Prepared, Report};
 
 #[derive(Default)]
 pub(crate) struct Book {
     work: HashMap<Work, Review>,
+    // Independent of stage: a previous resume may have closed the round
+    // without ever getting to write the missing receipt.
+    pending: BTreeMap<u64, Access>,
 }
 
 struct Review {
@@ -69,6 +72,7 @@ impl Book {
                 });
             }
             LogEvent::CriticRequested { request } => {
+                self.pending.insert(seq, request.access);
                 if let Some(r) = self.work.get_mut(&request.key.work) {
                     r.last = Some((seq, request.clone()));
                     r.stage = Stage::InFlight;
@@ -80,14 +84,13 @@ impl Book {
                 closed,
                 ..
             } => {
+                self.pending.remove(request);
                 if let Some(r) = self.lookup(*request)
                     && matches!(r.stage, Stage::InFlight)
                 {
                     r.stage = match outcome {
                         Outcome::Failure(_) if !closed => Stage::Retry,
-                        Outcome::Findings(items) if !items.is_empty() => {
-                            Stage::Advice(items.clone())
-                        }
+                        Outcome::Findings(items) => Stage::Advice(items.clone()),
                         _ => Stage::Closed,
                     };
                 }
@@ -117,13 +120,37 @@ impl Book {
         }
     }
 
-    pub(crate) fn resume(&mut self, recovered: Self) -> Vec<RoundKey> {
+    pub(crate) fn resume(
+        &mut self,
+        recovered: Self,
+        store: &SessionStore,
+        lock: &LiveLock,
+    ) -> Result<Vec<RoundKey>, StoreError> {
         // A clone may have advanced the log while we were rebuilding. Only
         // seed a freshly acquired lock from disk.
         if self.work.is_empty() {
             *self = recovered;
         }
-        self.interrupt()
+        let interrupted = self.interrupt();
+        // The original claim may already have reached its provider. Never
+        // infer a zero charge from silence or issue a receipt for a retry
+        // that was still waiting to be claimed.
+        while let Some((&request, &access)) = self.pending.first_key_value() {
+            store.append(
+                lock,
+                &LogEvent::CriticFinished {
+                    request,
+                    usage: None,
+                    cost_usd: None,
+                    billing: (access == Access::Plan).then_some(Billing::Plan),
+                    duration_ms: 0,
+                    outcome: Outcome::Failure("interrupted".into()),
+                    closed: true,
+                },
+            )?;
+            self.pending.remove(&request);
+        }
+        Ok(interrupted)
     }
 
     fn interrupt(&mut self) -> Vec<RoundKey> {
@@ -228,6 +255,37 @@ impl Rounds {
             },
         )?;
         Ok(true)
+    }
+
+    pub(crate) fn eligible(&self, work: Work) -> bool {
+        self.book()
+            .work
+            .get(&work)
+            .is_some_and(|r| matches!(r.stage, Stage::Ready | Stage::Fixed | Stage::Advice(_)))
+    }
+
+    /// At a proposed answer an unchanged marked fix is a terminal skip.
+    /// Probing claim() alone must not use up a possible later fix.
+    pub(crate) fn unchanged_fix(&self, work: Work, p: &Prepared) -> bool {
+        self.book().work.get(&work).is_some_and(|r| {
+            matches!(r.stage, Stage::Fixed)
+                && r.last
+                    .as_ref()
+                    .is_some_and(|(_, req)| req.evidence_sha256 == p.evidence_sha256)
+        })
+    }
+
+    pub(crate) fn delivered(&self, work: Work) -> Option<u64> {
+        let book = self.book();
+        let review = book.work.get(&work)?;
+        if matches!(review.stage, Stage::Delivered(_)) {
+            return Some(review.last.as_ref()?.0);
+        }
+        None
+    }
+
+    pub(crate) fn nonces(&self) -> Arc<Nonces> {
+        self.nonces.clone()
     }
 
     pub fn skip(&self, work: Work, reason: &'static str) -> Result<bool, StoreError> {
@@ -340,15 +398,15 @@ impl Rounds {
             .map(Some)
     }
 
-    fn complete(
+    fn complete<T>(
         &self,
         id: u64,
         usage: Option<Usage>,
-        cost: Decimal,
+        cost: Option<Decimal>,
         duration_ms: u64,
         retry: bool,
-        outcome: impl FnOnce(&Request) -> Result<Outcome, StoreError>,
-    ) -> Result<(), StoreError> {
+        outcome: impl FnOnce(&Request) -> Result<(Outcome, T), StoreError>,
+    ) -> Result<T, StoreError> {
         let mut book = self.book();
         let Some(Review {
             stage: Stage::InFlight,
@@ -359,17 +417,26 @@ impl Rounds {
             return Err(invalid("critic request is not pending"));
         };
         let plan = req.access == Access::Plan;
+        let (outcome, report) = outcome(req)?;
         let event = LogEvent::CriticFinished {
             request: id,
             usage,
-            cost_usd: (!plan).then_some(cost),
+            cost_usd: if plan { None } else { cost },
             billing: plan.then_some(Billing::Plan),
             duration_ms,
-            outcome: outcome(req)?,
+            outcome,
             closed: !retry || req.attempt == 2,
         };
         self.record(&mut book, event)?;
-        Ok(())
+        Ok(report)
+    }
+
+    /// A claim that never reached the provider has known zero cost. After
+    /// sending, only reported usage can establish the cost of the attempt.
+    pub(super) fn unsent(&self, id: u64, reason: &'static str) -> Result<(), StoreError> {
+        self.complete(id, None, Some(Decimal::ZERO), 0, false, |_| {
+            Ok((Outcome::Failure(reason.into()), ()))
+        })
     }
 
     pub fn fail(
@@ -381,8 +448,8 @@ impl Rounds {
         duration_ms: u64,
         retry: bool,
     ) -> Result<(), StoreError> {
-        self.complete(id, usage, cost, duration_ms, retry, |_| {
-            Ok(Outcome::Failure(reason.into()))
+        self.complete(id, usage, usage.map(|_| cost), duration_ms, retry, |_| {
+            Ok((Outcome::Failure(reason.into()), ()))
         })
     }
 
@@ -395,13 +462,29 @@ impl Rounds {
         cost: Decimal,
         duration_ms: u64,
     ) -> Result<(), StoreError> {
-        self.complete(id, usage, cost, duration_ms, false, |req| {
+        self.finish_report(id, p, reply, usage, cost, duration_ms)
+            .map(drop)
+    }
+
+    pub(super) fn finish_report(
+        &self,
+        id: u64,
+        p: &Prepared,
+        reply: &str,
+        usage: Option<Usage>,
+        cost: Decimal,
+        duration_ms: u64,
+    ) -> Result<Report, StoreError> {
+        self.complete(id, usage, usage.map(|_| cost), duration_ms, false, |req| {
             if !self.matches(req, p)? {
                 return Err(invalid("different critic input"));
             }
             Ok(match p.findings(reply, req.limits.reply) {
-                Ok(items) => Outcome::Findings(items),
-                Err(reason) => Outcome::Failure(reason.into()),
+                Ok(items) => {
+                    let report = Report::reviewed(&items);
+                    (Outcome::Findings(items), report)
+                }
+                Err(reason) => (Outcome::Failure(reason.into()), Report::Failed(reason)),
             })
         })
     }
@@ -467,6 +550,9 @@ impl Rounds {
         else {
             return Ok(false);
         };
+        if items.is_empty() && !p.partial {
+            return Ok(false);
+        }
         // Stale inputs may still match a later proposal. A damaged private
         // copy cannot be trusted again, but it need not stop the lead.
         match self.matches(req, p) {

@@ -97,6 +97,7 @@ pub fn moved_note(records: &[LogRecord], model: &ModelRef) -> Option<String> {
 pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> Vec<Row> {
     let mut t = Transcript::default();
     let mut tools = ToolRows::default();
+    let mut draft = None;
     let legacy_first = legacy_first_user(records);
     for row in fusor_agent::classify_compactions(records) {
         let Ok((record, info)) = row else {
@@ -116,6 +117,14 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
             LogEvent::ProviderError { .. } => t.close_run(),
             LogEvent::SessionEnded { .. } => t.finish(),
             LogEvent::HistoryReplaced { .. } => t.note("Conversation compacted"),
+            // Only a release supplies display text. Rebuilding the lead's
+            // history may need the private blob, but replay never opens it.
+            LogEvent::ModelTurn { draft: Some(_), .. } => draft = Some(record.seq),
+            LogEvent::ReplyReleased { turn, text, .. } if draft == Some(*turn) => {
+                draft = None;
+                t.delta(&scanner.redact(text).text);
+                t.finish();
+            }
             LogEvent::ModelTurn { message, stop, .. } => {
                 for b in &message.content {
                     if let ContentBlock::Text { text, .. } = b {
@@ -123,8 +132,10 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                         t.block_done();
                     }
                 }
-                // Match the live pause even when a task resumes a silent turn.
+                // Tool turns while checking a finding leave the earlier
+                // draft available for release if the lead cannot finish.
                 if *stop == fusor_protocol::StopReason::EndTurn {
+                    draft = None;
                     t.finish();
                 }
             }

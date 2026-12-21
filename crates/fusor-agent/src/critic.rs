@@ -1,14 +1,17 @@
-//! Prepare one isolated message locally. No model client, tools, history or
-//! delivery decisions live here. A skipped review still carries coverage notes.
+//! Prepare and send one isolated message. A skipped review still carries coverage notes.
 
 mod access;
 mod files;
 mod input;
 mod reader;
 mod rounds;
+mod runner;
 
 pub(crate) use rounds::Book;
 pub use rounds::Rounds;
+pub use runner::{Report, Runner, instructions};
+
+use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use fusor_git::fusorignore::SessionIgnore;
@@ -25,6 +28,22 @@ use crate::changes::Revision;
 pub use fusor_protocol::critic::Depth;
 
 pub use fusor_tools::review::{BashInvocation, CommandStatus};
+
+/// A checked, scanned provider and the personal controls for its calls.
+/// The provider owns the payer. No key or alternate route is selected here.
+pub struct Client {
+    pub provider: Arc<dyn fusor_provider::Provider>,
+    pub model: ModelRef,
+    pub ignore: Arc<SessionIgnore>,
+    pub context_percent: u8,
+    pub limits: fusor_protocol::critic::Limits,
+}
+
+impl Client {
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        crate::changes::deadline(self.limits.timeout_seconds)
+    }
+}
 
 /// Already collected command evidence.
 #[derive(Clone, Copy)]
@@ -94,7 +113,9 @@ impl Review<'_> {
         };
         let access = access::Access::new(self.policy, task, self.ignore);
         let files = files::collect(self, revision, &access)?;
-        input::pack(self, window, goal, label, files, context, &access)
+        let mut input = input::pack(self, window, goal, label, files, context, &access)?;
+        input.partial |= matches!(revision, Revision::Recorded { .. });
+        Ok(input)
     }
 }
 
@@ -102,6 +123,11 @@ pub struct Prepared {
     pub message: Option<Message>,
     /// Redacted coverage for the lead. Deliver only inside a new envelope.
     pub notes: String,
+    /// Actual gaps in the review, excluding general caveats about ignored
+    /// copies and estimated model windows.
+    pub(crate) partial: bool,
+    pub(crate) files: usize,
+    pub(crate) missed: usize,
     pub tokens: u64,
     pub window: u64,
     model: ModelRef,
@@ -113,6 +139,16 @@ pub struct Prepared {
     sent: SentLines,
     hidden: Hidden,
     scanner: Scanner,
+}
+
+fn encode_instructions(blocks: &[SystemBlock]) -> Result<Vec<u8>, &'static str> {
+    serde_json::to_vec(
+        &blocks
+            .iter()
+            .map(|block| (&block.text, block.cache))
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|_| "cannot record critic instructions")
 }
 
 impl Prepared {

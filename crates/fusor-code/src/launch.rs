@@ -108,9 +108,10 @@ fn skipped_line(
 
 /// One block in the opening chat and the same rows on stderr in print mode.
 /// Size both columns to the longest of the three choices.
+/// A missing choice means resolution failed. An explicit off still has a source.
 fn role_lines(
     models: &crate::headless::Models,
-    critic: &critic::Choice,
+    critic: Option<&critic::Choice>,
     paths: &fusor_config::ConfigPaths,
     selection: &Selection,
     scanner: &Scanner,
@@ -139,7 +140,11 @@ fn role_lines(
         models.sidekick.as_ref(),
         &models.sidekick_source,
     );
-    let rows = [lead, side, row("Critic", critic.model(), &critic.source)];
+    let review = match critic {
+        Some(choice) => row("Critic", choice.model(), &choice.source),
+        None => ("Critic", "Refused".into(), String::new(), None),
+    };
+    let rows = [lead, side, review];
     let width = rows
         .iter()
         .map(|r| r.1.chars().count())
@@ -159,13 +164,15 @@ fn role_lines(
         }
         lines.push(line.trim_end().to_owned());
     }
-    let routes = destinations(
-        &models.lead.model,
-        models.sidekick.as_ref(),
-        selection.label(),
-        critic.role(paths, scanner).active(),
-    );
-    lines.push(safe_line(&format!("sending code to {routes}"), scanner));
+    if let Some(critic) = critic {
+        let routes = destinations(
+            &models.lead.model,
+            models.sidekick.as_ref(),
+            selection.label(),
+            critic.role(paths, scanner).active(),
+        );
+        lines.push(safe_line(&format!("sending code to {routes}"), scanner));
+    }
     lines.join("\n")
 }
 
@@ -1110,10 +1117,9 @@ async fn assemble(
         let mut models = match choices.choose_models(false, Some(&check), &mut skipped) {
             Ok(models) => models,
             // The planner checks the solo lead before it can suggest it.
-            Err(crate::headless::ModelError::NoPairing(_)) => return Ok(true),
-            Err(_) => return Ok(!print),
+            Err(crate::headless::ModelError::NoPairing(_)) => return true,
+            Err(_) => return !print,
         };
-        let mut critic_skips = Vec::new();
         let preview = choices
             .choose_critic(
                 &models.lead.model,
@@ -1121,7 +1127,7 @@ async fn assemble(
                     .choices(choices.settings, recorded_critic.as_deref()),
                 check,
                 |name| proposal.refused_alias(name),
-                &mut critic_skips,
+                &mut Vec::new(),
             )
             .ok();
         if may_delegate {
@@ -1131,32 +1137,16 @@ async fn assemble(
         let candidate = preview
             .as_ref()
             .and_then(|(choice, _)| choice.model.as_ref());
-        let needs_list = !print
+        !print
             || print_needs_list(
                 &selection,
                 lead,
                 models.sidekick.as_ref(),
                 candidate.map(|m| &m.model),
-            );
-        // Until part 9, even a critic-only plan check must wait. An unchecked
-        // candidate is never advertised as a usable plan model.
-        if check(lead).is_ok()
-            && let Some(candidate) = candidate
-        {
-            for reason in skipped.lead.iter().chain(&critic_skips) {
-                eprintln!("fusor: {}", safe_line(reason, &access.1));
-            }
-            if matches!(preview, Some((_, true))) && !selection.uses_plan(candidate.model.provider)
-            {
-                let note = critic::explain(lead, Some(&candidate.model));
-                eprintln!("fusor: {}", safe_line(&note, &access.1));
-            }
-            return Err(stop(critic::UNAVAILABLE.into()));
-        }
-        Ok(needs_list)
+            )
     };
     if selection.plan_unchecked()
-        && needs_list()?
+        && needs_list()
         && let Some(backend) = preparing.backend
     {
         if resumed.is_none() && early_store.is_none() {
@@ -1373,14 +1363,30 @@ async fn assemble(
         eprintln!("fusor: {note}");
     }
     left_out.extend(critic_notes);
-    let critic = critic.map_err(stop)?;
+    let critic = critic.map_err(|reason| {
+        if print {
+            show_roles(
+                &role_lines(&models, None, paths, &selection, &scanner),
+                true,
+            );
+        }
+        stop(reason)
+    })?;
     if critic.selected.is_some() {
-        // Until part 9 even a fully checked choice stops before building clients.
-        show_roles(
-            &role_lines(&models, &critic, paths, &selection, &scanner),
-            print,
-        );
-        return Err(stop(critic::UNAVAILABLE.into()));
+        let mut reasons = Vec::new();
+        if critic.controls.depth == crate::headless::CriticDepth::Context {
+            reasons.push("Context review is not available yet. Use --critic-depth diff.");
+        }
+        if models.sidekick.is_some() {
+            reasons.push("Delegated review is not available yet. Use --no-delegate.");
+        }
+        if !reasons.is_empty() {
+            show_roles(
+                &role_lines(&models, Some(&critic), paths, &selection, &scanner),
+                print,
+            );
+            return Err(stop(reasons.join(" ")));
+        }
     }
     // Resolve the two effort requests separately. Provider builders apply each model's clamp.
     let (profile, level_name) = run_profile(
@@ -1513,7 +1519,13 @@ async fn assemble(
         #[cfg(all(feature = "test-rig", debug_assertions))]
         if let Some(path) = scripted {
             // Scripted runs never construct a network client.
-            return Ok(providers.with(scripted_provider(path, model.provider, &scanner)));
+            providers = providers.with(scripted_provider(path, model.provider, &scanner));
+            if model.provider != ProviderId::OpenAi
+                && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER_OPENAI")
+            {
+                providers = providers.with(scripted_provider(path, ProviderId::OpenAi, &scanner));
+            }
+            return Ok(providers);
         }
         prepare_clients(&selection, providers, used, &keys, &settings, &scanner)
     };
@@ -1526,7 +1538,7 @@ async fn assemble(
         other => other.map_err(stop)?,
     };
     #[cfg(all(feature = "test-rig", debug_assertions))]
-    let (mut providers, scripted) = (providers, scripted.is_some());
+    let scripted = scripted.is_some();
     let sidekick = models.sidekick.clone();
 
     let prompt = match prompt {
@@ -1673,7 +1685,7 @@ async fn assemble(
     let disclose_before_restart = resume.is_some() && models.sidekick.is_some();
     if disclose_before_restart {
         show_roles(
-            &role_lines(&models, &critic, paths, &selection, &scanner),
+            &role_lines(&models, Some(&critic), paths, &selection, &scanner),
             print,
         );
     }
@@ -1709,7 +1721,7 @@ async fn assemble(
                 cancel: cancel.clone(),
                 settings_flag: args.settings.clone(),
                 scanner: scanner.clone(),
-                fusorignore,
+                fusorignore: fusorignore.clone(),
                 resume,
                 recorded_critic: recorded_critic.clone(),
                 accepted: accepted.clone(),
@@ -1735,7 +1747,7 @@ async fn assemble(
     if delegation.on.is_none() && models.sidekick.take().is_some() {
         models.sidekick_source = ModelSource::Unavailable;
     }
-    let mut role_lines = role_lines(&models, &critic, paths, &selection, &scanner);
+    let mut role_lines = role_lines(&models, Some(&critic), paths, &selection, &scanner);
     if print {
         if !disclose_before_restart {
             show_roles(&role_lines, true);
@@ -1892,6 +1904,23 @@ async fn assemble(
         first_run::Folder::Without => None,
     };
     let lead_session = critic::snapshots::bind(lead_session, paths, state, &critic);
+    let lead_session = if let Some(model) = critic.model() {
+        lead_session.with_critic(fusor_agent::critic::Client {
+            provider: providers
+                .get(model.provider)
+                .map_err(|e| stop(e.to_string()))?,
+            model: model.clone(),
+            ignore: fusorignore,
+            context_percent: critic.controls.context_percent,
+            limits: fusor_protocol::critic::Limits {
+                timeout_seconds: critic.controls.timeout.as_secs(),
+                reply: critic.controls.reply,
+                max_tokens: None,
+            },
+        })
+    } else {
+        lead_session
+    };
     let lead_session = match critic.event(paths, &scanner) {
         Some(event) => lead_session.with_critic_choice(event),
         None => lead_session,
@@ -1997,14 +2026,10 @@ async fn assemble(
     }
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let keyed = if scripted {
-        let mut ids = std::collections::BTreeSet::from([cfg.model.provider]);
-        if cfg.model.provider != ProviderId::OpenAi
-            && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER_OPENAI")
-        {
-            providers = providers.with(scripted_provider(path, ProviderId::OpenAi, &scanner));
-            ids.insert(ProviderId::OpenAi);
-        }
-        ids
+        ProviderId::ALL
+            .into_iter()
+            .filter(|&id| providers.get(id).is_ok())
+            .collect()
     } else {
         keyed
     };
@@ -2138,7 +2163,7 @@ pub(crate) fn reopen(
         eprintln!("fusor: the session's critic changed during launch. Resume again.");
         return Err(exit::USAGE);
     }
-    let summary = stats::Summary::from_session(store, id, prices).map_err(|e| {
+    let summary = stats::Summary::for_reopen(store, id, prices).map_err(|e| {
         eprintln!("fusor: cannot read the log of session {id}: {e}");
         exit::FAILED
     })?;
@@ -4267,24 +4292,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_astra_chat_discloses_the_route_on_start_and_resume_before_refusing() {
-        const CHILD: &str = "FUSOR_TEST_CRITIC_CHAT";
-        if std::env::var_os(CHILD).is_none() {
-            let out = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let err = String::from_utf8(out.stderr).unwrap();
-            assert!(out.status.success(), "{err}");
-            assert_eq!(err.matches("Lead      Opus 5.5       --model               Anthropic API key\nSidekick  None           --no-delegate\nCritic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key\nsending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)").count(),2,"{err}");
-            assert_eq!(err.matches(critic::UNAVAILABLE).count(), 2, "{err}");
-            return;
-        }
+    async fn trusted_astra_chat_discloses_the_route_on_start_and_resume() {
         let f = Fixture::new();
         let (id, store) = started(&f, "--trust").await;
         let log = store.read_log(&id).unwrap();
@@ -4295,17 +4303,23 @@ pub(crate) mod tests {
             r#"{"critic":{"model":"astra"}}"#,
         )
         .unwrap();
-        let flags = args(&["--model", "opus", "--no-delegate", "--trust"]);
+        let flags = args(&[
+            "--model",
+            "opus",
+            "--no-delegate",
+            "--trust",
+            "--critic-depth",
+            "diff",
+        ]);
         for resume in [None, Some(id)] {
             let mut p = f.process();
             p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
-            assert_eq!(
-                prepare_resuming(p, &flags, LaunchMode::Interactive, resume)
-                    .await
-                    .err(),
-                Some(exit::USAGE)
-            );
+            let run = prepare_resuming(p, &flags, LaunchMode::Interactive, resume)
+                .await
+                .unwrap();
+            assert!(run.role_lines.contains("Lead      Opus 5.5       --model               Anthropic API key\nSidekick  None           --no-delegate\nCritic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key\nsending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"), "{}", run.role_lines);
             assert_eq!(store.read_log(&id).unwrap(), log);
+            run.cancel.cancel();
         }
     }
 
@@ -4651,6 +4665,7 @@ pub(crate) mod tests {
         for session in [&lead, &child] {
             let meta = session.meta().clone();
             let turn = LogEvent::ModelTurn {
+                draft: None,
                 compaction: None,
                 model: meta.model.model.clone(),
                 request: RequestMeta {
@@ -4822,6 +4837,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_unfinished_critic_on_reopen_restores_known_spend_and_respects_the_cap() {
+        use fusor_protocol::Access;
+        use rust_decimal::Decimal;
+        for access in [Access::Metered, Access::Plan] {
+            let f = Fixture::new();
+            let (store, id, _) = billed_session(&f).await;
+            let lock = store.lock_session(&id).unwrap().unwrap();
+            stats::tests::unfinished_critic(&store, &lock, access);
+            drop(lock);
+            let prices = stats::prices(&f.process().paths.fusor_dir).unwrap();
+            let capped = SpendMeter::new(Some(Decimal::TWO), None);
+            let opened = reopen(&store, &id, &prices, &capped, None);
+            if access == Access::Plan {
+                assert!(opened.is_ok());
+                assert!(capped.has_plan());
+                assert_eq!(capped.spent(), Decimal::ONE);
+            } else {
+                assert_eq!(opened.err(), Some(exit::REFUSED));
+                let meter = SpendMeter::new(None, None);
+                let _lead = reopen(&store, &id, &prices, &meter, None).unwrap();
+                assert_eq!(meter.spent(), Decimal::new(104, 2));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn resumed_budget_includes_each_metered_critic_attempt_once() {
         use fusor_agent::TurnOutcome;
         use fusor_protocol::{Billing, LogEvent, Usage, critic::Outcome};
@@ -4853,6 +4894,7 @@ pub(crate) mod tests {
         let mut launch = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
             .await
             .unwrap();
+        assert!(launch.meter.has_plan());
         let cap = Decimal::new(104, 2);
         assert_eq!(launch.meter.spent(), cap);
         assert!(launch.meter.exhausted());

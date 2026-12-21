@@ -323,6 +323,25 @@ impl SessionStore {
         Ok((id, LiveLock { id, dir, file }))
     }
 
+    /// Probe the writer lock without entering recovery or discarding private
+    /// indexes. Concurrent readers can probe together. An old session without
+    /// a lock file cannot have a live writer.
+    pub fn is_live(&self, id: &SessionId) -> Result<bool, StoreError> {
+        let file = match File::open(self.session_dir(id).join("live.lock")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        match file.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+            Ok(()) => {
+                file.unlock()?;
+                Ok(false)
+            }
+        }
+    }
+
     /// Takes the live lock of an existing session, to write to it again. `None` when another
     /// holder has it. Once locked, discard index copies a crash left behind.
     ///
