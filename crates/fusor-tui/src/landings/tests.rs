@@ -834,6 +834,10 @@ async fn a_scout_only_resume_lists_an_earlier_held_edit_without_offering_resolut
     assert!(lines.contains("L1 (t1) held: flagged"), "{lines}");
     assert!(lines.contains("private copy"), "{lines}");
     assert!(
+        lines.contains(&format!("fusor land diff {}/L1", id.tag())),
+        "{lines}"
+    );
+    assert!(
         !lines.contains("Tab") && !lines.contains("[a]pply"),
         "{lines}"
     );
@@ -894,6 +898,10 @@ async fn land_on_a_resumed_session_without_a_supervisor_says_to_quit_first() {
     assert!(!listing.contains("Tab"), "{listing}");
     let apply = format!("fusor land apply {}/L1", id.tag());
     let revert = format!("fusor land revert {}/L1", id.tag());
+    assert!(
+        listing.contains(&format!("fusor land diff {}/L1", id.tag())),
+        "{listing}"
+    );
     let note = lines[..before].join("");
     for (text, cmd) in [(&note, &apply), (&listing, &apply), (&listing, &revert)] {
         let (instructions, _) = text

@@ -304,7 +304,7 @@ mod tests {
                 supported: 3
             })
         ));
-        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":5}"#);
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":6}"#);
 
         // Copy a committed line and a torn tail. Test both paths in the
         // scanner: a readable event with new fields and an unknown variant.

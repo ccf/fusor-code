@@ -17,8 +17,8 @@ use fusor_protocol::journal::{JournalEntry, LandingId, LandingKind};
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::events::hold_reason;
 use fusor_supervisor::landing::{
-    LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver, RevertOutcome,
-    journal_landings, reason_lines,
+    JournalLandings, LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver,
+    RevertOutcome, inspection_note, journal_landings, reason_lines,
 };
 use fusor_supervisor::{RunReport, Supervisor, reconcile};
 use tokio::sync::mpsc;
@@ -36,7 +36,7 @@ pub struct LandingView {
     list: Vec<LandingInfo>,
     /// A scout-only resume can display a previous run's journal but cannot
     /// act on it without reopening the original private copy.
-    read_only: bool,
+    read_only: Option<String>,
     /// Held landings the person put off with `l`; `/land` brings them back.
     later: BTreeSet<LandingId>,
     /// A revert waiting for the person's yes.
@@ -55,8 +55,8 @@ pub struct LandingView {
 }
 
 impl LandingView {
-    pub(crate) fn restore(&mut self, sup: &Supervisor) {
-        self.read_only = sup.private_unavailable();
+    pub(crate) fn restore(&mut self, sup: &Supervisor, id: &SessionId) {
+        self.read_only = sup.private_unavailable().then(|| id.tag());
         self.update(sup.landings().list(), None);
     }
 
@@ -100,7 +100,7 @@ impl LandingView {
 
     /// The held landing the row shows: the oldest not put off.
     pub fn current(&self) -> Option<&LandingInfo> {
-        if self.read_only {
+        if self.read_only.is_some() {
             return None;
         }
         self.held().find(|l| !self.later.contains(&l.id))
@@ -108,10 +108,10 @@ impl LandingView {
 
     /// On resume the oldest actionable hold has its normal prompt row again.
     pub fn resume_note(&self) -> Option<String> {
-        if self.read_only {
+        if let Some(tag) = &self.read_only {
             let id = self.held().next()?.id;
             return Some(format!(
-                "{id} is still held. Use /land to list it. Reopen this session with its private copy to apply or revert."
+                "{id} is still held. Use /land to list it or inspect the saved change with `fusor land diff {tag}/{id}`."
             ));
         }
         let id = self.current()?.id;
@@ -276,10 +276,16 @@ impl LandingView {
         self.later.clear();
         self.shown = None;
         let mut out = self.listing();
-        if self.read_only && !self.list.is_empty() {
-            out.push(
-                "Reopen this session with its private copy to apply or revert a landing.".into(),
-            );
+        if let Some(tag) = &self.read_only
+            && !self.list.is_empty()
+        {
+            out.push("The original private copy is unavailable for edits here.".into());
+            for l in self.held() {
+                out.push(format!(
+                    "Inspect the saved change with `fusor land diff {tag}/{}`.",
+                    l.id
+                ));
+            }
         } else if self.held().next().is_some() {
             out.push("a held landing's row takes Tab: [v]iew [a]pply [r]evert [l]ater".into());
         }
@@ -287,8 +293,8 @@ impl LandingView {
     }
 
     pub(crate) fn held_on_exit(&self, id: LandingId) -> String {
-        if self.read_only {
-            format!("{id} stays held. Reopen this session with its private copy to resolve it.")
+        if let Some(tag) = &self.read_only {
+            format!("{id} stays held. Inspect it with `fusor land diff {tag}/{id}`.")
         } else {
             format!(
                 "{id} stays held: once this session ends, `fusor land list` shows it and `fusor \
@@ -351,22 +357,26 @@ pub(crate) fn outstanding(
 }
 
 /// A session's landings from its journal when delegation is off. `None` when it has none.
-fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
+fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<JournalLandings>, String> {
     let Some(entries) = entries(store, id)? else {
         return Ok(None);
     };
     let j = journal_landings(&entries).map_err(|e| e.to_string())?;
-    Ok((!j.landings.is_empty()).then_some(j.landings))
+    Ok((!j.landings.is_empty()).then_some(j))
 }
 
 /// Where to find a held landing when the supervisor could not be started.
 pub fn held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
     match from_journal(store, id) {
-        Ok(list) => list
-            .unwrap_or_default()
+        Ok(None) => Vec::new(),
+        Ok(Some(j)) => j
+            .landings
             .iter()
             .filter(|l| matches!(l.state, LandingState::Held(_)))
             .map(|l| {
+                if let Some(note) = inspection_note(&id.tag(), l, j.private_history) {
+                    return note;
+                }
                 let addr = format!("{}/{}", id.tag(), l.id);
                 format!(
                     "{addr} is still held; /land lists it. Use /quit to release the session lock \
@@ -384,16 +394,18 @@ pub fn held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
 /// each one's address and the shell commands that resolve it once the session has ended.
 /// Nothing when it holds none or its journal cannot be read (the resume note said so).
 pub fn stays_held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
-    let Ok(Some(list)) = from_journal(store, id) else {
+    let Ok(Some(j)) = from_journal(store, id) else {
         return Vec::new();
     };
-    list.iter()
+    j.landings.iter()
         .filter(|l| matches!(l.state, LandingState::Held(_)))
         .map(|l| {
+            if let Some(note) = inspection_note(&id.tag(), l, j.private_history) {
+                return note;
+            }
             let addr = format!("{}/{}", id.tag(), l.id);
             format!(
-                "{addr} stays held: once this session ends, `fusor land apply {addr}` lands it \
-                 and `fusor land revert {addr}` reverts it"
+                "{addr} stays held. Inspect it with `fusor land diff {addr}`. If the original folder and history still match, use `fusor land apply {addr}` or `fusor land revert {addr}`."
             )
         })
         .collect()
@@ -402,7 +414,7 @@ pub fn stays_held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
 /// `/land` in a session without delegation: the landings its journal records, each held one
 /// with the commands that resolve it, or `None` when it has none.
 pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>> {
-    let list = match from_journal(store, id) {
+    let j = match from_journal(store, id) {
         Ok(list) => list?,
         Err(e) => {
             return Some(vec![format!(
@@ -411,18 +423,24 @@ pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>
         }
     };
     let view = LandingView {
-        list,
+        list: j.landings,
         ..LandingView::default()
     };
     let mut out = view.listing();
-    let held = view.held_ids();
-    if !held.is_empty() {
-        out.push("Use /quit to release the session lock, then run a command in the shell.".into());
-    }
-    for l in held {
-        let addr = format!("{}/{l}", id.tag());
-        out.push(format!("  `fusor land apply {addr}` lands {l}"));
-        out.push(format!("  `fusor land revert {addr}` reverts {l}"));
+    let mut instructions = false;
+    for l in view.held() {
+        if let Some(note) = inspection_note(&id.tag(), l, j.private_history) {
+            out.push(note);
+            continue;
+        }
+        let addr = format!("{}/{}", id.tag(), l.id);
+        out.push(format!("  `fusor land diff {addr}` shows the saved change"));
+        if !instructions {
+            out.push("Use /quit to release the session lock before applying or reverting.".into());
+            instructions = true;
+        }
+        out.push(format!("  `fusor land apply {addr}` lands {}", l.id));
+        out.push(format!("  `fusor land revert {addr}` reverts {}", l.id));
     }
     Some(out)
 }

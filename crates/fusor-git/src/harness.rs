@@ -84,6 +84,7 @@ pub struct HarnessRepo {
     git: HarnessGit,
     object_format: ObjectFormat,
     shallow: bool,
+    omissions: std::sync::Mutex<Option<private::Omissions>>,
     /// Makes [`HarnessRepo::is_ancestor`] fail as a git error would, for tests.
     #[cfg(feature = "test-util")]
     fail_is_ancestor: std::sync::atomic::AtomicBool,
@@ -126,6 +127,9 @@ impl HarnessRepo {
         free_bytes: fn(&Path) -> io::Result<u64>,
     ) -> Result<HarnessRepo, GitError> {
         runner::require_git_version()?;
+        if user.is_private() {
+            return user.source()?.open_history(fusor_dir);
+        }
         let repos = create_repos_dir(fusor_dir)?.canonicalize()?;
         let fusor_dir = repos.parent().unwrap_or(&repos).to_path_buf();
         refuse_a_borrower(&repos, user)?;
@@ -199,6 +203,7 @@ impl HarnessRepo {
             git,
             object_format,
             shallow,
+            omissions: Default::default(),
             #[cfg(feature = "test-util")]
             fail_is_ancestor: std::sync::atomic::AtomicBool::new(false),
         })
@@ -234,6 +239,9 @@ impl HarnessRepo {
     /// this work tree's `HEAD` to `refs/fusor/user/head/<worktree-hash>` (Ruling 91). Feeding needs the landing lock
     /// (Ruling 33). The fetch reads the user's git dir and never touches its index.
     pub fn feed(&self, user: &UserRepo, _lock: &LandingLock) -> Result<(), GitError> {
+        if user.is_private() {
+            return Err(GitError::Refused("cannot feed a private history".into()));
+        }
         let head = format!("+HEAD:refs/fusor/user/head/{}", user.worktree_hash());
         // `--prune` drops branches the user deleted, so `feature` becoming `feature/x` cannot
         // block every later feed. It prunes only the destinations of these refspecs, so pins,

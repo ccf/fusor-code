@@ -104,8 +104,9 @@ the same terminal.
 - **The sidekick** takes one task at a time. For a question it usually scouts in your
   working directory. Fusor checks its quotes against the files or command output it saw
   and flags stale or incomplete evidence. The lead can also ask about a proposed change
-  in a private copy. Sidekick edits need a supported Git checkout with a commit and
-  room for that copy. Otherwise the lead makes edits itself.
+  in a private copy. Sidekick edits need Git and room for the copy. Before the first
+  commit or in a plain folder, Fusor keeps its own history outside the folder.
+  If it cannot make a safe copy, the lead can still edit.
 - **Briefs, results and feedback cross between them.** The sidekick sees its brief and
   the plan. In a private copy it also gets your project's instruction files. Each model
   keeps its own conversation. The lead sees the report, checked findings or edit

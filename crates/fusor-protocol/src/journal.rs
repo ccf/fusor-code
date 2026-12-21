@@ -113,6 +113,12 @@ impl From<LandingAddr> for String {
 pub enum BranchState {
     Branch(String),
     Detached(GitSha),
+    /// Private history. The identity records the root and any Git directories.
+    /// An absent branch means the root had no repository.
+    Folder {
+        identity: String,
+        unborn: Option<String>,
+    },
 }
 
 /// How merged work lands in the user's tree (`--land`).
@@ -270,6 +276,11 @@ pub enum JournalEntry {
     /// A trusted session before it needs a private copy. SessionInit can follow later.
     ScoutInit {
         root: PathBuf,
+        /// Captured before the first private request. Absent in old journals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<BranchState>,
         policy_hashes: BTreeMap<PathBuf, String>,
     },
     /// Public details of a check. The redacted evidence itself belongs to the child session.
@@ -278,6 +289,11 @@ pub enum JournalEntry {
         sources: Vec<crate::evidence::Observation>,
         dropped: usize,
         withdrawn: bool,
+    },
+    /// Counts only. A filename in a live folder can itself be sensitive.
+    SnapshotProgress {
+        entries: u64,
+        bytes_read: u64,
     },
     /// A private operation failed its deferred checks. Scouting is unaffected.
     CopyUnavailable {

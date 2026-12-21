@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 
 use super::{GitError, HarnessGit, HarnessRepo, parse_sha};
 
+mod omissions;
+pub(super) use omissions::Omissions;
+
 const BASE: &str = "refs/fusor/empty";
 const IDENTITY: &str = "fusor-identity";
 
@@ -46,11 +49,10 @@ impl HarnessRepo {
         let home = open_chain(fusor_dir, true)?;
         check_owner(&home, 0o022)?;
         let folders = ensure(&home, "folders")?;
-        let digest = Sha256::digest(root.as_os_str().as_bytes());
-        let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let key = Self::folder_key(root);
         let folder = Arc::new(ensure(&folders, &key)?);
         ensure(&folder, ".home")?;
-        let path = fusor_dir.join("folders").join(&key);
+        let path = fusor_dir.join("folders").join(key);
         let name = format!("{session}.git");
         if matches!(folder.lstat(name.as_bytes()), Err(e) if e.kind() == io::ErrorKind::NotFound) {
             let (mut tmp, repo, _) = init(&path, folder.clone(), false)?;
@@ -61,7 +63,74 @@ impl HarnessRepo {
                 Err(e) => return Err(io::Error::from(e).into()),
             }
         }
-        let dir = checked_child(&folder, &name)?;
+        Self::read_private(&folder, &path, &name, identity)
+    }
+
+    fn folder_key(root: &Path) -> String {
+        let digest = Sha256::digest(root.as_os_str().as_bytes());
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(crate) fn private_path(fusor_dir: &Path, root: &Path, session: &str) -> std::path::PathBuf {
+        fusor_dir
+            .join("folders")
+            .join(Self::folder_key(root))
+            .join(format!("{session}.git"))
+    }
+
+    /// Read a recorded history without probing the live folder or creating
+    /// a new history if the original has gone away.
+    pub fn open_saved(
+        fusor_dir: &Path,
+        root: &Path,
+        session: &str,
+        branch: &fusor_protocol::journal::BranchState,
+        harness_repo: &Path,
+    ) -> Result<Self, GitError> {
+        Self::check_session(session)?;
+        let storage = fusor_dir.canonicalize()?;
+        let fusor_protocol::journal::BranchState::Folder { identity, .. } = branch else {
+            if !storage.join("repos").symlink_metadata()?.is_dir()
+                || !harness_repo.symlink_metadata()?.is_dir()
+                || harness_repo.canonicalize()? != harness_repo
+            {
+                return Err(GitError::Refused("unsafe saved history".into()));
+            }
+            return Self::open(&storage, harness_repo);
+        };
+        let expected = Self::private_path(&storage, root, session);
+        if expected != harness_repo {
+            return Err(GitError::Refused(
+                "saved history does not match this folder and session".into(),
+            ));
+        }
+        Self::read_folder(&storage, root, session, identity.as_bytes())
+    }
+
+    pub(crate) fn read_folder(
+        storage: &Path,
+        root: &Path,
+        session: &str,
+        identity: &[u8],
+    ) -> Result<Self, GitError> {
+        let home = open_chain(storage, false)?;
+        check_owner(&home, 0o022)?;
+        let folders = checked_child(&home, "folders")?;
+        let key = Self::folder_key(root);
+        let folder = checked_child(&folders, &key)?;
+        checked_child(&folder, ".home")?;
+        let path = storage.join("folders").join(key);
+        Self::read_private(&folder, &path, &format!("{session}.git"), identity)
+            .map(|(repo, _)| repo)
+    }
+
+    fn read_private(
+        folder: &Dir,
+        path: &Path,
+        name: &str,
+        identity: &[u8],
+    ) -> Result<(Self, GitSha), GitError> {
+        let dir = checked_child(folder, name)?;
         check_storage(&dir)?;
         let file = dir.open_file(IDENTITY.as_bytes())?;
         let stat = file.metadata()?;

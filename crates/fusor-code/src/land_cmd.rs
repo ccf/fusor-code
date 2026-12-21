@@ -1,4 +1,4 @@
-//! `fusor land list`, `reconcile`, `apply` and `revert` (Task 22): this repo's landings
+//! `fusor land list`, `reconcile`, `apply` and `revert` (Task 22): this folder's landings
 //! across its sessions, addressed as `<session-tag>/L<n>` (Rulings 60 and 75).
 //!
 //! `list` reads the journals only: it takes no lock, runs no reconcile and kills nothing, and
@@ -15,12 +15,12 @@
 //! text output escapes their control and bidirectional characters; `--json` carries them as
 //! JSON strings.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fusor_git::{HarnessRepo, UserRepo};
-use std::collections::{BTreeMap, BTreeSet};
-
+use fusor_git::UserRepo;
+use fusor_git::fusorignore::SessionIgnore;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingAddr, LandingId, LandingKind};
 use fusor_protocol::task::{Flag, TaskId};
 use fusor_store::{SessionId, SessionStore};
@@ -31,18 +31,18 @@ use fusor_supervisor::landing::{
 use fusor_supervisor::reconcile;
 use serde_json::{Value, json};
 
-use crate::{Launch, exit, headless};
+use crate::{Launch, exit, headless, history};
 
 /// `fusor land list [--json]`.
 pub fn list(json_out: bool) -> u8 {
-    let repo = match Repo::find() {
+    let launch = match Launch::here() {
         Ok(r) => r,
         Err(code) => return code,
     };
     // A Fusor directory with no sessions holds no landings, and is not made by a listing.
-    let found = if repo.launch.paths.fusor_dir.join("sessions").is_dir() {
-        match repo.store() {
-            Ok(store) => sessions(&store, &repo.user),
+    let found = if launch.paths.fusor_dir.join("sessions").is_dir() {
+        match store(&launch) {
+            Ok(store) => sessions(&store, &launch.paths.project_root),
             Err(code) => return code,
         }
     } else {
@@ -59,8 +59,108 @@ pub fn list(json_out: bool) -> u8 {
     exit::OK
 }
 
+/// Read from the journal and pinned commits. The displayed patch is for
+/// review. Never print binary payloads or names of omitted files.
+pub fn diff(addr: &str) -> u8 {
+    let show = || -> Result<(), u8> {
+        let addr = parse(addr)?;
+        let launch = Launch::here()?;
+        if !launch.paths.fusor_dir.join("sessions").is_dir() {
+            eprintln!("fusor: no saved sessions in this folder");
+            return Err(exit::USAGE);
+        }
+        let store = store(&launch)?;
+        let found = sessions(&store, &launch.paths.project_root);
+        let (at, id) = find(&found, &addr).map_err(|e| {
+            eprintln!("fusor: {}", clean(&e.text));
+            e.code
+        })?;
+        let session = &found.sessions[at];
+        let show = saved_diff(&launch, &store, session, id).map_err(|why| {
+            eprintln!("fusor: {addr}: {}", clean(&why));
+            exit::FAILED
+        })?;
+        print!("{show}");
+        Ok(())
+    };
+    show().map_or_else(|code| code, |()| exit::OK)
+}
+
+fn saved_diff(
+    launch: &Launch,
+    store: &SessionStore,
+    session: &Session,
+    id: LandingId,
+) -> Result<String, String> {
+    let entries: Vec<_> = store
+        .read_journal(&session.id)
+        .map_err(|_| "cannot read the saved journal")?
+        .into_iter()
+        .map(|r| r.entry)
+        .collect();
+    let (base, tip) = landing::saved_range(&entries, id).map_err(|_| "no saved range")?;
+    let history = history::saved(&launch.paths, &session.id, &entries)?;
+    let ignore = SessionIgnore::load_adding_only(
+        &launch.paths.project_root,
+        &launch.paths.fusor_dir,
+        None,
+        None,
+    )
+    .map_err(|_| "cannot verify exclusions")?;
+    let (_, scanner) = crate::launch::keys_and_scanner(launch);
+    let patch = fusor_git::diff::patch_capped(&history, &base, &tip, 1 << 20)
+        .map_err(|_| "cannot read the saved diff")?
+        .ok_or("saved diff exceeds the 1 MiB display limit")?;
+    // A local rule can change between a hold and inspection. Recheck the
+    // original folder's active rules when its identity still matches. For a
+    // replaced root only the saved history is eligible for inspection.
+    let current = UserRepo::discover_for_edits(&launch.paths.project_root)
+        .ok()
+        .filter(|u| u.is_private() && reconcile::check_identity(u, &entries).is_ok())
+        .map(|u| u.for_copy(&launch.paths, &session.id.to_string(), &scanner))
+        .transpose()
+        .map_err(|_| "cannot verify private exclusions")?;
+    let changes = fusor_git::diff::changes(&history, &base, &tip)
+        .map_err(|_| "cannot read the saved change")?;
+    let mut flags = session
+        .landings
+        .landings
+        .iter()
+        .filter(|l| l.id == id)
+        .flat_map(|l| &l.flags);
+    if flags.any(|f| matches!(f, Flag::SecretContent { .. } | Flag::SecretName { .. }))
+        || changes.iter().any(|c| {
+            fusor_git::secret::is_secret_name(&c.path)
+                || !scanner.scan(&c.path.to_string_lossy()).is_empty()
+                || ignore.matches_as_written(&c.path, false)
+                || history.excluded(&c.path).unwrap_or(true)
+                || current
+                    .as_ref()
+                    .is_some_and(|u| u.check_write(&c.path).is_err())
+        })
+    {
+        return Err("saved diff withheld because it includes sensitive or excluded files".into());
+    }
+    let safe = scanner.redact(&String::from_utf8_lossy(&patch));
+    let mut out = String::new();
+    let mut binary = false;
+    for line in safe.text.lines() {
+        if line.starts_with("diff --git ") {
+            binary = false;
+        } else if line == "GIT binary patch" {
+            binary = true;
+            out.push_str("[binary content omitted]\n");
+        }
+        if !binary {
+            out.push_str(&clean(line));
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
 /// `fusor land reconcile`: the reconcile `apply` and `revert` run first, and nothing else
-/// (final review M1). It settles every ended session of this repo, recording each merge its
+/// (final review M1). It settles every ended session of this folder, recording each merge its
 /// run did not land as a Held landing, acts on no landing, and prints the listing. A session
 /// another process holds is left alone and named on stderr; that alone is no failure, since a
 /// running session is normal (final-fixes review m1). Exits 1 only when reconcile failed.
@@ -69,7 +169,7 @@ pub fn reconcile() -> u8 {
         Ok(r) => r,
         Err(code) => return code,
     };
-    let store = match repo.store() {
+    let store = match store(&repo.launch) {
         Ok(s) => s,
         Err(code) => return code,
     };
@@ -87,7 +187,7 @@ async fn reconcile_only(repo: &Repo, store: &Arc<SessionStore>) -> u8 {
     for line in headless::reconcile_notes(&report) {
         eprintln!("fusor: {}", clean(&line));
     }
-    let found = sessions(store, &repo.user);
+    let found = sessions(store, repo.user.root());
     print!("{}", list_text(&found));
     for (name, e) in &found.errors {
         eprintln!("fusor: session {}: {}", clean(name), clean(e));
@@ -138,26 +238,26 @@ struct Repo {
 impl Repo {
     fn find() -> Result<Repo, u8> {
         let launch = Launch::here()?;
-        let user = UserRepo::discover(&launch.paths.project_root).map_err(|e| {
+        let user = UserRepo::discover_for_edits(&launch.paths.project_root).map_err(|_| {
             eprintln!(
-                "fusor: landings belong to a git repo, and this is not one Fusor can use: {e}"
+                "fusor: cannot verify this folder. Inspect the saved change with fusor land diff <address>."
             );
             exit::USAGE
         })?;
         Ok(Repo { launch, user })
     }
-
-    fn store(&self) -> Result<Arc<SessionStore>, u8> {
-        SessionStore::open(&self.launch.paths.fusor_dir)
-            .map(Arc::new)
-            .map_err(|e| {
-                eprintln!("fusor: {e}");
-                exit::FAILED
-            })
-    }
 }
 
-/// One lead session of this repo and its landings, as its journal records them.
+fn store(launch: &Launch) -> Result<Arc<SessionStore>, u8> {
+    SessionStore::open(&launch.paths.fusor_dir)
+        .map(Arc::new)
+        .map_err(|e| {
+            eprintln!("fusor: {e}");
+            exit::FAILED
+        })
+}
+
+/// One lead session of this folder and its landings, as its journal records them.
 struct Session {
     id: SessionId,
     tag: String,
@@ -190,8 +290,8 @@ struct Found {
     errors: Vec<(String, String)>,
 }
 
-/// The lead sessions whose journal starts in this repo, read without their locks.
-fn sessions(store: &SessionStore, user: &UserRepo) -> Found {
+/// The lead sessions whose journal starts in this folder, read without their locks.
+fn sessions(store: &SessionStore, root: &Path) -> Found {
     let mut found = Found::default();
     let list = match store.sessions() {
         Ok(l) => l,
@@ -203,7 +303,7 @@ fn sessions(store: &SessionStore, user: &UserRepo) -> Found {
     for (name, e) in list.unreadable {
         found.errors.push((name, e.to_string()));
     }
-    let repo = canonical(user.root());
+    let repo = canonical(root);
     for (id, meta) in list.sessions {
         if meta.parent.is_some() {
             continue;
@@ -215,10 +315,7 @@ fn sessions(store: &SessionStore, user: &UserRepo) -> Found {
                 continue;
             }
         };
-        let ours = entries.iter().any(
-            |e| matches!(e, JournalEntry::SessionInit { repo: r, .. } if canonical(r) == repo),
-        );
-        if !ours {
+        if !reconcile::can_inspect(&repo, &entries) {
             continue;
         }
         match landing::journal_landings(&entries) {
@@ -293,12 +390,14 @@ fn find(found: &Found, addr: &LandingAddr) -> Result<(usize, LandingId), NoTarge
                     .map(|i| format!("  {}", found.sessions[*i].id))
                     .collect();
                 return Err(usage(format!(
-                    "the tag {tag} matches more than one session of this repo:\n{}",
+                    "the tag {tag} matches more than one session of this folder:\n{}",
                     names.join("\n")
                 )));
             }
             if m.is_empty() {
-                return Err(usage(format!("no session of this repo has the tag {tag}")));
+                return Err(usage(format!(
+                    "no session of this folder has the tag {tag}"
+                )));
             }
             m.into_iter()
                 .filter(|i| found.sessions[*i].has(addr.id))
@@ -309,7 +408,7 @@ fn find(found: &Found, addr: &LandingAddr) -> Result<(usize, LandingId), NoTarge
             .collect(),
     };
     match candidates.as_slice() {
-        [] => Err(usage(format!("there is no landing {addr} in this repo"))),
+        [] => Err(usage(format!("there is no landing {addr} in this folder"))),
         [one] => Ok((*one, addr.id)),
         many => {
             let names: Vec<String> = many
@@ -317,7 +416,7 @@ fn find(found: &Found, addr: &LandingAddr) -> Result<(usize, LandingId), NoTarge
                 .map(|i| format!("  {}", found.sessions[*i].addr(addr.id)))
                 .collect();
             Err(usage(format!(
-                "more than one session of this repo has {}; name one:\n{}",
+                "more than one session of this folder has {}; name one:\n{}",
                 addr.id,
                 names.join("\n")
             )))
@@ -333,7 +432,7 @@ fn default_revert(found: &Found) -> Result<(usize, LandingId), NoTarget> {
         .collect();
     match with.as_slice() {
         [] => Err(NoTarget {
-            text: "there is no unreverted landing in this repo".into(),
+            text: "there is no unreverted landing in this folder".into(),
             code: exit::USAGE,
         }),
         [one] => {
@@ -351,7 +450,7 @@ fn default_revert(found: &Found) -> Result<(usize, LandingId), NoTarget> {
             }
             Err(NoTarget {
                 text: format!(
-                    "more than one session of this repo has unreverted landings; name one:\n{}",
+                    "more than one session of this folder has unreverted landings; name one:\n{}",
                     lines.join("\n")
                 ),
                 code: exit::USAGE,
@@ -365,7 +464,7 @@ fn act(addr: Option<LandingAddr>, r: Resolution) -> u8 {
         Ok(r) => r,
         Err(code) => return code,
     };
-    let store = match repo.store() {
+    let store = match store(&repo.launch) {
         Ok(s) => s,
         Err(code) => return code,
     };
@@ -395,14 +494,14 @@ async fn resolve(
     r: Resolution,
 ) -> u8 {
     // What the user could have seen listed before this command changed anything.
-    let before = known(&sessions(store, &repo.user));
+    let before = known(&sessions(store, repo.user.root()));
     // Reconcile first (Ruling 38), while this command holds no session lock: it skips any
     // session whose lock is taken. Merge queues are only reported (`None`).
     let report = reconcile::run(store, &repo.launch.paths, &repo.user, None).await;
     for line in headless::reconcile_notes(&report) {
         eprintln!("fusor: {}", clean(&line));
     }
-    let found = sessions(store, &repo.user);
+    let found = sessions(store, repo.user.root());
     for (name, e) in &found.errors {
         eprintln!("fusor: session {}: {}", clean(name), clean(e));
     }
@@ -469,14 +568,20 @@ async fn resolve(
     };
     // Reconcile skipped the target if its lock was taken then (review m2): read it again
     // under the lock, and act only on a session reconcile settled.
-    let reread = match store.read_journal(&session.id) {
-        Ok(r) => {
-            let entries: Vec<JournalEntry> = r.into_iter().map(|r| r.entry).collect();
-            landing::journal_landings(&entries).map_err(|e| e.to_string())
+    let entries: Vec<_> = match store.read_journal(&session.id) {
+        Ok(records) => records.into_iter().map(|r| r.entry).collect(),
+        Err(e) => {
+            eprintln!("fusor: session {}: {}", session.id, clean(&e.to_string()));
+            return exit::FAILED;
         }
-        Err(e) => Err(e.to_string()),
     };
-    match reread {
+    if reconcile::check_identity(&repo.user, &entries).is_err() {
+        eprintln!(
+            "fusor: {shown}: this folder or its Git history changed. Inspect it with fusor land diff {shown} and review it in a fresh session."
+        );
+        return exit::REFUSED;
+    }
+    match landing::journal_landings(&entries) {
         Ok(now) => {
             if let Some(why) = unreconciled(&session.id, &report.live, &now) {
                 eprintln!("fusor: {shown}: {why}");
@@ -484,32 +589,27 @@ async fn resolve(
             }
         }
         Err(e) => {
-            eprintln!("fusor: session {}: {}", session.id, clean(&e));
+            eprintln!("fusor: session {}: {}", session.id, clean(&e.to_string()));
             return exit::FAILED;
         }
     }
-    let (fusor_dir, user) = (repo.launch.paths.fusor_dir.clone(), repo.user.clone());
-    let harness =
-        match tokio::task::spawn_blocking(move || HarnessRepo::open_or_create(&fusor_dir, &user))
-            .await
-        {
-            Ok(Ok(h)) => Arc::new(h),
-            Ok(Err(e)) => {
-                eprintln!("fusor: the harness repo cannot be opened: {e}");
-                return exit::FAILED;
-            }
-            Err(e) => {
-                eprintln!("fusor: the harness repo cannot be opened: {e}");
-                return exit::FAILED;
-            }
-        };
-    let landings = match Landings::open(
-        store.clone(),
-        &lock,
-        harness,
-        repo.user.clone(),
-        &session.id,
-    ) {
+    let (_, scanner) = crate::launch::keys_and_scanner(&repo.launch);
+    let (paths, user, session_id) = (repo.launch.paths.clone(), repo.user.clone(), session.id);
+    let copy = tokio::task::spawn_blocking(move || {
+        let user = user
+            .for_copy(&paths, &session_id.to_string(), &scanner)
+            .ok()?;
+        let history = history::saved(&paths, &session_id, &entries).ok()?;
+        Some((user, Arc::new(history)))
+    })
+    .await;
+    let Ok(Some((user, harness))) = copy else {
+        eprintln!(
+            "fusor: {shown}: cannot reopen the saved copy. Inspect it with fusor land diff {shown}."
+        );
+        return exit::FAILED;
+    };
+    let landings = match Landings::open(store.clone(), &lock, harness, user, &session.id) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("fusor: {shown}: {}", clean(&e.to_string()));
@@ -519,6 +619,15 @@ async fn resolve(
     if r == Resolution::Apply
         && let Some(info) = landings.list().into_iter().find(|l| l.id == id)
     {
+        if matches!(
+            info.state,
+            LandingState::Held(HoldReason::Reconciled { .. })
+        ) && let Some(note) =
+            landing::inspection_note(&session.tag, &info, session.landings.private_history)
+        {
+            eprintln!("fusor: {note}");
+            return exit::REFUSED;
+        }
         for line in approval_lines(&shown, &info) {
             println!("{line}");
         }
@@ -967,6 +1076,11 @@ fn landing_row(s: &Session, l: &LandingInfo) -> String {
         // The reason's own lines name what held it: its flags, its moved and landed
         // paths, the error and, for a repaired merge, why its run did not land it.
         lines.extend(landing::reason_lines(r, &[]));
+        lines.extend(landing::inspection_note(
+            &s.tag,
+            l,
+            s.landings.private_history,
+        ));
         if !matches!(r, HoldReason::Flagged(_) | HoldReason::Reconciled { .. }) {
             lines.extend(l.flags.iter().map(|f| format!("flag {}", flag_text(f))));
         }
@@ -1029,7 +1143,7 @@ fn list_text(found: &Found) -> String {
         }
     }
     if !any {
-        out.push_str("no landings in this repo\n");
+        out.push_str("no landings in this folder\n");
     }
     out
 }

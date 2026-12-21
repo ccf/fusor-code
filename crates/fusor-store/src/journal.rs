@@ -3,7 +3,7 @@
 //! recovery (see `jsonl`).
 
 use fusor_protocol::Timestamp;
-use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::journal::{BranchState, JournalEntry};
 use serde::{Deserialize, Serialize};
 
 use crate::jsonl::{self, Record};
@@ -33,6 +33,21 @@ impl Record for JournalRecord {
 
     fn write_schema(body: &JournalEntry) -> u32 {
         match body {
+            JournalEntry::SnapshotProgress { .. }
+            | JournalEntry::ScoutInit {
+                identity: Some(_), ..
+            }
+            | JournalEntry::ScoutInit {
+                branch: Some(_), ..
+            }
+            | JournalEntry::SessionInit {
+                branch: BranchState::Folder { .. },
+                ..
+            }
+            | JournalEntry::LandingIntent {
+                branch: BranchState::Folder { .. },
+                ..
+            } => 6,
             JournalEntry::CopyUnavailable { .. }
             | JournalEntry::ScoutInit { .. }
             | JournalEntry::ScoutChecked { .. } => 5,

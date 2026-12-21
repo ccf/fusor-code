@@ -74,8 +74,8 @@ tool definitions on demand.
 
 - **[A live scout](specs/2026-12-19-sidekick-everywhere.md#the-sidekick-as-a-scout).**
   The sidekick can now answer questions in any trusted folder. Fusor checks its
-  quotes and flags stale or incomplete evidence. Next, give editing sidekicks
-  private history outside the folder when there's no Git history.
+  quotes and flags stale or incomplete evidence. For edits before the first
+  commit, Fusor keeps private history outside the folder.
 - **[Clearer handoffs][g4].** The lead would spell out each task's limits, take
   over repeated failures and wait for review and merge before calling an edit
   done. You'd hear which changes still need your approval.

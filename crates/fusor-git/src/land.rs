@@ -14,12 +14,14 @@
 //!    plan's own deletions count (Ruling 90): an added path is absent when all that is there is
 //!    a path the plan deletes, still at `before`, and a directory only when every entry under it
 //!    is one. Each target's nearest existing ancestor must be on the stage's filesystem.
-//! 3. **Branch.** The user's branch is read again and compared with the intent's (Ruling 30).
+//!    Check exclusions for the whole plan before changing any target.
+//! 3. **Identity.** The root, repository and branch must still match the intent, including
+//!    the absence of a repository or of the first commit.
 //! 4. **Write.** Deletions, then `rmdir` of the directories they emptied (except those an add
 //!    goes into), then `mkdirat` of missing parents and each addition and modification, each
 //!    target re-checked just before its write (Ruling 74). Each write is one atomic call: a
-//!    deletion moves the target into its stage slot, checks it there and only then
-//!    unlinks it; an addition is a no-replace rename; a modification exchanges the temp with
+//!    deletion moves the target into its stage slot and checks it there. Cleanup
+//!    unlinks it. An addition is a no-replace rename. A modification exchanges the temp with
 //!    the target and checks the original it swapped out. A mismatch puts the original back.
 //!    Every directory touched is synced once at the end.
 //!
@@ -32,7 +34,7 @@
 //! cannot. Nothing here deletes recursively, and a directory goes only by `rmdir`, so no content
 //! the plan did not check is ever removed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
@@ -96,9 +98,12 @@ pub enum LandError {
         renamed: Vec<PathBuf>,
         error: io::Error,
     },
-    /// The user's branch is not the intent's. Nothing was written to the tree. `stage` is as
-    /// for `Moved`.
-    BranchChanged { stage: StageStatus },
+    /// The folder or Git history changed. As with `Partial`, keep any writes
+    /// that finished before the change, even if the old root is now gone.
+    BranchChanged {
+        renamed: Vec<PathBuf>,
+        stage: StageStatus,
+    },
     /// An error before anything was written to the tree, such as a stage that already exists or
     /// a target on another filesystem.
     Io(io::Error),
@@ -117,8 +122,11 @@ impl fmt::Display for LandError {
                 "the landing stopped after writing {} path(s): {error}",
                 renamed.len()
             ),
-            LandError::BranchChanged { stage } => {
-                f.write_str("the user's branch changed since the session started")?;
+            LandError::BranchChanged { stage, renamed } => {
+                f.write_str("the folder or Git history changed since the session started")?;
+                if !renamed.is_empty() {
+                    write!(f, " after writing {} path(s)", renamed.len())?;
+                }
                 write_kept(f, stage)
             }
             LandError::Io(e) => write!(f, "{e}"),
@@ -176,7 +184,8 @@ pub enum Settle {
     AllAfter,
     /// Every path is at `before` or `after`; these are the ones still at `before`.
     Pending(Vec<FileChange>),
-    /// Some path is at neither: `moved` are those, and `landed` the paths at `after`.
+    /// A path is at neither side or its deletion cannot be attributed to Fusor.
+    /// `landed` lists the other paths at `after`.
     Moved {
         moved: Vec<PathBuf>,
         landed: Vec<PathBuf>,
@@ -224,20 +233,54 @@ pub fn stage_dir(user_root: &Path, session_tag: &str, landing: LandingId) -> Pat
 /// Plans a landing of `theirs` onto the user's tree as snapshotted in `ours`: a three-way
 /// merge with `merge_base` as base. A clean merge lands the changes from the snapshot's tree
 /// to the merged tree; a conflict is Tree moved with the conflicted paths (Ruling 30). `user`
-/// is the repo the landing writes to; the plan itself reads only the harness repo.
+/// is the folder the landing writes to. A private snapshot can omit an
+/// occupied path, so check the proposed changes before Git can mistake a
+/// withheld original for a deletion that has already landed.
 pub fn plan(
     h: &HarnessRepo,
-    _user: &UserRepo,
+    user: &UserRepo,
     ours: &Snapshot,
     merge_base: &GitSha,
     theirs: &GitSha,
 ) -> Result<LandPlan, GitError> {
+    if user.is_private() {
+        for change in diff::changes(h, merge_base, theirs)? {
+            user.source()?.check_write(&change.path, Some(h))?;
+        }
+    }
     match merge::three_way(h, merge_base, &ours.commit, theirs)? {
         MergeOutcome::Conflict { paths } => Ok(LandPlan::TreeMoved { paths }),
         MergeOutcome::Clean { tree } => Ok(LandPlan::Clean {
             files: diff::changes(h, &ours.tree, &tree)?,
         }),
     }
+}
+
+/// Check the whole plan against live exclusions. Undo runs this before advancing the ref,
+/// so encountering a new rule must not itself retire the path in the saved history.
+/// Each write still checks the rules again for changes since verification.
+pub fn check_destinations(
+    h: &HarnessRepo,
+    lock: &LandingLock,
+    files: &[FileChange],
+) -> Result<(), GitError> {
+    lock.check(h, None)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    if lock.user().is_private() {
+        let paths = files.iter().map(|f| f.path.clone());
+        if lock.user().source()?.check_paths(h, paths, false)? {
+            return Err(GitError::Refused(
+                "a destination overlaps an excluded path".into(),
+            ));
+        }
+    } else {
+        for f in files {
+            lock.check_write(&f.path, h)?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes `files` into `user`'s work tree through `stage`, as the module docs describe, after
@@ -390,7 +433,8 @@ impl Hooks for LandHooks<'_> {
     }
 }
 
-/// Settles a landing after a crash or a `Partial` (Rulings 61 and 74), under `lock`.
+/// Compares a landing's targets with the plan under `lock`. For the journal,
+/// use [`settle_on_branch`] after a write error or [`settle_interrupted`] after a crash.
 ///
 /// First the stage, and only if its marker holds `stage.nonce` (or it is empty, or holds only
 /// a marker with a prefix of the nonce, [`StageStatus::RemovedEmpty`]). Each slot is mapped to
@@ -414,7 +458,87 @@ pub fn settle(
     files: &[FileChange],
     stage: &Stage,
 ) -> Settled {
-    let root = match lock.check(h, None).and_then(|()| Dir::open_root(user_root)) {
+    let branch = lock.user().branch().ok();
+    settle_inner(
+        user_root,
+        h,
+        lock,
+        files,
+        stage,
+        branch.as_ref(),
+        Deletions::Compare,
+    )
+}
+
+/// Settle a write error with the writer's `renamed` list. Even a partial
+/// write clears its stage, so its absence cannot override that list.
+pub fn settle_on_branch(
+    user_root: &Path,
+    h: &HarnessRepo,
+    lock: &LandingLock,
+    files: &[FileChange],
+    stage: &Stage,
+    branch: &BranchState,
+    renamed: &[PathBuf],
+) -> Settled {
+    settle_inner(
+        user_root,
+        h,
+        lock,
+        files,
+        stage,
+        Some(branch),
+        Deletions::Reported(renamed),
+    )
+}
+
+/// Recover an interrupted intent, including deletions already confirmed
+/// before a prior roll-forward. Only the original branch may receive a
+/// racing edit back from a stage slot.
+pub fn settle_interrupted(
+    user_root: &Path,
+    h: &HarnessRepo,
+    lock: &LandingLock,
+    files: &[FileChange],
+    stage: &Stage,
+    branch: &BranchState,
+    earlier: &[PathBuf],
+) -> Settled {
+    settle_inner(
+        user_root,
+        h,
+        lock,
+        files,
+        stage,
+        Some(branch),
+        Deletions::Interrupted(earlier),
+    )
+}
+
+enum Deletions<'a> {
+    Compare,
+    Reported(&'a [PathBuf]),
+    Interrupted(&'a [PathBuf]),
+}
+
+fn settle_inner(
+    user_root: &Path,
+    h: &HarnessRepo,
+    lock: &LandingLock,
+    files: &[FileChange],
+    stage: &Stage,
+    branch: Option<&BranchState>,
+    deletions: Deletions<'_>,
+) -> Settled {
+    let root = match lock.check(h, None).and_then(|()| {
+        let user = lock.user();
+        if user.root() != user_root {
+            return Err(io::Error::other("the landing lock is for another folder"));
+        }
+        let root = Dir::open_root(user_root)?;
+        user.check_identity().map_err(git_io)?;
+        Ok(root)
+    }) {
         Ok(r) => r,
         Err(e) => {
             return Settled {
@@ -429,14 +553,34 @@ pub fn settle(
         }
     };
     let format = h.hash_object_format();
+    let mut deleted = match deletions {
+        Deletions::Compare => None,
+        Deletions::Reported(paths) | Deletions::Interrupted(paths) => {
+            Some(paths.iter().cloned().collect())
+        }
+    };
     // First the stage: what it holds is put back or removed, so the paths read below are
     // where they will stay.
     let stage_status = match stage_name(user_root, stage) {
-        Ok(name) => clear_stage(&root, &name, &stage.nonce, files, format, true),
+        Ok(name) => clear_stage(
+            &root,
+            &name,
+            &stage.nonce,
+            files,
+            format,
+            branch.map(|b| (lock, h, b)),
+            deleted.as_mut(),
+        ),
         Err(e) => StageStatus::Unowned {
             reason: e.to_string(),
         },
     };
+    // A crash can follow cleanup but precede the terminal record. Only a
+    // stage already absent on entry has lost its evidence this way. If we
+    // just removed it, require a confirmed rename or a matching original.
+    if stage_status == StageStatus::Absent && matches!(deletions, Deletions::Interrupted(_)) {
+        deleted = None;
+    }
     let _names = NameCache::begin();
     let (mut pending, mut moved, mut landed) = (Vec::new(), Vec::new(), Vec::new());
     for f in files {
@@ -444,7 +588,13 @@ pub fn settle(
             .ok()
             .and_then(|c| current(&root, &c, format));
         match now {
-            Some(now) if now == f.after => landed.push(f.path.clone()),
+            Some(now)
+                if now == f.after
+                    && (now.is_some()
+                        || deleted.as_ref().is_none_or(|paths| paths.contains(&f.path))) =>
+            {
+                landed.push(f.path.clone())
+            }
             Some(now) if now == f.before => pending.push(f.clone()),
             _ => moved.push(f.path.clone()),
         }
@@ -478,9 +628,30 @@ fn run(
     let name = stage_name(user.root(), stage).map_err(LandError::Io)?;
     let targets = check_files(files, &name).map_err(LandError::Io)?;
     let root = Dir::open_root(user.root()).map_err(LandError::Io)?;
+    // Never create a stage in a replacement folder, even if its tree happens
+    // to be byte-for-byte identical to the one recorded in the intent.
+    if user.check_identity().is_err() || user.branch().as_ref().ok() != Some(branch) {
+        return Err(LandError::BranchChanged {
+            renamed: Vec::new(),
+            stage: StageStatus::Absent,
+        });
+    }
+    // Respect a read-only folder even under an account that can override
+    // mode bits. This check precedes the first write of any kind.
+    if rustix::fs::fstat(root.fd())
+        .map_err(|e| LandError::Io(e.into()))?
+        .st_mode
+        & 0o222
+        == 0
+    {
+        return Err(LandError::Io(io::ErrorKind::ReadOnlyFilesystem.into()));
+    }
+    writable(&root).map_err(LandError::Io)?;
     let sd = create_stage(&root, &name, stage).map_err(LandError::Io)?;
     let landing = Landing {
         user,
+        lock,
+        branch,
         h,
         files,
         targets: &targets,
@@ -489,7 +660,17 @@ fn run(
         stage_path: &stage.path,
         hooks,
     };
-    let result = landing.run(branch);
+    let result = match landing.run() {
+        Err(LandError::Partial { renamed, .. })
+            if user.is_private() && user.check_identity().is_err() =>
+        {
+            Err(LandError::BranchChanged {
+                renamed,
+                stage: StageStatus::Absent,
+            })
+        }
+        result => result,
+    };
     drop(sd);
     // On success and on every error alike. A crash never gets here, and `settle` clears it.
     let status = clear_stage(
@@ -498,7 +679,8 @@ fn run(
         &stage.nonce,
         files,
         h.hash_object_format(),
-        false,
+        None,
+        None,
     );
     match result {
         Ok(fallback) => Ok(Landed {
@@ -520,8 +702,9 @@ fn with_kept_stage(e: LandError, status: &StageStatus, stage: &Path) -> LandErro
                 stage: status.clone(),
             };
         }
-        LandError::BranchChanged { .. } => {
+        LandError::BranchChanged { renamed, .. } => {
             return LandError::BranchChanged {
+                renamed,
                 stage: status.clone(),
             };
         }
@@ -720,7 +903,8 @@ fn clear_stage(
     nonce: &str,
     files: &[FileChange],
     format: ObjectFormat,
-    restore: bool,
+    restore: Option<(&LandingLock, &HarnessRepo, &BranchState)>,
+    mut deleted: Option<&mut HashSet<PathBuf>>,
 ) -> StageStatus {
     let sd = match root.open_dir(name) {
         Ok(d) => d,
@@ -779,7 +963,7 @@ fn clear_stage(
             ));
             continue;
         };
-        if let Err(e) = clear_slot(root, &sd, slot, f, format, restore) {
+        if let Err(e) = clear_slot(root, &sd, slot, f, format, restore, deleted.as_deref_mut()) {
             kept.push(format!("{shown} ({}): {e}", f.path.display()));
         }
     }
@@ -846,7 +1030,8 @@ fn clear_slot(
     slot: &[u8],
     f: &FileChange,
     format: ObjectFormat,
-    restore: bool,
+    restore: Option<(&LandingLock, &HarnessRepo, &BranchState)>,
+    deleted: Option<&mut HashSet<PathBuf>>,
 ) -> io::Result<()> {
     let held = match entry(sd, slot, format)? {
         Found::Absent => return Ok(()),
@@ -860,6 +1045,11 @@ fn clear_slot(
     let now = current(root, &comps, format);
     if held.is_some() && held == f.before {
         if now == Some(f.after.clone()) {
+            if f.after.is_none()
+                && let Some(deleted) = deleted
+            {
+                deleted.insert(f.path.clone());
+            }
             return unlinkat(sd, slot, false);
         }
         return Err(io::Error::other(
@@ -867,8 +1057,12 @@ fn clear_slot(
         ));
     }
     // Neither side: what a write took from the tree in a race.
-    if !restore || f.before.is_none() {
+    let Some((lock, h, branch)) = restore.filter(|_| f.before.is_some()) else {
         return Err(io::Error::other("content that is not the plan's"));
+    };
+    lock.check_write(&f.path, h).map_err(git_io)?;
+    if lock.user().branch().map_err(git_io)? != *branch {
+        return Err(io::Error::other("cannot restore a file on another branch"));
     }
     let (parent, last) = comps.split_at(comps.len() - 1);
     let Parent::Open(dir) = open_parent(root, parent)? else {
@@ -923,6 +1117,8 @@ fn read_marker(sd: &Dir) -> io::Result<Option<Vec<u8>>> {
 /// One landing in progress.
 struct Landing<'a> {
     user: &'a UserRepo,
+    lock: &'a LandingLock,
+    branch: &'a BranchState,
     h: &'a HarnessRepo,
     files: &'a [FileChange],
     targets: &'a [Vec<Vec<u8>>],
@@ -946,7 +1142,7 @@ impl From<io::Error> for Stop {
 
 impl Landing<'_> {
     /// The landing's phases; on success, the paths the fallback wrote.
-    fn run(&self, branch: &BranchState) -> Result<Vec<PathBuf>, LandError> {
+    fn run(&self) -> Result<Vec<PathBuf>, LandError> {
         for (i, f) in self.files.iter().enumerate() {
             let Some((mode, id)) = &f.after else {
                 continue;
@@ -960,8 +1156,9 @@ impl Landing<'_> {
         self.verify()?;
 
         let now = self.user.branch().map_err(|e| LandError::Io(git_io(e)))?;
-        if now != *branch {
+        if now != *self.branch {
             return Err(LandError::BranchChanged {
+                renamed: Vec::new(),
                 stage: StageStatus::Absent,
             });
         }
@@ -1135,6 +1332,23 @@ impl Landing<'_> {
         if let Some(e) = denied.or(exdev) {
             return Err(LandError::Io(e));
         }
+        check_destinations(self.h, self.lock, self.files).map_err(|e| io(git_io(e)))
+    }
+
+    /// A name may have moved since its parent was opened. Check the live rules
+    /// and compare the descriptor we are about to use with the same path from
+    /// the root again, immediately before each atomic file operation.
+    fn check_write(&self, path: &Path, parent: &[Vec<u8>], dir: &Dir) -> Result<(), Stop> {
+        self.lock.check_write(path, self.h).map_err(git_io)?;
+        if !self.user.is_private() && self.user.branch().map_err(git_io)? != *self.branch {
+            return Err(io::Error::other("the checked-out branch changed during landing").into());
+        }
+        let Parent::Open(now) = open_parent(self.root, parent)? else {
+            return Err(Stop::Moved(path.to_owned()));
+        };
+        if !now.stat()?.same_file(&dir.stat()?) {
+            return Err(Stop::Moved(path.to_owned()));
+        }
         Ok(())
     }
 
@@ -1173,6 +1387,7 @@ impl Landing<'_> {
             };
             let slot = slot_name(&f.path);
             self.hooks.at_write(&f.path)?;
+            self.check_write(&f.path, parent, &dir)?;
             let moved_in =
                 match rename_noreplace(&dir, &last[0], self.stage, slot.as_bytes(), atomic) {
                     Ok(Atomic::Done) => Ok("stage-then-unlink"),
@@ -1211,7 +1426,8 @@ impl Landing<'_> {
             if !self.slot_holds(&slot, &pre, &f.before) {
                 return Err(self.put_back_recorded(&dir, &last[0], &slot, &f.path, false, done));
             }
-            unlinkat(self.stage, slot.as_bytes(), false)?;
+            // Keep the checked original until stage cleanup. If we die
+            // during a later write it proves whose deletion this was.
             self.hooks.wrote(&f.path, how);
             if how == FALLBACK {
                 fallback.push(f.path.clone());
@@ -1225,7 +1441,7 @@ impl Landing<'_> {
             .filter(|(f, _)| f.after.is_some())
             .flat_map(|(_, comps)| (1..comps.len()).map(move |k| &comps[..k]))
             .collect();
-        for (_, comps) in self
+        for (f, comps) in self
             .files
             .iter()
             .zip(self.targets)
@@ -1240,6 +1456,7 @@ impl Landing<'_> {
                 let Ok(Parent::Open(dir)) = open_parent(self.root, parent) else {
                     break;
                 };
+                self.check_write(&f.path, parent, &dir)?;
                 if unlinkat(&dir, &last[0], true).is_err() {
                     break;
                 }
@@ -1253,8 +1470,16 @@ impl Landing<'_> {
             }
             self.hooks.before_rename(&f.path)?;
             let (parent, last) = comps.split_at(comps.len() - 1);
-            let Some(dir) = make_parents(self.root, parent, &mut touched)? else {
-                return Err(Stop::Moved(f.path.clone()));
+            let dir = match open_parent(self.root, parent)? {
+                Parent::Open(dir) => dir,
+                // Only an addition may create parents. Check the branch, rules and
+                // nearest existing directory before changing the tree.
+                Parent::Short { at, deepest, .. } if f.before.is_none() => {
+                    self.check_write(&f.path, &parent[..at], &deepest)?;
+                    make_parents(self.root, parent, &mut touched)?
+                        .ok_or_else(|| Stop::Moved(f.path.clone()))?
+                }
+                Parent::Short { .. } => return Err(Stop::Moved(f.path.clone())),
             };
             let mut found = look(&dir, &last[0])?;
             if f.before.is_none()
@@ -1262,6 +1487,7 @@ impl Landing<'_> {
                 && st.kind == Kind::Dir
             {
                 // Verified to hold only empty directories and deletions, which are done.
+                self.check_write(&f.path, parent, &dir)?;
                 if rmdir_tree(&dir, &last[0], 0).is_err() {
                     return Err(Stop::Moved(f.path.clone()));
                 }
@@ -1271,6 +1497,7 @@ impl Landing<'_> {
             let how = match (&f.before, found) {
                 (None, Look::Missing) => {
                     self.hooks.at_write(&f.path)?;
+                    self.check_write(&f.path, parent, &dir)?;
                     match rename_noreplace(self.stage, slot.as_bytes(), &dir, &last[0], atomic) {
                         Ok(Atomic::Done) => {
                             done.push(f.path.clone());
@@ -1296,6 +1523,7 @@ impl Landing<'_> {
                         _ => return Err(Stop::Moved(f.path.clone())),
                     };
                     self.hooks.at_write(&f.path)?;
+                    self.check_write(&f.path, parent, &dir)?;
                     match exchange(self.stage, slot.as_bytes(), &dir, &last[0], atomic) {
                         Ok(Atomic::Done) => {
                             done.push(f.path.clone());
@@ -1460,8 +1688,8 @@ fn only_deletions(
 /// Removes the directory `name` in `dir` and the directories under it, by `rmdir` alone: it
 /// fails at the first entry that is not a directory, and so never removes content.
 fn rmdir_tree(dir: &Dir, name: &[u8], depth: usize) -> io::Result<()> {
-    if depth > MAX_DEPTH {
-        return Err(io::Error::other("too deep"));
+    if depth > MAX_DEPTH || matches!(gitname::classify(name), GitName::Exact | GitName::Variant) {
+        return Err(io::Error::other("cannot remove this directory"));
     }
     let sub = dir.open_dir(name)?;
     for n in sub.names(MAX_ENTRIES)? {

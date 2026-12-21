@@ -67,6 +67,8 @@ impl RunEnd {
 /// What the run left for the user.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunReport {
+    /// The session started in a plain folder or on an unborn branch.
+    pub private_history: bool,
     /// Tasks left Parked.
     pub parked: Vec<TaskId>,
     /// Landings left Held for any reason but Tree moved, or interrupted, or still queued.
@@ -157,7 +159,18 @@ impl RunReport {
                 _ => continue,
             };
         }
-        let mut report = Self::default();
+        let mut report = Self {
+            private_history: entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    JournalEntry::SessionInit {
+                        branch: fusor_protocol::journal::BranchState::Folder { .. },
+                        ..
+                    }
+                )
+            }),
+            ..Self::default()
+        };
         for (id, state) in states {
             // No driver is running. Treat any other unfinished task as parked
             // until the session can be reconciled.
@@ -339,7 +352,8 @@ impl Supervisor {
         // 1. The sync. A conflict is journalled and skipped, and never wakes the lead
         // (Ruling 86); a failed snapshot leaves the tip as it is, and the Final's plan
         // still meets the tree as it is.
-        if let Err(e) = self.snapshot_and_sync().await {
+        let sync = self.snapshot_and_sync().await;
+        if let Err(e) = &sync {
             tracing::warn!(error = %e, "the end-of-run sync failed; the tip stays as it was");
         }
         if lock(&self.state).stopped.is_some() {
@@ -358,6 +372,27 @@ impl Supervisor {
                 return EndStep::Done;
             }
         };
+        // Every private path is subject to new exclusions on each walk. A
+        // stale copy must never become a gate checkout, even if a sync failed
+        // and the older integration tip is still available for inspection.
+        let stale = self.private().user.is_private() && sync.is_err();
+        let safe = !stale && self.landings.can_check_final(&tip).await;
+        if self.cancel.is_cancelled() {
+            return EndStep::Done;
+        }
+        if !safe {
+            self.refuse_final(
+                Some(tip.clone()),
+                &merged,
+                "The folder, Git history or exclusions could not be verified. \
+                 Review the saved change in a fresh session."
+                    .into(),
+            );
+            if let Err(e) = self.hold_unchecked_final(tip) {
+                tracing::error!(error = %e, "could not assign the refused landing an address");
+            }
+            return EndStep::Done;
+        }
         // 2. The final gates, once more on a Flaky, Timeout or Infra verdict (Ruling 22's
         // "gates once more", review m9, PR #54 G-b): a second such verdict is the failure.
         let Some((mut passed, mut failing, retry)) = self.final_gates(&set, &tip).await else {
@@ -393,7 +428,7 @@ impl Supervisor {
         if self.cancel.is_cancelled() {
             return EndStep::Done;
         }
-        match self.land_final() {
+        match self.land_final_at(tip.clone()) {
             Ok(id) => {
                 {
                     let mut st = lock(&self.state);
@@ -724,6 +759,7 @@ impl Supervisor {
     pub fn run_report(&self) -> RunReport {
         let st = lock(&self.state);
         let mut r = RunReport {
+            private_history: self.landings.private_history(),
             final_gates_failed: st.end.gates_failed,
             stopped: st.stopped.is_some(),
             final_refused: st.end.refused.clone(),

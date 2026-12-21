@@ -11,7 +11,7 @@ Commands:
   login   Sign in with ChatGPT for OpenAI requests.
   logout  Revoke and remove the ChatGPT sign-in.
   config  Show effective settings, their sources and skipped configuration
-  land    This repo's landings across its sessions, addressed as `<session-tag>/L<n>`
+  land    This folder's landings across its sessions, addressed as `<session-tag>/L<n>`
   help    Print this message or the help of the given subcommand(s)
 
 Options:

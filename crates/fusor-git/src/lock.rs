@@ -1,124 +1,191 @@
-//! The landing lock (Ruling 32): an `flock` on `<fusor_dir>/repos/<hash>.land.lock`, held during
-//! every feed, snapshot sync, landing and revert. Holding one is how a caller proves it may feed
-//! the harness repo (Ruling 33). [`LandingLock::acquire`] takes it off the async runtime.
+//! Every live write and sync locks the canonical root first, then the
+//! common Git directory when present. This order also serializes a folder
+//! session and a checkout session after the folder becomes a repository.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::UserRepo;
 use crate::harness::HarnessRepo;
+use crate::{GitError, UserRepo};
 
-/// A held landing lock. Dropping it releases the lock with an explicit `flock(LOCK_UN)`, so a
-/// descriptor inherited by a forked child does not keep it held (Ruling 88).
+/// A held landing lock. Explicit unlock prevents an inherited descriptor
+/// from keeping a lock alive in a child (Ruling 88).
 #[derive(Debug)]
 pub struct LandingLock {
-    file: File,
-    /// The repo hash the lock belongs to, so a holder cannot pass one repo's lock as the
-    /// witness for another's landing.
-    repo_hash: String,
+    files: Vec<File>,
+    user: UserRepo,
+    storage: PathBuf,
 }
 
 impl LandingLock {
-    /// `<fusor_dir>/repos/<hash>.land.lock` for `user`'s repo.
+    /// The common repository lock, or the root lock in a plain folder.
     pub fn path(fusor_dir: &Path, user: &UserRepo) -> PathBuf {
+        if user.is_plain() {
+            return Self::root_path(fusor_dir, user);
+        }
         fusor_dir
             .join("repos")
             .join(format!("{}.land.lock", user.repo_hash()))
     }
 
-    /// Takes the lock without blocking the async runtime. It tries `LOCK_NB` first; if another
-    /// holder has the lock, it calls `on_wait` (so the caller can say it is waiting for another
-    /// session's landing) and then takes the blocking `flock` on a `spawn_blocking` thread.
-    ///
-    /// If the returned future is dropped while waiting, the blocking thread still gets the
-    /// lock and releases it straight away, since nothing else holds that descriptor.
+    fn root_path(fusor_dir: &Path, user: &UserRepo) -> PathBuf {
+        fusor_dir.join(format!("{}.root.lock", user.worktree_hash()))
+    }
+
+    /// The saved discovery also identifies the root during crash settlement.
+    pub fn user(&self) -> &UserRepo {
+        &self.user
+    }
+
+    pub(crate) fn check_write(&self, path: &Path, h: &HarnessRepo) -> Result<(), GitError> {
+        if self.user.is_private() {
+            return self.user.source()?.check_write(path, Some(h));
+        }
+        let user = &self.user;
+        user.check_identity()?;
+        let ignore =
+            crate::fusorignore::SessionIgnore::load(user.root(), &self.storage, None, None)
+                .map_err(io::Error::other)?;
+        if ignore.matches(path, false) {
+            return Err(GitError::Refused(
+                "a destination is excluded by .fusorignore".into(),
+            ));
+        }
+        crate::capture::private::check_write(
+            h,
+            user.root(),
+            path,
+            &user.ignore_sources()?,
+            &user.attribute_files()?,
+            &fusor_secrets::Scanner::empty(),
+            Some(user),
+        )
+        .map_err(|_| {
+            GitError::Refused("a destination is excluded or its rules cannot be verified".into())
+        })
+    }
+
+    fn new(fusor_dir: &Path, user: &UserRepo) -> io::Result<Self> {
+        if user.is_private() {
+            user.source()
+                .map_err(io::Error::other)?
+                .prepare_storage(fusor_dir)?;
+        } else {
+            crate::harness::create_repos_dir(fusor_dir)?;
+        }
+        Ok(Self {
+            files: Vec::new(),
+            user: user.clone(),
+            storage: fusor_dir.canonicalize()?,
+        })
+    }
+
+    fn paths(&self) -> impl Iterator<Item = PathBuf> + use<> {
+        std::iter::once(Self::root_path(&self.storage, &self.user))
+            .chain((!self.user.is_plain()).then(|| Self::path(&self.storage, &self.user)))
+    }
+
+    /// Try each lock synchronously. On contention, notify the caller once
+    /// and wait off the async runtime.
     pub async fn acquire(
         fusor_dir: &Path,
         user: &UserRepo,
         on_wait: impl FnOnce(),
     ) -> io::Result<LandingLock> {
-        let file = open(fusor_dir, user)?;
-        match file.try_lock() {
-            Ok(()) => {
-                return Ok(LandingLock {
-                    file,
-                    repo_hash: user.repo_hash(),
-                });
+        let mut lock = Self::new(fusor_dir, user)?;
+        let mut notify = Some(on_wait);
+        for path in lock.paths() {
+            let file = open(&path)?;
+            match file.try_lock() {
+                Ok(()) => lock.files.push(file),
+                Err(TryLockError::Error(e)) => return Err(e),
+                Err(TryLockError::WouldBlock) => {
+                    if let Some(call) = notify.take() {
+                        call();
+                    }
+                    let file = tokio::task::spawn_blocking(move || file.lock().map(|()| file))
+                        .await
+                        .map_err(io::Error::other)??;
+                    lock.files.push(file);
+                }
             }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(e)) => return Err(e),
         }
-        on_wait();
-        let file = tokio::task::spawn_blocking(move || file.lock().map(|()| file))
-            .await
-            .map_err(io::Error::other)??;
-        Ok(LandingLock {
-            file,
-            repo_hash: user.repo_hash(),
-        })
+        Ok(lock)
     }
 
-    /// Takes the lock, blocking, for tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn for_tests(fusor_dir: &Path, user: &UserRepo) -> io::Result<LandingLock> {
         Self::blocking(fusor_dir, user, || true)
     }
 
-    /// Synchronous snapshots run off the async runtime, but must still honour
-    /// cancellation while another session holds the landing lock.
+    /// Synchronous snapshots must still honour cancellation while another
+    /// session holds either lock.
     pub(crate) fn blocking(
         fusor_dir: &Path,
         user: &UserRepo,
         mut keep_waiting: impl FnMut() -> bool,
     ) -> io::Result<LandingLock> {
-        let file = open(fusor_dir, user)?;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::Error(e)) => return Err(e),
-                Err(TryLockError::WouldBlock) => {
-                    if !keep_waiting() {
-                        return Err(io::Error::other("snapshot cancelled"));
+        let mut lock = Self::new(fusor_dir, user)?;
+        for path in lock.paths() {
+            let file = open(&path)?;
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(TryLockError::Error(e)) => return Err(e),
+                    Err(TryLockError::WouldBlock) => {
+                        if !keep_waiting() {
+                            return Err(io::Error::other("snapshot cancelled"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
+            lock.files.push(file);
         }
-        Ok(LandingLock {
-            file,
-            repo_hash: user.repo_hash(),
-        })
+        Ok(lock)
     }
-}
 
-impl LandingLock {
-    /// Checks that this is the lock of `h`'s repo (`repos/<hash>.git`) and, when given, of
-    /// `user`'s: the witness a landing, settle or snapshot takes.
     pub(crate) fn check(&self, h: &HarnessRepo, user: Option<&UserRepo>) -> io::Result<()> {
-        let harness = format!("{}.git", self.repo_hash);
-        let matches = h.path().file_name() == Some(std::ffi::OsStr::new(&harness))
-            && user.is_none_or(|u| u.repo_hash() == self.repo_hash);
-        if matches {
-            Ok(())
+        let expected = if self.user.is_private() {
+            self.user.source().map_err(io::Error::other)?.private_path()
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "the landing lock held is for repo {}, not {}",
-                    self.repo_hash,
-                    h.path().display()
-                ),
-            ))
+            self.storage
+                .join("repos")
+                .join(format!("{}.git", self.user.repo_hash()))
+        };
+        if expected == h.path()
+            && user.is_none_or(|u| {
+                u.root() == self.user.root() && u.repo_hash() == self.user.repo_hash()
+            })
+        {
+            return Ok(());
         }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the landing lock held is for {}, not {}",
+                expected.display(),
+                h.path().display()
+            ),
+        ))
     }
 }
 
-/// Opens the lock file (mode 0600, created if missing, never through a link) under `repos/`
-/// (made mode 0700 if missing).
-fn open(fusor_dir: &Path, user: &UserRepo) -> io::Result<File> {
-    crate::harness::create_repos_dir(fusor_dir)?;
+fn open(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.try_exists()? {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+        }
+        if !parent.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("unsafe landing lock directory"));
+        }
+    }
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -126,13 +193,13 @@ fn open(fusor_dir: &Path, user: &UserRepo) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(LandingLock::path(fusor_dir, user))
+        .open(path)
 }
 
 impl Drop for LandingLock {
     fn drop(&mut self) {
-        // The flock belongs to the open file description, which any duplicate of the
-        // descriptor shares; closing ours alone would not release it.
-        let _ = self.file.unlock();
+        for file in self.files.iter().rev() {
+            let _ = file.unlock();
+        }
     }
 }

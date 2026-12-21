@@ -138,7 +138,28 @@ pub fn take(
     caps: Caps,
     ignore: &SessionIgnore,
 ) -> Result<Snapshot, CaptureError> {
-    let c = take_capture(h, user, lock, to_ref, caps, ignore, &mut |_| true)?;
+    take_with_progress(h, user, lock, to_ref, caps, ignore, |_| true)
+}
+
+/// Capture for integration under an existing root and landing lock. Return
+/// false from `progress` to cancel without advancing any integration ref.
+pub fn take_with_progress(
+    h: &HarnessRepo,
+    user: &UserRepo,
+    lock: &LandingLock,
+    to_ref: &str,
+    caps: Caps,
+    ignore: &SessionIgnore,
+    mut progress: impl FnMut(Progress) -> bool,
+) -> Result<Snapshot, CaptureError> {
+    if user.is_private() {
+        lock.check(h, Some(user))?;
+        return user
+            .source()?
+            .take_for_copy(h, to_ref, caps, ignore, progress);
+    }
+    user.check_identity()?;
+    let c = take_capture(h, user, lock, to_ref, caps, ignore, &mut progress)?;
     Ok(Snapshot {
         commit: c.commit,
         tree: c.tree,
@@ -254,6 +275,9 @@ pub fn capture_task(
     pin: &str,
     scanner: &fusor_secrets::Scanner,
 ) -> Result<crate::capture::Capture, CaptureError> {
+    if user.is_private() {
+        user.check_base(h, base)?;
+    }
     let entries = h.ls_tree(base)?;
     let mut redefined = BTreeSet::new();
     if let Some(e) = entries
@@ -279,7 +303,36 @@ pub fn capture_task(
             h.ls_tree(&filtered)?.into_iter().map(|e| e.path).collect();
         dropped.extend(paths.iter().filter(|p| !checked_out.contains(*p)).cloned());
     }
-    let listed = |p: &Path, is_dir: bool| ignore.matches_as_written(p, is_dir);
+    // A new file can match rules that the task never saw, including an
+    // omitted .gitignore, a global attribute or an earlier ignore generation.
+    let source = user.is_private().then(|| user.source()).transpose()?;
+    let destinations = source
+        .as_ref()
+        .map(|s| s.task_rules(h))
+        .transpose()?
+        .map(std::cell::RefCell::new);
+    let listed = |p: &Path, is_dir: bool| {
+        ignore.matches_as_written(p, is_dir)
+            || source.as_ref().is_some_and(|s| s.excluded(p))
+            || h.omitted(p, is_dir).unwrap_or(true)
+    };
+    let validate = || {
+        validate()?;
+        if let Some(live) = &destinations {
+            live.borrow_mut().validate()?;
+        }
+        Ok(())
+    };
+    let mut new_file = |p: &Path| {
+        if let Some(live) = &destinations
+            && live.borrow_mut().excludes(p).map_err(|_| {
+                GitError::Refused("cannot check the live folder's exclusions".into())
+            })?
+        {
+            return Ok(Some("excluded by the live folder's rules".into()));
+        }
+        attrs.check(p)
+    };
     let links = |p: &Path, target: &Path| ignore.link_listed(work, p, target);
     capture_listed(
         h,
@@ -290,7 +343,7 @@ pub fn capture_task(
         &keep_base,
         caps,
         "fusor: capture of a task's work\n",
-        &mut |p| attrs.check(p),
+        &mut new_file,
         &redefined,
         &Listed {
             validate: &validate,

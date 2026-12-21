@@ -15,6 +15,8 @@ use crate::user_repo::{SourceRepo, classify};
 use crate::walk::Dir;
 use crate::{Caps, CaptureError, GitError, HarnessRepo, LandingLock, UserEnv, UserRepo};
 
+mod edits;
+
 /// A path left out of a comparison still occupies its name in the live folder.
 /// A directory entry stands for its entire subtree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

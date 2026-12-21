@@ -16,7 +16,7 @@ use fusor_agent::{
 };
 use fusor_config::{ConfigPaths, MergedSettings, Scope, Setting, StdFs, TrustState};
 use fusor_git::fusorignore::SessionIgnore;
-use fusor_git::{BorrowerFactory, CheckoutFactory, HarnessRepo, TasksRoot, UserRepo};
+use fusor_git::{BorrowerFactory, CheckoutFactory, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandMode, PlanCause};
 use fusor_protocol::{
@@ -864,6 +864,9 @@ impl Delegation {
 /// Recovery may use existing task storage but must not initialise it for a
 /// session that only scouts or a person resuming with the lead alone.
 pub(crate) fn has_private_storage(paths: &ConfigPaths, user: &UserRepo) -> bool {
+    if user.is_private() {
+        return paths.fusor_dir.join("folders").is_dir() && paths.tasks_dir.is_dir();
+    }
     paths
         .fusor_dir
         .join("repos")
@@ -894,22 +897,22 @@ async fn recovery_queue(
     {
         return Ok(None);
     }
-    let (dir, repo) = (d.paths.fusor_dir.clone(), user.clone());
-    let harness = tokio::task::spawn_blocking(move || HarnessRepo::open_or_create(&dir, &repo))
-        .await
-        .map_err(|e| e.to_string())?
-        .map(Arc::new)
-        .map_err(|e| e.to_string())?;
+    let Some((user, harness)) = crate::history::for_recovery(d, user).await? else {
+        return Ok(None);
+    };
+    let harness = Arc::new(harness);
     let queue = QueueDeps {
         store: d.store.clone(),
         harness: harness.clone(),
         exec: Arc::new(LocalExec),
         checkouts: Arc::new(
-            BorrowerFactory::new(harness.clone(), &root).with_ignore(d.fusorignore.clone()),
+            BorrowerFactory::new(harness.clone(), &root)
+                .with_ignore(d.fusorignore.clone())
+                .with_user(user.clone()),
         ) as Arc<dyn CheckoutFactory>,
         limits: limits.clone(),
         tasks: root,
-        user: user.clone(),
+        user,
         parent_env: d.env.clone(),
         keep_remote: d.sidekick.keep_remote,
         scanner: d.scanner.clone(),
@@ -932,6 +935,13 @@ pub(crate) async fn start_delegation(
             Ok(Some(queue)) => {
                 reconciled = reconcile::run(&d.store, &d.paths, repo, Some(&queue)).await;
                 harness = Some(queue.harness);
+            }
+            Ok(None)
+                if d.resume.is_none()
+                    && repo.is_private()
+                    && has_private_storage(&d.paths, repo) =>
+            {
+                reconciled = reconcile::run(&d.store, &d.paths, repo, None).await;
             }
             Ok(None) => {}
             Err(e) => {
@@ -1378,6 +1388,13 @@ pub(crate) fn report_notes(
     for l in landings {
         let reported = r.held.contains(&l.id) || r.tree_moved.contains(&l.id);
         let id = l.id;
+        if reported
+            && let Some(note) =
+                fusor_supervisor::landing::inspection_note(tag, l, r.private_history)
+        {
+            out.push(note);
+            continue;
+        }
         let why = match &l.state {
             LandingState::Landed if mode == LaunchMode::Print => {
                 let n = l.landed.len();
@@ -2418,7 +2435,7 @@ mod tests {
 
     // ---- delegation: the fallback and the policy loader (Task 21) ----
 
-    use fusor_git::UserEnv;
+    use fusor_git::{HarnessRepo, UserEnv};
     use fusor_policy::{ToolCall, evaluate};
     use fusor_protocol::Decision;
 
@@ -3250,9 +3267,12 @@ mod tests {
         use fusor_protocol::journal::{LandingId, LandingKind};
         use fusor_protocol::task::GitSha;
 
-        let notes = |reason, landed| {
+        let notes = |reason, landed, private_history| {
             let id = LandingId(1);
-            let mut report = RunReport::default();
+            let mut report = RunReport {
+                private_history,
+                ..RunReport::default()
+            };
             if matches!(reason, HoldReason::TreeMoved { .. }) {
                 report.tree_moved.push(id);
             } else {
@@ -3288,28 +3308,36 @@ mod tests {
                 paths: vec!["b.txt".into()],
                 landed_paths: written.clone(),
             },
-            HoldReason::BranchChanged {
-                landed_paths: written.clone(),
-            },
         ] {
             let why = hold_reason(&reason);
             assert_eq!(
-                notes(reason, written.clone()),
+                notes(reason, written.clone(), false),
                 [format!(
                     "holding L1 ({why}); apply with fusor land apply abcd1234/L1 \
                      or undo what was written with fusor land revert abcd1234/L1"
                 )]
             );
         }
-        assert_eq!(
-            notes(
-                HoldReason::BranchChanged {
-                    landed_paths: vec![]
-                },
-                vec![]
-            ),
-            ["holding L1 (the branch changed); apply with fusor land apply abcd1234/L1"]
+        let branch = HoldReason::BranchChanged {
+            landed_paths: vec![],
+        };
+        let checkout = notes(branch.clone(), vec![], false).join("\n");
+        assert!(
+            checkout.contains("fusor land apply abcd1234/L1"),
+            "{checkout}"
         );
+        assert!(!checkout.contains("fresh session"), "{checkout}");
+        for reason in [
+            branch,
+            HoldReason::Reconciled {
+                flags: vec![],
+                not_landed: Some(fusor_protocol::journal::NotLanded::FinalRefused),
+            },
+        ] {
+            let held = notes(reason, vec![], true).join("\n");
+            assert!(held.contains("fusor land diff abcd1234/L1"), "{held}");
+            assert!(!held.contains("apply"), "{held}");
+        }
     }
 
     #[test]

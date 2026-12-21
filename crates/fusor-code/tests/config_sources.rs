@@ -134,30 +134,24 @@ fn config_distinguishes_live_scouts_from_private_queries_and_edits_without_creat
         assert_eq!(choices["delegation.scouting"]["value"], "available");
         for key in ["delegation.privateQuery", "delegation.edits"] {
             let status = &choices[key];
-            if history == "commit" {
-                assert_eq!(status["value"], "available", "{status}");
-                assert!(status["note"].as_str().unwrap().contains("pending"));
-            } else {
-                assert_eq!(status["value"], "unavailable", "{status}");
-                assert!(
-                    status["note"].as_str().unwrap().contains("Git history"),
-                    "{status}"
-                );
-            }
+            assert_eq!(status["value"], "available", "{status}");
+            let note = status["note"].as_str().unwrap();
+            assert!(note.contains("pending"), "{note}");
+            assert_eq!(note.contains("outside the folder"), history != "commit");
         }
-        if history == "commit" {
-            let plan = report(&env, &["--permission-mode", "plan"]);
-            let choices = &plan["effective"];
-            assert_eq!(choices["delegation.scouting"]["value"], "available");
-            assert_eq!(choices["delegation.privateQuery"]["value"], "available");
-            assert_eq!(choices["delegation.edits"]["value"], "unavailable");
-            assert!(
-                choices["delegation.edits"]["note"]
-                    .as_str()
-                    .unwrap()
-                    .contains("plan mode")
-            );
-        }
+        assert_eq!(choices["delegation.landing"]["value"], "available");
+        let plan = report(&env, &["--permission-mode", "plan"]);
+        let choices = &plan["effective"];
+        assert_eq!(choices["delegation.scouting"]["value"], "available");
+        assert_eq!(choices["delegation.privateQuery"]["value"], "available");
+        assert_eq!(choices["delegation.edits"]["value"], "unavailable");
+        assert!(
+            choices["delegation.edits"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("plan mode")
+        );
+        assert!(!env.fusor_dir().join("folders").exists());
         let out = env.fusor().arg("config").output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         for key in [

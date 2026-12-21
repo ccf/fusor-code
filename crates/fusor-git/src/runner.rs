@@ -584,12 +584,27 @@ fn config_get(mut cmd: Command, key: &str, ty: Option<&str>) -> Result<Option<St
 #[derive(Debug, Clone)]
 pub struct UserGit {
     git_dir: PathBuf,
+    folder: Option<PathBuf>,
     env: UserEnv,
 }
 
 impl UserGit {
     pub(crate) fn new(git_dir: PathBuf, env: UserEnv) -> UserGit {
-        UserGit { git_dir, env }
+        UserGit {
+            git_dir,
+            env,
+            folder: None,
+        }
+    }
+
+    /// No metadata exists. Resolve global and system configuration in the
+    /// live folder and keep repository-specific commands tied to its .git.
+    pub(crate) fn folder(root: &Path, env: UserEnv) -> UserGit {
+        UserGit {
+            git_dir: root.join(".git"),
+            env,
+            folder: Some(root.to_owned()),
+        }
     }
 
     pub fn git_dir(&self) -> &Path {
@@ -610,6 +625,14 @@ impl UserGit {
     }
 
     fn command(&self, sub: &str) -> Command {
+        if sub == "config"
+            && let Some(root) = &self.folder
+        {
+            let mut cmd = base_command(root);
+            self.env.apply(&mut cmd);
+            cmd.arg(sub);
+            return cmd;
+        }
         let mut cmd = base_command(&self.git_dir);
         self.env.apply(&mut cmd);
         cmd.arg(git_dir_arg(&self.git_dir)).arg(sub);

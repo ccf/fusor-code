@@ -4,7 +4,7 @@ use crate::common::{Env, OPENAI_TEST_KEY};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::Output;
 
 pub fn command(env: &Env, format: &str) -> assert_cmd::Command {
@@ -88,11 +88,21 @@ fn delegated(env: &Env) -> String {
         |cg| format!(r#","cgroup":"{}/fusor-<<LEAD>>-t1""#, cg.dir().display()),
     );
     let repo = env.repo_path();
+    let project = repo.metadata().unwrap();
+    let git = repo.join(".git").metadata().unwrap();
+    let identity = format!(
+        r"{}:{}\n{2}:{3}\n{2}:{3}\n",
+        project.dev(),
+        project.ino(),
+        git.dev(),
+        git.ino()
+    );
     let hash = sha256(repo.join(".git").as_os_str().as_encoded_bytes());
     let settings = sha256(&fs::read(env.fusor_dir().join("settings.json")).unwrap());
     let side = &env.child_dirs()[0];
     fixture
         .replace("<<PREFIX>>", prefix)
+        .replace("<<IDENTITY>>", &identity)
         .replace("<<MANAGED>>", managed)
         .replace("<<CGROUP>>", &cgroup)
         .replace("<<REPO_HASH>>", &hash[..16])

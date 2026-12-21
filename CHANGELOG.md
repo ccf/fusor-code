@@ -7,10 +7,20 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
+- A sidekick can edit in a trusted folder without a repository or before
+  the first commit. Fusor uses Git to keep private history outside the
+  folder and leaves staged changes alone. Use `fusor land diff <landing>`
+  to inspect the saved change, even if the folder or its history changed.
 - The lead can search and load local skills in chat and `-p`. A short index
   keeps unused instructions out of requests. Run `fusor config` to see which
   skills are available and where they came from. Shell substitutions and
   direct slash commands are still unavailable.
+
+### Changed
+
+- Opening the session store upgrades it to schema 6 to record folder and
+  Git identities. This version reads earlier sessions. Older versions
+  refuse to open the upgraded store.
 
 ## [0.6.0] - 2026-12-20
 

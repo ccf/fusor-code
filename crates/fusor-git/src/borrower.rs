@@ -138,7 +138,9 @@ impl FreshBorrower {
         let built = (|| {
             harness.pin(pin, at)?;
             pinned = true;
-            let head = if drop.is_empty() {
+            // A private tree can be clean while its parents still contain
+            // retired paths. Always give it a fresh root commit.
+            let head = if drop.is_empty() && harness.git().pinned.is_none() {
                 at.clone()
             } else {
                 let fpin = crate::fusorignore::filtered_pin(pin);
@@ -258,6 +260,7 @@ pub struct BorrowerFactory {
     harness: Arc<HarnessRepo>,
     tasks_root: TasksRoot,
     ignore: Option<Arc<SessionIgnore>>,
+    user: Option<crate::UserRepo>,
 }
 
 impl BorrowerFactory {
@@ -267,7 +270,14 @@ impl BorrowerFactory {
             harness,
             tasks_root: tasks_root.clone(),
             ignore: None,
+            user: None,
         }
+    }
+
+    /// Refuse a checkout if its private base is no longer safe.
+    pub fn with_user(mut self, user: crate::UserRepo) -> Self {
+        self.user = Some(user);
+        self
     }
 
     /// The factory, leaving out what `ignore` lists too.
@@ -279,6 +289,11 @@ impl BorrowerFactory {
 
 impl CheckoutFactory for BorrowerFactory {
     fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError> {
+        if let Some(user) = &self.user
+            && user.is_private()
+        {
+            user.check_base(&self.harness, at)?;
+        }
         let drop = crate::fusorignore::checkout_drops(&self.harness, at, self.ignore.as_deref())?;
         Ok(
             FreshBorrower::build_filtered(&self.harness, &self.tasks_root, dir, pin, at, &drop)?

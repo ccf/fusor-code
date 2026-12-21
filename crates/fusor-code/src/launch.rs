@@ -153,7 +153,7 @@ fn role_lines(
 }
 
 const NO_HISTORY: &str =
-    "This folder has no Git history. Your sidekick can scout and the lead can make edits.";
+    "This folder has no Git history. Fusor will keep its own outside the folder for edits.";
 const NO_GIT: &str = "Git is unavailable. Your sidekick can scout and the lead can make edits.";
 const PRIVATE_EDITS: &str = "Your sidekick scouts in this folder. Edits use a private copy.";
 
@@ -161,8 +161,7 @@ const PRIVATE_EDITS: &str = "Your sidekick scouts in this folder. Edits use a pr
 /// paths and Git's stderr, which the folder controls.
 pub(crate) fn private_repo(paths: &fusor_config::ConfigPaths) -> Result<UserRepo, &'static str> {
     use fusor_git::GitError;
-    let repo = UserRepo::discover(&paths.project_root).map_err(|error| match error {
-        GitError::NoCommits(_) | GitError::NotAWorkTree(_) => NO_HISTORY,
+    let repo = UserRepo::discover_for_edits(&paths.project_root).map_err(|error| match error {
         GitError::Refused(reason) if reason.starts_with("delegation does not support core.autocrlf=true") =>
             "Git is unavailable. Your sidekick can scout and the lead can make edits. Private copies do not support core.autocrlf=true.",
         _ => NO_GIT,
@@ -175,8 +174,13 @@ pub(crate) fn private_repo(paths: &fusor_config::ConfigPaths) -> Result<UserRepo
             "FUSOR_TASKS_DIR is not a directory. Your sidekick can scout and the lead can make edits.",
         );
     }
-    let repos = paths.fusor_dir.join("repos");
-    if repos.exists() && !repos.is_dir() {
+    let repos = paths.fusor_dir.join(if repo.is_private() {
+        "folders"
+    } else {
+        "repos"
+    });
+    if (repo.is_private() && paths.snapshot_dirs().is_err()) || (repos.exists() && !repos.is_dir())
+    {
         return Err(
             "Private copy storage is unavailable. Your sidekick can scout and the lead can make edits.",
         );
@@ -1089,7 +1093,8 @@ async fn assemble(
         may_delegate && with_flag(settings.sidekick_choice(), sidekick_flag) != Some("none");
     let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
     let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
-    let scout_only = wants_sidekick && user_repo.is_none();
+    // Keep the existing solo fallback for a missing sidekick before the first commit.
+    let scout_only = wants_sidekick && user_repo.as_ref().is_none_or(UserRepo::is_private);
     let ctx = crate::launch_plan::Interactive {
         launch: &launch,
         selection: &selection,
@@ -1627,6 +1632,10 @@ async fn assemble(
         }
         role_lines.push('\n');
         role_lines.push_str(copy_note.unwrap_or(PRIVATE_EDITS));
+        if copy_note.is_none() && user_repo.as_ref().is_some_and(UserRepo::is_private) {
+            role_lines.push('\n');
+            role_lines.push_str(NO_HISTORY);
+        }
         if print && args.land.is_none() && copy_note.is_none() {
             role_lines.push_str("\nDelegated edits will be held for you. Use --land in-place to apply them automatically.");
         }
@@ -3333,7 +3342,7 @@ pub(crate) mod tests {
 
         use crate::Command::{Login, Logout};
         assert!(access::installed().is_some());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 5);
+        assert_eq!(fusor_store::SCHEMA_VERSION, 6);
         let parse = |argv: &[&str]| {
             crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };
@@ -5015,16 +5024,17 @@ pub(crate) mod tests {
                     let tasks = p.paths.tasks_dir.join("unused");
                     p.paths.tasks_dir = tasks.clone();
                     let copy_root = p.paths.fusor_dir.join("repos");
+                    let histories = p.paths.fusor_dir.join("folders");
                     let mut launch = prepare_in(p, &args(&argv), kind).await.unwrap();
                     assert_eq!(launch.sup.is_some(), paired, "{history} {kind:?} {argv:?}");
                     assert_eq!(launch.sidekick.is_some(), paired);
                     assert_eq!(launch.deps.tools.get("Delegate").is_some(), paired);
                     if paired {
-                        assert!(launch.role_lines.contains(if history == "commit" {
-                            "Your sidekick scouts in this folder. Edits use a private copy."
-                        } else {
-                            "This folder has no Git history. Your sidekick can scout and the lead can make edits."
-                        }));
+                        assert!(launch.role_lines.contains(PRIVATE_EDITS));
+                        assert_eq!(
+                            launch.role_lines.contains("This folder has no Git history. Fusor will keep its own outside the folder for edits."),
+                            history != "commit"
+                        );
                     } else if flags == ["--no-trust"] {
                         assert!(launch.first_run.notes.iter().any(|line| line == "The lead works alone because this session started without the folder's files."));
                     }
@@ -5034,7 +5044,7 @@ pub(crate) mod tests {
                     session.run("hello".into(), launch.cancel.clone()).await;
                     let request = &fake.requests()[0];
                     assert_eq!(request.tools.iter().any(|t| t.name == "Delegate"), paired);
-                    assert!(!tasks.exists() && !copy_root.exists());
+                    assert!(!tasks.exists() && !copy_root.exists() && !histories.exists());
                     launch.cancel.cancel();
                 }
             }
