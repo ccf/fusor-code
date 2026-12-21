@@ -32,6 +32,8 @@ use crate::{Launch, exit};
 pub struct Tally {
     pub usage: Usage,
     pub cost_usd: Option<Decimal>,
+    /// Preserve priced attempts even when another attempt on this model is unknown.
+    known: Option<Decimal>,
 }
 
 impl Default for Tally {
@@ -39,15 +41,47 @@ impl Default for Tally {
         Self {
             usage: Usage::default(),
             cost_usd: Some(Decimal::ZERO),
+            known: Some(Decimal::ZERO),
         }
     }
 }
 
 impl Tally {
     fn add(&mut self, usage: &Usage, cost: Option<Decimal>) {
-        self.usage.add(usage);
+        self.absorb(&Self {
+            usage: *usage,
+            cost_usd: cost,
+            known: Some(cost.unwrap_or_default()),
+        });
+    }
+
+    fn absorb(&mut self, other: &Self) {
+        self.usage.add(&other.usage);
         // A sum past `Decimal::MAX`, which only a crafted log holds, is unknown too.
-        self.cost_usd = self.cost_usd.zip(cost).and_then(|(a, b)| a.checked_add(b));
+        self.cost_usd = self
+            .cost_usd
+            .zip(other.cost_usd)
+            .and_then(|(a, b)| a.checked_add(b));
+        self.known = self
+            .known
+            .zip(other.known)
+            .and_then(|(a, b)| a.checked_add(b));
+    }
+
+    pub fn partial_note(&self) -> String {
+        self.partial_usd()
+            .map_or_else(String::new, |known| format!(" (${known} known)"))
+    }
+
+    fn partial_usd(&self) -> Option<Decimal> {
+        self.known
+            .filter(|known| self.cost_usd.is_none() && !known.is_zero())
+    }
+
+    fn include_known(&self, row: &mut Value) {
+        if let Some(known) = self.partial_usd() {
+            row["known_cost_usd"] = decimal_json(Some(known));
+        }
     }
 
     /// The final stream-json line keeps this shape. Other JSON tallies also carry
@@ -472,7 +506,12 @@ impl Summary {
 
     /// Use each receipt's recorded charge. It belongs to the requested model,
     /// even if a different model or payer is now in use.
-    fn critic_usage(id: &SessionId, log: &[LogRecord], details: &mut CriticDetails) -> Self {
+    fn critic_usage(
+        id: &SessionId,
+        log: &[LogRecord],
+        details: &mut CriticDetails,
+        live: bool,
+    ) -> Self {
         let mut s = Self::default();
         for receipt in fusor_agent::critic_receipts(log) {
             let LogEvent::CriticFinished {
@@ -515,6 +554,19 @@ impl Summary {
                 s.add(id, &key, row_family(&key), &usage, *cost_usd);
             }
         }
+        // Match the interruption receipt that resume will write. Before
+        // then the request is the only durable evidence of model and payer.
+        for (_, request) in fusor_agent::unfinished_critic_requests(log, live) {
+            details.failure_reasons.push("interrupted".into());
+            let key = request.model.to_string();
+            if request.access == Access::Plan {
+                s.plan_usage.entry(key).or_default().failed += 1;
+            } else {
+                s.cost_issue
+                    .get_or_insert_with(|| "a metered critic attempt has no receipt".into());
+                s.add(id, &key, row_family(&key), &Usage::default(), None);
+            }
+        }
         s
     }
 
@@ -528,9 +580,46 @@ impl Summary {
         id: &SessionId,
         prices: &PriceTable,
     ) -> Result<Self, StoreError> {
-        let lead_log = store.read_log(id)?;
-        let mut s = Self::from_log(id, &lead_log, prices)?;
-        let critic = Self::critic_usage(id, &lead_log, &mut s.critic);
+        let mut log = store.read_log(id)?;
+        let live = loop {
+            if fusor_agent::unfinished_critic_requests(&log, false)
+                .next()
+                .is_none()
+            {
+                break false;
+            }
+            if store.is_live(id)? {
+                break true;
+            }
+            // The writer may have finished and released the lock since the
+            // first read. Check for a late receipt before declaring a crash.
+            let newer = store.read_log(id)?;
+            if newer.len() == log.len() {
+                break false;
+            }
+            log = newer;
+        };
+        Self::summarize(store, id, prices, &log, live)
+    }
+
+    /// The caller owns the lock but hasn't started a new run yet.
+    pub(crate) fn for_reopen(
+        store: &SessionStore,
+        id: &SessionId,
+        prices: &PriceTable,
+    ) -> Result<Self, StoreError> {
+        Self::summarize(store, id, prices, &store.read_log(id)?, false)
+    }
+
+    fn summarize(
+        store: &SessionStore,
+        id: &SessionId,
+        prices: &PriceTable,
+        lead_log: &[LogRecord],
+        live: bool,
+    ) -> Result<Self, StoreError> {
+        let mut s = Self::from_log(id, lead_log, prices)?;
+        let critic = Self::critic_usage(id, lead_log, &mut s.critic, live);
         // Snapshot the lead's own rows before combining the roles by model.
         s.lead_models = s.models.clone();
         s.absorb_usage(&critic);
@@ -582,7 +671,7 @@ impl Summary {
         if let Ok(journal) = store.read_journal(id) {
             s.delegation_share = delegation_share(&journal);
             s.router_overrides = router_overrides(&journal);
-            s.wasted_usd = wasted(&journal, &lead_log, &spend, prices);
+            s.wasted_usd = wasted(&journal, lead_log, &spend, prices);
         }
         // Sessions that could not be listed, or that may be unread children, may hold wasted
         // spend: unknown, never a figure from the sessions that were read.
@@ -594,15 +683,12 @@ impl Summary {
 
     fn absorb_usage(&mut self, c: &Summary) {
         for (model, t) in &c.models {
-            self.models
-                .entry(model.clone())
-                .or_default()
-                .add(&t.usage, t.cost_usd);
+            self.models.entry(model.clone()).or_default().absorb(t);
         }
         for (model, t) in &c.plan_usage {
             self.plan_usage.entry(model.clone()).or_default().add(t);
         }
-        self.total.add(&c.total.usage, c.total.cost_usd);
+        self.total.absorb(&c.total);
         self.known_usd = self.known_usd.saturating_add(c.known_usd);
         if self.cost_issue.is_none() {
             self.cost_issue.clone_from(&c.cost_issue);
@@ -620,7 +706,7 @@ impl Summary {
             self.sidekick_models
                 .entry(model.clone())
                 .or_default()
-                .add(&t.usage, t.cost_usd);
+                .absorb(t);
         }
         for (model, e) in &c.edits {
             let mine = self.edits.entry(model.clone()).or_default();
@@ -644,6 +730,7 @@ impl Summary {
             total: Tally {
                 usage: Usage::default(),
                 cost_usd: Some(spend_usd),
+                known: Some(spend_usd),
             },
             ..Self::default()
         }
@@ -668,12 +755,20 @@ impl Summary {
         })
     }
 
+    /// The known session subtotal when an incomplete critic charge leaves
+    /// the full metered amount unknown, even on a shared model.
+    pub fn partial_with_critic(&self) -> Option<Decimal> {
+        self.total
+            .partial_usd()
+            .filter(|_| self.critic_models.values().any(|t| t.cost_usd.is_none()))
+    }
+
     pub fn critic_json(&self) -> Option<Value> {
         let d = &self.critic;
         let model = d.model.as_ref()?;
         let mut metered = Tally::default();
         for tally in self.critic_models.values() {
-            metered.add(&tally.usage, tally.cost_usd);
+            metered.absorb(tally);
         }
         let mut plan = PlanTally::default();
         for tally in self.critic_plan_usage.values() {
@@ -698,6 +793,7 @@ impl Summary {
         } else {
             result["usage"] = json!(metered.usage);
             result["cost_usd"] = decimal_json(metered.cost_usd);
+            metered.include_known(&mut result);
         }
         Some(result)
     }
@@ -755,6 +851,13 @@ impl Summary {
                 } else {
                     t.legacy_json()
                 };
+                if self
+                    .critic_models
+                    .get(m)
+                    .is_some_and(|c| c.cost_usd.is_none())
+                {
+                    t.include_known(&mut v);
+                }
                 let e = self.edits.get(m).copied().unwrap_or_default();
                 v["edit_calls"] = json!(e.calls);
                 v["edit_failures"] = json!(e.failures);
@@ -784,9 +887,7 @@ impl Summary {
         let mut out: BTreeMap<String, Tally> = BTreeMap::new();
         for (key, t) in &self.models {
             let provider = key.split_once(':').map_or(key.as_str(), |(p, _)| p);
-            out.entry(provider.to_owned())
-                .or_default()
-                .add(&t.usage, t.cost_usd);
+            out.entry(provider.to_owned()).or_default().absorb(t);
         }
         out
     }
@@ -1083,14 +1184,13 @@ fn decimal_json(d: Option<Decimal>) -> Value {
 }
 
 fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
+    let providers = s.providers();
     let mut stats = json!({
         "session_id": id.to_string(),
         "turns": s.turns,
         "models": s.models_json(true),
         // Each provider's subtotal.
-        "providers": s
-            .providers()
-            .iter()
+        "providers": providers.iter()
             .map(|(p, t)| (p.clone(), t.json()))
             .collect::<serde_json::Map<_, _>>(),
         "total": s.total.json(),
@@ -1131,8 +1231,17 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         }
         stats["plan_models"] = rows;
     }
+    if let Some(known) = s.partial_with_critic() {
+        stats["total"]["known_cost_usd"] = json!(known.to_string());
+    }
     for (model, tally) in &s.critic_models {
         stats["critic_models"][model] = tally.json();
+        tally.include_known(&mut stats["critic_models"][model]);
+        if tally.cost_usd.is_none()
+            && let Some((provider, _)) = model.split_once(':')
+        {
+            providers[provider].include_known(&mut stats["providers"][provider]);
+        }
     }
     for (model, tally) in &s.critic_plan_usage {
         stats["critic_plan_models"][model] = tally.json();
@@ -1190,10 +1299,13 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         }
         let _ = writeln!(out, " {:>12} {:>12} {cost:>14}", u.cache_read, u.output);
     };
+    let show_known = s.partial_with_critic().is_some();
     let metered_row = |out: &mut String, name: &str, t: &Tally, tiers: &[CacheTier]| {
-        let cost = t
-            .cost_usd
-            .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+        let cost = match t.cost_usd {
+            Some(cost) => cost.to_string(),
+            None if show_known => format!("unknown{}", t.partial_note()),
+            None => "unknown".to_owned(),
+        };
         row(out, name, &t.usage, tiers, &cost);
     };
     // The rows are keyed `provider:model`, so each provider's rows are together; its
@@ -1310,7 +1422,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         let amount = t
             .cost_usd
             .map_or_else(|| "unknown".into(), |c| format!("${c}{metered}"));
-        let _ = writeln!(out, "critic {model} {amount}");
+        let _ = writeln!(out, "critic {model} {amount}{}", t.partial_note());
     }
     for line in s.critic_plan_lines() {
         let _ = writeln!(out, "{line}");
@@ -1921,6 +2033,114 @@ pub(crate) mod tests {
             content_sha256: blob.sha256.clone(),
             evidence_sha256: blob.sha256,
         }
+    }
+
+    /// One paid attempt and an interrupted retry, or one interrupted plan attempt.
+    pub(crate) fn unfinished_critic(store: &SessionStore, lock: &LiveLock, access: Access) {
+        let mut request = critic_request(store, lock, access);
+        let append = |event| store.append(lock, &event).unwrap();
+        append(LogEvent::CriticStarted {
+            work: request.key.work,
+            baseline: None,
+            checkpoint: None,
+            rounds: 1,
+        });
+        if access == Access::Metered {
+            let first = append(LogEvent::CriticRequested {
+                request: Box::new(request.clone()),
+            });
+            append(LogEvent::CriticFinished {
+                request: first,
+                usage: Some(tokens(1)),
+                cost_usd: Some(Decimal::new(4, 2)),
+                billing: None,
+                duration_ms: 12,
+                outcome: Outcome::Failure("dropped".into()),
+                closed: false,
+            });
+            request.attempt = 2;
+        }
+        append(LogEvent::CriticRequested {
+            request: Box::new(request),
+        });
+    }
+
+    #[test]
+    fn an_unfinished_critic_is_unknown_after_the_run_but_preserves_paid_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lock = start(&store, None);
+        let id = *lock.id();
+        unfinished_critic(&store, &lock, Access::Metered);
+        let read = || Summary::from_session(&store, &id, &test_prices()).unwrap();
+        let live = read();
+        assert_eq!(live.total.cost_usd, Some(Decimal::new(4, 2)));
+        assert_eq!(
+            live.critic_json().unwrap()["failure_reasons"],
+            json!(["dropped"])
+        );
+        // The end record closes any unfinished attempts even while the lock remains held.
+        store
+            .append(
+                &lock,
+                &LogEvent::SessionEnded {
+                    outcome: fusor_protocol::SessionOutcome::Interrupted,
+                },
+            )
+            .unwrap();
+        let stopped = read();
+        assert_eq!(stopped.known_usd, Decimal::new(4, 2));
+        assert_eq!(stopped.total.cost_usd, None);
+        let result = print_result(&id, &stopped, &test_prices());
+        assert!(result["total_cost_usd"].is_null());
+        assert!(result["fusor"]["critic"]["cost_usd"].is_null());
+        assert_eq!(result["fusor"]["known_cost_usd"], "0.04");
+        assert_eq!(result["fusor"]["critic"]["known_cost_usd"], "0.04");
+        assert_eq!(result["fusor"]["critic"]["attempts"], 2);
+        assert_eq!(
+            result["fusor"]["critic"]["failure_reasons"],
+            json!(["dropped", "interrupted"])
+        );
+        let stats = stats_json(&id, &stopped, &test_prices());
+        assert!(stats["total"]["cost_usd"].is_null());
+        assert_eq!(stats["total"]["known_cost_usd"], "0.04");
+        let critic = &stats["critic_models"]["openai:gpt-6.3-astra"];
+        assert!(critic["cost_usd"].is_null());
+        assert_eq!(critic["known_cost_usd"], "0.04");
+        for row in [
+            &result["fusor"]["model_usage"]["openai:gpt-6.3-astra"],
+            &stats["models"]["openai:gpt-6.3-astra"],
+            &stats["providers"]["openai"],
+        ] {
+            assert!(row["cost_usd"].is_null());
+            assert_eq!(row["known_cost_usd"], "0.04");
+        }
+        let text = stats_text(&id, &stopped, &test_prices());
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("total ") && line.ends_with("unknown ($0.04 known)")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_plan_critic_remains_unmetered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lock = start(&store, None);
+        let id = *lock.id();
+        store.append(&lock, &turn("0.25", tokens(1))).unwrap();
+        unfinished_critic(&store, &lock, Access::Plan);
+        drop(lock);
+        let s = Summary::from_session(&store, &id, &test_prices()).unwrap();
+        assert_eq!(s.total.cost_usd, Some(Decimal::new(25, 2)));
+        assert!(s.cost_issue.is_none());
+        assert!(s.has_plan());
+        let critic = s.critic_json().unwrap();
+        assert_eq!(critic["billing"], "plan");
+        assert!(critic.get("cost_usd").is_none());
+        assert_eq!(critic["plan_usage"]["failed_attempts"], 1);
+        assert_eq!(critic["plan_usage"]["turns"], 0);
     }
 
     #[test]
@@ -2575,6 +2795,7 @@ pub(crate) mod tests {
                 known_usd: spend,
                 total: Tally {
                     cost_usd: Some(spend),
+                    known: Some(spend),
                     ..Tally::default()
                 },
                 ..Summary::default()

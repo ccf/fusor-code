@@ -652,3 +652,240 @@ async fn a_second_review_replaces_the_held_answer_only_after_delivery() {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Abandon {
+    Timeout,
+    Interrupt,
+    Panic,
+    Finish,
+}
+
+// Remove the rules only after the first capture validated them. The second
+// request adds new ignored names and recreates a previously converted file.
+struct RemoveRules {
+    root: PathBuf,
+    recorded: bool,
+    first: Mutex<bool>,
+}
+
+#[async_trait]
+impl Inbox for RemoveRules {
+    async fn at_safe_point(&self) -> SafePoint {
+        if std::mem::take(&mut *self.first.lock().unwrap()) {
+            fs::write(self.root.join(".gitignore"), "later-*.dat\n").unwrap();
+            fs::write(self.root.join(".gitattributes"), "converted.dat ident\n").unwrap();
+            fs::write(self.root.join("converted.dat"), "before conversion").unwrap();
+            fs::write(self.root.join(".fusorignore"), "local.dat\n").unwrap();
+        }
+        SafePoint::default()
+    }
+
+    async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        assert!(matches!(why, Pause::EndTurn | Pause::Interrupted));
+        if !self.root.join(".gitattributes").exists() {
+            return None;
+        }
+        for file in [
+            ".gitignore",
+            ".gitattributes",
+            ".fusorignore",
+            "converted.dat",
+        ] {
+            fs::remove_file(self.root.join(file)).unwrap();
+        }
+        if self.recorded {
+            // Neither snapshot can identify exclusions for this request.
+            std::os::unix::fs::symlink("missing", self.root.join(".gitignore")).unwrap();
+        }
+        Some(vec![LeadEvent::human("next request")])
+    }
+}
+
+async fn check_retained_rules(abandon: Abandon, recorded: bool) {
+    use fusor_agent::TurnInterrupt;
+    let e = review_env();
+    fs::write(e.root.join(".gitignore"), "early-*.dat\n").unwrap();
+    let critic = Arc::new(FakeProvider::new(vec![end(CLEAN), end(CLEAN)]));
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let inbox = RemoveRules {
+        root: e.root.clone(),
+        recorded,
+        first: Mutex::new(true),
+    };
+    let mut script = vec![
+        end("first answer"),
+        write("early", "early-file.dat", "hidden by first walk"),
+        write("late", "later-file.dat", "hidden by last walk"),
+        write("convert", "converted.dat", "hidden conversion"),
+        write("local", "local.dat", "hidden local rule"),
+        write("visible", "public.txt", "included edit"),
+        end("next answer"),
+    ];
+    if abandon == Abandon::Finish {
+        script.insert(1, end("checked first answer"));
+    }
+    // Withheld additions make even a clean review partial.
+    script.push(end("verified"));
+    let (mut s, _, mut live) = setup_with(&e, script, inbox, |d| {
+        d.interrupt = Some(interrupt.clone());
+        reviewed(
+            &e,
+            d,
+            critic.clone(),
+            1,
+            if abandon == Abandon::Timeout { 3 } else { 30 },
+        );
+    });
+    let (seen, observations) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    s.on_proposal(move |p| {
+        if p.goal != "first request" {
+            seen.send(matches!(p.revision, Revision::Recorded { .. }) == recorded)
+                .unwrap();
+            return;
+        }
+        let Revision::Snapshots { after, .. } = p.revision else {
+            panic!("expected snapshot")
+        };
+        seen.send(after.protects(std::path::Path::new("converted.dat")))
+            .unwrap();
+        match abandon {
+            Abandon::Panic => panic!("simulated worker failure after rule validation"),
+            Abandon::Interrupt => interrupt.fire(),
+            Abandon::Timeout => (),
+            Abandon::Finish => return,
+        }
+        // The abandoned worker is still running during the next request.
+        let _ = blocked
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+    });
+    let result = s
+        .run("first request".into(), CancellationToken::new())
+        .await;
+    drop(release);
+    assert!(observations.try_recv().unwrap());
+    assert!(observations.try_recv().unwrap());
+    let requests = critic.requests();
+    assert_eq!(
+        requests.len(),
+        if abandon == Abandon::Finish { 2 } else { 1 }
+    );
+    let input = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    assert!(input.contains("included edit"), "{input}");
+    assert!(
+        !input.contains("hidden") && !input.contains(".dat"),
+        "{input}"
+    );
+    assert_eq!(result, completed("verified"));
+    assert_eq!(
+        drain(&mut live).contains(&LiveEvent::SnapshotUnavailable),
+        recorded
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_worker_cannot_reset_session_exclusions() {
+    check_retained_rules(Abandon::Timeout, false).await;
+}
+
+#[tokio::test]
+async fn an_interrupted_worker_cannot_reset_session_exclusions() {
+    check_retained_rules(Abandon::Interrupt, false).await;
+}
+
+#[tokio::test]
+async fn a_panicked_worker_cannot_reset_session_exclusions() {
+    check_retained_rules(Abandon::Panic, false).await;
+}
+
+#[tokio::test]
+async fn recorded_edits_keep_remembered_exclusions_when_both_walks_fail() {
+    check_retained_rules(Abandon::Finish, true).await;
+    check_retained_rules(Abandon::Interrupt, true).await;
+}
+
+#[tokio::test]
+async fn a_lost_exclusion_checkpoint_cannot_enable_fresh_snapshots_on_the_next_prompt() {
+    let e = review_env();
+    let (first, _, _) = setup(&e, vec![], Messages::default());
+    let id = *first.id();
+    let seq = e
+        .store
+        .append(
+            first.lock(),
+            &LogEvent::HistoryMessage {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text("original")],
+                },
+                typed: Some(vec![0]),
+                review: None,
+                instructions: None,
+                skill_catalog: None,
+            },
+        )
+        .unwrap();
+    let damaged = e
+        .store
+        .put_blob(first.lock(), b"unreadable checkpoint")
+        .unwrap();
+    first
+        .reviews()
+        .start(Work::Request { seq, block: 0 }, None, Some(damaged), 1)
+        .unwrap();
+    drop(first);
+
+    let vars = [
+        ("HOME".into(), e.base.join("home").display().to_string()),
+        (
+            "FUSOR_HOME".into(),
+            e.base.join("fusor").display().to_string(),
+        ),
+    ]
+    .into();
+    let paths = ConfigPaths::from_env(&vars, &e.root, &StdFs::new(&vars));
+    let (mut deps, _, _) = deps_with(
+        &e,
+        vec![
+            end("resumed"),
+            write("new", "formerly-ignored", "cannot prove it is safe"),
+            end("done"),
+        ],
+        policy(&e, PermissionMode::BypassPermissions, false),
+        vec![],
+        None,
+        Arc::new(FakeClock::new()),
+    );
+    deps.session = Some(
+        CreatedSession::reopen(&e.store, &id)
+            .unwrap()
+            .with_snapshots(paths, TrustState::Trusted, true),
+    );
+    deps.inbox = Some(Arc::new(Messages {
+        waits: Mutex::new(VecDeque::from([vec![LeadEvent::human("next request")]])),
+        ..Messages::default()
+    }));
+    let critic = Arc::new(FakeProvider::default());
+    reviewed(&e, &mut deps, critic.clone(), 1, 30);
+    let (tx, mut live) = mpsc::unbounded_channel();
+    deps.live = Some(tx);
+    let mut lead = Session::resume(deps, cfg()).unwrap();
+    assert_eq!(
+        lead.run("continue".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    assert!(e.root.join("formerly-ignored").exists());
+    assert!(critic.requests().is_empty());
+    assert!(drain(&mut live).contains(&LiveEvent::SnapshotUnavailable));
+    assert!(events(&e.store, &id).iter().all(|ev| !matches!(
+        ev,
+        LogEvent::CriticStarted {
+            baseline: Some(_),
+            ..
+        }
+    )));
+}

@@ -32,7 +32,7 @@ pub use prompt::{
 };
 pub use rebuild::{
     billed_attempts, billed_costs, critic_costs, critic_receipts, has_plan_records,
-    rebuild_requests,
+    rebuild_requests, unfinished_critic_requests,
 };
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{

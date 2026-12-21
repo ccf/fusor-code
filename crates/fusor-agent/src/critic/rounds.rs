@@ -1,7 +1,7 @@
 //! Review state belongs to the lead log, independent of the current model,
 //! task attempt and (possibly compacted) conversation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fusor_protocol::critic::{Finding, Limits, Outcome, Request, RoundKey, Work};
@@ -17,6 +17,9 @@ use super::{Prepared, Report};
 #[derive(Default)]
 pub(crate) struct Book {
     work: HashMap<Work, Review>,
+    // Independent of stage: a previous resume may have closed the round
+    // without ever getting to write the missing receipt.
+    pending: BTreeMap<u64, Access>,
 }
 
 struct Review {
@@ -69,6 +72,7 @@ impl Book {
                 });
             }
             LogEvent::CriticRequested { request } => {
+                self.pending.insert(seq, request.access);
                 if let Some(r) = self.work.get_mut(&request.key.work) {
                     r.last = Some((seq, request.clone()));
                     r.stage = Stage::InFlight;
@@ -80,6 +84,7 @@ impl Book {
                 closed,
                 ..
             } => {
+                self.pending.remove(request);
                 if let Some(r) = self.lookup(*request)
                     && matches!(r.stage, Stage::InFlight)
                 {
@@ -115,13 +120,37 @@ impl Book {
         }
     }
 
-    pub(crate) fn resume(&mut self, recovered: Self) -> Vec<RoundKey> {
+    pub(crate) fn resume(
+        &mut self,
+        recovered: Self,
+        store: &SessionStore,
+        lock: &LiveLock,
+    ) -> Result<Vec<RoundKey>, StoreError> {
         // A clone may have advanced the log while we were rebuilding. Only
         // seed a freshly acquired lock from disk.
         if self.work.is_empty() {
             *self = recovered;
         }
-        self.interrupt()
+        let interrupted = self.interrupt();
+        // The original claim may already have reached its provider. Never
+        // infer a zero charge from silence or issue a receipt for a retry
+        // that was still waiting to be claimed.
+        while let Some((&request, &access)) = self.pending.first_key_value() {
+            store.append(
+                lock,
+                &LogEvent::CriticFinished {
+                    request,
+                    usage: None,
+                    cost_usd: None,
+                    billing: (access == Access::Plan).then_some(Billing::Plan),
+                    duration_ms: 0,
+                    outcome: Outcome::Failure("interrupted".into()),
+                    closed: true,
+                },
+            )?;
+            self.pending.remove(&request);
+        }
+        Ok(interrupted)
     }
 
     fn interrupt(&mut self) -> Vec<RoundKey> {

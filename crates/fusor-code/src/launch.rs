@@ -2163,7 +2163,7 @@ pub(crate) fn reopen(
         eprintln!("fusor: the session's critic changed during launch. Resume again.");
         return Err(exit::USAGE);
     }
-    let summary = stats::Summary::from_session(store, id, prices).map_err(|e| {
+    let summary = stats::Summary::for_reopen(store, id, prices).map_err(|e| {
         eprintln!("fusor: cannot read the log of session {id}: {e}");
         exit::FAILED
     })?;
@@ -4833,6 +4833,32 @@ pub(crate) mod tests {
             assert!(launch.meter.has_plan());
             // Plan history does not give this key-only resume plan access.
             assert!(launch.first_run.notes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_critic_on_reopen_restores_known_spend_and_respects_the_cap() {
+        use fusor_protocol::Access;
+        use rust_decimal::Decimal;
+        for access in [Access::Metered, Access::Plan] {
+            let f = Fixture::new();
+            let (store, id, _) = billed_session(&f).await;
+            let lock = store.lock_session(&id).unwrap().unwrap();
+            stats::tests::unfinished_critic(&store, &lock, access);
+            drop(lock);
+            let prices = stats::prices(&f.process().paths.fusor_dir).unwrap();
+            let capped = SpendMeter::new(Some(Decimal::TWO), None);
+            let opened = reopen(&store, &id, &prices, &capped, None);
+            if access == Access::Plan {
+                assert!(opened.is_ok());
+                assert!(capped.has_plan());
+                assert_eq!(capped.spent(), Decimal::ONE);
+            } else {
+                assert_eq!(opened.err(), Some(exit::REFUSED));
+                let meter = SpendMeter::new(None, None);
+                let _lead = reopen(&store, &id, &prices, &meter, None).unwrap();
+                assert_eq!(meter.spent(), Decimal::new(104, 2));
+            }
         }
     }
 

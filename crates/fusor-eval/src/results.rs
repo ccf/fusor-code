@@ -27,6 +27,12 @@ pub struct ResultRow {
     /// The agent's reported spend; `None` when unknown, never 0 for unknown.
     #[serde(serialize_with = "decimal_number")]
     pub cost_usd: Option<Decimal>,
+    /// Known charges when at least one critic attempt has unknown cost.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "decimal_number"
+    )]
+    pub known_cost_usd: Option<Decimal>,
     /// How long the agent ran.
     pub wall_clock_s: Option<f64>,
     pub num_turns: Option<u64>,
@@ -65,6 +71,7 @@ impl ResultRow {
             resolved: false,
             exit_code: None,
             cost_usd: None,
+            known_cost_usd: None,
             wall_clock_s: None,
             num_turns: None,
             usage_by_model: Value::Null,
@@ -130,6 +137,15 @@ pub fn summarize(arm: &str, rows: &[ResultRow], as_of: Timestamp) -> Value {
     });
     if unknown > 0 {
         s["unknown_cost_rows"] = json!(unknown);
+        if rows.iter().any(|r| r.known_cost_usd.is_some())
+            && let Some(known) = rows
+                .iter()
+                .filter_map(|r| r.cost_usd.or(r.known_cost_usd))
+                .try_fold(Decimal::ZERO, Decimal::checked_add)
+            && !known.is_zero()
+        {
+            s["known_cost_usd"] = decimal_json(Some(known));
+        }
     } else if total.is_none() {
         // Every row's cost is known, so the sum overflowed.
         s["cost_overflow"] = json!(true);

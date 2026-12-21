@@ -856,7 +856,7 @@ impl Session {
             let mut book = guard(&reviews);
             deps.store.append(&lock, &start)?;
             let interrupted = if resumed {
-                book.resume(std::mem::take(&mut replay.reviews))
+                book.resume(std::mem::take(&mut replay.reviews), &deps.store, &lock)?
             } else {
                 Vec::new()
             };

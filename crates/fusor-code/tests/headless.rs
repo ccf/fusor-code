@@ -3097,6 +3097,20 @@ fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
             .unwrap();
     }
     drop(lock);
+    let stats = env
+        .fusor()
+        .args(["stats", name, "--json"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success(), "{stats:?}");
+    let costs = json_out(&stats.stdout);
+    assert!(costs["total"]["cost_usd"].is_null(), "{costs}");
+    assert_eq!(costs["total"]["known_cost_usd"], "0.00014");
+    assert!(costs["critic_models"]["openai:gpt-6.3-astra"]["cost_usd"].is_null());
+    assert_eq!(
+        costs["models"]["anthropic:claude-opus-5-5"]["cost_usd"],
+        "0.00014"
+    );
     let old = env.log().len();
     // Resume repairs this tail. The stream must include the whole first
     // new line without printing anything from before the restart.
@@ -3143,6 +3157,13 @@ fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
     assert_eq!(lines[0]["event"]["type"], "session_resumed");
     assert_eq!(&lines[..lines.len() - 1], &env.log()[old..]);
     let result = lines.last().unwrap();
+    assert!(result["total_cost_usd"].is_null());
+    assert_eq!(result["fusor"]["known_cost_usd"], "0.00028");
+    assert!(result["fusor"]["critic"]["cost_usd"].is_null());
+    assert_eq!(
+        result["fusor"]["critic"]["failure_reasons"],
+        json!(["interrupted", "interrupted"])
+    );
     assert_eq!(result["result"], "second answer");
     assert_eq!(result["session_id"], name);
     assert_eq!(env.requests().len(), 2);

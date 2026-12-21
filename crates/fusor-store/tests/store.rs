@@ -70,6 +70,24 @@ fn open_creates_private_dirs_and_files() {
 }
 
 #[test]
+fn checking_liveness_never_cleans_a_scout_index_or_keeps_a_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let index = store
+        .log_path(&id)
+        .with_file_name("spill")
+        .join("scout-index-test");
+    fs::create_dir(&index).unwrap();
+    assert!(store.is_live(&id).unwrap());
+    drop(lock);
+    assert!(!store.is_live(&id).unwrap());
+    assert!(index.exists());
+    assert!(store.lock_session(&id).unwrap().is_some());
+    assert!(!index.exists());
+}
+
+#[test]
 fn migration_preserves_history_without_critic_delivery() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();

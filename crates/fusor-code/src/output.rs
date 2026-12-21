@@ -598,6 +598,9 @@ pub fn result_json(
     if s.has_plan() {
         value["fusor"]["plan_usage"] = known(s.plan_json());
     }
+    if let Some(known) = s.partial_with_critic() {
+        value["fusor"]["known_cost_usd"] = json!(known.to_string());
+    }
     if let Some(critic) = s.critic_json() {
         value["fusor"]["critic"] = critic;
     }
@@ -628,7 +631,10 @@ pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
     };
     role("lead", &s.lead_models);
     role("sidekick", &s.sidekick_models);
-    role("critic", &s.critic_models);
+    for (model, tally) in &s.critic_models {
+        let amount = usd(tally.cost_usd, s.total.cost_usd.is_none());
+        parts.push(format!("critic {model} {amount}{}", tally.partial_note()));
+    }
     parts.extend(s.critic_plan_lines());
     let split = if s.logged && !parts.is_empty() {
         format!(": {}", parts.join(", "))

@@ -1534,6 +1534,114 @@ mod reviews {
     }
 
     #[test]
+    fn resume_closes_only_unreceipted_attempts_and_keeps_their_payer() {
+        for access in [Access::Plan, Access::Metered] {
+            let e = env();
+            let p = prepared(&e, "goal", "draft");
+            let s = open(&e);
+            s.reviews().start(WORK, None, None, 1).unwrap();
+            let first = s
+                .reviews()
+                .claim(WORK, None, &p, access, Effort::High, Limits::default())
+                .unwrap()
+                .unwrap();
+            s.reviews()
+                .fail(first, "dropped", Some(usage()), Decimal::ONE, 12, true)
+                .unwrap();
+            let missing = s.reviews().retry(first).unwrap().unwrap();
+            let log = e.store.read_log(s.id()).unwrap();
+            assert_eq!(
+                fusor_agent::has_plan_records(&log[missing as usize..]),
+                access == Access::Plan
+            );
+            let s = resume(&e, s);
+            assert_eq!(s.reviews().interrupted().len(), 1);
+            let s = resume(&e, s);
+            assert!(s.reviews().interrupted().is_empty());
+            let log = e.store.read_log(s.id()).unwrap();
+            let plan = (access == Access::Plan).then_some(fusor_protocol::Billing::Plan);
+            let mut receipts = log
+                .iter()
+                .filter(|r| matches!(r.event, LogEvent::CriticFinished { .. }));
+            assert!(matches!(
+                receipts.next().unwrap().event,
+                LogEvent::CriticFinished {request, cost_usd, ..}
+                    if request == first && cost_usd == plan.is_none().then_some(Decimal::ONE)
+            ));
+            assert!(matches!(
+                &receipts.next().unwrap().event,
+                LogEvent::CriticFinished {
+                    request, usage: None, cost_usd: None, billing, closed: true,
+                    outcome: fusor_protocol::critic::Outcome::Failure(reason), ..
+                } if *request == missing && *billing == plan && reason == "interrupted"
+            ));
+            assert!(
+                receipts.next().is_none(),
+                "a second resume duplicated a receipt"
+            );
+            assert_eq!(
+                s.spend_usd(),
+                if plan.is_some() {
+                    Decimal::ZERO
+                } else {
+                    Decimal::ONE
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_previous_resume_without_a_receipt_stays_unknown_during_the_next_live_attempt() {
+        let e = env();
+        let p = prepared(&e, "goal", "draft");
+        let s = open(&e);
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let old = claim(&s, &p).unwrap();
+        // A crash right after logging SessionResumed can leave an older
+        // closed round without a receipt, even after the lock is taken again.
+        e.store
+            .append(
+                s.lock(),
+                &LogEvent::SessionResumed {
+                    model: cfg().model,
+                    fusor_version: "test".into(),
+                },
+            )
+            .unwrap();
+        let work = Work::Task(TaskId(2));
+        s.reviews().start(work, None, None, 1).unwrap();
+        let current = s
+            .reviews()
+            .claim(
+                work,
+                None,
+                &p,
+                Access::Metered,
+                Effort::High,
+                Limits::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let log = e.store.read_log(s.id()).unwrap();
+        let missing = |live| {
+            fusor_agent::unfinished_critic_requests(&log, live)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(missing(true), [old]);
+        assert_eq!(missing(false), [old, current]);
+        let s = resume(&e, s);
+        assert_eq!(s.reviews().interrupted().len(), 1);
+        let log = e.store.read_log(s.id()).unwrap();
+        assert_eq!(
+            fusor_agent::unfinished_critic_requests(&log, false).count(),
+            0
+        );
+        assert_eq!(fusor_agent::critic_receipts(&log).count(), 2);
+        assert_eq!(fusor_agent::critic_costs(&log).count(), 0);
+    }
+
+    #[test]
     fn resume_matches_unframed_inputs_and_requires_delivery_fix_and_changed_evidence() {
         let e = env();
         let p = prepared(&e, "goal", "draft");

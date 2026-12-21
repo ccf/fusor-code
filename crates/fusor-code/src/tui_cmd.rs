@@ -716,6 +716,29 @@ mod tests {
     }
 
     #[test]
+    fn cost_and_stats_distinguish_an_unfinished_critic_from_a_live_attempt() {
+        let (_dir, store, id, prices) = chat_with_one_turn();
+        let lock = store.lock_session(&id).unwrap().unwrap();
+        stats::tests::unfinished_critic(&store, &lock, fusor_protocol::Access::Metered);
+        assert!(cost_text(&store, &id, &prices).starts_with("cost $0.29"));
+        assert!(stats_text(&store, &id, &prices).contains("critic openai:gpt-6.3-astra $0.04"));
+        // Simulate a crash: the lock disappears without any final record.
+        drop(lock);
+        let cost = cost_text(&store, &id, &prices);
+        assert!(cost.starts_with("cost unknown"), "{cost}");
+        assert!(
+            cost.contains("lead anthropic:claude-opus-5-5 $0.25"),
+            "{cost}"
+        );
+        for text in [cost, stats_text(&store, &id, &prices)] {
+            assert!(
+                text.contains("critic openai:gpt-6.3-astra unknown ($0.04 known)"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn cost_and_stats_separate_a_critic_later_used_as_lead() {
         use fusor_protocol::critic::Outcome;
         let (_dir, store, id, prices) = chat_with_one_turn();

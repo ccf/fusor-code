@@ -140,7 +140,7 @@ impl SnapshotSource {
             may_skip_ignored: matches!(source, SourceRepo::Committed(_)),
             repo: repo.path().to_owned(),
         };
-        self.repo = Some(repo);
+        self.repo = Some(repo.into());
         Ok(snapshot)
     }
 }
