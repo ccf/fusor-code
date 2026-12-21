@@ -2651,3 +2651,304 @@ fn saved_or_settings_file_sidekick_failures_leave_only_the_lead_in_a_repository(
         }
     }
 }
+
+const CRITIC_UNAVAILABLE: &str = "Critic review is not available in this build.";
+
+#[test]
+fn an_active_critic_stops_even_a_solo_launch_before_any_request() {
+    for source in ["flag", "settings", "local", "shared", "personal"] {
+        let env = Env::new();
+        let mut cmd = env.fusor();
+        cmd.args(["-p", "hello", "--model", "opus", "--no-delegate", "--trust"]);
+        let settings = json!({"critic":{"model":"fable"}});
+        match source {
+            "flag" => {
+                cmd.args(["--critic-model", "auto", "--critic-depth", "diff"]);
+            }
+            "personal" => env.write_fusor_settings(settings),
+            _ => {
+                let file = match source {
+                    "settings" => {
+                        cmd.args(["--settings", "extra.json"]);
+                        "extra.json"
+                    }
+                    "local" => ".fusor/settings.local.json",
+                    _ => ".fusor/settings.json",
+                };
+                fs::create_dir_all(env.repo_path().join(".fusor")).unwrap();
+                fs::write(env.repo_path().join(file), settings.to_string()).unwrap();
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{source}: {out:?}");
+        assert!(
+            stderr_of(&out).contains(CRITIC_UNAVAILABLE),
+            "{source}: {out:?}"
+        );
+        assert!(out.stdout.is_empty());
+        assert!(env.requests().is_empty());
+    }
+}
+
+#[test]
+fn critic_controls_never_enable_review_and_none_overrides_a_lower_model() {
+    for source in ["controls", "local", "flag", "untrusted"] {
+        let env = Env::new();
+        let mut cmd = env.fusor();
+        cmd.args(["-p", "hello", "--model", "opus", "--no-delegate"]);
+        cmd.arg(if source == "untrusted" {
+            "--no-trust"
+        } else {
+            "--trust"
+        });
+        let dir = env.repo_path().join(".fusor");
+        fs::create_dir_all(&dir).unwrap();
+        let enabled = r#"{"critic":{"model":"fable"}}"#;
+        match source {
+            "controls" => {
+                cmd.args([
+                    "--critic-depth",
+                    "diff",
+                    "--critic-rounds",
+                    "2",
+                    "--critic-context-percent",
+                    "99",
+                    "--critic-timeout-seconds",
+                    "1",
+                    "--critic-max-findings",
+                    "1",
+                    "--critic-max-problem-chars",
+                    "2",
+                ]);
+            }
+            "flag" => {
+                fs::write(dir.join("settings.json"), enabled).unwrap();
+                cmd.args([
+                    "--settings",
+                    ".fusor/settings.json",
+                    "--critic-model",
+                    "none",
+                ]);
+            }
+            _ => {
+                fs::write(dir.join("settings.json"), enabled).unwrap();
+                if source == "local" {
+                    fs::write(
+                        dir.join("settings.local.json"),
+                        r#"{"critic":{"model":"none"}}"#,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{source}: {out:?}");
+        assert_eq!(out.stdout, b"hello\n");
+        assert_eq!(env.requests().len(), 1);
+    }
+}
+
+#[test]
+fn invalid_critic_flags_are_launch_errors() {
+    for (flag, value) in [
+        ("--critic-depth", "wide"),
+        ("--critic-timeout-seconds", "0"),
+        ("--critic-rounds", "0"),
+        ("--critic-rounds", "3"),
+        ("--critic-context-percent", "0"),
+        ("--critic-context-percent", "100"),
+        ("--critic-max-findings", "0"),
+        ("--critic-max-problem-chars", "0"),
+    ] {
+        let env = Env::new();
+        let out = env
+            .fusor()
+            .args(["-p", "hello", "--trust", flag, value])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(stderr_of(&out).contains("invalid value"), "{out:?}");
+        assert!(env.requests().is_empty());
+    }
+}
+
+#[test]
+fn critic_auto_explains_both_passes_before_stopping() {
+    let env = Env::new();
+    for (openai, expected) in [
+        (
+            true,
+            "Chose GPT-6.3 Astra because it’s available from OpenAI and your lead uses Anthropic.",
+        ),
+        (
+            false,
+            "Chose Fable 5.2 because no other provider has an available lead-tier model.",
+        ),
+    ] {
+        let mut cmd = env.fusor();
+        if openai {
+            cmd.env("OPENAI_API_KEY", OPENAI_TEST_KEY);
+        }
+        let out = cmd
+            .args([
+                "-p",
+                "hello",
+                "--model",
+                "opus",
+                "--trust",
+                "--critic-model",
+                "auto",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = stderr_of(&out);
+        assert!(
+            err.contains(expected) && err.contains(CRITIC_UNAVAILABLE),
+            "{err}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn critic_folder_fallback_is_independent_of_the_pair_and_its_effort() {
+    let env = Env::new();
+    let dir = env.repo_path().join(".fusor");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("settings.local.json"),
+        r#"{"critic":{"model":"astra"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"critic":{"model":"claude-unpriced"},"pairEffort":"low"}"#,
+    )
+    .unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let run = || {
+        env.fusor()
+            .args([
+                "-p",
+                "hello",
+                "--trust",
+                "--model",
+                "opus",
+                "--sidekick-model",
+                "haiku",
+            ])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("GPT-6.3 Astra from .fusor/settings.local.json") && err.contains("no OpenAI"),
+        "{err}"
+    );
+    assert!(
+        err.contains("claude-unpriced from .fusor/settings.json has no price"),
+        "{err}"
+    );
+    assert!(err.contains("sidekick claude-haiku-5-5"), "{err}");
+    assert_eq!(body(&env.requests()[0])["output_config"]["effort"], "low");
+
+    env.write_fusor_settings(json!({"critic":{"model":"haiku"}}));
+    let out = run();
+    assert!(stderr_of(&out).contains(CRITIC_UNAVAILABLE), "{out:?}");
+    assert_eq!(env.requests().len(), 1);
+}
+
+#[test]
+fn an_unusable_personal_or_fixed_critic_stops_print_instead_of_replacing_it() {
+    let env = Env::new();
+    env.write_fusor_settings(json!({"critic":{"model":"claude-missing"}}));
+    for (args, reason) in [
+        (&[][..], "has no price"),
+        (&["--critic-model", "best[1M]"], "different from the lead"),
+        (
+            &["--critic-model", "openrouter:anthropic/claude-opus-5.5"],
+            "different from the lead",
+        ),
+        (&["--critic-model", "astra"], "no OpenAI"),
+        (&["--critic-model", "local:test"], "outside this build"),
+    ] {
+        let out = env
+            .fusor()
+            .args(["-p", "hello", "--trust", "--model", "opus", "--no-delegate"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = stderr_of(&out);
+        assert!(
+            err.contains(reason) && !err.contains(CRITIC_UNAVAILABLE),
+            "{err}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+    assert!(env.requests().is_empty() && env.openrouter_requests().is_empty());
+}
+
+#[test]
+fn a_critic_alias_cannot_borrow_another_providers_price() {
+    let env = Env::new();
+    env.write_fusor_settings(json!({"modelAliases":{"opus":"openai:gpt-6.3-astra"}}));
+    let out = env
+        .fusor()
+        .args([
+            "-p",
+            "hello",
+            "--trust",
+            "--model",
+            "fable",
+            "--no-delegate",
+            "--critic-model",
+            "opus",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("has no price") && !err.contains(CRITIC_UNAVAILABLE),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn critic_never_reinterprets_a_refused_alias_as_the_builtin_model() {
+    let env = Env::new();
+    env.write_claude_settings(json!({"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"invalid alias"}}));
+    let run = |name| {
+        env.fusor()
+            .args([
+                "-p",
+                "hello",
+                "--trust",
+                "--model",
+                "opus",
+                "--no-delegate",
+                "--critic-model",
+                name,
+            ])
+            .output()
+            .unwrap()
+    };
+    let out = run("fable[1M]");
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        err.contains("cannot use alias fable") && !err.contains(CRITIC_UNAVAILABLE),
+        "{err}"
+    );
+    let out = run("anthropic:claude-fable-5-2");
+    assert!(stderr_of(&out).contains(CRITIC_UNAVAILABLE), "{out:?}");
+    assert!(env.requests().is_empty());
+}

@@ -30,6 +30,8 @@ pub(crate) struct Options {
     /// Preview a sidekick model or `none`.
     #[arg(long, global = true)]
     sidekick_model: Option<String>,
+    #[command(flatten)]
+    pub critic: headless::CriticArgs<true>,
     /// Resolve a solo launch.
     #[arg(long, global = true)]
     pub no_delegate: bool,
@@ -275,6 +277,44 @@ mod tests {
     use fusor_config::{TrustState, load_settings};
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn both_config_forms_read_the_critic_flags_without_a_launch() {
+        use clap::Parser;
+        let (_dir, paths, fs) = project();
+        let (settings, _) = load_settings(&paths, &fs, TrustState::Untrusted, None);
+        for command in [&["fusor", "config"][..], &["fusor", "config", "report"]] {
+            let cli = crate::Cli::try_parse_from(command.iter().copied().chain([
+                "--critic-model",
+                "auto",
+                "--critic-depth",
+                "diff",
+                "--critic-timeout-seconds",
+                "10",
+                "--critic-context-percent",
+                "80",
+                "--critic-rounds",
+                "2",
+                "--critic-max-findings",
+                "9",
+                "--critic-max-problem-chars",
+                "80",
+            ]))
+            .unwrap();
+            let Some(crate::Command::Config { options, .. }) = cli.command else {
+                unreachable!()
+            };
+            let args = options.critic;
+            assert_eq!(args.choices(&settings, None).next().unwrap().0, "auto");
+            let controls = args.controls(&settings);
+            assert_eq!(controls.depth, headless::CriticDepth::Diff);
+            assert_eq!(controls.timeout.as_secs(), 10);
+            assert_eq!(controls.context_percent, 80);
+            assert_eq!(controls.rounds, 2);
+            assert_eq!(controls.reply.max_findings, 9);
+            assert_eq!(controls.reply.max_problem_chars, 80);
+        }
+    }
 
     #[test]
     fn managed_leaves_and_rules_name_the_policy_file_even_with_flags() {

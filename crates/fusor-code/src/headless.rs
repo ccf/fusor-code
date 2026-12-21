@@ -6,6 +6,7 @@ use std::fmt::Display;
 use std::fs::File;
 use std::hash::BuildHasher;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use fusor_config::{ConfigPaths, MergedSettings, Scope, Setting, StdFs, TrustStat
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+use fusor_protocol::critic::ReplyLimits;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandMode, PlanCause};
 use fusor_protocol::{
     AgentRole, CacheIntent, Effort, ModelRef, ProviderId, SessionMeta, Timestamp,
@@ -56,6 +58,7 @@ use crate::stats::Summary;
 use crate::{exit, first_run, output};
 
 /// A resolved role model, including any context-window request.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedModel {
     /// The model at its provider, the id in full.
     pub model: ModelRef,
@@ -87,7 +90,7 @@ impl Models {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum ModelSource {
     #[default]
     Default,
@@ -190,65 +193,95 @@ pub(crate) fn with_flag<T>(setting: Option<Setting<'_, T>>, flag: Option<T>) -> 
 
 type FolderCheck<'a> = dyn Fn(&ModelRef) -> Result<(), String> + 'a;
 
-/// A single role, before the two models are paired. Only the sidekick
-/// can be disabled. A default sidekick may have a pairing label.
+/// One role before pairing. A default sidekick may have a pairing label.
 pub(crate) struct RoleChoice {
     pub model: Option<ResolvedModel>,
     pub source: ModelSource,
-    label: Option<&'static str>,
+    pub(crate) label: Option<&'static str>,
+}
+
+/// Try folder files in order. Keep every other source final, even if it
+/// fails, so the caller can offer a replacement only when allowed.
+pub(crate) fn choose_from<'a, E: Display>(
+    choices: impl Iterator<Item = (&'a str, ModelSource)>,
+    check: Option<&FolderCheck<'_>>,
+    skipped: &mut Vec<String>,
+    mut resolve: impl FnMut(Option<&str>, ModelSource) -> Result<RoleChoice, E>,
+) -> Result<RoleChoice, (ModelSource, E)> {
+    for (value, source) in choices {
+        let Some(file) = source.folder() else {
+            return resolve(Some(value), source.clone()).map_err(|e| (source, e));
+        };
+        // The defaults question deliberately ignores every folder file.
+        let Some(check) = check else { continue };
+        let (name, why) = match resolve(Some(value), source) {
+            Ok(choice) => {
+                let Some(candidate) = &choice.model else {
+                    return Ok(choice);
+                };
+                let Err(reason) = check(&candidate.model) else {
+                    return Ok(choice);
+                };
+                (fusor_tui::model_name(&candidate.model), reason)
+            }
+            Err(e) => (value.to_owned(), format!("cannot run: {e}")),
+        };
+        skipped.push(format!("{name} from {file} {why}."));
+    }
+    resolve(None, ModelSource::Default).map_err(|e| (ModelSource::Default, e))
 }
 
 impl ModelChoices<'_> {
+    /// A single named model, without any pairing defaults.
+    pub(crate) fn named(
+        &self,
+        name: &str,
+        source: &ModelSource,
+    ) -> Result<ResolvedModel, ModelRefError> {
+        let lookup = |var: &str| {
+            self.settings
+                .user_env(var)
+                .or_else(|| self.env.get(var).cloned())
+        };
+        // A bare Claude alias can have requested [1m] before the settings
+        // reader inferred OpenRouter. The saved reference already has its route.
+        let routed = (source.file().is_some() && name.starts_with("openrouter:anthropic/"))
+            .then(|| name.strip_suffix("[1m]"))
+            .flatten();
+        let Chosen::Model { mut model, one_m } = choose_ref(routed.unwrap_or(name), &lookup)?
+        else {
+            return Err(ModelRefError::Bare { name: name.into() });
+        };
+        // Infer a route only for a bare name from a settings file.
+        // A model flag or an explicit provider keeps its destination.
+        if source.file().is_some()
+            && !name.contains(':')
+            && model.provider == ProviderId::Anthropic
+            && self.available.contains(&ProviderId::OpenRouter)
+            && !self.available.contains(&ProviderId::Anthropic)
+        {
+            model = ModelRef {
+                provider: ProviderId::OpenRouter,
+                model: openrouter_claude(&model.model),
+            };
+        }
+        Ok(ResolvedModel {
+            model,
+            one_m: one_m || routed.is_some(),
+            unsupported: None,
+        })
+    }
+
     pub(crate) fn resolve(
         &self,
         role: AgentRole,
         name: Option<&str>,
         source: ModelSource,
     ) -> Result<RoleChoice, ModelError> {
-        if role == AgentRole::Sidekick && name == Some("none") {
-            return Ok(RoleChoice {
-                model: None,
-                source,
-                label: None,
-            });
-        }
-        let lookup = |var: &str| {
-            self.settings
-                .user_env(var)
-                .or_else(|| self.env.get(var).cloned())
-        };
         let mut label = None;
-        // A bare Claude alias can have requested [1m] before the settings
-        // reader inferred OpenRouter. The saved reference already has its route.
-        let routed = name
-            .filter(|n| source.file().is_some() && n.starts_with("openrouter:anthropic/"))
-            .and_then(|n| n.strip_suffix("[1m]"));
-        let model = match routed
-            .or(name)
-            .map(|n| choose_ref(n, &lookup))
-            .transpose()?
-        {
-            Some(Chosen::Model { mut model, one_m }) => {
-                // Infer a route only for a bare name from a settings file.
-                // A model flag or an explicit provider keeps its destination.
-                if source.file().is_some()
-                    && name.is_some_and(|n| !n.contains(':'))
-                    && model.provider == ProviderId::Anthropic
-                    && self.available.contains(&ProviderId::OpenRouter)
-                    && !self.available.contains(&ProviderId::Anthropic)
-                {
-                    model = ModelRef {
-                        provider: ProviderId::OpenRouter,
-                        model: openrouter_claude(&model.model),
-                    };
-                }
-                ResolvedModel {
-                    model,
-                    one_m: one_m || routed.is_some(),
-                    unsupported: None,
-                }
-            }
-            choice @ (Some(Chosen::Default | Chosen::OpusPlan) | None) => {
+        let model = match name {
+            Some("none") if role == AgentRole::Sidekick => None,
+            Some("default" | "opusplan") | None => {
                 let pair = default_pairing(self.available)?;
                 let model = match role {
                     AgentRole::Lead => pair.lead,
@@ -257,24 +290,22 @@ impl ModelChoices<'_> {
                         pair.sidekick
                     }
                 };
-                let unsupported =
-                    matches!(choice, Some(Chosen::OpusPlan)).then(|| opusplan_note(&model.model));
-                ResolvedModel {
+                let unsupported = (name == Some("opusplan")).then(|| opusplan_note(&model.model));
+                Some(ResolvedModel {
                     model,
                     one_m: false,
                     unsupported,
-                }
+                })
             }
+            Some(name) => Some(self.named(name, &source)?),
         };
         Ok(RoleChoice {
-            model: Some(model),
+            model,
             source,
             label,
         })
     }
 
-    /// Try repository choices in order, skipping only the ones that cannot
-    /// run. Every other source is final and checked by the launch planner.
     pub fn choose_role(
         &self,
         role: AgentRole,
@@ -285,36 +316,19 @@ impl ModelChoices<'_> {
             AgentRole::Lead => (self.flags.0, "--model"),
             AgentRole::Sidekick => (self.flags.1, "--sidekick-model"),
         };
-        let mut choices = self.settings.model_choices(role).peekable();
-        if let Some(name) = flag
-            && ((self.resuming && role == AgentRole::Lead)
-                || !choices.peek().is_some_and(|s| s.scope == Scope::Managed))
+        if self.resuming
+            && role == AgentRole::Lead
+            && let Some(name) = flag
         {
             return self.resolve(role, Some(name), ModelSource::Flag(key));
         }
-
-        for setting in choices {
-            let source = ModelSource::File(setting.scope, setting.file.into());
-            let Some(file) = setting.scope.folder_file() else {
-                return self.resolve(role, Some(setting.value), source);
-            };
-            // The defaults question deliberately ignores every folder file.
-            let Some(check) = check else { continue };
-            let (name, why) = match self.resolve(role, Some(setting.value), source) {
-                Ok(choice) => {
-                    let Some(candidate) = &choice.model else {
-                        return Ok(choice);
-                    };
-                    let Err(reason) = check(&candidate.model) else {
-                        return Ok(choice);
-                    };
-                    (fusor_tui::model_name(&candidate.model), reason)
-                }
-                Err(e) => (setting.value.to_owned(), format!("cannot run: {e}")),
-            };
-            skipped.push(format!("{name} from {file} {why}."));
-        }
-        self.resolve(role, None, ModelSource::Default)
+        choose_from(
+            model_sources(self.settings.model_choices(role), flag, key, None),
+            check,
+            skipped,
+            |name, source| self.resolve(role, name, source),
+        )
+        .map_err(|(_, e)| e)
     }
 
     pub fn add_sidekick(
@@ -515,6 +529,122 @@ pub(crate) fn destinations(
 /// How often `stream-json` checks the log for new events.
 const TAIL_EVERY: Duration = Duration::from_millis(100);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CriticDepth {
+    Context,
+    Diff,
+}
+
+// Only `config` passes these options on to its `report` subcommand.
+#[derive(Default, Args)]
+pub(crate) struct CriticArgs<const GLOBAL: bool = false> {
+    /// Choose a critic by alias, provider:model, auto or none (default). Review is not yet available.
+    #[arg(long, global = GLOBAL, value_name = "ID")]
+    critic_model: Option<String>,
+    /// Include surrounding code, commands and the draft (context), or only the diff.
+    #[arg(long, global = GLOBAL, value_enum)]
+    critic_depth: Option<CriticDepth>,
+    /// Seconds per round, including any retry.
+    #[arg(long, global = GLOBAL, value_parser = clap::value_parser!(u64).range(1..))]
+    critic_timeout_seconds: Option<u64>,
+    /// Percentage of the critic's window for input.
+    #[arg(long, global = GLOBAL, value_parser = clap::value_parser!(u8).range(1..=99))]
+    critic_context_percent: Option<u8>,
+    /// Review once, or allow a second round after fixes.
+    #[arg(long, global = GLOBAL, value_parser = clap::value_parser!(u8).range(1..=2))]
+    critic_rounds: Option<u8>,
+    /// Maximum findings in one reply.
+    #[arg(long, global = GLOBAL)]
+    critic_max_findings: Option<NonZeroUsize>,
+    /// Maximum characters in each problem description.
+    #[arg(long, global = GLOBAL)]
+    critic_max_problem_chars: Option<NonZeroUsize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CriticControls {
+    pub depth: CriticDepth,
+    pub timeout: Duration,
+    pub context_percent: u8,
+    pub rounds: u8,
+    pub reply: ReplyLimits,
+}
+
+impl<const GLOBAL: bool> CriticArgs<GLOBAL> {
+    pub fn controls(&self, settings: &MergedSettings) -> CriticControls {
+        let depth = self.critic_depth.map(|d| match d {
+            CriticDepth::Context => "context",
+            CriticDepth::Diff => "diff",
+        });
+        let defaults = ReplyLimits::default();
+        CriticControls {
+            depth: match with_flag(settings.critic_depth(), depth) {
+                Some("diff") => CriticDepth::Diff,
+                _ => CriticDepth::Context,
+            },
+            timeout: Duration::from_secs(
+                with_flag(
+                    settings.critic_timeout_seconds(),
+                    self.critic_timeout_seconds,
+                )
+                .unwrap_or(300),
+            ),
+            context_percent: with_flag(
+                settings.critic_context_percent(),
+                self.critic_context_percent,
+            )
+            .unwrap_or(75),
+            rounds: with_flag(settings.critic_rounds(), self.critic_rounds).unwrap_or(1),
+            reply: ReplyLimits {
+                max_findings: with_flag(
+                    settings.critic_max_findings(),
+                    self.critic_max_findings.map(NonZeroUsize::get),
+                )
+                .unwrap_or(defaults.max_findings),
+                max_problem_chars: with_flag(
+                    settings.critic_max_problem_chars(),
+                    self.critic_max_problem_chars.map(NonZeroUsize::get),
+                )
+                .unwrap_or(defaults.max_problem_chars),
+            },
+        }
+    }
+
+    pub fn choices<'a>(
+        &'a self,
+        settings: &'a MergedSettings,
+        session: Option<&'a str>,
+    ) -> impl Iterator<Item = (&'a str, ModelSource)> {
+        model_sources(
+            settings.critic_choices(),
+            self.critic_model.as_deref(),
+            "--critic-model",
+            session,
+        )
+    }
+}
+
+/// Only a folder choice can fall through. A fixed choice or a session
+/// override is final, even if it disables a role.
+fn model_sources<'a>(
+    files: impl Iterator<Item = Setting<'a, &'a str>>,
+    flag: Option<&'a str>,
+    key: &'static str,
+    session: Option<&'a str>,
+) -> impl Iterator<Item = (&'a str, ModelSource)> {
+    let mut files = files.peekable();
+    let first = files.peek().map(|s| s.scope);
+    let override_choice = match (first, flag) {
+        (Some(Scope::Managed), _) => None,
+        (_, Some(name)) => Some((name, ModelSource::Flag(key))),
+        (Some(Scope::Flag), _) => None,
+        _ => session.map(|name| (name, ModelSource::Session)),
+    };
+    override_choice
+        .into_iter()
+        .chain(files.map(|s| (s.value, ModelSource::File(s.scope, s.file.into()))))
+}
+
 #[derive(Args)]
 pub struct RunArgs {
     /// Run one prompt unattended and print the result. The prompt is read from stdin when
@@ -532,6 +662,8 @@ pub struct RunArgs {
     /// setting, else the default pairing's sidekick).
     #[arg(long, value_name = "ID")]
     pub(crate) sidekick_model: Option<String>,
+    #[command(flatten)]
+    pub(crate) critic: CriticArgs,
     /// Approve executable-config changes (build scripts, hooks, CI config) up front, so an
     /// unattended run merges and lands them. For eval and CI runs only; needs -p. Deny rules,
     /// removed tests and gate overrides still stop it.
@@ -1619,6 +1751,110 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn critic_defaults_and_depth_flag() {
+        use clap::Parser;
+        let (_dir, paths, fs) = crate::first_run::tests::project();
+        let (settings, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
+        let args: CriticArgs = CriticArgs::default();
+        assert!(args.choices(&settings, None).next().is_none());
+        assert_eq!(
+            args.choices(&settings, Some("auto")).next(),
+            Some(("auto", ModelSource::Session))
+        );
+        let controls = args.controls(&settings);
+        assert_eq!(controls.depth, CriticDepth::Context);
+        assert_eq!(controls.timeout, Duration::from_secs(300));
+        assert_eq!(controls.context_percent, 75);
+        assert_eq!(controls.rounds, 1);
+        assert_eq!(
+            controls.reply,
+            fusor_protocol::critic::ReplyLimits::default()
+        );
+        let args = crate::Cli::parse_from(["fusor", "--critic-depth", "diff"])
+            .run
+            .critic;
+        assert_eq!(args.controls(&settings).depth, CriticDepth::Diff);
+        assert!(args.choices(&settings, None).next().is_none());
+    }
+
+    #[test]
+    fn critic_policy_flags_settings_session_and_saved_choices_resolve_per_key() {
+        use clap::Parser;
+        use std::fs;
+        let (_dir, mut paths, fs) = crate::first_run::tests::project();
+        paths.managed_dir = Some(paths.home.clone());
+        let managed = paths.home.join("managed-settings.json");
+        let file = paths.home.join("extra.json");
+        let local = paths.project_root.join(".fusor");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&paths.fusor_dir).unwrap();
+        fs::write(
+            &managed,
+            r#"{"critic":{"model":"none","rounds":2,"depth":"diff"}}"#,
+        )
+        .unwrap();
+        let (policy, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
+        let defaults: CriticArgs = CriticArgs::default();
+        assert_eq!(
+            defaults.choices(&policy, None).next(),
+            Some(("none", ModelSource::File(Scope::Managed, managed.clone())))
+        );
+        fs::write(
+            &file,
+            r#"{"critic":{"model":"sol","timeoutSeconds":20,"maxFindings":3}}"#,
+        )
+        .unwrap();
+        fs::write(
+            local.join("settings.local.json"),
+            r#"{"critic":{"model":"none"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.fusor_dir.join("settings.json"),
+            r#"{"critic":{"model":"fable","maxProblemChars":42,"maxFindings":1}}"#,
+        )
+        .unwrap();
+        let args = crate::Cli::parse_from([
+            "fusor",
+            "--critic-model",
+            "auto",
+            "--critic-rounds",
+            "1",
+            "--critic-depth",
+            "context",
+            "--critic-timeout-seconds",
+            "90",
+            "--critic-context-percent",
+            "50",
+        ])
+        .run
+        .critic;
+        let (s, _) = load_settings(&paths, &fs, TrustState::Trusted, Some(&file));
+        assert!(matches!(
+            args.choices(&s, Some("opus")).next(),
+            Some(("none", ModelSource::File(Scope::Managed, _)))
+        ));
+        let controls = args.controls(&s);
+        assert_eq!(controls.depth, CriticDepth::Diff);
+        assert_eq!(controls.rounds, 2);
+        assert_eq!(controls.timeout, Duration::from_secs(90));
+        assert_eq!(controls.context_percent, 50);
+        assert_eq!(controls.reply.max_findings, 3);
+        assert_eq!(controls.reply.max_problem_chars, 42);
+        fs::remove_file(managed).unwrap();
+        let (s, _) = load_settings(&paths, &fs, TrustState::Trusted, Some(&file));
+        assert_eq!(args.choices(&s, Some("opus")).next().unwrap().0, "auto");
+        let args: CriticArgs = CriticArgs::default();
+        assert_eq!(args.choices(&s, Some("opus")).next().unwrap().0, "sol");
+        let (s, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
+        assert!(matches!(
+            args.choices(&s, Some("opus")).next(),
+            Some(("opus", ModelSource::Session))
+        ));
+        assert_eq!(args.choices(&s, None).next().unwrap().0, "none");
+    }
 
     mod final_output {
         use super::*;

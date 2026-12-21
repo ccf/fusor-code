@@ -665,6 +665,7 @@ mod tests {
     const USAGE: &str = "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.";
     const BUDGET: &str = "Your dollar budget does not count ChatGPT plan turns.";
     const SIGNED_IN: &str = "Signed in with ChatGPT.";
+    const CRITIC_UNAVAILABLE: &str = "Critic review is not available in this build.";
 
     fn expected_notice(capped: bool) -> String {
         if capped {
@@ -701,6 +702,11 @@ mod tests {
             p.paths.fusor_dir = self.r.dir.path().into();
             p.env.insert("OPENAI_API_KEY".into(), SPARE.into());
             p
+        }
+
+        async fn no_requests(&self) {
+            assert!(self.responses.bodies().await.is_empty());
+            self.r.no_requests().await;
         }
 
         async fn run(
@@ -1208,6 +1214,98 @@ mod tests {
             run.cancel.cancel();
             assert!(source.unwrap().drain(WAIT).await);
         }
+    }
+
+    #[tokio::test]
+    async fn print_stops_for_a_folder_critic_before_checking_the_plan() {
+        if let Some((_, err)) = first_output() {
+            assert!(err.contains(CRITIC_UNAVAILABLE), "{err}");
+            assert!(!err.contains("Could not check"), "{err}");
+            return;
+        }
+        let mut b = Local::new().await;
+        b.responses = FakeResponses::start().await;
+        b.responses
+            .models(json!({"data":[{"id":"gpt-6.2-sol"}]}))
+            .await;
+        let mut p = b.process();
+        p.env.remove("OPENAI_API_KEY");
+        let folder = p.paths.project_root.join(".fusor");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("settings.json"),
+            r#"{"critic":{"model":"sol"}}"#,
+        )
+        .unwrap();
+        let flags = ["-p", "hello", "--model", "opus", "--no-delegate"];
+        assert_eq!(b.prepare(p, &flags, None, None).await.err(), Some(2));
+        b.no_requests().await;
+    }
+
+    #[tokio::test]
+    async fn chat_stops_for_a_local_critic_before_checking_the_plan() {
+        if let Some((_, err)) = first_output() {
+            assert!(err.contains(CRITIC_UNAVAILABLE), "{err}");
+            return;
+        }
+        let b = Local::new().await;
+        let flags = [
+            "--model",
+            "opus",
+            "--no-delegate",
+            "--critic-model",
+            "fable",
+        ];
+        assert_eq!(b.run(&flags, None).await.err(), Some(2));
+        b.no_requests().await;
+    }
+
+    #[tokio::test]
+    async fn critic_auto_explains_only_a_locally_available_pick_before_preflight() {
+        if let Some((_, err)) = first_output() {
+            assert_eq!(err.matches(CRITIC_UNAVAILABLE).count(), 2, "{err}");
+            assert_eq!(err.matches("Chose ").count(), 1, "{err}");
+            assert!(err.contains("Chose Fable 5.2 because it’s available from Anthropic and your lead uses OpenAI."), "{err}");
+            return;
+        }
+        let b = Local::new().await;
+        for lead in ["luna", "opus"] {
+            let flags = [
+                "-p",
+                "hi",
+                "--model",
+                lead,
+                "--no-delegate",
+                "--critic-model",
+                "auto",
+            ];
+            assert_eq!(b.run(&flags, None).await.err(), Some(2));
+        }
+        b.no_requests().await;
+    }
+
+    #[tokio::test]
+    async fn print_still_skips_ineligible_or_overridden_folder_critics_with_a_plan() {
+        let b = Local::new().await;
+        let folder = b.process().paths.project_root.join(".fusor");
+        fs::create_dir_all(&folder).unwrap();
+        for (name, flags) in [
+            ("best[1M]", &[][..]),
+            ("openai:unpriced", &[]),
+            ("sol", &["--critic-model", "none"]),
+        ] {
+            fs::write(
+                folder.join("settings.json"),
+                json!({"critic":{"model":name}}).to_string(),
+            )
+            .unwrap();
+            let mut args = vec!["-p", "hello", "--model", "opus", "--no-delegate"];
+            args.extend_from_slice(flags);
+            let (run, source) = b.run(&args, None).await.unwrap();
+            assert!(source.is_none());
+            run.cancel.cancel();
+        }
+        b.no_requests().await;
     }
 
     #[tokio::test]

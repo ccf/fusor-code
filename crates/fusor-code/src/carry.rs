@@ -934,6 +934,11 @@ impl Proposal {
         Ok(proposal)
     }
 
+    /// Named choices outside the pair must also respect a refused alias import.
+    pub fn refused_alias(&self, name: &str) -> Option<String> {
+        self.blocked.get(model_alias(name)?).cloned()
+    }
+
     /// Check the name that actually wins for each active role. A higher
     /// choice, a skipped repository model, or a literal ID can make a
     /// refused override irrelevant to this launch.

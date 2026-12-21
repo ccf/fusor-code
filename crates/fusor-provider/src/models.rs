@@ -201,6 +201,36 @@ pub fn openrouter_claude(id: &str) -> String {
     format!("anthropic/{}", dotted.as_deref().unwrap_or(id))
 }
 
+fn upstream_parts(model: &ModelRef) -> (&str, &str) {
+    if model.provider != ProviderId::OpenRouter {
+        return (model.provider.as_str(), &model.model);
+    }
+    let slug = model.model.strip_prefix('~').unwrap_or(&model.model);
+    if let Some(row) = crate::catalogue::find(ProviderId::OpenRouter, slug) {
+        return (row.direct.0.as_str(), row.direct.1);
+    }
+    // Personal price rows can name routes outside the catalogue.
+    slug.split_once('/')
+        .filter(|(vendor, _)| !vendor.is_empty())
+        .unwrap_or(("", slug))
+}
+
+/// The direct provider or the vendor named by an OpenRouter slug.
+pub fn upstream(model: &ModelRef) -> &str {
+    upstream_parts(model).0
+}
+
+/// Compare resolved model identities without changing the route used for
+/// pricing or access. Alias and window resolution precede this comparison.
+pub fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
+    let (vendor, left) = upstream_parts(a);
+    let (other, right) = upstream_parts(b);
+    vendor == other
+        && (left == right
+            || (vendor == ProviderId::Anthropic.as_str()
+                && openrouter_claude(left) == openrouter_claude(right)))
+}
+
 /// Retired model ids and the model to try instead. The ids are those Anthropic's model
 /// deprecations page lists as retired (checked 2026-12-14). The replacement is the current
 /// model of the same tier, which can be newer than the one that page names. The table is
@@ -274,6 +304,62 @@ mod tests {
 
     fn none(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn model_identity_follows_the_upstream_across_routes() {
+        for (direct, route, vendor) in [
+            ("best[1M]", "anthropic/claude-opus-5.5", "anthropic"),
+            ("luna", "openai/gpt-6-luna", "openai"),
+            ("openai:custom", "~openai/custom", "openai"),
+            (
+                "anthropic:claude-other-1-2",
+                "anthropic/claude-other-1.2",
+                "anthropic",
+            ),
+        ] {
+            let direct = parse_model_ref(direct, &none).unwrap();
+            let routed = parse_model_ref(&format!("openrouter:{route}"), &none).unwrap();
+            assert_eq!(upstream(&direct), vendor);
+            assert_eq!(upstream(&routed), vendor);
+            assert!(same_model(&direct, &routed));
+            assert!(same_model(&routed, &direct));
+        }
+    }
+
+    #[test]
+    fn model_identity_is_transitive_across_anthropic_spellings() {
+        for (id, slug) in [
+            ("claude-opus-5-5", "anthropic/claude-opus-5.5"),
+            ("claude-other-1-2", "~anthropic/claude-other-1.2"),
+        ] {
+            let direct = parse_model_ref(id, &none).unwrap();
+            let dashed = parse_model_ref(&format!("openrouter:anthropic/{id}"), &none).unwrap();
+            let dotted = parse_model_ref(&format!("openrouter:{slug}"), &none).unwrap();
+            assert!(same_model(&direct, &dashed));
+            assert!(same_model(&direct, &dotted));
+            assert!(same_model(&dashed, &dotted));
+            assert!(same_model(&dotted, &dashed));
+        }
+    }
+
+    #[test]
+    fn model_identity_keeps_versions_and_vendors_distinct() {
+        let model = |s| parse_model_ref(s, &none).unwrap();
+        let opus = model("opus");
+        assert!(same_model(&opus, &model("anthropic:best[1m]")));
+        assert!(!same_model(
+            &opus,
+            &model("openrouter:anthropic/claude-opus-5.4")
+        ));
+        assert!(!same_model(
+            &model("openai:custom"),
+            &model("anthropic:custom")
+        ));
+        let other = model("openrouter:vendor/custom");
+        assert_eq!(upstream(&other), "vendor");
+        assert!(!same_model(&other, &model("openrouter:openai/custom")));
+        assert!(same_model(&other, &model("openrouter:~vendor/custom")));
     }
 
     fn anthropic(id: &str, one_m: bool) -> Chosen {

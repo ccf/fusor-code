@@ -4,6 +4,7 @@
 //! This is the leaf crate: it depends on no other workspace crate.
 
 mod cache;
+pub mod critic;
 mod event;
 pub mod evidence;
 pub mod journal;

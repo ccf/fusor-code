@@ -6,6 +6,7 @@ mod config_cmd;
 
 mod chatgpt;
 mod credentials;
+mod critic;
 mod defaults;
 mod first_run;
 mod headless;

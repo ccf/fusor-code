@@ -455,11 +455,11 @@ impl PriceTable {
         })
     }
 
-    /// The price of `model` at its provider: the `provider:model` key, else, for an
-    /// Anthropic model, the bare model id (Ruling P2).
+    /// Try `provider:model` first, then a bare Anthropic id (Ruling P2).
+    /// A literal id containing `:` would match a qualified price row.
     pub fn lookup_ref(&self, model: &ModelRef) -> Option<&ModelPrice> {
         self.lookup(&model.to_string()).or_else(|| {
-            (model.provider == ProviderId::Anthropic)
+            (model.provider == ProviderId::Anthropic && !model.model.contains(':'))
                 .then(|| self.lookup(&model.model))
                 .flatten()
         })
