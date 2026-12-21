@@ -1302,7 +1302,7 @@ async fn finish_takeover_refuses_while_processes_run_in_the_task_directory() {
     take_over(&h, "t1").await;
     fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
     let mut child = std::process::Command::new("sleep")
-        .arg("30")
+        .arg("300")
         .current_dir(work(&h, 1))
         .spawn()
         .unwrap();
@@ -1343,22 +1343,17 @@ async fn finish_takeover_journals_what_it_killed() {
     );
     fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
     let mut child = std::process::Command::new("sleep")
-        .arg("60")
+        .arg("300")
         .current_dir("/")
         .stdin(fs::File::open(h.task_dir(1).join("mark")).unwrap())
         .spawn()
         .unwrap();
     let pid = child.id() as i32;
     let out = review(&h, "finish_takeover", "t1", json!({})).await;
-    // The reap killed it: it has exited (bounded, so a survivor fails rather than hangs).
-    let end = std::time::Instant::now() + Duration::from_secs(30);
-    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < end {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let survived = matches!(child.try_wait(), Ok(None));
+    let killed = common::was_killed(&mut child).await;
     let _ = child.kill();
     let _ = child.wait();
-    assert!(!survived, "the marked process survived finish_takeover");
+    assert!(killed, "the marked process survived finish_takeover");
     assert!(!out.is_error, "{}", out.content);
     let j = h.journal();
     // Journalled by finish_takeover's own reap: before the move it makes.

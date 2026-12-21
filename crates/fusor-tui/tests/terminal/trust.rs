@@ -168,6 +168,7 @@ fn a_bare_fusor_in_a_fresh_repository_asks_then_opens_the_chat_on_a_real_termina
 // Watch for an unexpected redraw beyond the reader's 50 ms key hold. Ctrl+C
 // works even during a pause or a burst.
 fn still_on_first_row(mut rig: Rig) {
+    rig.wait_for_input_consumed();
     let deadline = Instant::now() + Duration::from_millis(250);
     while rig.read(deadline).is_ok() {
         assert!(!rig.screen().contains("❯ 2."), "{}", rig.screen());
@@ -182,7 +183,7 @@ fn keys_typed_before_the_question_answer_nothing() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project");
     let mut cmd = CommandBuilder::new("sh");
-    cmd.args(["-c", r#"echo '[rig shell]'; sleep 1; exec "$0""#]);
+    cmd.args(["-c", r#"echo '[rig shell]'; read -r line; exec "$0""#]);
     cmd.arg(fusor());
     let mut rig = Rig::start_command(
         open(100),
@@ -193,7 +194,8 @@ fn keys_typed_before_the_question_answer_nothing() {
         &[KEY, ACTIVE],
         "[rig shell]",
     );
-    rig.send("\x1b[B");
+    // A single write releases the shell's line read and queues Down for Fusor.
+    rig.send("\r\x1b[B");
     rig.see(FOOTER);
     still_on_first_row(rig);
 }
@@ -281,6 +283,7 @@ fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
     // Neither Enter nor a row's number answers a question that is not all on screen.
     rig.send("\r");
     rig.send("1\r");
+    rig.wait_for_input_consumed();
     rig.settle(Duration::from_millis(300));
     assert!(!rig.output.contains("Trusted"), "{}", rig.output);
     assert!(!rig.home.path().join(".fusor/sessions").exists());
@@ -355,6 +358,7 @@ fn rule_question(home: Arc<TempDir>, project: &Path) -> Rig {
 pub(super) fn enter_alone_does_nothing(rig: &mut Rig) {
     assert!(!rig.screen().contains('❯'), "{}", rig.screen());
     rig.send("\r");
+    rig.wait_for_input_consumed();
     rig.settle(Duration::from_millis(300));
     assert!(rig.screen().contains(NO_MARK), "{}", rig.screen());
     assert!(!rig.screen().contains('❯'), "{}", rig.screen());
@@ -702,9 +706,10 @@ fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
             .contains("Make the window wider to\nanswer.")
     });
     assert!(!rig.screen().contains("1. Yes"), "{}", rig.screen());
-    // Enter in the tiny window chooses nothing, however long it waits.
+    // Let the first draw's quiet second pass. Even then Enter must do nothing.
     rig.settle(Duration::from_millis(1200));
     rig.send("\r");
+    rig.wait_for_input_consumed();
     rig.settle(Duration::from_millis(300));
     assert!(!rig.output.contains("Trusted"), "{}", rig.output);
     rig.resize(80, 24);
@@ -1468,13 +1473,14 @@ fn a_folder_anyone_can_write_is_not_offered_the_remembered_row_on_a_real_termina
     rows(&rig);
     // Down and back, so the next keys are known to have been read: `1` and Up then
     // leave the mark where it is.
-    for key in ["1", "\x1b[A", "\x1b[B"] {
-        rig.send(key);
-        rig.settle(Duration::from_millis(150));
-    }
+    rig.send("1\x1b[A\x1b[B");
     rig.see("❯ 3. No, start without this folder's files");
-    for key in ["\x1b[A", "\x1b[A", "1"] {
+    rig.send("\x1b[A");
+    rig.see("❯ 2. Yes, for this session only");
+    rows(&rig);
+    for key in ["\x1b[A", "1"] {
         rig.send(key);
+        rig.wait_for_input_consumed();
         rig.settle(Duration::from_millis(150));
         rows(&rig);
     }
@@ -1496,7 +1502,12 @@ const MOVED: &str = "Not started: this folder changed while the question was up.
 
 /// A launch whose folder changed under the question: one line, exit 3, the terminal as
 /// it was, and nothing granted, recorded or started.
-fn assert_stopped_as_moved(rig: &mut Rig) {
+fn assert_stopped_as_moved(rig: &mut Rig, session_only: bool) {
+    if session_only {
+        rig.send("2");
+        rig.see("❯ 2. Yes, for this session only");
+    }
+    rig.send("\r");
     rig.wait_for_exit(3);
     assert_eq!(rig.output.matches(MOVED).count(), 1, "{}", rig.output);
     rig.assert_no_chat();
@@ -1522,7 +1533,7 @@ fn assert_stopped_as_moved(rig: &mut Rig) {
 // the folder it leads to now, and no session starts in a folder nobody was asked about.
 #[test]
 fn a_project_swapped_for_a_link_while_the_question_is_up_is_not_remembered() {
-    for keys in ["\r", "2\r"] {
+    for session_only in [false, true] {
         let home = Rig::home(false, vec![]);
         let project = home.path().join("project").canonicalize().unwrap();
         let other = project.with_file_name("other");
@@ -1532,11 +1543,7 @@ fn a_project_swapped_for_a_link_while_the_question_is_up_is_not_remembered() {
         rig.see(YES);
         fs::rename(&project, project.with_file_name("moved")).unwrap();
         std::os::unix::fs::symlink(&other, &project).unwrap();
-        for key in keys.split_inclusive(|_| true) {
-            rig.send(key);
-            rig.settle(Duration::from_millis(150));
-        }
-        assert_stopped_as_moved(&mut rig);
+        assert_stopped_as_moved(&mut rig, session_only);
     }
 }
 
@@ -1546,7 +1553,7 @@ fn a_project_swapped_for_a_link_while_the_question_is_up_is_not_remembered() {
 // project's. The launch stops before any session, so neither file is sent anywhere.
 #[test]
 fn a_project_moved_inside_another_repository_while_the_question_is_up_starts_nothing() {
-    for keys in ["\r", "2\r"] {
+    for session_only in [false, true] {
         let home = Rig::home(false, vec![]);
         let base = home.path().canonicalize().unwrap();
         let (project, other) = (base.join("plain"), base.join("other"));
@@ -1560,11 +1567,7 @@ fn a_project_moved_inside_another_repository_while_the_question_is_up_starts_not
         rig.see(YES);
         fs::rename(&project, other.join("x")).unwrap();
         std::os::unix::fs::symlink(&other, &project).unwrap();
-        for key in keys.split_inclusive(|_| true) {
-            rig.send(key);
-            rig.settle(Duration::from_millis(150));
-        }
-        assert_stopped_as_moved(&mut rig);
+        assert_stopped_as_moved(&mut rig, session_only);
     }
 }
 
@@ -1618,6 +1621,7 @@ fn another_users_folder_is_not_offered_the_remembered_row_on_a_real_terminal() {
     rows(&rig);
     for key in ["1", "\x1b[A"] {
         rig.send(key);
+        rig.wait_for_input_consumed();
         rig.settle(Duration::from_millis(150));
         rows(&rig);
     }

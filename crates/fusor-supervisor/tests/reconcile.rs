@@ -235,19 +235,11 @@ impl Proc {
     }
 
     fn alive(&mut self) -> bool {
-        matches!(self.0.try_wait(), Ok(None))
+        self.0.try_wait().unwrap().is_none()
     }
 
-    /// Waits up to 30 s for it to die.
     async fn dies(&mut self) -> bool {
-        let end = std::time::Instant::now() + Duration::from_secs(30);
-        while self.alive() {
-            if std::time::Instant::now() >= end {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        true
+        common::was_killed(&mut self.0).await
     }
 }
 
@@ -258,12 +250,12 @@ impl Drop for Proc {
     }
 }
 
-/// `sleep 60` holding `marker` open on its standard input: marked by descriptor.
+/// `sleep 300` holding `marker` open on its standard input: marked by descriptor.
 fn holding(marker: &Path, cwd: &Path) -> Proc {
     let f = fs::File::open(marker).unwrap();
     Proc(
         Command::new("sleep")
-            .arg("60")
+            .arg("300")
             .current_dir(cwd)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
@@ -721,7 +713,7 @@ async fn reconcile_spares_unmarked_processes_in_kept_task_dirs() {
     let work = h.task_dir(1).join("work");
     let mut p = Proc(
         Command::new("sleep")
-            .arg("60")
+            .arg("300")
             .current_dir(&work)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
@@ -783,7 +775,7 @@ async fn reconcile_kills_a_journalled_cgroups_members() {
     // A process in t1's cgroup with no mark of either kind, running outside its directory.
     let mut p = Proc(
         Command::new("sleep")
-            .arg("60")
+            .arg("300")
             .current_dir("/")
             .env_clear()
             .stdin(Stdio::null())
@@ -884,7 +876,7 @@ async fn reconcile_journals_what_a_journal_failure_stop_left() {
     let mut reaped = holding(&mark, Path::new("/"));
     h.sup.stop_for_tests("writing the journal failed: test");
     // The stop's reap has run, and killed what carried the live task's mark.
-    assert!(!reaped.alive(), "the stop's reap left a marked process");
+    assert!(reaped.dies().await, "the stop's reap left a marked process");
     let mut escapee = holding(&mark, Path::new("/"));
     let (killed, pid) = (reaped.pid(), escapee.pid());
     let c = crash(h).await;
@@ -980,7 +972,7 @@ async fn reconcile_cleans_leftover_gate_runs() {
                     "-e",
                     "POSIX::setsid(); chdir '/'; exec @ARGV",
                     "sleep",
-                    "60",
+                    "300",
                 ])
                 .current_dir(&run)
                 .stdin(Stdio::from(f))

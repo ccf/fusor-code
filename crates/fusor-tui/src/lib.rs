@@ -438,7 +438,7 @@ async fn rig_wait(stage: &str) {
     if std::env::var("FUSOR_RIG_WAIT").as_deref() == Ok(stage) {
         eprintln!("[rig {stage}]");
         // Don't let a slow rig type after the gap has closed.
-        assert!(fusor_tools::poll_input(&std::io::stdin(), Duration::from_secs(5)).unwrap());
+        assert!(fusor_tools::poll_input(&std::io::stdin(), Duration::from_secs(60)).unwrap());
         tokio::time::sleep(Duration::from_millis(75)).await;
     }
 }

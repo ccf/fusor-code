@@ -4337,19 +4337,24 @@ mod tests {
         // change its public fields.
         let dir = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("sleep")
-            .arg("30")
+            .arg("300")
             .current_dir(dir.path())
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let base = loop {
-            if let Some(f) = reap::processes_in(dir.path(), &[]).found.pop() {
+            if let Some(f) = reap::processes_in(dir.path(), &[])
+                .found
+                .into_iter()
+                .find(|f| f.pid.as_raw_nonzero().get() == child.id() as i32)
+            {
                 break f;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the sleep never showed"
-            );
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the sleep never showed");
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         let _ = child.kill();

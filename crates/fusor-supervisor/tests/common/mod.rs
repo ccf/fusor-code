@@ -9,10 +9,70 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fusor_git::{HarnessRepo, TasksRoot, UserEnv, UserRepo};
 use fusor_protocol::task::{AcceptanceCommand, Budget, Capabilities, GitSha, TaskBrief, TaskKind};
 use tempfile::TempDir;
+
+/// Allow for a busy process table and for delivery of a signal after the reap.
+/// Return on timeout so the caller can clean up a survivor before failing.
+pub async fn wait_for_process(mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// An ordinary exit (including the sleep expiring) is not a successful reap.
+pub async fn was_killed(child: &mut std::process::Child) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+
+    wait_for_process(|| child.try_wait().unwrap().is_some()).await
+        && child.wait().unwrap().signal() == Some(libc::SIGKILL)
+}
+
+/// A gate or sidekick actually running `sleep`, beyond approval and shell startup.
+pub async fn wait_for_sleep(dir: &Path) {
+    assert!(
+        wait_for_process(|| fusor_tools::reap::processes_in(dir, &[])
+            .found
+            .iter()
+            .any(|p| {
+                p.cmd
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|cmd| Path::new(cmd).ends_with("sleep"))
+            }))
+        .await,
+        "the sleep never started in {}",
+        dir.display()
+    );
+}
+
+/// Wait for live processes to leave, returning any survivors for failure cleanup.
+pub async fn survivors(dir: &Path) -> Vec<fusor_tools::reap::Found> {
+    let mut left = Vec::new();
+    wait_for_process(|| {
+        left = fusor_tools::reap::processes_in(dir, &[]).found;
+        left.is_empty()
+    })
+    .await;
+    left
+}
+
+pub async fn assert_gone(dir: &Path) {
+    let left = survivors(dir).await;
+    assert!(
+        left.is_empty(),
+        "left running in {}: {left:?}",
+        dir.display()
+    );
+}
 
 pub struct Fx {
     _tmp: TempDir,
@@ -961,6 +1021,22 @@ pub mod sup {
 
         pub fn task_dir(&self, t: u32) -> PathBuf {
             self.sup.task_dir(TaskId(t))
+        }
+
+        /// Starts t1 and returns its directory once the Bash command is running.
+        pub async fn sleeping_sidekick(&self) -> PathBuf {
+            self.router.sidekick(
+                "t1",
+                vec![
+                    call("b1", "Bash", json!({"command": "sleep 300"})),
+                    call("r1", "Report", report("never")),
+                ],
+            );
+            let s = self.add_step("x").await;
+            assert!(!self.start(&s, &done_brief()).await.is_error);
+            let dir = self.task_dir(1);
+            super::wait_for_sleep(&dir).await;
+            dir
         }
 
         /// A context for calling the lead tools directly.

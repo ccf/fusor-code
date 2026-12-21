@@ -19,7 +19,7 @@ use crate::app::App;
 use crate::chat_inbox::{Steering, UserInput};
 use crate::editor::History;
 use crate::status::Status;
-use crate::tests::{Env, chat, end, env, has, launch, text, turn};
+use crate::tests::{Env, chat, end, env, has, launch, run_to_end, text, turn, wait_until};
 use crate::transcript::Row;
 use crate::{Chat, TuiLaunch};
 
@@ -103,13 +103,7 @@ fn switched(from: &str, to: &str, undone: bool) -> LiveEvent {
 
 /// Waits until the session has made `n` requests, with their events still in the channel.
 async fn requests_made(fake: &FakeProvider, n: usize) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while fake.requests().len() < n {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until("provider requests", || fake.requests().len() >= n).await;
 }
 
 #[test]
@@ -1273,12 +1267,7 @@ async fn clear_starts_a_new_session() {
     c.idle().await;
     let first: SessionId = c.id;
     c.send("/clear");
-    let ended = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        c.run_loop(futures::stream::pending()),
-    )
-    .await
-    .expect("the session ends after /clear");
+    let ended = run_to_end(c).await;
     assert!(ended.cleared);
     assert_eq!(ended.code, 0);
     // The old session ended normally, its history untouched.

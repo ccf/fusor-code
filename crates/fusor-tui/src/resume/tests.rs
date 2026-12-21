@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{CreatedSession, FakeProvider, HeldProvider, Session, size};
@@ -10,7 +9,7 @@ use fusor_supervisor::reconcile::SessionReconciled;
 use serde_json::{Map, json};
 
 use super::*;
-use crate::tests::{chat, chat_sized, end, env, has, launch, text, turn};
+use crate::tests::{chat, chat_sized, end, env, has, launch, run_to_end, text, turn, wait_until};
 
 /// A chat that runs one exchange (a Read, then an answer of `answer`) and quits, and the
 /// session's id.
@@ -451,13 +450,10 @@ async fn resume_interrupted_query(private: bool) {
     let id = c.quit().await.id;
     drop(sup);
     // A sidekick can still be finishing its cancellation after the chat has closed.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while fx.store.lock_session(&id).unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_until("release of the lead lock", || {
+        fx.store.lock_session(&id).unwrap().is_some()
     })
-    .await
-    .unwrap();
+    .await;
 
     let fake = Arc::new(FakeProvider::default());
     let (l, _) = delegating_at(&fx, fake.clone(), fake.clone(), None, Some(id)).await;
@@ -487,12 +483,7 @@ async fn slash_resume_ends_the_session_and_asks_for_the_picker() {
     c.send("hello");
     c.idle().await;
     c.send("/resume");
-    let ended = tokio::time::timeout(
-        Duration::from_secs(10),
-        c.run_loop(futures::stream::pending()),
-    )
-    .await
-    .expect("the session ends after /resume");
+    let ended = run_to_end(c).await;
     assert!(ended.resume);
     assert_eq!(ended.code, 0);
 }
