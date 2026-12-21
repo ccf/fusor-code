@@ -492,6 +492,59 @@ fn a_rules_change_while_walking_discards_the_capture() {
 }
 
 #[test]
+fn failed_import_keeps_checked_exclusions_for_earlier_comparisons_and_future_walks() {
+    let fx = Fixture::new();
+    let root = fx.root.join("folder");
+    fs::create_dir(&root).unwrap();
+    let mut s = source(&fx, &root);
+    let before = take(&mut s);
+    for name in ["global", "local", "converted"] {
+        fs::write(root.join(name), "previously visible").unwrap();
+    }
+    let visible = take(&mut s);
+    let repo = s.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    let exclude = fx.home.join("exclude");
+    fx.global_config("[core]\n excludesFile = ~/exclude\n");
+    fs::write(&exclude, "global\n").unwrap();
+    fs::write(root.join(".fusorignore"), "local\n").unwrap();
+    fs::write(root.join(".gitattributes"), "converted ident\n").unwrap();
+
+    // Let the walk finish, then prevent fast-import from creating its pack.
+    let pack = repo.join("objects/pack");
+    let saved = fx.root.join("saved-pack");
+    let mut blocked = false;
+    let result = s.take(Caps::default(), |p| {
+        if !blocked && p.bytes_streamed > 0 {
+            fs::rename(&pack, &saved).unwrap();
+            fs::write(&pack, "").unwrap();
+            blocked = true;
+        }
+        true
+    });
+    assert!(blocked);
+    fs::remove_file(&pack).unwrap();
+    fs::rename(saved, pack).unwrap();
+    assert!(
+        matches!(result, Err(fusor_git::CaptureError::FastImport(_))),
+        "{result:?}"
+    );
+    assert_eq!(fx.refs(&repo), refs);
+
+    fs::remove_file(exclude).unwrap();
+    fs::remove_file(root.join(".fusorignore")).unwrap();
+    fs::remove_file(root.join(".gitattributes")).unwrap();
+    let diff = s.changes(&before, &visible).unwrap();
+    assert!(diff.changes.is_empty(), "{diff:?}");
+    assert_eq!(diff.withheld.len(), 3);
+    let next = take(&mut s);
+    assert!(files(&s, &next).is_empty());
+    for name in ["global", "local", "converted"] {
+        assert_eq!(next.omissions[Path::new(name)], Omission::Ignored);
+    }
+}
+
+#[test]
 fn older_git_rules_also_cover_new_names_and_earlier_comparisons() {
     let fx = Fixture::new();
     let root = fx.root.join("folder");

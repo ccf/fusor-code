@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::Fixture;
 use fusor_config::{ConfigPaths, StdFs, TrustState};
-use fusor_git::snapshot::{LiveSnapshot, Progress, SnapshotSource};
+use fusor_git::snapshot::{LiveSnapshot, Omission, Progress, SnapshotSource};
 use fusor_git::{Caps, CaptureError, LandingLock, UserEnv};
 use fusor_secrets::Scanner;
 
@@ -183,6 +183,9 @@ fn cancelling_private_spool_import_leaves_no_ref_or_cache_entry() {
     source.take(Caps::default(), |_| true).unwrap();
     let repo = source.repo().unwrap().path().to_owned();
     let refs = fx.refs(&repo);
+    let rule = "hidden-*\n";
+    fs::write(root.join(".gitignore"), rule).unwrap();
+    fs::write(root.join("hidden-now"), "private").unwrap();
     let size = 8 << 20;
     fs::File::create(root.join("large"))
         .unwrap()
@@ -196,7 +199,7 @@ fn cancelling_private_spool_import_leaves_no_ref_or_cache_entry() {
         Caps::default(),
         |p| {
             if probes.get() == 2 {
-                assert_eq!(p.bytes_streamed, size);
+                assert_eq!(p.bytes_streamed, size + rule.len() as u64);
                 polls += 1;
             }
             polls < 5
@@ -211,7 +214,20 @@ fn cancelling_private_spool_import_leaves_no_ref_or_cache_entry() {
     assert_cancelled(result);
     assert_eq!(polls, 5);
     assert_eq!(fx.refs(&repo), refs);
+
+    // The checked patterns survive cancellation, including for new names.
+    fs::remove_file(root.join(".gitignore")).unwrap();
+    fs::write(root.join("hidden-later"), "also private").unwrap();
     let retry = source.take(Caps::default(), |_| true).unwrap();
+    for name in ["hidden-now", "hidden-later"] {
+        assert_eq!(
+            retry.omissions.get(Path::new(name)),
+            Some(&Omission::Ignored)
+        );
+    }
+    let files = source.repo().unwrap().ls_tree(&retry.tree).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, Path::new("large"));
     assert_eq!(retry.bytes_streamed, size);
 }
 

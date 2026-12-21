@@ -299,6 +299,9 @@ impl History {
             }
             Ok(())
         };
+        // Comparing generations can itself be cancelled. Do it before the
+        // recheck so nothing can interrupt saving a newly validated rule set.
+        let remember = !generation.already_seen(&self.generations, &mut poll)?;
         validate()?;
         for (path, data) in external_rules {
             if git_rules(&path)? != data {
@@ -310,7 +313,10 @@ impl History {
             }
         }
         super::rules::validate(root, &rule_checks, request.caps, &mut poll)?;
-        let remember = !generation.already_seen(&self.generations, &mut poll)?;
+        // Exclusions last for the session even if import or publication fails.
+        if remember {
+            self.generations.push(generation);
+        }
         poll()?;
         let mut git = h.private_import()?;
         // The spool can be as large as the entire snapshot. Dropping the
@@ -324,9 +330,6 @@ impl History {
             .ok_or_else(|| GitError::Refused("missing snapshot tree".into()))?;
         poll()?;
         h.pin(request.reference, &commit)?;
-        if remember {
-            self.generations.push(generation);
-        }
         self.cache_repo = Some(repo_id);
         self.cache_before = cutoff;
         self.cache = cache;
