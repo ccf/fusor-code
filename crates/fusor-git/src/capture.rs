@@ -504,8 +504,8 @@ fn run(
     match walked {
         Ok(()) => {}
         Err(Fatal::Capture(e)) => {
-            // No `done` was sent, so the kill leaves no ref, and fast-import keeps none of
-            // the blobs it was sent (see `FastImport::kill`).
+            // No `done` was sent, so the kill leaves no ref. Objects already written
+            // by Git can remain unreferenced until cleanup.
             proc.kill();
             return Err(e);
         }
@@ -812,8 +812,8 @@ fn quoted_len(path: &[u8]) -> u64 {
 
 /// The `fast-import` stream. Its only commands are `blob` and `commit`, with `M` and `D` file
 /// lines; paths are always C-quoted and payloads always exactly as long as their `data` line.
-pub(crate) struct Stream<'a> {
-    out: &'a mut dyn Write,
+pub(crate) struct Stream<W> {
+    out: W,
     next_mark: u64,
     /// Bytes still owed to the open blob's payload.
     owed: u64,
@@ -836,8 +836,8 @@ pub(crate) fn quote(path: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-impl<'a> Stream<'a> {
-    pub(crate) fn new(out: &'a mut dyn Write) -> Stream<'a> {
+impl<W: Write> Stream<W> {
+    pub(crate) fn new(out: W) -> Self {
         Stream {
             out,
             next_mark: 1,
@@ -1023,7 +1023,7 @@ struct Walker<'a, 'h> {
     ignore: Ignore,
     format: ObjectFormat,
     caps: Caps,
-    stream: Stream<'a>,
+    stream: Stream<&'a mut dyn Write>,
     files: Vec<FileLine>,
     /// Base paths the commit already accounts for; the rest are deleted.
     accounted: BTreeSet<Vec<u8>>,
@@ -1064,11 +1064,6 @@ fn flag_path(f: &Flag) -> Option<&Path> {
         | Flag::Filtered { path, .. } => Some(path),
         _ => None,
     }
-}
-
-/// Whether an entry lies on another filesystem than the tree's root.
-fn crosses_device(root_dev: u64, st: &Stat) -> bool {
-    st.dev != root_dev
 }
 
 /// Attributes git uses only to show, diff, merge or archive content, never to convert it.
@@ -1146,9 +1141,9 @@ pub(crate) fn read_rules_at(dir: &Dir, name: &[u8], cap: u64) -> io::Result<Opti
 /// so no text is kept.
 ///
 /// The exact name is read as [`read_rules_at`] reads it, and an error says why it cannot be
-/// read safely, one on another device than `root_dev` included: a FUSE or stalled remote
+/// read safely, including one across a mount boundary: a FUSE or stalled remote
 /// mount could block the read. An alias gives nothing when it is not a file, is on another
-/// device, cannot be read, or would take the aliases past `cap` bytes together: the walk
+/// mount, cannot be read, or would take the aliases past `cap` bytes together: the walk
 /// flags the first and holds the tree under the others ([`AliasBudget`]), so no macro it
 /// might define can let a file through.
 pub(crate) fn root_macros(
@@ -1171,11 +1166,11 @@ pub(crate) fn root_macros(
             Err(e) if exact => return Err(e),
             Err(_) => continue,
         };
-        if crosses_device(root_dev, &st) {
-            if exact {
-                return Err(io::Error::other("is on another filesystem"));
-            }
-            continue;
+        match dir.crosses_mount(name, root_dev, &st) {
+            Ok(false) => {}
+            Ok(true) if exact => return Err(io::Error::other("is on another filesystem or mount")),
+            Err(e) if exact => return Err(e),
+            _ => continue,
         }
         if !exact && budget.charge(st.size).is_err() {
             continue;
@@ -1187,12 +1182,11 @@ pub(crate) fn root_macros(
     Ok(found)
 }
 
-/// Reads a rules file outside the tree (`info/attributes`, the user's global attributes
-/// file), which git follows through a link: opened `O_NONBLOCK | O_NOCTTY`, so a FIFO cannot
-/// block, then required by `fstat` to be a regular file of at most `cap` bytes. `None` if
-/// there is none.
+/// Git follows links to external ignore and attribute files. Open non-blocking so a FIFO
+/// cannot stall the read. Accept regular files up to `cap` bytes and the null device
+/// (empty rules). A missing source gives `None`.
 pub(crate) fn read_rules_file(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     let f = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
@@ -1202,14 +1196,20 @@ pub(crate) fn read_rules_file(path: &Path, cap: u64) -> io::Result<Option<Vec<u8
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let st = walk::fstat(&f)?;
-    if st.kind != Kind::File {
+    let st = f.metadata()?;
+    if st.file_type().is_char_device() {
+        let null = std::fs::metadata("/dev/null")?;
+        if null.file_type().is_char_device() && st.rdev() == null.rdev() {
+            return Ok(Some(Vec::new()));
+        }
+    }
+    if !st.is_file() {
         return Err(io::Error::other("is not a regular file"));
     }
-    if st.size > cap {
+    if st.len() > cap {
         return Err(io::Error::other(format!("is over {cap} bytes")));
     }
-    read_whole(&f, st.size).map(Some)
+    read_whole(&f, st.len()).map(Some)
 }
 
 /// Git's blanks in an attributes file: a form feed or other ASCII white space is not one.
@@ -1616,7 +1616,7 @@ impl Walker<'_, '_> {
     /// Reads `<prefix><name>` (a `.gitignore`, spelled as listed) as data through `dir`. Like
     /// git, never through a link: a symlinked one is flagged and not followed (the link itself
     /// is captured as a link), and the directory is walked without it. Rules that cannot be
-    /// read safely (on another device, over the size cap, not a regular file, changed or
+    /// read safely (across a mount, over the size cap, not a regular file, changed or
     /// unreadable) are never read and keep the whole directory at its base: walking it without
     /// them could capture what they ignore. For an alias (a name not spelled exactly
     /// `.gitignore`) such rules leave out every untracked path in the directory instead, and
@@ -1646,11 +1646,14 @@ impl Walker<'_, '_> {
                 self.refuse(&path, ALIAS_NOT_A_FILE);
                 return Ok(Rules::None);
             }
-            if crosses_device(self.root_dev, &st) {
+            if dir
+                .crosses_mount(name, self.root_dev, &st)
+                .map_err(unreadable)?
+            {
                 self.flag(Flag::CrossDevice {
                     path: path_buf(&path),
                 });
-                return Ok(Rules::KeepBase("is on another filesystem".into()));
+                return Ok(Rules::KeepBase("is on another filesystem or mount".into()));
             }
             match st.kind {
                 Kind::File => {}
@@ -1738,8 +1741,8 @@ impl Walker<'_, '_> {
                 self.refuse(&path, ALIAS_NOT_A_FILE);
                 return Ok(None);
             }
-            if crosses_device(self.root_dev, &st) {
-                return Err(Skip::Refuse("is on another filesystem".into()));
+            if dir.crosses_mount(name, self.root_dev, &st)? {
+                return Err(Skip::Refuse("is on another filesystem or mount".into()));
             }
             match st.kind {
                 Kind::File => {}
@@ -1839,7 +1842,7 @@ impl Walker<'_, '_> {
         // A mount point inside the tree (a FUSE or bind mount) is never entered or read: its
         // reads can block, and it can serve content from outside the tree. An ignored one
         // (a `node_modules` volume) was left out above without a flag.
-        if crosses_device(self.root_dev, &st) {
+        if dir.crosses_mount(name, self.root_dev, &st)? {
             self.flag(Flag::CrossDevice {
                 path: path_buf(path),
             });
@@ -2194,10 +2197,9 @@ mod device_tests {
         assert!(ok, "git {args:?}");
     }
 
-    #[test]
-    fn entries_on_another_device_are_never_entered_and_keep_their_base() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp = tmp.path().canonicalize().unwrap();
+    fn device_fixture() -> (tempfile::TempDir, std::path::PathBuf, HarnessRepo) {
+        let fixture = tempfile::tempdir().unwrap();
+        let tmp = fixture.path().canonicalize().unwrap();
         let home = tmp.join("home");
         let repo = tmp.join("u");
         std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -2209,6 +2211,46 @@ mod device_tests {
         git(&repo, &home, &["commit", "-q", "-m", "base"]);
         let user = UserRepo::discover_with(&repo, UserEnv::isolated(&home)).unwrap();
         let h = HarnessRepo::open_or_create(&tmp.join("fusor"), &user).unwrap();
+        (fixture, repo, h)
+    }
+
+    #[test]
+    fn same_device_mounts_keep_the_base_without_failing_rule_validation() {
+        use crate::walk::TEST_MOUNT;
+        use std::os::unix::fs::MetadataExt;
+
+        let (_tmp, repo, h) = device_fixture();
+        let base = h.resolve("HEAD").unwrap().unwrap();
+        std::fs::write(repo.join("src/.gitignore"), "*.log\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "withheld").unwrap();
+        std::fs::write(repo.join("a.txt"), "changed").unwrap();
+        for (i, path) in ["src", "src/.gitignore"].into_iter().enumerate() {
+            let st = std::fs::metadata(repo.join(path)).unwrap();
+            TEST_MOUNT.set(Some((st.dev(), st.ino())));
+            let result = super::capture(
+                &h,
+                &repo,
+                &base,
+                &format!("refs/fusor/capture/{i}"),
+                &IgnoreSources::default(),
+                &BTreeMap::new(),
+                Caps::default(),
+                "capture",
+                &fusor_secrets::Scanner::empty(),
+            );
+            TEST_MOUNT.set(None);
+            let c = result.unwrap();
+            assert!(c.flags.contains(&Flag::CrossDevice { path: path.into() }));
+            let files = h.ls_tree(&c.tree).unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(h.read_blob(&files[0].sha).unwrap(), b"changed");
+            assert_eq!(h.read_blob(&files[1].sha).unwrap(), b"x\n");
+        }
+    }
+
+    #[test]
+    fn entries_on_another_device_are_never_entered_and_keep_their_base() {
+        let (_tmp, repo, h) = device_fixture();
         let base = h.resolve("HEAD").unwrap().unwrap();
         // Changes the walk must not see.
         std::fs::write(repo.join("a.txt"), b"changed\n").unwrap();
@@ -2335,6 +2377,17 @@ mod device_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_rules_recognize_the_null_device_through_a_link_but_reject_other_devices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rules");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert_eq!(super::read_rules_file(&path, 0).unwrap(), Some(vec![]));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        let err = super::read_rules_file(&path, 0).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
 
     /// A tree root holding `files` (name, bytes), opened as the walk opens it.
     fn root_with(files: &[(&str, &[u8])]) -> (tempfile::TempDir, crate::walk::Dir, u64) {

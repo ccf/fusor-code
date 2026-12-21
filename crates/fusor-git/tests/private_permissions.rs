@@ -116,6 +116,71 @@ fn a_readable_directory_without_search_permission_withholds_its_children() {
 }
 
 #[test]
+fn losing_directory_access_during_a_read_discards_the_whole_subtree() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    for staged in [true, false] {
+        let fx = Fixture::new();
+        let root = fx.root.join("project");
+        let dir = root.join("entry");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join("before"), "keep").unwrap();
+        if staged {
+            fs::create_dir(dir.join("nested")).unwrap();
+            fs::write(dir.join("nested/unique"), vec![b'x'; 16384]).unwrap();
+            fs::write(dir.join("shared"), "same").unwrap();
+        }
+        // The last read reports progress after earlier files have been staged.
+        fs::write(dir.join("z"), vec![0; 1 << 20]).unwrap();
+        fs::write(root.join("sibling"), "same").unwrap();
+        let mut s = source(&fx, &root);
+        s.set_cache_clock_for_tests(i64::MAX, false, None);
+        let saved = fs::metadata(&dir).unwrap().permissions();
+        let mut denied = false;
+        let result = s.take(Caps::default(), |p| {
+            if !denied && p.bytes_read >= 1 << 20 {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+                denied = true;
+            }
+            true
+        });
+        fs::set_permissions(&dir, saved).unwrap();
+        assert!(denied);
+        let snap = result.unwrap();
+        assert_eq!(snap.omissions[Path::new("entry")], Omission::CaptureRefused);
+        assert_eq!(snap.bytes_streamed, 8);
+        let repo = s.repo().unwrap();
+        let files = repo.ls_tree(&snap.tree).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, Path::new("before"));
+        assert_eq!(files[1].path, Path::new("sibling"));
+        assert_eq!(repo.read_blob(&files[1].sha).unwrap(), b"same");
+        // The unique blob must be absent even among unreachable objects.
+        let objects = fx.git_dir(
+            repo.path(),
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objecttype)",
+            ],
+        );
+        assert_eq!(objects.lines().filter(|s| *s == "blob").count(), 2);
+
+        // The next walk must reread the withheld files, even on a warm cache.
+        let mut read = 0;
+        let restored = s
+            .take(Caps::default(), |p| {
+                read = p.bytes_read;
+                true
+            })
+            .unwrap();
+        assert!(restored.omissions.is_empty());
+        assert_eq!(read, (1 << 20) + if staged { 16384 + 4 } else { 0 });
+    }
+}
+
+#[test]
 fn permission_denied_reading_rules_or_writing_history_still_aborts() {
     if rustix::process::geteuid().is_root() {
         return;

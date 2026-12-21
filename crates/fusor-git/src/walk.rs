@@ -116,6 +116,12 @@ pub(crate) struct Dir {
     fd: OwnedFd,
 }
 
+#[cfg(test)]
+thread_local! {
+    // Simulate a different mount ID without changing the entry's device or inode.
+    pub(crate) static TEST_MOUNT: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Dir {
     pub(crate) fn fd(&self) -> &OwnedFd {
         &self.fd
@@ -153,7 +159,7 @@ impl Dir {
         Ok(Stat::from_raw(&st))
     }
 
-    /// The private walk checks each edge before entering it. On Linux a bind
+    /// Capture and rule validation check each edge before entering it. On Linux a bind
     /// mount can share the parent's device, but has a different mount ID.
     pub(crate) fn crosses_mount(
         &self,
@@ -162,6 +168,10 @@ impl Dir {
         stat: &Stat,
     ) -> io::Result<bool> {
         if stat.dev != root_dev {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        if TEST_MOUNT.get() == Some((stat.dev, stat.ino)) {
             return Ok(true);
         }
         #[cfg(target_os = "linux")]

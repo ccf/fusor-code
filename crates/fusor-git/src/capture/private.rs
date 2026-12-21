@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::io::{self, Seek, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -231,7 +232,6 @@ impl History {
                     .text,
             )
         })?;
-        let mut out = io::BufWriter::new(&mut spool);
         let mut rule_checks = Vec::new();
         let mut w = Walk {
             rule_checks: &mut rule_checks,
@@ -254,16 +254,15 @@ impl History {
             counts: Progress::default(),
             charged: 0,
             files: Vec::new(),
-            stream: Stream::new(&mut out),
+            stream: Stream::new(BufWriter::new(&mut spool)),
             request,
         };
         w.directory(root, Path::new(""), 0)?;
         let bytes_streamed = w.counts.bytes_streamed;
         w.stream
             .private_commit("fusor: folder snapshot\n", w.request.base, &w.files)?;
+        w.stream.out.flush()?;
         drop(w);
-        out.flush()?;
-        drop(out);
         spool.rewind()?;
         validate()?;
         for (path, data) in external_rules {
@@ -324,10 +323,55 @@ struct Walk<'a, 'b> {
     counts: Progress,
     charged: u64,
     files: Vec<FileLine>,
-    stream: Stream<'a>,
+    stream: Stream<BufWriter<&'a mut File>>,
+}
+
+/// State to discard if the final check of a directory withholds its subtree.
+/// Entries and bytes read still count toward the work done by the walk.
+struct Checkpoint {
+    files: usize,
+    checks: usize,
+    cache: usize,
+    next_mark: u64,
+    offset: u64,
+    streamed: u64,
+    charged: u64,
 }
 
 impl Walk<'_, '_> {
+    fn checkpoint(&mut self) -> io::Result<Checkpoint> {
+        // Include buffered bytes without flushing at every directory.
+        let out = &mut self.stream.out;
+        Ok(Checkpoint {
+            files: self.files.len(),
+            checks: self.rule_checks.len(),
+            cache: self.cache.len(),
+            next_mark: self.stream.next_mark,
+            offset: out.get_mut().stream_position()? + out.buffer().len() as u64,
+            streamed: self.counts.bytes_streamed,
+            charged: self.charged,
+        })
+    }
+
+    fn rollback(&mut self, path: &Path, start: Checkpoint) -> io::Result<()> {
+        self.rule_checks.truncate(start.checks);
+        self.files.truncate(start.files);
+        if self.cache.len() > start.cache {
+            self.cache.retain(|p, _| !p.starts_with(path));
+        }
+        if self.stream.next_mark != start.next_mark {
+            // Seek flushes the buffer. Truncate too, so Git never sees even
+            // unreachable blobs and a sibling can safely reuse these marks.
+            self.stream.out.seek(SeekFrom::Start(start.offset))?;
+            self.stream.out.get_ref().set_len(start.offset)?;
+            self.stream.next_mark = start.next_mark;
+            self.marks.retain(|_, mark| *mark < start.next_mark);
+        }
+        self.counts.bytes_streamed = start.streamed;
+        self.charged = start.charged;
+        Ok(())
+    }
+
     fn report(&mut self) -> io::Result<()> {
         if !(self.request.progress)(self.counts) {
             return Err(io::Error::other("snapshot cancelled"));
@@ -458,17 +502,11 @@ impl Walk<'_, '_> {
                 &child,
                 quoted_len(child.as_os_str().as_bytes()) + LINE_OVERHEAD,
             )?;
-            let start = self.files.len();
             let why = match self.entry(dir, name, &child, depth) {
                 Ok(None) => continue,
                 Ok(Some(why)) | Err(EntryError::Omit(why)) => why,
                 Err(EntryError::Fatal(e)) => return Err(e),
             };
-            // A final identity or access check can fail after walking children.
-            if self.files.len() != start {
-                self.files.truncate(start);
-                self.cache.retain(|p, _| !p.starts_with(&child));
-            }
             if why == Omission::Converted {
                 self.converted.insert(child.clone());
             }
@@ -524,12 +562,18 @@ impl Walk<'_, '_> {
                 if entry_io(nested(&sub), path)? {
                     return Ok(Some(Omission::NestedRepository));
                 }
+                let start = self.checkpoint()?;
                 self.directory(&sub, path, depth + 1)?;
-                if !st.same_file(&entry_io(dir.lstat(name), path)?) || entry_io(nested(&sub), path)?
-                {
-                    return Ok(Some(Omission::Changed));
+                let unchanged = || -> io::Result<bool> {
+                    Ok(st.same_file(&dir.lstat(name)?) && !nested(&sub)?)
+                };
+                match entry_io(unchanged(), path) {
+                    Ok(true) => Ok(None),
+                    result => {
+                        self.rollback(path, start)?;
+                        result.map(|_| Some(Omission::Changed))
+                    }
                 }
-                Ok(None)
             }
             Kind::File if st.size > self.request.caps.per_file => Ok(Some(Omission::Oversize)),
             Kind::File => {

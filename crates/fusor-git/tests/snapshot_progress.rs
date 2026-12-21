@@ -30,6 +30,41 @@ fn source(fx: &Fixture, root: &Path) -> SnapshotSource {
 }
 
 #[test]
+fn the_null_device_disables_global_ignores_for_snapshots_and_tasks() {
+    let fx = Fixture::new();
+    let root = fx.user_repo("project");
+    fx.global_config("[core]\nexcludesFile = /dev/null\n");
+    fs::write(root.join("draft"), "new work").unwrap();
+    let mut source = source(&fx, &root);
+    let base = source.take(Caps::default(), |_| true).unwrap();
+    let h = source.repo().unwrap();
+    assert!(
+        h.ls_tree(&base.tree)
+            .unwrap()
+            .iter()
+            .any(|e| e.path == Path::new("draft"))
+    );
+
+    let work = fx.root.join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("note"), "task edit").unwrap();
+    let ignore = fusor_git::fusorignore::SessionIgnore::load(&root, &fx.fusor, None, None).unwrap();
+    let task = fusor_git::snapshot::capture_task(
+        h,
+        &fx.discover(&root),
+        &work,
+        &base.commit,
+        "refs/fusor/capture/s1/t1/1",
+        Caps::default(),
+        &ignore,
+        "refs/fusor/base/s1/t1",
+        &Scanner::empty(),
+    )
+    .unwrap();
+    assert_eq!(h.ls_tree(&task.tree).unwrap()[0].path, Path::new("note"));
+}
+
+#[test]
 fn a_committed_snapshot_rechecks_external_rules_before_publishing() {
     let fx = Fixture::new();
     let root = fx.user_repo("project");

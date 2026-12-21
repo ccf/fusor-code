@@ -182,6 +182,12 @@ Fusor trusts processes running as the same user to leave its owner-only storage
 stale links, but such a process can still redirect Git's writes into the project by swapping
 an object directory inside the session or temporary rules repository.
 
+Fusor rechecks rules before publishing to catch ordinary edits by an editor or tool during
+capture. It cannot guarantee consistency if another process running as the same user
+precisely times swaps of rule files or the capture root. A refused snapshot of a committed
+checkout or a refused task capture may leave unreferenced Git objects that Git removes
+during normal cleanup.
+
 - Key the folder by canonical path and check device and inode. Keep storage private. Check
   for overlap between the folder, storage and task directories before and after creation,
   including aliases (`config/paths.rs:60-92`). Preparing history writes nothing in the folder.
