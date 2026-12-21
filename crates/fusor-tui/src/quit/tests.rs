@@ -2,7 +2,6 @@
 //! over a fixture repo with a sidekick held mid-task, quit each way the dialog offers.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{CreatedSession, FakeProvider, HeldProvider};
@@ -18,7 +17,7 @@ use crate::Chat;
 use crate::PendingWork;
 use crate::app::App;
 use crate::panel::tests::{Fx, brief, call, delegate, delegating, fixture, journal, key, report};
-use crate::tests::{Env, chat, end, env, has, launch};
+use crate::tests::{Env, chat, end, env, has, launch, run_to_end};
 
 fn row(id: u32, state: TaskState) -> TaskRow {
     TaskRow {
@@ -268,15 +267,6 @@ async fn with_live_task(fx: &Fx, lead_held: bool) -> (Chat<TestBackend>, Arc<Hel
     c.pump_until(|c| c.app.panel.live() == 1 && (lead_held || !c.app.busy))
         .await;
     (c, sidekick)
-}
-
-async fn run_to_end(c: Chat<TestBackend>) -> crate::Ended {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        c.run_loop(futures::stream::pending()),
-    )
-    .await
-    .expect("the chat closes once the run has ended")
 }
 
 fn parked_reasons(j: &[JournalEntry]) -> Vec<String> {

@@ -906,6 +906,7 @@ dependencies = [
  "fusor-tools",
  "fusor-tui",
  "getrandom 0.3.4",
+ "nix 0.31.3",
  "reqwest",
  "ring",
  "rpassword",

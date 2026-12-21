@@ -6,7 +6,6 @@ mod common;
 
 use std::fs;
 use std::path::Path;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use common::sup::*;
@@ -16,7 +15,6 @@ use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{Flag, GitSha, TaskBrief, TaskId, TaskState};
 use fusor_supervisor::landing::LandingState;
 use fusor_supervisor::{RunEnd, RunReport};
-use fusor_tools::reap;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -661,33 +659,12 @@ async fn run_limit_with_task_in_review_finishes_queue_and_parks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupt_cancels_running_sidekick_and_journals_it() {
     let h = H::new(Opts::default()).await;
-    let (tx, rx) = mpsc::channel::<()>();
-    let tx = std::sync::Mutex::new(Some(tx));
-    h.router.sidekick(
-        "t1",
-        vec![
-            call("b1", "Bash", json!({"command": "sleep 300"})),
-            call("r1", "Report", report("never")),
-        ],
-    );
-    *h.approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
-        if let Some(tx) = tx.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-    }));
-    let s = h.add_step("x").await;
-    assert!(!h.start(&s, &done_brief()).await.is_error);
-    rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    let dir = h.task_dir(1);
-    until("the sleep to run", || {
-        !reap::processes_in(&dir, &[]).found.is_empty()
-    })
-    .await;
+    let dir = h.sleeping_sidekick().await;
     // The first SIGINT: the CLI cancels the lead's token and ends the run.
     h.cancel.cancel();
     let r = end(&h, RunEnd::Interrupted).await;
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
-    assert!(reap::processes_in(&dir, &[]).found.is_empty());
+    common::assert_gone(&dir).await;
     let j = h.journal();
     assert!(j.iter().any(|e| matches!(
         e,
@@ -727,33 +704,12 @@ async fn interrupt_cancels_running_sidekick_and_journals_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quit_parks_live_tasks_with_reason_user_quit() {
     let h = H::new(Opts::default()).await;
-    let (tx, rx) = mpsc::channel::<()>();
-    let tx = std::sync::Mutex::new(Some(tx));
-    h.router.sidekick(
-        "t1",
-        vec![
-            call("b1", "Bash", json!({"command": "sleep 300"})),
-            call("r1", "Report", report("never")),
-        ],
-    );
-    *h.approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
-        if let Some(tx) = tx.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-    }));
-    let s = h.add_step("x").await;
-    assert!(!h.start(&s, &done_brief()).await.is_error);
-    rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    let dir = h.task_dir(1);
-    until("the sleep to run", || {
-        !reap::processes_in(&dir, &[]).found.is_empty()
-    })
-    .await;
+    let dir = h.sleeping_sidekick().await;
     let r = end(&h, RunEnd::Quit).await;
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
     assert_eq!(r.parked, vec![TaskId(1)]);
     assert!(r.needs_you());
-    assert!(reap::processes_in(&dir, &[]).found.is_empty());
+    common::assert_gone(&dir).await;
     let reasons: Vec<String> = h
         .journal()
         .into_iter()

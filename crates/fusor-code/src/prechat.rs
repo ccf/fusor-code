@@ -20,7 +20,7 @@ use crate::exit;
 pub(crate) fn rig_wait(switch: &str, stage: &str) {
     if std::env::var_os(switch).is_some() {
         eprintln!("[rig {stage}]");
-        assert!(fusor_tools::poll_input(&io::stdin(), std::time::Duration::from_secs(5)).unwrap());
+        assert!(fusor_tools::poll_input(&io::stdin(), std::time::Duration::from_secs(60)).unwrap());
     }
 }
 

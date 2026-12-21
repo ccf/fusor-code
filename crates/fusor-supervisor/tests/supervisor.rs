@@ -1229,35 +1229,7 @@ async fn task_rows_count_usage_across_provider_and_gate_retries_on_the_same_step
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_processes_and_keeps_task_dir() {
     let h = H::new(Opts::default()).await;
-    let (tx, rx) = mpsc::channel::<()>();
-    let tx = std::sync::Mutex::new(Some(tx));
-    // The sidekick's second request is made only once its sleep has started: the test
-    // cancels while the Bash call runs.
-    h.router.sidekick(
-        "t1",
-        vec![
-            call("b1", "Bash", json!({"command": "sleep 300"})),
-            call("r1", "Report", report("never")),
-        ],
-    );
-    *h.approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
-        if let Some(tx) = tx.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-    }));
-    let s = h.add_step("x").await;
-    assert!(!h.start(&s, &done_brief()).await.is_error);
-    rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    let dir = h.task_dir(1);
-    // Wait until the sleep is running in the task directory.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while reap::processes_in(&dir, &[]).found.is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the sleep never started"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let dir = h.sleeping_sidekick().await;
     let out = h
         .tool(
             "Delegate",
@@ -1267,14 +1239,7 @@ async fn cancel_kills_processes_and_keeps_task_dir() {
     assert!(!out.is_error, "{}", out.content);
     assert!(out.content.contains("cancelled"));
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !reap::processes_in(&dir, &[]).found.is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a process survived the cancel"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    common::assert_gone(&dir).await;
     assert!(dir.join("work").is_dir());
     let j = h.journal();
     assert!(j.iter().any(|e| matches!(e,
@@ -1525,38 +1490,10 @@ async fn report_blocked_goes_to_lead_decision() {
 #[tokio::test(flavor = "multi_thread")]
 async fn lead_cancel_token_cancels_live_tasks() {
     let h = H::new(Opts::default()).await;
-    let (tx, rx) = mpsc::channel::<()>();
-    let tx = std::sync::Mutex::new(Some(tx));
-    h.router.sidekick(
-        "t1",
-        vec![
-            call("b1", "Bash", json!({"command": "sleep 300"})),
-            call("r1", "Report", report("never")),
-        ],
-    );
-    *h.approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
-        if let Some(tx) = tx.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-    }));
-    let s = h.add_step("x").await;
-    assert!(!h.start(&s, &done_brief()).await.is_error);
-    rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    let dir = h.sleeping_sidekick().await;
     h.cancel.cancel();
-    let dir = h.task_dir(1);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while h.sup.task_state(TaskId(1)) != Some(TaskState::Cancelled)
-        || !reap::processes_in(&dir, &[]).found.is_empty()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the interrupt did not cancel t1: state {:?}, in the dir {:?}, moves {:?}",
-            h.sup.task_state(TaskId(1)),
-            reap::processes_in(&dir, &[]),
-            moves(&h.journal())
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    h.until_state_within(1, TaskState::Cancelled, 60).await;
+    common::assert_gone(&dir).await;
     assert!(dir.join("work").is_dir());
 }
 
@@ -1938,23 +1875,8 @@ async fn gate_running(
         .await
         .unwrap();
     let gates = h.task_dir(1).parent().unwrap().join(".gates");
-    let end = std::time::Instant::now() + Duration::from_secs(30);
-    while reap::processes_in(&gates, &[]).found.is_empty() {
-        assert!(
-            std::time::Instant::now() < end,
-            "the gate's sleep never started"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    common::wait_for_sleep(&gates).await;
     gates
-}
-
-async fn gone(dir: &std::path::Path) {
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    while !reap::processes_in(dir, &[]).found.is_empty() {
-        assert!(std::time::Instant::now() < end, "a gate process survived");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1973,7 +1895,7 @@ async fn cancel_kills_the_tasks_gate_processes() {
         )
         .await;
     assert!(!out.is_error, "{}", out.content);
-    gone(&gates).await;
+    common::assert_gone(&gates).await;
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
 }
 
@@ -2000,7 +1922,7 @@ async fn a_cancelled_gate_run_still_journals_its_cleanup_failure() {
         ),
     )
     .await;
-    let end = std::time::Instant::now() + Duration::from_secs(30);
+    let end = std::time::Instant::now() + Duration::from_secs(60);
     while !locked.exists() {
         assert!(
             std::time::Instant::now() < end,
@@ -2015,12 +1937,12 @@ async fn a_cancelled_gate_run_still_journals_its_cleanup_failure() {
         )
         .await;
     assert!(!out.is_error, "{}", out.content);
-    gone(&gates).await;
+    common::assert_gone(&gates).await;
     let cleanup_failed = |j: &[JournalEntry]| {
         j.iter()
             .any(|e| matches!(e, JournalEntry::GateCleanupFailed { .. }))
     };
-    let end = std::time::Instant::now() + Duration::from_secs(20);
+    let end = std::time::Instant::now() + Duration::from_secs(60);
     while !cleanup_failed(&h.journal()) && std::time::Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -2062,7 +1984,7 @@ async fn a_supervisor_stop_kills_gate_processes() {
         "{}",
         out.content
     );
-    gone(&gates).await;
+    common::assert_gone(&gates).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2182,13 +2104,10 @@ async fn a_blocked_run_reaps_a_marked_process_that_left_its_group() {
     let h = H::new(Opts::default()).await;
     // A child that leaves the session's process group (setsid) but keeps the task's marker
     // survives the session's group kill (Greptile PRRT_kwDOVnmkic63BZ-P).
-    let script = "perl -MPOSIX -e 'POSIX::setsid(); open(my $f, \">\", \"started\"); close $f; \
-                  exec \"sleep\", \"300\"' >/dev/null 2>&1 </dev/null &\n\
-                  while [ ! -e started ]; do sleep 0.1; done\n";
     h.router.sidekick(
         "t1",
         vec![
-            call("w0", "Write", json!({"file_path": "spawn.sh", "content": script})),
+            call("w0", "Write", json!({"file_path": "spawn.sh", "content": ESCAPEE})),
             call("b0", "Bash", json!({"command": "sh spawn.sh"})),
             call(
                 "r1",
@@ -2198,20 +2117,16 @@ async fn a_blocked_run_reaps_a_marked_process_that_left_its_group() {
         ],
     );
     let ev = run_one(&h, &done_brief()).await;
+    let j = h.journal();
+    let pid = escapee_pid(&h).await;
     assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
-    let dir = h.task_dir(1);
+    // Exit can take time to become visible, but the reap itself must precede the move.
+    let blocked = j.iter().position(|e| matches!(e,
+        JournalEntry::TaskMoved { task: TaskId(1), event, .. } if event.starts_with("ReportBlocked")
+    )).expect("a blocked report");
     assert!(
-        dir.join("work/started").exists(),
-        "the escaping child never started"
-    );
-    let left = reap::processes_in(&dir, &[]).found;
-    for f in &left {
-        // SAFETY: SIGKILL to a process this test's sidekick started.
-        unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
-    }
-    assert!(
-        left.is_empty(),
-        "left running after the blocked report: {left:?}"
+        kill_journalled(&j[..blocked], pid),
+        "no reap of {pid} before the blocked report: {j:?}"
     );
 }
 
@@ -2269,31 +2184,21 @@ async fn a_done_report_kills_a_marked_process_that_left_its_group_then_captures(
             let pid: i32 = pid.trim().parse().unwrap();
             fs::write(&g, "").unwrap();
             // A live escapee writes at once; a killed one never does. Bounded either way.
-            let end = std::time::Instant::now() + Duration::from_secs(10);
-            // SAFETY: signal 0 only checks that the process exists.
-            while !w.join("late.txt").exists()
-                && unsafe { libc::kill(pid, 0) } == 0
-                && std::time::Instant::now() < end
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            common::wait_for_process(|| {
+                w.join("late.txt").exists()
+                    || !reap::processes_in(&w, &[])
+                        .found
+                        .iter()
+                        .any(|f| f.pid.as_raw_nonzero().get() == pid)
+            })
+            .await;
         })
     }));
     let mut b = done_brief();
     b.files
         .extend(["spawn.sh".into(), "escapee.pl".into(), "escapee.pid".into()]);
     let ev = run_one(&h, &b).await;
-    let dir = h.task_dir(1);
-    let pid: i32 = fs::read_to_string(work.join("escapee.pid"))
-        .expect("the escaping child never started")
-        .trim()
-        .parse()
-        .unwrap();
-    let left = reap::processes_in(&dir, &[]).found;
-    for f in &left {
-        // SAFETY: SIGKILL to a process this test's sidekick started.
-        unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
-    }
+    let pid = escapee_pid(&h).await;
     assert!(go.exists(), "the capture hook never ran");
     // The capture went ahead: the result is in Review, with the task's work and nothing the
     // escapee would have written after the report.
@@ -2322,7 +2227,6 @@ async fn a_done_report_kills_a_marked_process_that_left_its_group_then_captures(
         !work.join("late.txt").exists(),
         "the escapee outlived the reap"
     );
-    assert!(left.is_empty(), "left running after the report: {left:?}");
     assert!(
         j.iter().any(|e| matches!(
             e,
@@ -2359,27 +2263,34 @@ async fn a_panicked_reap_refuses_the_capture() {
 }
 
 /// A sidekick's `spawn.sh`: a child that leaves the session's process group (setsid) but
-/// keeps the task's marker, writing its pid to `escapee.pid` once it is up.
-const ESCAPEE: &str = "perl -MPOSIX -e 'POSIX::setsid(); \
+/// keeps the task's marker, writing its pid to `escapee.pid` once it is up. Stay in
+/// the same process image after signalling readiness so the reap cannot race an exec.
+const ESCAPEE: &str = "perl -MPOSIX -e 'POSIX::setsid() > 0 or die; \
                        open(my $f, \">\", \"escapee.pid.tmp\"); print $f $$; close $f; \
-                       rename \"escapee.pid.tmp\", \"escapee.pid\"; exec \"sleep\", \"300\"' \
+                       rename \"escapee.pid.tmp\", \"escapee.pid\"; sleep 300' \
                        >/dev/null 2>&1 </dev/null &\n\
                        while [ ! -s escapee.pid ]; do sleep 0.1; done\n";
 
-/// The pid `ESCAPEE` wrote in task 1's `work/`, after killing whatever is left in its
-/// directory (so a failed assertion leaves nothing running).
-fn escapee_pid(h: &H) -> i32 {
+/// Wait for the whole directory to clear, ignoring zombies. On failure
+/// kill only the fixture's own process, and only after recording the failed wait.
+async fn escapee_pid(h: &H) -> i32 {
     let dir = h.task_dir(1);
-    let left = reap::processes_in(&dir, &[]).found;
-    for f in &left {
-        // SAFETY: SIGKILL to a process this test's sidekick started.
-        unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
-    }
-    fs::read_to_string(dir.join("work/escapee.pid"))
+    let pid: i32 = fs::read_to_string(dir.join("work/escapee.pid"))
         .expect("the escaping child never started")
         .trim()
         .parse()
-        .unwrap()
+        .unwrap();
+    assert!(pid > 0);
+    let left = common::survivors(&dir).await;
+    if left.iter().any(|f| f.pid.as_raw_nonzero().get() == pid) {
+        // SAFETY: SIGKILL to the test's escapee, still in its task directory.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(
+        left.is_empty(),
+        "left running after the reap of {pid}: {left:?}"
+    );
+    pid
 }
 
 /// Whether the journal records task 1's kill of `pid` as a marked leftover (Ruling S28).
@@ -2411,7 +2322,7 @@ async fn reap_after_session_journals_what_it_killed() {
         ],
     );
     let ev = run_one(&h, &done_brief()).await;
-    let pid = escapee_pid(&h);
+    let pid = escapee_pid(&h).await;
     assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
     let j = h.journal();
     assert!(
@@ -2453,7 +2364,7 @@ async fn partial_capture_journals_what_it_killed() {
             .expect("the fake clock does not wait");
     });
     let ev = run_one(&h, &done_brief()).await;
-    let pid = escapee_pid(&h);
+    let pid = escapee_pid(&h).await;
     assert!(
         header(&ev).contains("state=\"lead_decision\" status=\"over_budget\""),
         "{ev}"
@@ -2511,7 +2422,7 @@ async fn cancel_journals_what_it_killed() {
     assert!(!out.is_error, "{}", out.content);
     let j = h.journal();
     let _ = go_tx.send(());
-    let pid = escapee_pid(&h);
+    let pid = escapee_pid(&h).await;
     assert!(
         kill_journalled(&j, pid),
         "the kill of {pid} was not journalled: {j:?}"
@@ -3222,10 +3133,7 @@ async fn journal_free_text_is_redacted() {
     let token = format_token();
     let h = H::new(Opts::default()).await;
     // ESCAPEE, with the token on the escaped process's command line.
-    let spawn = ESCAPEE.replace(
-        "exec \"sleep\", \"300\"",
-        &format!("exec \"perl\", \"-e\", \"sleep 300\", \"{token}\""),
-    );
+    let spawn = ESCAPEE.replace("sleep 300'", &format!("sleep 300' {token}"));
     assert_ne!(spawn, ESCAPEE);
     h.router.sidekick(
         "t1",
@@ -3245,7 +3153,7 @@ async fn journal_free_text_is_redacted() {
         ],
     );
     let ev = run_one(&h, &done_brief()).await;
-    let pid = escapee_pid(&h);
+    let pid = escapee_pid(&h).await;
     assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
     let j = h.journal();
     let cmd = j

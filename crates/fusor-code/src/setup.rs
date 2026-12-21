@@ -101,6 +101,26 @@ fn ask_at_launch(prompt: &str) -> Result<Option<String>, u8> {
 pub(crate) fn read_at_launch(
     mut read: impl FnMut() -> io::Result<String>,
 ) -> Result<Option<String>, u8> {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+
+    // On Ctrl+C rpassword raises SIGINT on this thread, then its guard
+    // restores the hidden settings again on drop. Defer that signal until
+    // the guard is gone so it cannot undo the launch listener's restore.
+    // Other threads can still receive external signals during a blocked read.
+    struct RestoreMask(SigSet);
+    impl Drop for RestoreMask {
+        fn drop(&mut self) {
+            let _ = self.0.thread_set_mask();
+        }
+    }
+    let _mask = RestoreMask(
+        SigSet::from(Signal::SIGINT)
+            .thread_swap_mask(SigmaskHow::SIG_BLOCK)
+            .map_err(|e| {
+                eprintln!("fusor: cannot defer Ctrl+C during key input: {e}");
+                exit::FAILED
+            })?,
+    );
     loop {
         return match read() {
             Ok(line) => {
@@ -1265,6 +1285,21 @@ fn response(question: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_read_defers_its_own_sigint_until_the_reader_has_dropped() {
+        use nix::sys::signal::{SigSet, Signal};
+
+        // rpassword raises SIGINT on this thread, then restores the modes it
+        // saved (echo off) a second time on drop. The listener must run last.
+        let before = SigSet::thread_get_mask().unwrap();
+        let interrupted = read_at_launch(|| {
+            assert!(SigSet::thread_get_mask().unwrap().contains(Signal::SIGINT));
+            Err(io::Error::new(io::ErrorKind::Interrupted, "Ctrl+C"))
+        });
+        assert_eq!(interrupted, Err(exit::INTERRUPTED));
+        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
+    }
 
     #[test]
     fn the_destinations_line_names_the_access() {

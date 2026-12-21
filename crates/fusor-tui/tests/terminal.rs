@@ -22,6 +22,9 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pt
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+// Only a ceiling for progress. Tests of silence keep their own observation windows.
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 fn reply(text: &str) -> Value {
     json!({"type":"text", "text":text})
 }
@@ -680,6 +683,7 @@ fn a_terminal_too_small_to_show_where_the_conversation_goes_takes_no_answer() {
     for answer in ["\r", "c"] {
         rig.settle(Duration::from_millis(1300));
         rig.send(answer);
+        rig.wait_for_input_consumed();
         rig.settle(Duration::from_millis(300));
         let history = rig.screen_with_history();
         assert!(!history.contains(ASKED), "{history}");
@@ -1214,14 +1218,7 @@ fn the_spark_pulses_while_the_lead_works() {
         let colour = rig.foreground(&format!("{first} Working (")).unwrap();
         assert_eq!(colour == vt100::Color::Default, !env.is_empty(), "{env:?}");
         assert_eq!(rig.foreground("Working ("), Some(working), "{env:?}");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while rig.parser.callbacks().drawing || rig.working_spark() == first {
-            assert!(
-                rig.read(deadline).is_ok(),
-                "the spark stayed at {first}:\n{}",
-                rig.screen()
-            );
-        }
+        rig.wait_for("the next working spark", |r| r.working_spark() != first);
         rig.interrupt_and_quit();
     }
 }
@@ -1508,23 +1505,14 @@ fn a_closed_terminal_with_hangup_ignored_ends_the_chat() {
         tty.write_all(b"x").unwrap();
         drop(rig.parser);
         drop(rig.master);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while fusor_tools::poll_input(&tty, Duration::ZERO).is_ok() {
             assert!(Instant::now() < deadline, "master still open");
             std::thread::sleep(Duration::from_millis(1));
         }
         rig.process.signal("-CONT");
-        loop {
-            if let Some(status) = rig.process.child.try_wait().unwrap() {
-                assert_eq!(status.exit_code(), 130, "{status}");
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "still running after tty hangup (stalled={stalled})"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let status = rig.process.wait_until(deadline);
+        assert_eq!(status.exit_code(), 130, "stalled={stalled}: {status}");
     }
 }
 
@@ -1603,8 +1591,7 @@ fn a_drag_resize_replays_once() {
     assert_eq!(rig.output.matches("resizeMarker").count(), 1);
     rig.resize(106, 25);
     // Watch beyond the debounce interval for an unwanted height-only replay.
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while rig.read(deadline).is_ok() {}
+    rig.settle(Duration::from_millis(250));
     assert_eq!(rig.output.matches("resizeMarker").count(), 1);
     rig.quit();
 }
@@ -2372,16 +2359,20 @@ fn open_size(cols: u16, rows: u16) -> PtyPair {
 
 fn open_with<E: std::fmt::Debug>(mut allocate: impl FnMut() -> Result<PtyPair, E>) -> PtyPair {
     // Parallel openpty calls sometimes fail with -6 on macOS. Other processes
-    // can be allocating too, so give a transient failure a few short retries.
+    // can be allocating too, so retry until a PTY becomes available.
     static OPEN: Mutex<()> = Mutex::new(());
-    let _guard = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-    for ms in [10, 20, 40] {
-        if let Ok(pair) = allocate() {
-            return pair;
+    let deadline = Instant::now() + WAIT_LIMIT;
+    loop {
+        let result = {
+            let _guard = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            allocate()
+        };
+        match result {
+            Ok(pair) => return pair,
+            Err(e) if Instant::now() >= deadline => panic!("openpty failed after retries: {e:?}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
-        std::thread::sleep(Duration::from_millis(ms));
     }
-    allocate().expect("openpty failed after retries")
 }
 
 #[test]
@@ -2389,12 +2380,12 @@ fn openpty_retries_transient_failures() {
     let mut attempts = 0;
     let _pair = open_with(|| {
         attempts += 1;
-        if attempts < 3 {
+        if attempts < 5 {
             return Err(std::io::Error::from_raw_os_error(-6).into());
         }
         native_pty_system().openpty(PtySize::default())
     });
-    assert!(attempts >= 3);
+    assert!(attempts >= 5);
 }
 
 // Ratatui asks for the cursor position when it places an inline viewport. Let vt100
@@ -2805,7 +2796,7 @@ impl Rig {
 
     /// tmux and the chat inside it each act on a change in their own time.
     fn pane_waits(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while !ready(self) {
             assert!(
                 Instant::now() < deadline,
@@ -2936,7 +2927,7 @@ impl Rig {
     }
 
     fn wait_for(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while self.parser.callbacks().drawing || !ready(self) {
             assert!(
                 self.read(deadline).is_ok(),
@@ -2946,13 +2937,20 @@ impl Rig {
         }
     }
 
-    /// Lets this long pass, reading what the chat draws meanwhile.
-    fn settle(&mut self, long: Duration) {
-        let deadline = Instant::now() + long;
-        while self.read(deadline).is_ok() {}
-        if let Some(rest) = deadline.checked_duration_since(Instant::now()) {
-            std::thread::sleep(rest);
+    /// Observe a negative assertion from a known frame or input event. An early
+    /// exit must not count as a quiet window. Finish any frame already in flight.
+    fn settle(&mut self, window: Duration) {
+        let deadline = Instant::now() + window;
+        loop {
+            match self.read(deadline) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("terminal closed:\n{}", self.screen())
+                }
+            }
         }
+        self.wait_for("the end of the frame", |_| true);
     }
 
     fn see(&mut self, text: &str) {
@@ -2995,19 +2993,29 @@ impl Rig {
         // Keep the reader from racing the initial readiness check.
         self.process.signal("-STOP");
         self.send("\x1b[999z");
-        assert!(fusor_tools::poll_input(&tty, Duration::from_secs(1)).unwrap());
+        assert!(fusor_tools::poll_input(&tty, WAIT_LIMIT).unwrap());
         self.process.signal("-CONT");
         // Only the reader can consume the bytes. This sequence produces no
         // event, so once the tty is empty crossterm is waiting for more.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        self.wait_for_input_consumed();
+    }
+
+    /// In raw mode a key with no visible effect can still be seen leaving the tty.
+    fn wait_for_input_consumed(&self) {
+        let tty = fs::File::open(self.master.tty_name().unwrap()).unwrap();
+        let deadline = Instant::now() + WAIT_LIMIT;
         while fusor_tools::poll_input(&tty, Duration::ZERO).unwrap() {
-            assert!(Instant::now() < deadline, "reader has not taken the junk");
+            assert!(
+                Instant::now() < deadline,
+                "input still queued:\n{}",
+                self.screen()
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
     fn wait_for_exit(&mut self, code: u32) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT_LIMIT;
         loop {
             match self.read(deadline) {
                 Ok(()) => continue,
@@ -3016,7 +3024,7 @@ impl Rig {
             }
         }
         assert_eq!(
-            self.process.child.wait().unwrap().exit_code(),
+            self.process.wait_until(deadline).exit_code(),
             code,
             "{}",
             self.screen()
@@ -3025,6 +3033,19 @@ impl Rig {
 }
 
 impl Process {
+    fn wait_until(&mut self, deadline: Instant) -> portable_pty::ExitStatus {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child still running after terminal closed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn signal(&self, signal: &str) {
         let pid = self.child.process_id().unwrap().to_string();
         assert!(

@@ -22,7 +22,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{Cursor, Facts, Group, PICKER_CAP, WarningFacts, estimate, groups, name, vendor_name};
 use crate::app::{App, PromptInput};
-use crate::tests::{Env, chat, chat_sized, end, env, has, launch, rows};
+use crate::tests::{
+    Env, WAIT_LIMIT, chat, chat_sized, end, env, has, launch, rows, run_to_end, wait_until,
+};
 use crate::{Chat, TuiLaunch};
 
 fn model(provider: ProviderId, id: &str) -> ModelRef {
@@ -753,12 +755,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     assert!(has(&after, "Ready · ") && !has(&after, "Select lead"));
 
     send(&mut c, "/quit");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        c.run_loop(futures::stream::pending()),
-    )
-    .await
-    .expect("the session ends after /quit");
+    run_to_end(c).await;
 }
 
 /// A chat under a 30-line reply, with a draft typed, so the cursor is below the area's top.
@@ -777,8 +774,7 @@ async fn drafting_under_a_long_reply(e: &Env, backend: Flaky) -> (Chat<Flaky>, V
     c.on_event(key(KeyCode::Enter));
     c.draw().unwrap();
     while c.app.busy {
-        let wait = std::time::Duration::from_secs(10);
-        let ev = tokio::time::timeout(wait, c.live.recv()).await;
+        let ev = tokio::time::timeout(WAIT_LIMIT, c.live.recv()).await;
         c.on_live(ev.expect("the reply in time").expect("a live session"));
         c.draw().unwrap();
     }
@@ -3448,13 +3444,7 @@ async fn a_change_back_before_the_switch_event_is_shown_still_asks() {
     c.send(TO_LUNA);
     confirm(&mut c);
     c.send("go");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while new.requests().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until("the switched request", || !new.requests().is_empty()).await;
     c.send("/model claude-opus-5-5");
     assert!(
         c.live_region()
@@ -4497,11 +4487,7 @@ async fn enter_records_the_figure_on_screen_when_the_history_grew_since_the_draw
     // The session moves on, and the key comes before the chat has drawn the new size.
     held.release();
     let size = || c.app.ctl.as_ref().unwrap().switch.size();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while size() == 30_041 {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_until("the history size to change", || size() != 30_041).await;
     c.on_event(key(KeyCode::Enter));
     assert!(c.app.warning.is_none());
     c.idle().await;

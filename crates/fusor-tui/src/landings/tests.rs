@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{FakeProvider, HeldProvider};
@@ -16,7 +15,7 @@ use serde_json::json;
 
 use crate::Chat;
 use crate::panel::tests::{Fx, brief, call, delegate, delegating, fixture, journal, key, report};
-use crate::tests::{chat, end, env, has};
+use crate::tests::{WAIT_LIMIT, chat, end, env, has, run_to_end};
 use ratatui::backend::TestBackend;
 
 /// A run whose one task writes `files` and whose lead accepts it, so it merges and its
@@ -83,13 +82,10 @@ async fn until_held(c: &mut Chat<TestBackend>, sidekick: &HeldProvider) {
 
 /// Waits for the resolve the last key started, and applies its outcome.
 async fn resolved(c: &mut Chat<TestBackend>) {
-    let done = tokio::time::timeout(
-        Duration::from_secs(30),
-        c.landings.as_mut().expect("delegating").next(),
-    )
-    .await
-    .expect("the resolve finished")
-    .expect("a resolve was running");
+    let done = tokio::time::timeout(WAIT_LIMIT, c.landings.as_mut().expect("delegating").next())
+        .await
+        .expect("the resolve finished")
+        .expect("a resolve was running");
     c.on_resolved(done);
     c.draw().unwrap();
 }
@@ -219,13 +215,13 @@ async fn finish_after_apply(
     tokio::select! {
         biased;
         _ = &mut ending => panic!("chat ended while the apply was blocked"),
-        closed = tokio::time::timeout(Duration::from_secs(30), keys.closed()) => {
+        closed = tokio::time::timeout(WAIT_LIMIT, keys.closed()) => {
             closed.expect("the session ends and stops reading keys");
         }
     }
     assert_eq!(user_file(fx, "done.txt"), None);
     drop(gate);
-    tokio::time::timeout(Duration::from_secs(30), ending)
+    tokio::time::timeout(WAIT_LIMIT, ending)
         .await
         .expect("chat ends once the apply finishes")
 }
@@ -935,12 +931,7 @@ async fn a_resumed_session_with_held_landings_exits_needs_you() {
                 && said.contains(&format!("`fusor land apply {addr}`")),
             "{cmd}: {said}"
         );
-        let ended = tokio::time::timeout(
-            Duration::from_secs(10),
-            c.run_loop(futures::stream::pending()),
-        )
-        .await
-        .expect("the chat ends");
+        let ended = run_to_end(c).await;
         assert_eq!(ended.code, 7, "{cmd}");
     }
 }
@@ -1064,12 +1055,7 @@ async fn the_exit_code_follows_a_resolve_that_finished_during_quit() {
 async fn park_with_a_held_landing_exits_needs_you() {
     let fx = fixture();
     let c = park_with_a_held_landing(&fx).await;
-    let ended = tokio::time::timeout(
-        Duration::from_secs(30),
-        c.run_loop(futures::stream::pending()),
-    )
-    .await
-    .expect("the chat ends");
+    let ended = run_to_end(c).await;
     let report = ended.report.expect("the supervisor ended the run");
     assert_eq!(report.held, [LandingId(1)]);
     assert_eq!(ended.code, 7);

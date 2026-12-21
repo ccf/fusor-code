@@ -328,7 +328,7 @@ async fn a_run_split_is_the_same_live_and_replayed() {
     let mut c = chat(launch(&e, fake, None));
     c.send("check");
     // Let the request win the select with the final Read still in the live queue.
-    let (req, tx) = tokio::time::timeout(Duration::from_secs(10), recv(&mut c.requests))
+    let (req, tx) = tokio::time::timeout(WAIT_LIMIT, recv(&mut c.requests))
         .await
         .unwrap()
         .unwrap();

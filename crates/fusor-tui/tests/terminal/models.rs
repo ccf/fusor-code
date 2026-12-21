@@ -678,7 +678,11 @@ fn ctrl_c_at_the_key_prompt_restores_the_terminal_and_exits_130() {
     let mut rig = Rig::start_command(pair, None, home, project, cmd, &[], "waiting");
     // Queue an extra Enter before launch. It must not skip the first prompt.
     rig.send("go\r\r");
-    rig.see(FIRST_KEY);
+    rig.wait_for("the key prompt before returning to the shell", |r| {
+        assert!(!r.output.contains("shell-ready"), "{}", r.screen());
+        r.screen().contains(FIRST_KEY)
+    });
+    wait_for_key_reader(&rig);
     assert_ne!(
         rig.master.get_termios().unwrap().local_flags,
         original.local_flags
@@ -796,7 +800,7 @@ fn mock(hold: bool) -> Mock {
 impl Mock {
     fn request(&self) -> String {
         self.requests
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(WAIT_LIMIT)
             .expect("a request to the mock")
     }
 
@@ -831,6 +835,7 @@ fn start_key(rig: &mut Rig, digit: &str, provider: &str) {
     rig.see(START_FOOTER);
     answer(rig, digit, &format!("❯ {digit}. {provider} API key"));
     rig.see(&format!("{provider} API key (Enter to skip):"));
+    wait_for_key_reader(rig);
 }
 
 fn checked_start_key(rig: &Rig, provider: &str, key: &str) {
@@ -965,6 +970,7 @@ fn the_start_screen_waits_for_a_visible_fresh_choice() {
     rig.see(waiting);
     for _ in 0..6 {
         rig.send("\r");
+        rig.wait_for_input_consumed();
         rig.settle(Duration::from_millis(100));
     }
     let active = |r: &Rig| {
@@ -977,6 +983,7 @@ fn the_start_screen_waits_for_a_visible_fresh_choice() {
     rig.send("\r");
     rig.wait_for("the pause after a paste", active);
     rig.send("2\r\r");
+    rig.wait_for_input_consumed();
     rig.settle(Duration::from_millis(150));
     assert!(active(&rig));
     for (keys, marked) in [
@@ -997,6 +1004,7 @@ fn the_start_screen_waits_for_a_visible_fresh_choice() {
         rig.resize(cols, rows);
         rig.wait_for(floor, |r| r.trimmed_screen().trim() == floor);
         rig.send("\r");
+        rig.wait_for_input_consumed();
         rig.settle(Duration::from_millis(150));
         assert!(!rig.screen().contains("ChatGPT"));
     }
@@ -1235,6 +1243,7 @@ fn sign_in(rig: &mut Rig, failed: bool, keep: bool) {
         "Signed in to ChatGPT as a@example.test.\nIs this your account?\n\n  1. Yes, keep this sign-in\n  2. No, discard it\n\n{ACCOUNT}"
     )), "{}", rig.screen());
     rig.send("\r");
+    rig.wait_for_input_consumed();
     rig.settle(Duration::from_millis(150));
     assert!(rig.screen().contains(ACCOUNT));
     assert!(!dir.join("chatgpt-auth.json").exists());
@@ -1430,10 +1439,27 @@ fn held_open(
     (rig, restored, tty)
 }
 
+#[test]
+fn draining_the_last_output_does_not_reset_the_modes_under_test() {
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args([
+        "-c",
+        "stty -echo && echo waiting && read line && printf finished",
+    ]);
+    let (mut rig, restored, _tty) = held_open(Rig::home(false, vec![]), cmd, &[], &[], "waiting");
+    assert!(!restored(&rig));
+    rig.send("\r");
+    // The child has exited, but its final bytes are still in the reader's queue.
+    rig.process.wait_until(Instant::now() + WAIT_LIMIT);
+    exits(&mut rig, 0);
+    assert!(rig.output.ends_with("finished"), "{}", rig.output);
+    assert!(!restored(&rig), "draining the terminal turned echo back on");
+}
+
 /// Waits for the launch itself to end. `Rig::wait_for_exit` waits for the terminal to
 /// close, and on Linux a terminal the test also holds open never does.
-fn exits(rig: &mut Rig, code: u32) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+fn held_exit(rig: &mut Rig) -> u32 {
+    let deadline = Instant::now() + WAIT_LIMIT;
     let status = loop {
         if let Some(status) = rig.process.child.try_wait().unwrap() {
             break status;
@@ -1444,11 +1470,60 @@ fn exits(rig: &mut Rig, code: u32) {
             rig.screen(),
             stty(rig)
         );
-        let _ = rig.read(Instant::now() + Duration::from_millis(20));
+        let step = deadline.min(Instant::now() + Duration::from_millis(20));
+        if rig.read(step) == Err(mpsc::RecvTimeoutError::Disconnected) {
+            return rig.process.wait_until(deadline).exit_code();
+        }
     };
-    // What it printed last may still be on its way.
-    rig.settle(Duration::from_millis(100));
-    assert_eq!(status.exit_code(), code, "{}\n{}", rig.screen(), stty(rig));
+    // On macOS the master gets EOF even with the slave held, and reopening
+    // the slave resets the very settings we want to check. On Linux there
+    // is no EOF. Write a non-printing marker behind the child's last bytes.
+    #[cfg(target_os = "linux")]
+    fs::OpenOptions::new()
+        .write(true)
+        .open(rig.master.tty_name().unwrap())
+        .unwrap()
+        .write_all(b"\0")
+        .unwrap();
+    while !rig.output.ends_with('\0') {
+        match rig.read(deadline) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("missing final output:\n{}", rig.screen())
+            }
+        }
+    }
+    if rig.output.ends_with('\0') {
+        rig.output.pop();
+    }
+    status.exit_code()
+}
+
+fn exits(rig: &mut Rig, code: u32) {
+    assert_eq!(held_exit(rig), code, "{}\n{}", rig.screen(), stty(rig));
+}
+
+/// The prompt is printed before the password reader takes over Ctrl+C.
+/// Its change of terminal mode need not produce any more output.
+fn wait_for_key_reader(rig: &Rig) {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while rig
+        .master
+        .get_termios()
+        .unwrap()
+        .local_flags
+        .iter_names()
+        .any(|(name, _)| matches!(name, "ECHO" | "ICANON" | "ISIG"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "waiting for hidden input:\n{}\n{}",
+            rig.screen(),
+            stty(rig)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The terminal's settings as `stty` reads them, for a failure's message.
@@ -1477,7 +1552,9 @@ fn no_key(
     env: &[(&str, &str)],
 ) -> (Rig, impl Fn(&Rig) -> bool + use<>, fs::File) {
     let cmd = CommandBuilder::new(fusor());
-    held_open(home, cmd, &["--trust"], env, FIRST_KEY)
+    let launch = held_open(home, cmd, &["--trust"], env, FIRST_KEY);
+    wait_for_key_reader(&launch.0);
+    launch
 }
 
 fn stored(rig: &Rig) -> Option<Value> {
@@ -1521,10 +1598,12 @@ fn suspend_and_quit_keys_at_the_key_prompt_do_nothing_and_a_paste_leaves_only_th
     rig.send("\x1a\x19\x1c");
     rig.send("key\x1b[201~\r");
     rig.see("OpenAI API key (Enter to skip):");
+    wait_for_key_reader(&rig);
     // A line longer than a terminal hands over in one piece.
     let long = format!("sk-ant-test-{}", "x".repeat(1_100));
     for part in long.as_bytes().chunks(200) {
         rig.send(std::str::from_utf8(part).unwrap());
+        rig.wait_for_input_consumed();
     }
     rig.send("\r");
     rig.see("OpenRouter API key (Enter to skip):");
@@ -1586,14 +1665,15 @@ fn with_stderr_redirected_a_launch_with_no_key_asks_nothing_and_exits_2() {
 fn typing_during_a_keys_check_answers_no_later_prompt() {
     let (anthropic, others) = (mock(true), mock(false));
     let home = saved_defaults(home_with_mocks(json!({}), &anthropic, &others));
-    let (mut rig, restored, _tty) = no_key(home, &[]);
+    let (mut rig, restored, tty) = no_key(home, &[]);
     rig.send("sk-ant-FAKE-first\r");
     assert!(anthropic.request().contains("x-api-key: sk-ant-FAKE-first"));
     // While the check waits on its provider: Ctrl+Z, then the key again, by habit.
     rig.send("\x1ask-ant-FAKE-again\r");
-    rig.settle(Duration::from_millis(200));
+    assert!(fusor_tools::poll_input(&tty, WAIT_LIMIT).unwrap());
     anthropic.release.send(()).unwrap();
     rig.see("OpenAI API key (Enter to skip):");
+    wait_for_key_reader(&rig);
     rig.settle(Duration::from_millis(300));
     assert!(others.got_nothing());
     assert!(!rig.screen().contains("OpenRouter API key"));
@@ -1642,13 +1722,15 @@ fn sigterm_at_the_key_prompt_restores_the_terminal_and_exits_130() {
 fn a_launch_stopped_and_continued_at_the_key_prompt_still_hides_the_key() {
     let (mut rig, restored, _tty) = no_key(saved_defaults(Rig::home(false, vec![])), &[]);
     rig.send("sk-ant-test-half");
-    rig.settle(Duration::from_millis(100));
+    rig.wait_for_input_consumed();
     rig.process.signal("-STOP");
     rig.process.signal("-CONT");
-    rig.settle(Duration::from_millis(300));
     // Where continuing cuts the read short the prompt is shown again and the half is
     // gone; elsewhere it is still there. Ctrl+U empties the line either way.
-    rig.send("\x15sk-ant-test-key\r");
+    rig.send("\x15");
+    rig.wait_for_input_consumed();
+    wait_for_key_reader(&rig);
+    rig.send("sk-ant-test-key\r");
     rig.see("OpenAI API key (Enter to skip):");
     rig.send("\r");
     rig.see("OpenRouter API key (Enter to skip):");
@@ -1708,6 +1790,7 @@ fn early_typing(trust: bool) {
         rig.see("Remove providers.openai.baseUrl to use a ChatGPT plan.");
         assert!(!rig.screen().contains('❯'));
         rig.send("\r");
+        rig.wait_for_input_consumed();
         rig.settle(Duration::from_millis(100));
         assert!(rig.screen().contains(START_FOOTER));
     }
@@ -1717,12 +1800,16 @@ fn early_typing(trust: bool) {
     rig.see("[rig before keys]");
     rig.send("sk-ant-FAKE-again\r");
     rig.see(FIRST_KEY);
+    wait_for_key_reader(&rig);
     rig.settle(Duration::from_millis(300));
     assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
     assert!(anthropic.got_nothing() && others.got_nothing());
     rig.send("\x03");
     exits(&mut rig, 130);
-    assert!(restored(&rig));
+    // Nothing can restore this terminal after the process has exited.
+    assert!(restored(&rig), "{:?}", rig.master.get_termios());
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+    assert!(anthropic.got_nothing() && others.got_nothing());
     assert_eq!(stored(&rig), None);
 }
 
@@ -1869,7 +1956,7 @@ fn typing_during_the_last_key_check_never_reaches_chat() {
     rig.send("sk-FAKE-for-luna\r");
     assert!(openai.request().contains("Bearer sk-FAKE-for-luna"));
     rig.send("sk-FAKE-during-check\r");
-    assert!(fusor_tools::poll_input(&tty, Duration::from_secs(5)).unwrap());
+    assert!(fusor_tools::poll_input(&tty, WAIT_LIMIT).unwrap());
     openai.release.send(()).unwrap();
     // The rig serves only the lead's provider. The saved Haiku sidekick cannot start.
     rig.see("Ready · Lead: GPT-6 Luna");
@@ -1893,6 +1980,7 @@ fn a_key_typed_before_the_key_rows_prompt_is_never_shown() {
     rig.see("[rig before keys]");
     rig.send("sk-FAKE-in-the-window\r");
     rig.see("OpenAI API key (Enter to skip):");
+    wait_for_key_reader(&rig);
     rig.settle(Duration::from_millis(300));
     assert!(!rig.output.contains("sk-FAKE"), "{}", rig.output);
     // It answered nothing either: the prompt still waits.
@@ -2202,10 +2290,14 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
                 yes(rig);
                 rig.see(READY);
                 rig.send("/resume\r");
-                // The picker, or the exit when it has nothing to offer.
-                rig.settle(Duration::from_millis(500));
-                // After that exit there is nothing left to take the key.
-                let _ = rig.parser.callbacks_mut().input.write_all(b"\x1b");
+                rig.wait_for("the picker or an empty session list", |r| {
+                    r.screen().contains("Resume a session")
+                        || r.output
+                            .contains("no earlier session in this folder to resume")
+                });
+                if rig.screen().contains("Resume a session") {
+                    rig.send("\x1b");
+                }
             },
             0,
         ),
@@ -2231,16 +2323,8 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
         let cmd = CommandBuilder::new(fusor());
         let (mut rig, restored, _tty) = held_open(home, cmd, way.args, &env, way.first);
         (way.drive)(&mut rig, &anthropic);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = rig.process.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "{}:\n{}", way.name, rig.screen());
-            let _ = rig.read(Instant::now() + Duration::from_millis(20));
-        };
         assert_eq!(
-            status.exit_code(),
+            held_exit(&mut rig),
             way.code,
             "{}:\n{}",
             way.name,
@@ -2276,9 +2360,14 @@ fn ctrl_z_and_ctrl_backslash_during_a_keys_check_do_nothing_under_a_job_control_
     let mut cmd = CommandBuilder::new("bash");
     cmd.args(["--norc", "--noprofile", "-i"]);
     let env = [("PS1", "SH> ")];
-    let (mut rig, _, _tty) = held_open(home, cmd, &[], &env, "SH> ");
+    let (mut rig, _, tty) = held_open(home, cmd, &[], &env, "SH> ");
+    let start = rig.output.len();
     rig.send(&format!("'{}' --trust\r", fusor().display()));
-    rig.see(FIRST_KEY);
+    rig.wait_for("the key prompt before returning to the shell", |r| {
+        assert!(!r.output[start..].contains("SH> "), "{}", r.screen());
+        r.screen().contains(FIRST_KEY)
+    });
+    wait_for_key_reader(&rig);
     rig.send("sk-ant-FAKE-first\r");
     anthropic.request();
     let start = rig.output.len();
@@ -2287,6 +2376,7 @@ fn ctrl_z_and_ctrl_backslash_during_a_keys_check_do_nothing_under_a_job_control_
     rig.send("\x1c");
     rig.settle(Duration::from_millis(300));
     rig.send("sk-ant-FAKE-again\r");
+    assert!(fusor_tools::poll_input(&tty, WAIT_LIMIT).unwrap());
     rig.settle(Duration::from_millis(200));
     let during = &rig.output[start..];
     assert!(
@@ -2295,6 +2385,7 @@ fn ctrl_z_and_ctrl_backslash_during_a_keys_check_do_nothing_under_a_job_control_
     );
     anthropic.release.send(()).unwrap();
     rig.see("OpenAI API key (Enter to skip):");
+    wait_for_key_reader(&rig);
     rig.settle(Duration::from_millis(300));
     assert!(others.got_nothing());
     assert!(!rig.output.contains("sk-ant-FAKE-again"), "{}", rig.output);
@@ -2317,17 +2408,9 @@ fn a_hangup_signal_during_the_chat_ends_it_as_sigterm_does() {
         let cmd = CommandBuilder::new(fusor());
         let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, READY);
         rig.process.signal(signal);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = rig.process.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "{signal}:\n{}", rig.screen());
-            let _ = rig.read(Instant::now() + Duration::from_millis(20));
-        };
+        codes.push(held_exit(&mut rig));
         assert!(restored(&rig), "{signal}:\n{}", stty(&rig));
         assert!(!rig.parser.screen().hide_cursor(), "{signal}");
-        codes.push(status.exit_code());
     }
     // The chat's own code for a termination signal, whichever signal asked.
     assert_eq!(codes, [130, 130]);
@@ -2718,14 +2801,7 @@ fn closing_the_terminal_during_a_turn_ends_the_chat_with_130_and_no_panic() {
     drop(bytes);
     drop(parser);
     drop(master);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = process.child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "still running");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let status = process.wait_until(Instant::now() + WAIT_LIMIT);
     // 101 is a panic.
     assert_eq!(status.exit_code(), 130);
 }
@@ -2809,6 +2885,7 @@ fn the_defaults_question_in_a_tiny_window_is_answered_only_once_it_is_whole() {
     assert!(!rig.screen().contains("Opus"), "{}", rig.screen());
     rig.settle(Duration::from_millis(1200));
     rig.send("\r");
+    rig.wait_for_input_consumed();
     rig.settle(Duration::from_millis(300));
     assert!(!rig.output.contains("Saved to"), "{}", rig.output);
     assert_eq!(settings_bytes(&rig), before);

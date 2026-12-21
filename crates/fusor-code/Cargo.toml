@@ -30,6 +30,7 @@ fusor-supervisor.workspace = true
 fusor-tools.workspace = true
 fusor-tui.workspace = true
 getrandom.workspace = true
+nix.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rust_decimal.workspace = true

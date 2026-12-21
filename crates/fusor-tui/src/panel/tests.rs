@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::TuiLaunch;
-use crate::tests::{chat, end, env, has, launch, turn};
+use crate::tests::{chat, end, env, has, launch, run_to_end, turn, wait_until};
 
 const LEAD: &str = "claude-opus-5-5";
 const SIDEKICK: &str = "claude-haiku-5-5";
@@ -1435,13 +1435,10 @@ async fn delivered_between_polls(fx: &Fx) -> crate::Chat<ratatui::backend::TestB
     c.pump_until(|c| !c.app.busy && panel_row(c, "t1").is_some_and(|r| r.contains("Running")))
         .await;
     side.release();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while sup.task_state(TaskId(1)) != Some(TaskState::Delivered) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_until("t1 delivery", || {
+        sup.task_state(TaskId(1)) == Some(TaskState::Delivered)
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(c.app.panel.live(), 1);
     c
 }
@@ -1480,13 +1477,10 @@ async fn reopen_chat(
 ) -> crate::Chat<ratatui::backend::TestBackend> {
     let id = c.quit().await.id;
     // The supervisor can still be releasing the lead lock after the chat exits.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while fx.store.lock_session(&id).unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_until("release of the lead lock", || {
+        fx.store.lock_session(&id).unwrap().is_some()
     })
-    .await
-    .unwrap();
+    .await;
     let fake = Arc::new(FakeProvider::default());
     let (launch, _) = delegating_at(fx, fake.clone(), fake, None, Some(id)).await;
     chat(launch)
@@ -1791,8 +1785,10 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     assert!(c.live_region().contains("Delegation: On"), "{}", c.screen());
     c.send("where is the readme?");
     // The sidekick is held mid-request: its task runs.
-    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("Running")))
-        .await;
+    c.pump_until(|c| {
+        c.app.panel.scouts == 1 && panel_row(c, "t1").is_some_and(|r| r.contains("Running"))
+    })
+    .await;
     let r = panel_row(&mut c, "t1").unwrap();
     assert!(c.app.status_rows(80)[1].contains("Scouts: 1"));
     assert!(has(&c.committed(), "Scout · t1"));
@@ -1806,6 +1802,7 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     c.pump_until(|c| {
         panel_row(c, "t1").is_some_and(|r| r.contains("Delivered"))
             && has(&c.committed(), "t1 found it")
+            && c.app.panel.scouts == 0
             && !c.app.busy
     })
     .await;
@@ -1938,8 +1935,13 @@ async fn stopped_sidekick(
     lead.release();
     lead.release();
     c.send("check the files");
+    // The watcher reads the journal before the task rows. A pause between
+    // those reads can leave the scout count a poll behind the paused row.
     c.pump_until(|c| {
-        has(&c.committed(), "Checking files")
+        let lines = c.committed();
+        has(&lines, "Checking files")
+            && has(&lines, "Scout · t1")
+            && c.app.panel.scouts == 0
             && panel_row(c, "t1").is_some_and(|r| r.contains("paused: ChatGPT plan limit reached"))
             && c.live_region().contains("Tab: [b]uy more usage")
     })
@@ -2222,8 +2224,13 @@ async fn attended_landing_applies_while_the_lead_waits() {
     c.on_event(key(KeyCode::Char('a')));
     c.on_event(key(KeyCode::Enter));
     // Merged and landed while the lead waits at the end of its turn.
-    c.pump_until(|c| has(&c.committed(), "t1 is in your tree") && !c.app.busy)
-        .await;
+    c.pump_until(|c| {
+        let lines = c.committed();
+        has(&lines, "t1 is in your tree")
+            && has(&lines, "landed · L1 (t1) in your working tree")
+            && !c.app.busy
+    })
+    .await;
     assert_eq!(
         fs::read_to_string(fx.user.join("done.txt")).unwrap(),
         "done\n"
@@ -2299,12 +2306,7 @@ async fn a_limit_parks_live_tasks_before_the_chat_closes() {
     l.cfg.max_turns = Some(2);
     let mut c = chat(l);
     c.send("where is the readme?");
-    let ended = tokio::time::timeout(
-        Duration::from_secs(30),
-        c.run_loop(futures::stream::pending()),
-    )
-    .await
-    .expect("the chat closes once the run has ended");
+    let ended = run_to_end(c).await;
     assert_eq!(ended.outcome, Some(TurnOutcome::MaxTurns));
     let report = ended.report.expect("the supervisor ended the run");
     assert_eq!(report.parked, [TaskId(1)]);
@@ -2381,20 +2383,20 @@ async fn esc_waits_for_the_person_before_task_results_restart_the_lead() {
     c.pump_until(|c| c.screen().contains("thinking it over"))
         .await;
     // t1's result waits for the lead.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while sup.task_state(TaskId(1)) != Some(TaskState::Delivered) {
-        assert!(std::time::Instant::now() < deadline, "t1 never delivered");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("t1 delivery", || {
+        sup.task_state(TaskId(1)) == Some(TaskState::Delivered)
+    })
+    .await;
     c.on_event(key(KeyCode::Esc));
     c.pump_until(|c| !c.app.busy).await;
-    // The lead stays stopped though a result waits for it.
-    for _ in 0..20 {
-        c.pump_until(|_| true).await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(lead.requests().len(), 3);
-    assert!(!c.app.busy);
+    // Observe the full window after the interrupt, still processing live events.
+    let stopped = std::time::Instant::now();
+    c.pump_until(|c| {
+        assert_eq!(lead.requests().len(), 3);
+        assert!(!c.app.busy);
+        stopped.elapsed() >= Duration::from_millis(200)
+    })
+    .await;
     lead.release();
     c.send("go on");
     c.pump_until(|c| has(&c.committed(), "saw both") && !c.app.busy)

@@ -30,6 +30,26 @@ use crate::editor::{History, history_path};
 
 const MODEL: &str = "claude-opus-5-5";
 
+/// A ceiling for a chat step, including real Git and supervisor work on loaded runners.
+pub(crate) const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// Wait for background progress while intentionally leaving the chat's events queued.
+pub(crate) async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT_LIMIT, async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+pub(crate) async fn run_to_end<B: Backend + Clone>(c: Chat<B>) -> Ended {
+    tokio::time::timeout(WAIT_LIMIT, c.run_loop(futures::stream::pending()))
+        .await
+        .expect("the chat closes once the run has ended")
+}
+
 pub(crate) struct Env {
     _tmp: TempDir,
     pub(crate) base: PathBuf,
@@ -292,7 +312,7 @@ impl Chat<TestBackend> {
 
     /// Applies the session's live events, drawing after each, until `done` holds.
     pub(crate) async fn pump_until(&mut self, done: impl Fn(&mut Self) -> bool) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
         loop {
             self.poll_tasks();
             self.draw().unwrap();
@@ -370,12 +390,7 @@ impl Chat<TestBackend> {
                 KeyModifiers::NONE,
             )));
         }
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            self.run_loop(futures::stream::pending()),
-        )
-        .await
-        .expect("the session ends after /quit")
+        run_to_end(self).await
     }
 }
 
@@ -789,7 +804,7 @@ async fn background_chat(e: &Env, threshold: u64) -> (Chat<TestBackend>, Arc<Hel
 async fn finish_in_background(c: &mut Chat<TestBackend>, held: &HeldProvider) {
     let reading = c.app.status.context;
     held.release_at(1);
-    let event = tokio::time::timeout(Duration::from_secs(10), c.live.recv())
+    let event = tokio::time::timeout(WAIT_LIMIT, c.live.recv())
         .await
         .unwrap()
         .unwrap();
@@ -817,12 +832,7 @@ async fn background_compaction_ends_with_the_chat() {
             assert!(!c.app.busy && !c.app.interrupting);
             assert!(c.live_region().contains("Context: 80%"));
             c.send(command);
-            let ended = tokio::time::timeout(
-                Duration::from_secs(10),
-                c.run_loop(futures::stream::pending()),
-            )
-            .await
-            .unwrap();
+            let ended = run_to_end(c).await;
             assert_eq!(ended.cleared, command == "/clear");
             assert_eq!(ended.resume, command == "/resume");
             assert_eq!(held.requests().len(), 2);
@@ -2286,12 +2296,7 @@ async fn a_signal_before_the_first_message_exits_130() {
     let e = env();
     let c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
     c.cancel.cancel();
-    let ended = tokio::time::timeout(
-        Duration::from_secs(10),
-        c.run_loop(futures::stream::pending()),
-    )
-    .await
-    .unwrap();
+    let ended = run_to_end(c).await;
     assert_eq!((ended.outcome, ended.code), (None, 130));
 }
 

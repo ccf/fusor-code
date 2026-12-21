@@ -1415,34 +1415,23 @@ async fn a_withdrawn_entry_kills_its_gate_run() {
     // A merge's gate run, slow at the tip, is killed and reaped as soon as its entry is
     // withdrawn by a supersede (no cancel of the task), and the queue is free at once.
     let h = H::new(Opts::default()).await;
-    let slow = h.repo.root.join("slow");
-    let s = to_review(&h, "t1", &[("a.txt", "a\n")], &slow_command(&slow)).await;
-    std::fs::write(&slow, "").unwrap();
-    let runs = h
-        .journal()
-        .iter()
-        .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
-        .count();
+    let s = review_with_slow_merge(&h).await;
     accept(&h, "t1").await;
-    until("the merge's gates", || {
-        h.journal()
-            .iter()
-            .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
-            .count()
-            > runs
-    })
-    .await;
-    let started = std::time::Instant::now();
-    let out = h
-        .tool(
+    let gates = h.task_dir(1).parent().unwrap().join(".gates");
+    common::wait_for_sleep(&gates).await;
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        h.tool(
             "Plan",
             json!({"action": "supersede", "step": s, "reason": "redo"}),
-        )
-        .await;
+        ),
+    )
+    .await
+    .expect("supersede did not stop the merge");
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
     until("the merge to stop", || h.sup.merging_for_tests().is_none()).await;
-    assert!(started.elapsed() < Duration::from_secs(30));
+    common::assert_gone(&gates).await;
     assert!(merge_records(&h.journal()).is_empty());
 }
 
@@ -1916,48 +1905,42 @@ async fn cancel_withdraws_a_queued_entry() {
     assert!(h.task_dir(1).is_dir());
 }
 
-/// An acceptance command that runs for 60 s at merge time once `slow` exists.
-fn slow_command(slow: &Path) -> String {
-    format!(
-        "if [ -e {} ]; then sleep 60; fi; test -f a.txt",
+/// Arm the slow gate only after review. Both the sleep and its command timeout
+/// must outlast the test's waits, so a natural exit cannot stand in for a kill.
+async fn review_with_slow_merge(h: &H) -> String {
+    let slow = h.repo.root.join("slow");
+    let command = format!(
+        "if [ -e {} ]; then sleep 300; fi; test -f a.txt",
         slow.display()
-    )
+    );
+    let mut b = brief(&["a.txt"], &[&command], false);
+    b.acceptance[0].timeout_s = 300;
+    let step = to_review_with(h, "t1", &[("a.txt", "a\n")], &b).await;
+    std::fs::write(&slow, "").unwrap();
+    step
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_aborts_a_merge_in_progress() {
     let h = H::new(Opts::default()).await;
-    let slow = h.repo.root.join("slow");
-    to_review(&h, "t1", &[("a.txt", "a\n")], &slow_command(&slow)).await;
-    std::fs::write(&slow, "").unwrap();
+    review_with_slow_merge(&h).await;
     let before = tip(&h);
-    let runs = h
-        .journal()
-        .iter()
-        .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
-        .count();
     accept(&h, "t1").await;
-    // The merge's baseline run is under way.
-    until("the merge's gates", || {
-        h.journal()
-            .iter()
-            .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
-            .count()
-            > runs
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let started = std::time::Instant::now();
-    let out = h
-        .tool(
+    let gates = h.task_dir(1).parent().unwrap().join(".gates");
+    common::wait_for_sleep(&gates).await;
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        h.tool(
             "Delegate",
             json!({"action": "cancel", "task": "t1", "reason": "no"}),
-        )
-        .await;
+        ),
+    )
+    .await
+    .expect("cancel did not stop the merge");
     assert!(!out.is_error, "{}", out.content);
     // The gate run was killed by its mark, and the merge stopped before the cancel returned.
-    assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(h.sup.merging_for_tests(), None);
+    common::assert_gone(&gates).await;
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
     assert!(merge_records(&h.journal()).is_empty());
     assert_eq!(tip(&h), before);
@@ -2141,28 +2124,15 @@ fn fastrand_n() -> u128 {
 async fn restart_from_the_merge_queue_withdraws_then_discards() {
     for in_progress in [false, true] {
         let h = H::new(Opts::default()).await;
-        let slow = h.repo.root.join("slow");
         if !in_progress {
             h.sup.hold_queue_for_tests(true);
         }
-        to_review(&h, "t1", &[("a.txt", "a\n")], &slow_command(&slow)).await;
+        review_with_slow_merge(&h).await;
         let before = tip(&h);
-        std::fs::write(&slow, "").unwrap();
-        let runs = h
-            .journal()
-            .iter()
-            .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
-            .count();
         accept(&h, "t1").await;
         if in_progress {
-            until("the merge's gates", || {
-                h.journal()
-                    .iter()
-                    .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
-                    .count()
-                    > runs
-            })
-            .await;
+            let gates = h.task_dir(1).parent().unwrap().join(".gates");
+            common::wait_for_sleep(&gates).await;
         }
         change_policy(&h).await;
         // t2, the restart, has no script: its sidekick fails and never reaches the gates.

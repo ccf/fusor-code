@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{Fx, cmd};
 use fusor_git::BorrowerFactory;
@@ -462,7 +462,7 @@ async fn gate_escapee_is_killed_after_the_run() {
     // The command substitution waits for EOF. The child closes its pipe only
     // after leaving the group, so the test needs no process listing or polling.
     let script = r#"pid=$(cd / && {
-        perl -MPOSIX -e 'POSIX::setsid() > 0 or die; print $$; close STDOUT; exec @ARGV' /bin/sleep 60 </dev/null 2>/dev/null &
+        perl -MPOSIX -e 'POSIX::setsid() > 0 or die; print $$; close STDOUT; sleep 300' </dev/null 2>/dev/null &
     }); echo "$pid""#;
     let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
     let r = run_vs_failing_base(&fx, &acceptance(&[script]), &head, &mut baseline, &gr).await;
@@ -472,11 +472,7 @@ async fn gate_escapee_is_killed_after_the_run() {
         .leftovers
         .iter()
         .any(|f| f.pid.as_raw_nonzero().get() == pid);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let survived = alive(pid);
+    let survived = !common::wait_for_process(|| !alive(pid)).await;
     if survived {
         // SAFETY: plain kill of the test's own escapee.
         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -1116,8 +1112,18 @@ async fn cleanup_failures_are_reported() {
     assert!(r.cleanup_errors.is_empty(), "{:?}", r.cleanup_errors);
 }
 
-/// Fires the run's cancel as the command is being started, then starts it a moment later:
-/// a single kill at the cancel finds nothing to kill (review N1).
+/// Reap the probe even if the gate test times out.
+struct Probe(std::process::Child);
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts the command only after the cancel's first kill pass. A single kill
+/// at the cancel would miss it (review N1).
 struct CancelWhileSpawning(tokio_util::sync::CancellationToken);
 
 #[async_trait::async_trait]
@@ -1127,8 +1133,24 @@ impl fusor_tools::Exec for CancelWhileSpawning {
         spec: fusor_tools::ExecSpec,
         groups: &fusor_tools::ProcessGroups,
     ) -> fusor_tools::ExecOutcome {
+        // A process holding the gate's marker lets us observe that first pass.
+        let mark = spec
+            .cwd
+            .parent()
+            .unwrap()
+            .join(fusor_tools::reap::MARK_FILE);
+        let mut probe = Probe(
+            std::process::Command::new("sleep")
+                .arg("300")
+                .stdin(fs::File::open(mark).unwrap())
+                .spawn()
+                .unwrap(),
+        );
         self.0.cancel();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            common::was_killed(&mut probe.0).await,
+            "no kill pass after the cancel"
+        );
         LocalExec.run(spec, groups).await
     }
 }
@@ -1146,8 +1168,7 @@ async fn a_cancel_while_a_command_is_spawning_still_ends_it() {
     let mut baseline = Baseline::new(fx.base.clone());
     let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
     let exec = CancelWhileSpawning(token);
-    let started = Instant::now();
-    let r = run_gates(
+    let run = run_gates(
         &set,
         &fx.base,
         &mut baseline,
@@ -1156,13 +1177,12 @@ async fn a_cancel_while_a_command_is_spawning_still_ends_it() {
         &exec,
         &gr,
         None,
-    )
-    .await;
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "the cancelled command ran for {:?}",
-        started.elapsed()
     );
+    let r = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("the cancelled gate did not stop");
+    // The first command was interrupted, well before its own 120 s timeout.
+    assert_eq!(r.checks.get("sleep 300"), Some(&CheckOutcome::Infra));
     // Nothing is started after the cancel: the second command never runs.
     assert_eq!(r.checks.get("sleep 301"), Some(&CheckOutcome::Infra));
 }
