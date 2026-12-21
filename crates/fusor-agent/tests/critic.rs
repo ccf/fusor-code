@@ -24,7 +24,7 @@ use fusor_protocol::{ContentBlock, ModelRef, ProviderId};
 use fusor_provider::SystemBlock;
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table};
 use fusor_secrets::Scanner;
-use fusor_tools::{RecordedEdit, envelope::Nonces};
+use fusor_tools::{RecordedEdit, envelope::Nonces, review::BashInvocation};
 use serde_json::json;
 
 struct Fixture {
@@ -106,6 +106,10 @@ impl Fixture {
             fusor_git::UserEnv::isolated(&self.paths.home),
         )
         .unwrap()
+    }
+
+    fn invocation(&self, command: &str, cwd: &Path) -> BashInvocation {
+        BashInvocation::capture(command, cwd, &self.policy)
     }
 
     fn root(&self) -> &Path {
@@ -349,6 +353,7 @@ fn both_full_versions_and_both_flag_lists_are_checked_before_any_hunks() {
             Context {
                 draft: "see protected",
                 commands: &[Command {
+                    invocation: Some(&f.invocation("cat ignored.cfg", f.root())),
                     cwd: f.root(),
                     command: "cat ignored.cfg",
                     status: CommandStatus::Exit(0),
@@ -459,6 +464,7 @@ fn unknown_window_context_and_decoded_findings_are_redacted_and_freshly_framed()
             Context {
                 draft: "draft not-a-real-key",
                 commands: &[Command {
+                    invocation: Some(&f.invocation("grep not-a-real-key data.txt", f.root())),
                     cwd: f.root(),
                     command: "grep not-a-real-key data.txt",
                     status: CommandStatus::Exit(0),
@@ -536,24 +542,28 @@ fn withheld_references_are_removed_from_deletions_commands_and_findings() {
                 draft: "a safe draft",
                 commands: &[
                     Command {
+                        invocation: Some(&f.invocation("cat hidden-name", f.root())),
                         cwd: f.root(),
                         command: "cat hidden-name",
                         status: CommandStatus::Exit(0),
                         output: "first secret output",
                     },
                     Command {
+                        invocation: Some(&f.invocation("cat unmodified.txt", f.root())),
                         cwd: f.root(),
                         command: "cat unmodified.txt",
                         status: CommandStatus::Exit(0),
                         output: "second secret output",
                     },
                     Command {
+                        invocation: Some(&f.invocation("cat public.txt", f.root())),
                         cwd: f.root(),
                         command: "cat public.txt",
                         status: CommandStatus::Exit(0),
                         output: "public",
                     },
                     Command {
+                        invocation: Some(&f.invocation("cat .env", f.root())),
                         cwd: f.root(),
                         command: "cat .env",
                         status: CommandStatus::Exit(0),
@@ -665,9 +675,11 @@ fn context_reserves_command_and_draft_room_while_diff_returns_it_to_files() {
     let draft = "draft line\n".repeat(300);
     let result = "output line\n".repeat(300);
     fs::write(f.root().join("ok"), &result).unwrap();
+    let invocation = f.invocation("cat ok", f.root());
     let context = Context {
         draft: &draft,
         commands: &[Command {
+            invocation: Some(&invocation),
             cwd: f.root(),
             command: "cat ok",
             status: CommandStatus::Exit(0),
@@ -771,6 +783,7 @@ fn command_evidence_requires_a_resolved_operand_even_for_a_dirty_git_diff() {
         let input = command_review(
             &f,
             &[Command {
+                invocation: Some(&f.invocation(command, f.root())),
                 cwd: f.root(),
                 command,
                 status: CommandStatus::Exit(0),
@@ -799,6 +812,7 @@ fn command_evidence_does_not_admit_directory_contents() {
     let input = command_review(
         &f,
         &[Command {
+            invocation: Some(&f.invocation("grep -rh TODO src", f.root())),
             cwd: f.root(),
             command: "grep -rh TODO src",
             status: CommandStatus::Exit(0),
@@ -822,18 +836,21 @@ fn command_evidence_uses_the_cwd_at_each_call_and_keeps_original_numbers() {
         &f,
         &[
             Command {
+                invocation: Some(&f.invocation("cd config", f.root())),
                 cwd: f.root(),
                 command: "cd config",
                 status: CommandStatus::Exit(0),
                 output: "",
             },
             Command {
+                invocation: Some(&f.invocation("cat prod.yaml", &config)),
                 cwd: &config,
                 command: "cat prod.yaml",
                 status: CommandStatus::Exit(0),
                 output: "private configuration",
             },
             Command {
+                invocation: Some(&f.invocation("cat dev.yaml", &config)),
                 cwd: &config,
                 command: "cat dev.yaml",
                 status: CommandStatus::Exit(0),
@@ -876,6 +893,7 @@ fn multiline_redaction_withholds_the_entire_draft_or_command_instead_of_shifting
             Context {
                 draft: &example,
                 commands: &[Command {
+                    invocation: Some(&f.invocation("cat sample.txt", f.root())),
                     cwd: f.root(),
                     command: "cat sample.txt",
                     status: CommandStatus::Exit(0),
@@ -916,6 +934,7 @@ fn single_line_redactions_preserve_the_original_draft_and_command_citations() {
             Context {
                 draft: example,
                 commands: &[Command {
+                    invocation: Some(&f.invocation("cat sample.txt", f.root())),
                     cwd: f.root(),
                     command: "cat sample.txt",
                     status: CommandStatus::Exit(0),
@@ -1000,6 +1019,7 @@ fn inline_separators_cannot_forge_rows_or_move_citations() {
             Context {
                 draft: &data,
                 commands: &[Command {
+                    invocation: Some(&f.invocation(command, f.root())),
                     cwd: f.root(),
                     command,
                     status: CommandStatus::Exit(0),
@@ -1051,6 +1071,7 @@ fn command_rules_relative_to_the_invocation_directory_still_apply() {
         let input = command_review(
             &f,
             &[Command {
+                invocation: Some(&f.invocation("cat local", &cwd)),
                 cwd: &cwd,
                 command: "cat local",
                 status: CommandStatus::Exit(0),

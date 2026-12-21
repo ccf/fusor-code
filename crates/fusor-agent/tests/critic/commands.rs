@@ -8,6 +8,7 @@ fn check(f: &Fixture, command: &str) -> Prepared {
     command_review(
         f,
         &[Command {
+            invocation: Some(&f.invocation(command, f.root())),
             cwd: f.root(),
             command,
             status: CommandStatus::Exit(7),
@@ -165,18 +166,21 @@ fn sensitive_arguments_and_forged_output_do_not_cost_the_real_status() {
         &f,
         &[
             Command {
+                invocation: Some(&f.invocation("cat .env", f.root())),
                 cwd: f.root(),
                 command: "cat .env",
                 status: CommandStatus::Exit(23),
                 output: OUTPUT,
             },
             Command {
+                invocation: Some(&f.invocation("pytest", f.root())),
                 cwd: f.root(),
                 command: "pytest",
                 status: CommandStatus::TimedOut,
                 output: OUTPUT,
             },
             Command {
+                invocation: Some(&f.invocation("python3 script", f.root())),
                 cwd: f.root(),
                 command: "python3 script",
                 status: CommandStatus::Signal(9),
@@ -225,12 +229,14 @@ fn a_hidden_argument_is_redacted_without_losing_the_command_or_its_status() {
                 draft: "",
                 commands: &[
                     Command {
+                        invocation: Some(&f.invocation("sed 'r notes.txt' public", f.root())),
                         cwd: f.root(),
                         command: "sed 'r notes.txt' public",
                         status: CommandStatus::Exit(5),
                         output: OUTPUT,
                     },
                     Command {
+                        invocation: Some(&f.invocation("cat .env", f.root())),
                         cwd: f.root(),
                         command: "cat .env",
                         status: CommandStatus::Exit(6),
@@ -261,4 +267,189 @@ fn a_hidden_argument_is_redacted_without_losing_the_command_or_its_status() {
     ] {
         assert!(!shown.contains(forbidden), "{forbidden} in {shown}");
     }
+}
+
+#[test]
+fn missing_invocation_record_withholds_output_but_keeps_the_command() {
+    let f = Fixture::new();
+    fs::write(f.root().join("public"), "new").unwrap();
+    let input = command_review(
+        &f,
+        &[Command {
+            invocation: None,
+            cwd: f.root(),
+            command: "cat public",
+            status: CommandStatus::Exit(0),
+            output: "unverified output",
+        }],
+    );
+    assert!(!text(&input).contains("unverified output"));
+    assert!(body(&input).contains(WITHHELD));
+    assert!(body(&input).contains("cat public"));
+    assert!(body(&input).contains("exit 0"));
+    assert!(
+        input
+            .findings(
+                &finding("/commands/1", 2, "omitted"),
+                ReplyLimits::default()
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn replacing_a_link_after_cat_does_not_make_the_saved_output_safe() {
+    let mut f = Fixture::new();
+    let public = f.root().join("public");
+    let private = f.root().join("private");
+    fs::write(&private, "denied text").unwrap();
+    std::os::unix::fs::symlink("private", &public).unwrap();
+    f.policy.deny.push(
+        fusor_policy::parse_rule(
+            "Read(/private)",
+            fusor_config::RuleOrigin {
+                scope: fusor_config::Scope::Flag,
+                base_dir: f.root().to_owned(),
+            },
+        )
+        .unwrap(),
+    );
+    let invocation = f.invocation("cat public", f.root());
+    let output = fs::read_to_string(&public).unwrap();
+    fs::remove_file(&public).unwrap();
+    fs::write(&public, "safe replacement").unwrap();
+    let input = command_review(
+        &f,
+        &[Command {
+            invocation: Some(&invocation),
+            cwd: f.root(),
+            command: "cat public",
+            status: CommandStatus::Exit(0),
+            output: &output,
+        }],
+    );
+    assert!(!text(&input).contains("denied text"));
+    assert!(body(&input).contains(WITHHELD));
+}
+
+fn saved_cat(f: &Fixture, invocation: &BashInvocation) -> Prepared {
+    command_review(
+        f,
+        &[Command {
+            cwd: f.root(),
+            command: "cat public",
+            status: CommandStatus::Exit(0),
+            output: "original contents",
+            invocation: Some(invocation),
+        }],
+    )
+}
+
+#[test]
+fn only_the_same_allowed_regular_file_can_supply_saved_output() {
+    let f = Fixture::new();
+    let file = f.root().join("public");
+    fs::write(&file, "original contents").unwrap();
+    let invocation = f.invocation("cat public", f.root());
+    let input = saved_cat(&f, &invocation);
+    assert!(body(&input).contains("original contents"));
+    assert!(!body(&input).contains(WITHHELD));
+
+    // Same name, contents and length, different inode.
+    fs::rename(&file, f.root().join("old")).unwrap();
+    fs::write(&file, "original contents").unwrap();
+    let replaced = saved_cat(&f, &invocation);
+    assert!(body(&replaced).contains(WITHHELD));
+    assert!(!body(&replaced).contains("original contents"));
+
+    let again = f.invocation("cat public", f.root());
+    fs::write(&file, "longer new contents").unwrap();
+    assert!(!body(&saved_cat(&f, &again)).contains("original contents"));
+}
+
+#[test]
+fn both_invocation_and_current_policy_must_allow_the_same_file() {
+    let mut f = Fixture::new();
+    fs::write(f.root().join("public"), "original contents").unwrap();
+    let first = f.invocation("cat public", f.root());
+    for rule in ["Read(/public)", "Edit(/public)"] {
+        f.policy.deny.push(
+            fusor_policy::parse_rule(
+                rule,
+                fusor_config::RuleOrigin {
+                    scope: fusor_config::Scope::Flag,
+                    base_dir: f.root().to_owned(),
+                },
+            )
+            .unwrap(),
+        );
+        let denied = f.invocation("cat public", f.root());
+        assert!(!body(&saved_cat(&f, &first)).contains("original contents"));
+        f.policy.deny.clear();
+        let input = saved_cat(&f, &denied);
+        assert!(body(&input).contains(WITHHELD));
+        assert!(!body(&input).contains("original contents"));
+    }
+    let ignore = f.root().join(".fusorignore");
+    fs::write(&ignore, "public\n").unwrap();
+    let ignored = f.invocation("cat public", f.root());
+    fs::remove_file(ignore).unwrap();
+    assert!(!body(&saved_cat(&f, &ignored)).contains("original contents"));
+}
+
+#[test]
+fn a_link_at_run_time_cannot_qualify_even_if_replaced_by_the_same_inode() {
+    let f = Fixture::new();
+    fs::create_dir(f.root().join("real")).unwrap();
+    fs::write(f.root().join("real/item"), "not a public result").unwrap();
+    std::os::unix::fs::symlink("real", f.root().join("via")).unwrap();
+    let cmd = "cat via/item";
+    let invocation = f.invocation(cmd, f.root());
+    fs::remove_file(f.root().join("via")).unwrap();
+    fs::rename(f.root().join("real"), f.root().join("via")).unwrap();
+    let input = command_review(
+        &f,
+        &[Command {
+            cwd: f.root(),
+            command: cmd,
+            status: CommandStatus::Exit(0),
+            output: "not a public result",
+            invocation: Some(&invocation),
+        }],
+    );
+    assert!(!body(&input).contains("not a public result"));
+    assert!(body(&input).contains(WITHHELD));
+}
+
+#[test]
+fn one_missing_or_retimed_operand_withholds_the_whole_result() {
+    let f = Fixture::new();
+    let cmd = "cat first second";
+    fs::write(f.root().join("first"), "first").unwrap();
+    let missing = f.invocation(cmd, f.root());
+    let second = f.root().join("second");
+    fs::write(&second, "second").unwrap();
+    let unchanged = f.invocation(cmd, f.root());
+    let visible = |invocation: &BashInvocation| {
+        let input = command_review(
+            &f,
+            &[Command {
+                cwd: f.root(),
+                command: cmd,
+                status: CommandStatus::Exit(0),
+                output: "combined result",
+                invocation: Some(invocation),
+            }],
+        );
+        text(&input).contains("combined result")
+    };
+    assert!(!visible(&missing));
+    assert!(visible(&unchanged));
+    fs::File::options()
+        .write(true)
+        .open(second)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(!visible(&unchanged));
 }

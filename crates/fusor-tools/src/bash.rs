@@ -6,6 +6,7 @@
 
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
@@ -24,6 +25,7 @@ use tokio::time::{Sleep, sleep};
 use crate::cap::{Captured, cap_output};
 use crate::env::child_env;
 use crate::process::{Running, alive};
+use crate::review::{BashInvocation, CommandStatus, RecordedCommand};
 use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
 /// Scouts always get the restricted environment. Other commands get [`child_env`], stripped as a
@@ -750,6 +752,10 @@ async fn run(
             Ok(())
         });
     }
+    let invocation = ctx
+        .bash_recording
+        .as_ref()
+        .map(|recording| BashInvocation::capture(command, &cwd, &recording.policy));
     let mut child = cmd.spawn()?;
     // The command holds the pipe's write ends; drop them so end of file comes when the
     // command's processes close theirs.
@@ -874,6 +880,26 @@ async fn run(
     } else {
         cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock)
     };
+    // Keep the bounded output paired with the exact pre-spawn record.
+    // The tool's human-readable status notes have not been appended yet.
+    if let (Some(recording), Some(invocation)) = (&ctx.bash_recording, invocation) {
+        let outcome = match end {
+            End::TimedOut => CommandStatus::TimedOut,
+            End::Cancelled => CommandStatus::Interrupted,
+            End::Finished | End::Lingering => status
+                .and_then(|s| {
+                    s.code()
+                        .map(CommandStatus::Exit)
+                        .or_else(|| s.signal().map(CommandStatus::Signal))
+                })
+                .unwrap_or(CommandStatus::Interrupted),
+        };
+        *lock(&recording.completed) = Some(RecordedCommand {
+            invocation,
+            status: outcome,
+            output: out.content.clone(),
+        });
+    }
     if out.content.is_empty() && notes.is_empty() {
         out.content = "(no output)".into();
     }

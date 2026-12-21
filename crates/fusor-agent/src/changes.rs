@@ -13,8 +13,11 @@ use fusor_policy::Policy;
 use fusor_protocol::critic::Work;
 use fusor_protocol::task::{Flag, GitSha};
 use fusor_secrets::Scanner;
+use fusor_tools::review::RecordedCommand;
 use fusor_tools::{EditRecording, RecordedEdit, ToolCtx};
 use tokio_util::sync::CancellationToken;
+
+use crate::critic::Command;
 
 pub const REQUEST_LABEL: &str = "These files changed during the request. Some changes may be the user’s. Check the goal before attributing a change to the lead.";
 pub const FALLBACK: &str =
@@ -93,6 +96,8 @@ pub struct Proposal<'a> {
     pub work: Work,
     pub goal: &'a str,
     pub revision: Revision<'a>,
+    /// Ordered local records, checked against the current files by Review.
+    pub commands: &'a [Command<'a>],
     /// Current lead policy including session overrides as of this answer.
     pub policy: &'a Policy,
     pub scanner: &'a Scanner,
@@ -115,11 +120,13 @@ struct History {
     source: Option<SnapshotSource>,
     before: Result<LiveSnapshot, Option<CaptureLimit>>,
     answers: Vec<String>,
+    commands: Vec<RecordedCommand>,
     prepare: Option<Prepare>,
 }
 
 impl History {
     fn release(&mut self) {
+        self.commands.clear();
         if let Some(repo) = self.source.as_ref().and_then(SnapshotSource::repo) {
             for pin in self.answers.drain(..).chain(
                 std::mem::replace(&mut self.before, Err(None))
@@ -214,7 +221,9 @@ impl History {
                     }
                 }
             };
+            let commands: Vec<_> = self.commands.iter().map(Command::from).collect();
             prepare(Proposal {
+                commands: &commands,
                 work,
                 goal,
                 revision,
@@ -249,6 +258,7 @@ impl Tracker {
                 source: None,
                 before: Err(None),
                 answers: Vec::new(),
+                commands: Vec::new(),
                 prepare: None,
             })),
             work: None,
@@ -260,6 +270,12 @@ impl Tracker {
     pub(crate) fn prepare(&mut self, prepare: Prepare) {
         if let Some(history) = &mut self.history {
             history.prepare = Some(prepare);
+        }
+    }
+
+    pub(crate) fn record_command(&mut self, record: RecordedCommand) {
+        if let Some(history) = &mut self.history {
+            history.commands.push(record);
         }
     }
 

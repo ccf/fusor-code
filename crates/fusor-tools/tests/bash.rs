@@ -1408,3 +1408,46 @@ async fn local_exec_cut_redacted_log_keeps_the_cap_and_no_part_of_a_value() {
     assert_eq!(kept[..whole], line.repeat(whole / line.len()));
     assert!(line.starts_with(&kept[whole..]), "{kept:?}");
 }
+
+#[tokio::test]
+async fn review_records_bash_operands_before_execution_in_the_effective_cwd() {
+    use fusor_policy::{PermissionMode, Policy};
+    use std::fs;
+    let mut f = fixture();
+    let dir = f.root.join("dir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("file"), "initial").unwrap();
+    fs::write(dir.join("other"), "constant").unwrap();
+    let policy = Policy::new(
+        PermissionMode::Default,
+        false,
+        &f.root,
+        &f.ctx.home,
+        &f.ctx.fusor_dir,
+    );
+    assert!(!f.call("Bash", json!({"command":"cd dir"})).await.is_error);
+    assert!(f.ctx.take_bash().is_none());
+
+    // The first command changes its own input after reading it. A record
+    // taken at completion would incorrectly match its replacement.
+    let cmd = "cat file other; printf replacement > file";
+    f.ctx.record_bash(policy.clone());
+    let result = f.call("Bash", json!({"command":cmd})).await;
+    assert!(!result.is_error, "{}", result.content);
+    let record = f.ctx.take_bash().unwrap();
+    assert_eq!(record.output, "initialconstant");
+    assert_eq!(record.invocation.cwd(), dir);
+    assert_eq!(record.invocation.command(), cmd);
+    assert!(!record.invocation.matches(cmd, &dir, &dir.join("file")));
+    assert!(record.invocation.matches(cmd, &dir, &dir.join("other")));
+    assert!(f.ctx.take_bash().is_none());
+
+    let command = "cat file";
+    f.ctx.record_bash(policy);
+    let result = f.call("Bash", json!({"command":command})).await;
+    assert!(!result.is_error);
+    let next = f.ctx.take_bash().unwrap();
+    assert!(next.invocation.matches(command, &dir, &dir.join("file")));
+    assert!(!next.invocation.matches(cmd, &dir, &dir.join("file")));
+    assert!(!next.invocation.matches(command, &f.root, &dir.join("file")));
+}

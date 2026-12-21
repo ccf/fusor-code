@@ -25,26 +25,7 @@ pub enum Depth {
     Diff,
 }
 
-/// Recorded independently of output. Never infer an outcome from text
-/// supplied by a program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommandStatus {
-    Exit(i32),
-    Signal(i32),
-    TimedOut,
-    Interrupted,
-}
-
-impl std::fmt::Display for CommandStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Exit(code) => write!(f, "exit {code}"),
-            Self::Signal(signal) => write!(f, "signal {signal}"),
-            Self::TimedOut => f.write_str("timed out"),
-            Self::Interrupted => f.write_str("interrupted"),
-        }
-    }
-}
+pub use fusor_tools::review::{BashInvocation, CommandStatus};
 
 /// Already collected command evidence.
 #[derive(Clone, Copy)]
@@ -54,6 +35,21 @@ pub struct Command<'a> {
     pub command: &'a str,
     pub status: CommandStatus,
     pub output: &'a str,
+    /// Evidence captured immediately before spawning Bash. Without it the
+    /// command can still contribute its line and status, never its output.
+    pub invocation: Option<&'a BashInvocation>,
+}
+
+impl<'a> From<&'a fusor_tools::review::RecordedCommand> for Command<'a> {
+    fn from(record: &'a fusor_tools::review::RecordedCommand) -> Self {
+        Self {
+            cwd: record.invocation.cwd(),
+            command: record.invocation.command(),
+            status: record.status,
+            output: &record.output,
+            invocation: Some(&record.invocation),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

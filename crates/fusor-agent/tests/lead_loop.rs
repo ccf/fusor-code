@@ -4124,6 +4124,109 @@ mod request_changes {
     }
 
     #[tokio::test]
+    async fn identical_bash_calls_keep_their_own_operand_records_until_the_next_request() {
+        use fusor_agent::critic::{Context, Review};
+        use fusor_git::fusorignore::SessionIgnore;
+
+        struct Swap {
+            root: PathBuf,
+            next: Mutex<Option<LeadEvent>>,
+        }
+
+        #[async_trait]
+        impl Inbox for Swap {
+            async fn at_safe_point(&self) -> SafePoint {
+                SafePoint::default()
+            }
+
+            async fn before_call(&self) {
+                // Both request snapshots see the original file. Only the
+                // first Bash invocation sees the link to the excluded file.
+                let public = self.root.join("public");
+                let saved = self.root.join("saved");
+                if saved.exists() {
+                    fs::remove_file(&public).unwrap();
+                    fs::rename(saved, public).unwrap();
+                } else {
+                    fs::rename(&public, saved).unwrap();
+                    std::os::unix::fs::symlink("private", public).unwrap();
+                }
+            }
+
+            async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+                assert_eq!(why, Pause::EndTurn);
+                Some(vec![self.next.lock().unwrap().take()?])
+            }
+        }
+
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        fs::write(e.root.join(".gitignore"), "private\n").unwrap();
+        fs::write(e.root.join("private"), "linked contents").unwrap();
+        fs::write(e.root.join("public"), "regular contents").unwrap();
+        let cat = |id| {
+            turn(
+                vec![tool_use(id, "Bash", json!({"command":"cat public"}))],
+                StopReason::ToolUse,
+            )
+        };
+        let (mut lead, fake, _) = setup_with(
+            &e,
+            vec![cat("a"), cat("b"), end("first"), end("second")],
+            Swap {
+                root: e.root.clone(),
+                next: Mutex::new(Some(LeadEvent::human("next"))),
+            },
+            |_| {},
+        );
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lead.on_proposal(move |p| {
+            let input = Review {
+                model: &cfg().model,
+                prices: &prices(),
+                instructions: &[],
+                context_percent: 75,
+                depth: Default::default(),
+                policy: p.policy,
+                ignore: &ignore,
+                scanner: p.scanner,
+                nonces: &Default::default(),
+            }
+            .prepare(
+                p.goal,
+                p.revision,
+                Context {
+                    draft: "",
+                    commands: p.commands,
+                },
+            )
+            .unwrap();
+            tx.send((p.commands.len(), input.message)).unwrap();
+        });
+        assert_eq!(
+            lead.run("read twice".into(), CancellationToken::new())
+                .await,
+            completed("second")
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(last_results(&requests[1])[0].1, "linked contents");
+        assert_eq!(last_results(&requests[2])[0].1, "regular contents");
+        let (count, message) = rx.try_recv().unwrap();
+        assert_eq!(count, 2);
+        let message = message.unwrap();
+        let [ContentBlock::Text { text, .. }] = message.content.as_slice() else {
+            panic!()
+        };
+        let (first, second) = text.split_once("/commands/2").unwrap();
+        assert!(first.contains("/commands/1") && first.contains("Output withheld"));
+        assert!(!text.contains("linked contents"));
+        assert!(second.contains("regular contents"));
+        assert_eq!(rx.try_recv().unwrap(), (0, None));
+    }
+
+    #[tokio::test]
     async fn local_preparation_checks_the_effective_policy_at_the_proposal() {
         use fusor_agent::critic::{Context, Review};
         use fusor_git::fusorignore::SessionIgnore;

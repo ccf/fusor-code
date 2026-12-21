@@ -2335,11 +2335,22 @@ impl Session {
             self.ctx.set_takeover_roots(takeover_roots(&policy));
         }
         let envelopes = cfg!(debug_assertions) && self.envelopes(name, input);
+        // A policy or the file itself can change during an approval wait.
+        // Arm only this call. Bash samples its inputs just before spawning.
+        if name == "Bash" && self.changes.is_some() {
+            self.ctx
+                .record_bash(self.overlay.apply(&self.policy, self.task));
+        }
         let out = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok(None),
-            out = tool.call(input.clone(), &self.ctx) => out,
+            _ = cancel.cancelled() => None,
+            out = tool.call(input.clone(), &self.ctx) => Some(out),
         };
+        let recorded = self.ctx.take_bash();
+        let Some(out) = out else { return Ok(None) };
+        if let (Some(changes), Some(record)) = (&mut self.changes, recorded) {
+            changes.record_command(record);
+        }
         self.finish_tool(name, out, envelopes).map(Some)
     }
 

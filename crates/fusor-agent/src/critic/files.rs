@@ -99,12 +99,15 @@ fn excluded_blobs(
     access: &Access<'_>,
     scanner: &Scanner,
 ) -> Result<BTreeSet<String>, &'static str> {
-    let destinations: BTreeSet<_> = changes
+    // Either side can appear in a hunk, including an original whose
+    // identical excluded counterpart was never edited.
+    let rendered: BTreeSet<_> = changes
         .iter()
-        .filter_map(|c| c.after.as_ref().map(|(_, id)| id.as_str()))
+        .flat_map(|c| c.before.iter().chain(&c.after))
+        .map(|(_, id)| id.as_str())
         .collect();
     let mut blocked = BTreeSet::new();
-    if destinations.is_empty() && excluded.paths.is_empty() {
+    if rendered.is_empty() && excluded.paths.is_empty() {
         return Ok(blocked);
     }
     let list = |tree| {
@@ -113,8 +116,7 @@ fn excluded_blobs(
     };
     let mut prior = BTreeMap::new();
     for entry in list(base)? {
-        if destinations.contains(entry.sha.as_str())
-            && !excluded.allowed(&entry.path, access, scanner)
+        if rendered.contains(entry.sha.as_str()) && !excluded.allowed(&entry.path, access, scanner)
         {
             blocked.insert(entry.sha.to_string());
         }
@@ -142,14 +144,14 @@ fn excluded_blobs(
 // Finish all checks before publishing any file. The copy can sort ahead of
 // the file whose original is withheld after scanning its replacement.
 fn remove_copies<T: Ord>(
-    candidates: Vec<(File, Option<T>)>,
+    candidates: Vec<(File, [Option<T>; 2])>,
     blocked: &BTreeSet<T>,
     excluded: &mut Excluded,
 ) -> Vec<File> {
     candidates
         .into_iter()
-        .filter_map(|(file, id)| {
-            if id.as_ref().is_some_and(|id| blocked.contains(id)) {
+        .filter_map(|(file, versions)| {
+            if versions.iter().flatten().any(|id| blocked.contains(id)) {
                 excluded.changed.insert(file.path.into());
                 None
             } else {
@@ -172,9 +174,16 @@ fn tree_files(
     let mut candidates = Vec::new();
     for change in changes {
         let path = &change.path;
-        let id = change.after.as_ref().map(|(_, sha)| sha);
-        if excluded.allowed(path, access, scanner)
-            && !id.is_some_and(|sha| blocked.contains(sha))
+        let versions =
+            [&change.before, &change.after].map(|side| side.as_ref().map(|(_, id)| id.clone()));
+        let allowed = excluded.allowed(path, access, scanner);
+        // A match hides the whole diff, but does not make the unrelated
+        // version a source of withheld bytes for other paths.
+        if allowed && versions.iter().flatten().any(|id| blocked.contains(id)) {
+            excluded.changed.insert(path.clone());
+            continue;
+        }
+        if allowed
             && let Some(old) = blob(repo, &change.before)
             && let Some(new) = blob(repo, &change.after)
             && let Some(file) = file(
@@ -189,12 +198,10 @@ fn tree_files(
                     .map(|(a, b)| (a.0, b.0)),
             )
         {
-            candidates.push((file, id.cloned()));
+            candidates.push((file, versions));
         } else {
             excluded.changed.insert(path.clone());
-            for (_, sha) in change.before.iter().chain(&change.after) {
-                blocked.insert(sha.clone());
-            }
+            blocked.extend(versions.into_iter().flatten());
         }
     }
     Ok(remove_copies(candidates, &blocked, excluded))
@@ -293,7 +300,7 @@ pub(super) fn collect(
                         None,
                     )
                 {
-                    candidates.push((file, edit.after.as_deref()));
+                    candidates.push((file, [edit.before.as_deref(), edit.after.as_deref()]));
                 } else {
                     excluded.changed.insert(path.clone());
                     blocked.extend(edit.before.as_deref());

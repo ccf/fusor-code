@@ -198,6 +198,7 @@ fn unchanged_omissions_do_not_censor_common_words_or_inflate_the_change_count() 
         Context {
             draft: "please build this target",
             commands: &[Command {
+                invocation: Some(&f.invocation("cat notes.txt", f.root())),
                 cwd: f.root(),
                 command: "cat notes.txt",
                 status: CommandStatus::Exit(0),
@@ -310,6 +311,7 @@ fn an_unchanged_omission_protects_command_output_without_scrubbing_ordinary_text
         Context {
             draft: "the build is ready",
             commands: &[Command {
+                invocation: Some(&f.invocation("cat build/artifact", f.root())),
                 cwd: f.root(),
                 command: "cat build/artifact",
                 status: CommandStatus::Exit(0),
@@ -394,5 +396,99 @@ fn complete_private_walks_need_no_copy_notice() {
         let input = compare(&f, &mut source, &before, Context::default());
         assert!(body(&input).contains("visible"));
         assert!(input.notes.is_empty(), "{}", input.notes);
+    }
+}
+
+#[test]
+fn two_identical_deletions_cannot_expose_the_withheld_original() {
+    let mut f = Fixture::new();
+    let mut source = f.source("deleted-copy");
+    for name in ["allowed", "restricted"] {
+        fs::write(f.root().join(name), "private original").unwrap();
+    }
+    let before = take(&mut source);
+    for name in ["allowed", "restricted"] {
+        fs::remove_file(f.root().join(name)).unwrap();
+    }
+    f.policy.deny.push(
+        fusor_policy::parse_rule(
+            "Read(/restricted)",
+            fusor_config::RuleOrigin {
+                scope: fusor_config::Scope::Flag,
+                base_dir: f.root().to_owned(),
+            },
+        )
+        .unwrap(),
+    );
+    let input = compare(&f, &mut source, &before, Context::default());
+    assert!(input.message.is_none());
+    assert!(input.notes.contains("2 files or paths withheld"));
+}
+
+#[test]
+fn replacing_a_copy_of_an_unchanged_denied_file_hides_the_removed_lines() {
+    let mut f = Fixture::new();
+    let mut source = f.source("modified-copy");
+    for name in ["allowed", "restricted"] {
+        fs::write(f.root().join(name), "private original").unwrap();
+    }
+    let before = take(&mut source);
+    for name in ["allowed", "unrelated"] {
+        fs::write(f.root().join(name), "safe replacement").unwrap();
+    }
+    f.policy.deny.push(
+        fusor_policy::parse_rule(
+            "Read(/restricted)",
+            fusor_config::RuleOrigin {
+                scope: fusor_config::Scope::Flag,
+                base_dir: f.root().to_owned(),
+            },
+        )
+        .unwrap(),
+    );
+    let input = compare(&f, &mut source, &before, Context::default());
+    assert!(!body(&input).contains("private original"));
+    assert!(!body(&input).contains("File allowed"));
+    assert!(body(&input).contains("File unrelated"));
+    assert!(input.notes.contains("1 files or paths withheld"));
+}
+
+#[test]
+fn recorded_deletions_and_replacements_check_the_before_bytes_in_either_order() {
+    let f = Fixture::new();
+    for hidden in ["a/.env", "z/.env"] {
+        let original = || Some(Arc::from(b"private original".as_slice()));
+        let edits = Edits::from([
+            (
+                hidden.into(),
+                RecordedEdit {
+                    before: original(),
+                    after: None,
+                },
+            ),
+            (
+                "deleted".into(),
+                RecordedEdit {
+                    before: original(),
+                    after: None,
+                },
+            ),
+            (
+                "modified".into(),
+                RecordedEdit {
+                    before: original(),
+                    after: added("safe replacement").after,
+                },
+            ),
+            ("unrelated".into(), added("safe replacement")),
+        ]);
+        let input = f
+            .review()
+            .prepare("check", recorded(&edits), Context::default())
+            .unwrap();
+        assert!(!body(&input).contains("private original"));
+        assert!(!body(&input).contains("File modified"));
+        assert!(body(&input).contains("File unrelated"));
+        assert!(input.notes.contains("3 files or paths withheld"));
     }
 }

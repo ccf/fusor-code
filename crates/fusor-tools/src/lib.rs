@@ -33,6 +33,7 @@ mod read_stored;
 pub mod reap;
 mod registry;
 mod replace;
+pub mod review;
 pub mod stored;
 mod takeover;
 pub mod task_env;
@@ -82,6 +83,8 @@ pub struct ToolCtx {
     stamps: Arc<Mutex<HashMap<PathBuf, Stamp>>>,
     /// Direct writes in this request, used only if a review snapshot fails.
     edits: Option<EditRecording>,
+    /// Armed for a single Bash call only while reviewing a lead request.
+    bash_recording: Option<Box<review::BashRecording>>,
     pub cancel: CancellationToken,
     /// `ConfigPaths.home`: where the secret paths under home are.
     pub home: PathBuf,
@@ -154,6 +157,7 @@ impl ToolCtx {
             read_files: Arc::new(Mutex::new(HashSet::new())),
             stamps: Arc::new(Mutex::new(HashMap::new())),
             edits: None,
+            bash_recording: None,
             cancel,
             home,
             fusor_dir,

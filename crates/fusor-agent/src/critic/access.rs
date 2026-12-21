@@ -2,13 +2,11 @@
 //! in the worker's checkout. Read only metadata here, never live file bytes.
 
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use fusor_git::{fusorignore::SessionIgnore, secret};
-use fusor_policy::{PermissionMode, Policy, ToolCall, evaluate};
-use fusor_protocol::Decision;
-use serde_json::json;
+use fusor_policy::Policy;
+use fusor_tools::review::PathChecks;
 
 pub(super) enum CommandEvidence {
     WithOutput,
@@ -17,8 +15,8 @@ pub(super) enum CommandEvidence {
 }
 
 pub(super) struct Access<'a> {
-    lead: Checks<'a>,
-    task: Option<Checks<'a>>,
+    lead: PathChecks<'a>,
+    task: Option<PathChecks<'a>>,
     ignore: Option<&'a SessionIgnore>,
 }
 
@@ -28,16 +26,16 @@ impl<'a> Access<'a> {
         task: Option<&'a Policy>,
         ignore: &'a SessionIgnore,
     ) -> Self {
-        let lead = Checks::new(lead);
+        let lead = PathChecks::new(lead);
         // Each review refreshes the session's accumulating matcher. Never use
         // stale rules alone after an unreadable or unsafe replacement.
         let same_root = ignore
             .user_root()
             .canonicalize()
-            .is_ok_and(|root| lead.root.as_ref() == Some(&root));
+            .is_ok_and(|root| lead.root() == Some(root.as_path()));
         Self {
             lead,
-            task: task.map(Checks::new),
+            task: task.map(PathChecks::new),
             ignore: (same_root && ignore.refresh().is_ok()).then_some(ignore),
         }
     }
@@ -49,7 +47,7 @@ impl<'a> Access<'a> {
     ) -> CommandEvidence {
         use CommandEvidence::*;
         let checks = self.task.as_ref().unwrap_or(&self.lead);
-        let Some(root) = &checks.root else {
+        let Some(root) = checks.root() else {
             return SensitivePath;
         };
         let Some(dir) = checks.relative(command.cwd) else {
@@ -58,7 +56,7 @@ impl<'a> Access<'a> {
         if self.ignore.is_none() || !command.cwd.is_absolute() || !regular_directory(root, dir) {
             return SensitivePath;
         }
-        let Ok(ops) = fusor_policy::path_operands(command.command, command.cwd, &checks.read.home)
+        let Ok(ops) = fusor_policy::path_operands(command.command, command.cwd, checks.home())
         else {
             return CommandOnly;
         };
@@ -86,10 +84,9 @@ impl<'a> Access<'a> {
                     return SensitivePath;
                 }
                 allowed &= ops.paths.iter().any(|op| op.path == full)
-                    && root
-                        .join(path)
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_file());
+                    && command
+                        .invocation
+                        .is_some_and(|run| run.matches(command.command, command.cwd, &full));
             }
             return if allowed { WithOutput } else { CommandOnly };
         }
@@ -136,74 +133,6 @@ fn regular_directory(root: &Path, relative: &Path) -> bool {
         path.push(c);
         path.symlink_metadata().is_ok_and(|m| m.is_dir())
     })
-}
-
-struct Checks<'a> {
-    read: &'a Policy,
-    edit: Policy,
-    root: Option<PathBuf>,
-}
-
-impl<'a> Checks<'a> {
-    fn new(read: &'a Policy) -> Self {
-        // Retain all rules, including worker limits, on the dry edit. A
-        // bypass or a person's past approval must not admit a protected path.
-        let mut edit = read.clone();
-        edit.mode = PermissionMode::AcceptEdits;
-        edit.unattended = true;
-        Self {
-            read,
-            edit,
-            root: read.project_root.canonicalize().ok(),
-        }
-    }
-
-    fn relative<'p>(&self, path: &'p Path) -> Option<&'p Path> {
-        path.strip_prefix(&self.read.project_root)
-            .ok()
-            .or_else(|| path.strip_prefix(self.root.as_ref()?).ok())
-    }
-
-    fn allows(&self, path: &Path, dir: &Path) -> bool {
-        let Some(root) = self.root.as_ref() else {
-            return false;
-        };
-        let mut current = root.clone();
-        for part in path {
-            current.push(part);
-            match current.symlink_metadata() {
-                Ok(meta) if meta.is_dir() || meta.is_file() => {}
-                // Deletions and task additions may have no live counterpart.
-                Err(e) if e.kind() == ErrorKind::NotFound => break,
-                _ => return false,
-            }
-        }
-        let written = &self.read.project_root;
-        // Retain the root check, and also honor cwd-relative rules such as
-        // Read(./local) in the directory where the command actually ran.
-        let allowed = |base: &Path| {
-            let full = base.join(path);
-            self.allowed_at(base, &full)
-                && (dir.as_os_str().is_empty() || self.allowed_at(&base.join(dir), &full))
-        };
-        allowed(written) && (written == root || allowed(root))
-    }
-
-    fn allowed_at(&self, cwd: &Path, full: &Path) -> bool {
-        let Some(name) = full.to_str() else {
-            return false;
-        };
-        let input = json!({"file_path": name});
-        let allowed = |tool, policy: &Policy| {
-            let call = ToolCall {
-                tool,
-                input: &input,
-                cwd,
-            };
-            matches!(evaluate(policy, &call), Decision::Allow)
-        };
-        allowed("Read", self.read) && allowed("Edit", &self.edit)
-    }
 }
 
 #[cfg(test)]
