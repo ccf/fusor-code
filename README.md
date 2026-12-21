@@ -276,8 +276,10 @@ numbers for your own sessions. More in [Costs and cache tiers](docs/costs.md).
 ## Coming from Claude Code
 
 Fusor keeps reading the `CLAUDE.md` hierarchy, `.claude/rules` and imports.
-From Claude Code settings files, only `permissions.allow`, `permissions.ask`,
-`permissions.deny` and `permissions.defaultMode` follow later edits.
+The lead can also [use local skills](docs/setup.md#lead-skills). It sees a
+short index and loads instructions on demand. Changes to `permissions.allow`,
+`permissions.ask`, `permissions.deny`, `permissions.defaultMode` and
+`disableSkillShellExecution` in Claude Code settings still apply after import.
 
 On first launch or in `fusor setup`, review [what to bring across](docs/setup.md#claude-code-settings)
 from `~/.claude/settings.json`. Your model becomes a suggested lead. You can also

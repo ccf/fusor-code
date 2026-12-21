@@ -1328,6 +1328,7 @@ fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
         .specs()
         .into_iter()
         .map(|s| s.name)
+        .chain(["Skill".to_string()])
         .collect();
     assert_eq!(tools, own);
     assert!(env.attacker_requests().is_empty());

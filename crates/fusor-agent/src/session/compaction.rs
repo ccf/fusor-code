@@ -177,7 +177,9 @@ impl Attempt {
                 )?;
                 Ok(Reply::Failed(e.class))
             }
-            Ok((stop, usage, message)) => {
+            Ok((stop, usage, mut message)) => {
+                // Even a rejected summary can contain tool input in its log.
+                skills::redact_calls(&mut message, &self.scanner);
                 let summary = message_text(&message);
                 let accepted = stop == StopReason::EndTurn
                     && !has_tool_use(&message)
@@ -415,6 +417,7 @@ impl Session {
                 .filter(|(at, _)| *at < n)
                 .map(|(_, body)| text(body.clone())),
         );
+        content.extend(self.skill_history.restore(n, self.price.context_window));
         content.push(text(CONTINUE.to_owned()));
         // Redacted as every history message is; text already redacted stays as it was.
         for block in &mut content {
@@ -469,6 +472,10 @@ impl Session {
             n,
             message,
         );
+        self.skill_history.replace(n);
+        if let Some(skills) = &mut self.skills {
+            skills.index.reset();
+        }
         // Installing consumes the sole job. No work can span this
         // replacement, and the next generation needs a new accepted input.
         debug_assert!(!self.background.has_job());

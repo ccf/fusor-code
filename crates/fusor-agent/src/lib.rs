@@ -12,6 +12,9 @@ mod rebuild;
 pub mod scanning;
 mod session;
 pub mod size;
+mod skill_history;
+mod skill_index;
+mod skill_template;
 
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
 pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};

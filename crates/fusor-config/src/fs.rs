@@ -47,6 +47,11 @@ impl NotBounded {
 /// The filesystem operations config loading needs. Nothing here writes.
 pub trait ReadFs {
     fn read(&self, p: &Path) -> io::Result<Vec<u8>>;
+    /// Open a bounded regular file for a prefix read. The real filesystem can stop
+    /// after a header. In-memory trees can fall back to their bounded bytes.
+    fn open_bounded(&self, p: &Path, cap: u64) -> io::Result<Box<dyn Read>> {
+        Ok(Box::new(io::Cursor::new(self.read_bounded(p, cap)?)))
+    }
     /// Reads a regular file of at most `cap` bytes, following links.
     fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> {
         let bytes = self.read(p)?;
@@ -182,14 +187,7 @@ impl StdFs {
         Ok(())
     }
 
-    // The hooks let tests replace the path and grow the file at exact points.
-    fn bounded(
-        &self,
-        p: &Path,
-        cap: u64,
-        before_open: impl FnOnce(),
-        after_check: impl FnOnce(),
-    ) -> io::Result<Vec<u8>> {
+    fn regular(&self, p: &Path, cap: u64, before_open: impl FnOnce()) -> io::Result<std::fs::File> {
         self.check_credentials(p)?;
         before_open();
         let file = std::fs::OpenOptions::new()
@@ -203,6 +201,18 @@ impl StdFs {
         if meta.len() > cap {
             return Err(io::Error::other(NotBounded::TooLarge(cap)));
         }
+        Ok(file)
+    }
+
+    // The hooks let tests replace the path and grow the file at exact points.
+    fn bounded(
+        &self,
+        p: &Path,
+        cap: u64,
+        before_open: impl FnOnce(),
+        after_check: impl FnOnce(),
+    ) -> io::Result<Vec<u8>> {
+        let file = self.regular(p, cap, before_open)?;
         after_check();
         let mut bytes = Vec::new();
         file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
@@ -221,6 +231,10 @@ impl ReadFs for StdFs {
 
     fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> {
         self.bounded(p, cap, || {}, || {})
+    }
+
+    fn open_bounded(&self, p: &Path, cap: u64) -> io::Result<Box<dyn Read>> {
+        Ok(Box::new(self.regular(p, cap, || {})?.take(cap)))
     }
 
     fn exists(&self, p: &Path) -> bool {
@@ -282,6 +296,11 @@ impl ReadFs for RecordingFs {
     fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
         self.log(p);
         self.inner.read(p)
+    }
+
+    fn open_bounded(&self, p: &Path, cap: u64) -> io::Result<Box<dyn Read>> {
+        self.log(p);
+        self.inner.open_bounded(p, cap)
     }
 
     fn exists(&self, p: &Path) -> bool {

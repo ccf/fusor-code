@@ -59,6 +59,7 @@ fn record_command(store: &SessionStore, id: &SessionId, command: &str, output: &
             content: output.into(),
             pointer: None,
             pointer_source: None,
+            skill_activation: None,
             is_error: false,
             duration_ms: 5,
         },
@@ -162,6 +163,28 @@ async fn replay_and_picker_redact_a_now_known_secret() {
     assert!(has(&picker.lines(32, Timestamp::now()), "find [red"));
     c.quit().await;
     assert!(e.store.read_log(&id).unwrap().starts_with(&before));
+}
+
+#[test]
+fn replay_marks_numeric_secrets_in_logged_tool_inputs() {
+    let scanner = Scanner::empty();
+    scanner.learn("PIN", "87654321");
+    let record = LogRecord {
+        seq: 1,
+        ts: Timestamp::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        event: LogEvent::ToolCall {
+            id: "cmd".into(),
+            name: "Bash".into(),
+            input: json!({"command":87654321}),
+            decision: Decision::Allow,
+        },
+    };
+    let rows = transcript_tail(&[record], Path::new("."), &scanner);
+    assert!(
+        rows.iter()
+            .any(|r| r.text.contains("Bash([redacted: PIN])"))
+    );
 }
 
 #[tokio::test]
@@ -575,6 +598,7 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
         .append(
             &lock,
             &LogEvent::HistoryMessage {
+                skill_catalog: None,
                 message: fusor_protocol::Message {
                     role: Role::User,
                     content: vec![text(&"long prompt ".repeat(20))],
@@ -774,6 +798,7 @@ fn with_logged_approval(name: &str, input: serde_json::Value, failed: bool) -> V
                 content: "alpha".into(),
                 pointer: None,
                 pointer_source: None,
+                skill_activation: None,
                 is_error,
                 duration_ms: 5,
             },
@@ -846,6 +871,7 @@ fn only_the_first_user_message_of_an_unmarked_log_has_a_legacy_prefix() {
         ts: Timestamp::now(),
         schema: fusor_store::SCHEMA_VERSION,
         event: LogEvent::HistoryMessage {
+            skill_catalog: None,
             message: fusor_protocol::Message {
                 role: Role::User,
                 content: vec![text(paste), text("read the notes")],

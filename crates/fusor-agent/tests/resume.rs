@@ -619,6 +619,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
             content: "1\talpha".into(),
             pointer: None,
             pointer_source: None,
+            skill_activation: None,
             is_error: false,
             duration_ms: 1,
         },
@@ -852,6 +853,7 @@ async fn stored_output_is_readable_after_resume() {
                     content,
                     pointer,
                     pointer_source: None,
+                    skill_activation: None,
                     is_error: false,
                     duration_ms: 1,
                 },
@@ -1060,12 +1062,14 @@ async fn compaction_after_resume_keeps_loaded_instructions() {
     assert!(matches!(original, ContentBlock::Text { text, .. }
         if text.contains("Outer rule") && text.contains("Inner rule")));
     assert!(events(&e.store, &id).contains(&LogEvent::HistoryMessage {
+        skill_catalog: None,
         message: Message {
             role: Role::System,
             content: vec![original.clone()],
         },
         instructions: Some(vec![InstructionPlacement {
             block: 0,
+            skill: None,
             paths: vec![
                 e.root.join("sub/CLAUDE.md"),
                 e.root.join("sub/deep/CLAUDE.md"),
@@ -1133,6 +1137,7 @@ async fn assert_resumed_compaction_keeps(events: &[LogEvent], body: ContentBlock
 #[tokio::test]
 async fn only_system_instructions_survive_compaction_from_an_old_log() {
     let old = |role, body| LogEvent::HistoryMessage {
+        skill_catalog: None,
         message: Message {
             role,
             content: vec![body],
@@ -1151,6 +1156,7 @@ async fn instructions_placed_in_a_user_message_survive_a_resumed_compaction() {
     // After an assistant turn, place_system queues the body alongside other user text.
     let body = text("<instructions path=\"/p/sub/AGENTS.md\">\nUse tabs\n</instructions>");
     let event = LogEvent::HistoryMessage {
+        skill_catalog: None,
         message: Message {
             role: Role::User,
             content: vec![
@@ -1160,11 +1166,36 @@ async fn instructions_placed_in_a_user_message_survive_a_resumed_compaction() {
         },
         instructions: Some(vec![InstructionPlacement {
             block: 1,
+            skill: None,
             paths: vec!["/p/sub/AGENTS.md".into()],
         }]),
         typed: None,
     };
     assert_resumed_compaction_keeps(&[event], body).await;
+}
+
+#[tokio::test]
+async fn resume_keeps_an_empty_launch_index_when_skills_have_been_installed() {
+    let e = env();
+    let (d, first) = deps(&e, vec![end("done")], None);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    s.run("start".into(), CancellationToken::new()).await;
+    let original = first.requests()[0].clone();
+    drop(s);
+
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (mut d, second) = deps(&e, vec![end("done")], Some(created));
+    let mut system = original.system.clone();
+    system.last_mut().unwrap().cache = false;
+    system.push(SystemBlock {
+        text: "<skills>\nnew\n</skills>".into(),
+        cache: true,
+    });
+    d.system = Some(system);
+    let mut s = Session::resume(d, cfg()).unwrap();
+    s.run("again".into(), CancellationToken::new()).await;
+    assert_eq!(prefix_bytes(&second.requests()[0]), prefix_bytes(&original));
 }
 
 #[tokio::test]

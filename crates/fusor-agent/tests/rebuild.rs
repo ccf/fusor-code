@@ -470,6 +470,7 @@ mod origins {
                 append(event);
             }
             append(&LogEvent::HistoryMessage {
+                skill_catalog: None,
                 message: Message {
                     role: Role::User,
                     content: vec![text("next")],

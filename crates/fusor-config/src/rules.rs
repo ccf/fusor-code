@@ -114,6 +114,10 @@ pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, Stri
     let Some(doc) = docs.first() else {
         return Ok(None);
     };
+    paths_in(doc)
+}
+
+pub(crate) fn paths_in(doc: &Yaml) -> Result<Option<Vec<String>>, String> {
     if !matches!(doc, Yaml::Hash(_)) {
         return Err("frontmatter is not a mapping".to_string());
     }
@@ -138,7 +142,7 @@ pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, Stri
 }
 
 /// The most frontmatter bytes handed to the YAML parser.
-const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 
 /// The deepest nesting of sequences and mappings allowed, well below where yaml-rust2's
 /// recursive loader overflows a 2 MiB stack.
@@ -154,7 +158,7 @@ const MAX_FRONTMATTER_DEPTH: usize = 64;
 ///   exact whatever quotes, comments or block scalars hide brackets.
 /// - Anchors and aliases are refused. Aliases expand by copying, so nested ones grow
 ///   exponentially ("billion laughs"); events never expand them.
-fn check_events(frontmatter: &str) -> Result<(), String> {
+pub(crate) fn check_events(frontmatter: &str) -> Result<(), String> {
     if frontmatter.len() > MAX_FRONTMATTER_BYTES {
         return Err(format!(
             "frontmatter is {} bytes, over the {MAX_FRONTMATTER_BYTES}-byte limit",
@@ -238,7 +242,7 @@ fn split_top_level(s: &str) -> Vec<String> {
 }
 
 /// A rule's `paths`, compiled against its base directory.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct RuleGlobs {
     base: PathBuf,
     set: GlobSet,

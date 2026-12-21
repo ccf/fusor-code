@@ -18,7 +18,7 @@ pub use cache::{CacheIntent, CacheTier, TierFamily};
 pub use event::{
     Access, AgentRole, AskClass, Billing, BlobRef, CompactionDisposition, CompactionLink,
     CompactionReason, Decision, ErrorClass, InstructionPlacement, LogEvent, ParentRef, RequestMeta,
-    SessionMeta, SessionOutcome, UndeliveredEvent,
+    SessionMeta, SessionOutcome, SkillActivation, SkillPlacement, UndeliveredEvent,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};
 pub use timestamp::Timestamp;

@@ -4,6 +4,9 @@
 //! holds delegated edits by default. The interactive session lands as the person decides and
 //! answers approvals through the receiver it keeps.
 
+mod skills;
+pub(crate) use skills::discover_skills;
+
 use std::io::{IsTerminal, Read};
 use std::sync::{Arc, Mutex};
 
@@ -1638,6 +1641,8 @@ async fn assemble(
             reason.trim_end_matches('.')
         ));
     }
+    let catalog = discover_skills(&launch, &settings, state, &policy, overlay.clone());
+    skills::report(&catalog, &policy, &scanner, &mut role_lines);
     if print {
         eprintln!(
             "fusor: sending code to {}",
@@ -1778,7 +1783,7 @@ async fn assemble(
         clock: Arc::new(SystemClock),
         cwd: paths.cwd.clone(),
         project_root: root.clone(),
-        session: Some(lead_session),
+        session: Some(lead_session.with_skills(catalog)),
         // Unattended: the policy turns every Ask into a Deny, except a reviewable ask in
         // `auto`, which reaches this and is refused. Attended: the person answers, through
         // the supervisor when the run delegates, so a takeover's clock stops meanwhile.
@@ -2240,6 +2245,7 @@ fn print_prompt(given: Option<String>) -> Result<String, u8> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod skills;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
@@ -3896,6 +3902,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn resume_from_another_directory_tells_the_model() {
+        use fusor_provider::prefix::prefix_bytes;
+
         let f = Fixture::new();
         let args = args(&["--trust", "--no-delegate"]);
         let kind = LaunchMode::Interactive;
@@ -3903,6 +3911,13 @@ pub(crate) mod tests {
         let server = f.repo_path().join("server");
         fs::create_dir(&client).unwrap();
         fs::create_dir(&server).unwrap();
+        let skill = f.repo_path().join(".fusor/skills/release");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: Prepare notes.\n---\nbody",
+        )
+        .unwrap();
         let fake = fake_lead(2);
         let id = {
             let mut process = f.process();
@@ -3927,8 +3942,14 @@ pub(crate) mod tests {
             server.display(),
             client.display()
         );
-        assert!(requests[1].system.iter().any(|block| block.text == note));
+        let listing = requests[0].system.last().unwrap();
+        assert!(listing.cache && listing.text.contains("Prepare notes."));
         assert!(requests[1].system.starts_with(&requests[0].system));
+        let mut resumed = requests[1].clone();
+        let suffix = resumed.system.pop().unwrap();
+        assert_eq!(suffix.text, note);
+        assert!(!suffix.cache);
+        assert_eq!(prefix_bytes(&resumed), prefix_bytes(&requests[0]));
     }
 
     async fn openai_session(f: &Fixture) -> (SessionId, Arc<SessionStore>) {

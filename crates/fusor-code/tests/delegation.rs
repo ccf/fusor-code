@@ -239,11 +239,12 @@ fn tool_names(req: &Value) -> Vec<String> {
         .collect()
 }
 
-fn m0_tool_names() -> Vec<String> {
+fn solo_lead_tools() -> Vec<String> {
     fusor_tools::ToolRegistry::m0_default()
         .specs()
         .into_iter()
         .map(|s| s.name)
+        .chain(["Skill".to_string()])
         .collect()
 }
 
@@ -490,14 +491,14 @@ fn p_land_hold_lands_nothing_and_exits_needs_you() {
 // ---- delegation off ----
 
 #[test]
-fn p_no_delegate_sends_m0_tools_only() {
+fn p_no_delegate_sends_solo_lead_tools_only() {
     let env = fix_repo();
     env.script(vec![(LEAD, vec![end("hello")])]);
     let out = run(&env, "in-place", &["--no-delegate"]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     let reqs = env.requests_for(LEAD);
     assert_eq!(reqs.len(), 1);
-    assert_eq!(tool_names(&reqs[0]), m0_tool_names());
+    assert_eq!(tool_names(&reqs[0]), solo_lead_tools());
     assert_eq!(system_texts(&reqs[0]), m0_system());
     let v = json_out(&out.stdout);
     assert_eq!(v["fusor"]["delegation"], "off: --no-delegate", "{v:#}");
@@ -797,7 +798,7 @@ fn a_pipe_as_a_folder_settings_file_turns_delegation_off_and_nothing_hangs() {
         );
         assert_eq!(e.lines().filter(|&line| line == note).count(), 1, "{e}");
         assert!(!e.contains("delegation off:"), "{e}");
-        assert_eq!(tool_names(&env.requests_for(LEAD)[0]), m0_tool_names());
+        assert_eq!(tool_names(&env.requests_for(LEAD)[0]), solo_lead_tools());
         assert_eq!(
             json_out(&out.stdout)["fusor"]["delegation"],
             format!("off: {file} is {problem}")

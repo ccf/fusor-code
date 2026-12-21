@@ -376,6 +376,7 @@ impl OnDemand {
 /// inside the project root, links into it, or is the project root itself, their instruction
 /// files there are skipped like any other path in the folder: from the path alone nothing
 /// tells them from what the folder's author wrote, and the skip lines say why none loaded.
+#[derive(Clone)]
 pub(crate) struct Shut {
     /// The project root, resolved.
     root: PathBuf,
@@ -390,7 +391,7 @@ const MAX_LINK_HOPS: u32 = 40;
 
 impl Shut {
     /// `None` for a project root too broad to trust.
-    fn new(paths: &ConfigPaths, fs: &dyn ReadFs) -> Option<Self> {
+    pub(crate) fn new(paths: &ConfigPaths, fs: &dyn ReadFs) -> Option<Self> {
         let resolved = |p: &Path| fs.canonicalize(p).unwrap_or_else(|_| normalize(p));
         let root = resolved(&paths.project_root);
         if crate::trust::too_broad(&root, &resolved(&paths.home)) {

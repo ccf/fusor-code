@@ -3241,3 +3241,41 @@ async fn a_scout_search_skips_paths_that_need_another_permission() {
             .all(|o| o.summary().contains("permission"))
     );
 }
+
+#[tokio::test]
+async fn numeric_secrets_in_tool_input_are_withheld_from_scout_logs_and_requests() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use(
+            "file",
+            "Read",
+            json!({"file_path":"missing","nested":[87654321, 100]}),
+        )]),
+        end("done"),
+    ]));
+    let scanner = known_scanner();
+    scanner.learn("PIN", "87654321");
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.scanner = Some(scanner.clone());
+    d.provider = Arc::new(ScanningProvider {
+        inner: fake.clone(),
+        scanner,
+    });
+    d.tools = ToolRegistry::scout(Arc::new(fusor_tools::EvidenceBook::new(
+        "t1a1".into(),
+        1 << 20,
+        10,
+    )));
+    let mut s = Session::new(d, cfg()).unwrap();
+    let outcome = s.run("go".into(), go()).await;
+    let log = e.store.read_log(s.id()).unwrap();
+    assert!(!format!("{log:?}").contains("87654321"));
+    assert!(log.iter().any(|r| matches!(&r.event, LogEvent::ToolCall {input, ..} if input["nested"] == json!(["[redacted: PIN]", 100]))));
+    assert_eq!(
+        outcome,
+        TurnOutcome::Failed {
+            class: fusor_protocol::ErrorClass::Invalid
+        }
+    );
+    assert_eq!(fake.requests().len(), 1);
+}

@@ -67,7 +67,16 @@ impl SessionStore {
     pub fn append(&self, lock: &LiveLock, ev: &LogEvent) -> Result<u64, StoreError> {
         self.check_lock(lock)?;
         let id = lock.id();
-        jsonl::append(&mut self.logs(), id, &self.log_path(id), ev)
+        let seq = jsonl::append(&mut self.logs(), id, &self.log_path(id), ev)?;
+        if let LogEvent::HistoryMessage {
+            instructions: Some(placements),
+            ..
+        } = ev
+        {
+            // The log has committed. A cache failure must never cause an append retry.
+            let _ = self.record_skill_usage(id, placements);
+        }
+        Ok(seq)
     }
 
     /// The session's log file, for readers that follow it as it grows. Only complete
