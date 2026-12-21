@@ -65,3 +65,4 @@
 {"type":"scout_checked","task":"t2","sources":[],"dropped":3,"withdrawn":true}
 {"type":"task_claimed","task":"t2","envelope":{"task_id":"t2","base_sha":null,"plan_ref":{"step":"s2","version":3}},"brief":{"kind":"query","goal":"Check the log","files":[],"constraints":[],"acceptance":[],"may_edit_tests":false,"capabilities":{"deny":[]},"budget":{"usd_cents":10,"wall_clock_s":60},"hints":[]}}
 {"type":"copy_unavailable","reason":"Insufficient free space"}
+{"type":"snapshot_progress","entries":3000,"bytes_read":12345678}

@@ -646,6 +646,17 @@ pub mod sup {
         pub providers: Vec<Arc<dyn Provider>>,
     }
 
+    impl Opts {
+        /// Like a new CLI session, start with no harness. This records the
+        /// trusted root and branch in ScoutInit before any copy is requested.
+        pub fn production() -> Self {
+            Self {
+                lazy_copy: true,
+                ..Self::default()
+            }
+        }
+    }
+
     impl Default for Opts {
         fn default() -> Opts {
             Opts {
@@ -940,10 +951,37 @@ pub mod sup {
             H::try_new(Repo::new(), o).await.unwrap()
         }
 
-        pub async fn try_new(repo: Repo, mut o: Opts) -> Result<H, SupervisorError> {
+        /// A real plain or unborn root. Keep the eager fixture's handles for
+        /// inspecting task commits and reopening the session after a crash.
+        pub async fn folder(o: Opts, unborn: bool) -> H {
+            let mut repo = Repo::new();
+            fs::remove_dir_all(repo.user.join(".git")).unwrap();
+            if unborn {
+                git(&repo.home, &repo.user, &["init", "-q", "-b", "main"]);
+                git(&repo.home, &repo.user, &["add", "README.md"]);
+            }
+            repo.repo =
+                UserRepo::discover_for_edits_with(&repo.user, UserEnv::isolated(&repo.home))
+                    .unwrap();
+            Self::try_new(repo, o).await.unwrap()
+        }
+
+        pub async fn try_new(mut repo: Repo, mut o: Opts) -> Result<H, SupervisorError> {
             let router = Router::new(std::mem::take(&mut o.lead));
             let approver = o.approver.clone().unwrap_or_else(Scripted::yes);
             let lead = repo.lead(o.attended, o.approve_exec_config);
+            if repo.repo.is_private() && !o.lazy_copy {
+                let scanner = o
+                    .scanner
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(Scanner::empty()));
+                repo.repo = repo
+                    .repo
+                    .for_copy(&repo.paths(None), &lead.id().to_string(), &scanner)
+                    .unwrap();
+                repo.harness =
+                    Arc::new(HarnessRepo::open_or_create(&repo.fusor, &repo.repo).unwrap());
+            }
             let (d, nonces, stored, meter, overlay, policy, cancel, clock) =
                 deps(&repo, &mut o, &router, &approver, &lead);
             let fusorignore = d.fusorignore.clone();

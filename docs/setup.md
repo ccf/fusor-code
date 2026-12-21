@@ -262,7 +262,7 @@ with history, an unavailable sidekick named by `--sidekick-model` or
 managed policy prompts you to choose a replacement.
 
 In a trusted folder without Git history, Fusor can send files to the
-sidekick's provider for read-only scouting. Use `--no-delegate` or set
+sidekick's provider for scouting and edits. Use `--no-delegate` or set
 `sidekick.model` to `"none"` to keep the lead alone. When only scouting is
 available and the sidekick cannot run, chat opens with the lead and tells
 you why.
@@ -356,7 +356,7 @@ shared file leaves a field unset, `fusor init` proposes sharing your
 local choice for it. The preview and result explain both cases.
 
 Fusor resolves both roles even before the first commit, when a sidekick
-can scout in the live folder. Only an explicit solo choice saves `"none"` for the
+can scout and edit. Only an explicit solo choice saves `"none"` for the
 sidekick. If you cannot run a shared model, `fusor init` leaves that role
 alone and explains why. Your personal fallback stays private. If both
 shared models are skipped and there is no explicit shared effort or level

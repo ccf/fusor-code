@@ -475,7 +475,7 @@ fn settings(dir: &File) -> io::Result<(Map<String, Value>, Option<Permissions>)>
 }
 
 /// Read-only queries, with no inherited index redirection, optional writes,
-/// worktree refresh or hooks. Delegation's UserRepo requires a first commit.
+/// worktree refresh or hooks. Settings can already be staged before the first commit.
 fn git(root: &Path) -> Command {
     let mut git = Command::new("git");
     git.current_dir(root)

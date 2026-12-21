@@ -382,11 +382,10 @@ fn a_live_scout_asks_in_place_and_shows_its_checked_evidence_with_or_without_git
             ],
             READY,
         );
-        rig.see(if repo == "commit" {
-            "Your sidekick scouts in this folder."
-        } else {
-            "Your sidekick can scout"
-        });
+        rig.see("Your sidekick scouts in this folder.");
+        if repo != "commit" {
+            rig.see("This folder has no Git history.");
+        }
         rig.send("/model openai:gpt-6-luna\r");
         rig.see("enter change");
         rig.send("\r");

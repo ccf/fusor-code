@@ -532,7 +532,7 @@ fn p_no_delegate_ignores_an_unpriced_sidekick_model() {
 }
 
 const OUTSIDE_GIT: &str =
-    "fusor: This folder has no Git history. Your sidekick can scout and the lead can make edits.";
+    "fusor: This folder has no Git history. Fusor will keep its own outside the folder for edits.";
 const GIT_UNAVAILABLE: &str =
     "fusor: Git is unavailable. Your sidekick can scout and the lead can make edits.";
 const SCOUT_AND_EDIT: &str =
@@ -573,6 +573,7 @@ fn scouting_only(env: &Env, out: &Output, line: &str) {
     assert_eq!(req["cache_control"]["ttl"], "1h");
     assert!(tool_names(req).contains(&"Delegate".into()));
     assert!(!env.fusor_dir().join("repos").exists());
+    assert!(!env.fusor_dir().join("folders").exists());
     let j = journal(env);
     assert_eq!(entries(&j, "scout_init").len(), 1);
     assert!(entries(&j, "session_init").is_empty());

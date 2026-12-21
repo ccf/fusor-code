@@ -26,14 +26,15 @@
 //!
 //! Each session's journal then gets one `Reconciled` record summing it up.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fusor_config::ConfigPaths;
-use fusor_git::{HarnessRepo, TasksRoot, UserRepo, task_fs};
-use fusor_protocol::journal::{JournalEntry, LandingId};
+use fusor_git::{HarnessRepo, LandingLock, TasksRoot, UserRepo, snapshot, task_fs};
+use fusor_protocol::journal::{BranchState, JournalEntry, LandingId};
 use fusor_protocol::plan::PlanEntry;
-use fusor_protocol::task::{Status, StepId, TaskId, TaskKind, TaskState};
+use fusor_protocol::task::{GitSha, Status, StepId, TaskId, TaskKind, TaskState};
 use fusor_secrets::Scanner;
 use fusor_store::{JournalRecord, LiveLock, SessionId, SessionStore};
 use fusor_tools::cgroup::TaskCgroup;
@@ -237,6 +238,181 @@ impl ReconcileReport {
     }
 }
 
+/// The root is the first device/inode pair, before any Git directories.
+/// A checkout can change while the trusted folder itself stays put.
+pub(crate) fn root_id(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(root).ok()?;
+    m.is_dir().then(|| format!("{}:{}", m.dev(), m.ino()))
+}
+
+pub(crate) fn saved_root<'a>(
+    mut entries: impl Iterator<Item = &'a JournalEntry>,
+) -> Option<&'a str> {
+    entries.find_map(|entry| match entry {
+        JournalEntry::ScoutInit {
+            identity: Some(id), ..
+        }
+        | JournalEntry::SessionInit {
+            branch: BranchState::Folder { identity: id, .. },
+            ..
+        } => id.lines().next(),
+        _ => None,
+    })
+}
+
+/// Listing and reading a saved diff may use the original location or the
+/// same directory under a new name. Writes require both to agree.
+pub fn can_inspect(root: &Path, entries: &[JournalEntry]) -> bool {
+    let Some(original) = entries.iter().find_map(|entry| match entry {
+        JournalEntry::SessionInit { repo, .. } => Some(repo),
+        _ => None,
+    }) else {
+        return false;
+    };
+    root == original
+        || saved_root(entries.iter()).is_some_and(|id| root_id(root).as_deref() == Some(id))
+}
+
+pub(crate) fn matches_start<'a>(
+    mut entries: impl Iterator<Item = &'a JournalEntry>,
+    identity: Option<&str>,
+    branch: Option<&BranchState>,
+) -> bool {
+    entries.all(|entry| match entry {
+        JournalEntry::ScoutInit {
+            identity: Some(saved),
+            branch: original,
+            ..
+        } => Some(saved.as_str()) == identity && original.as_ref() == branch,
+        JournalEntry::SessionInit {
+            branch: original, ..
+        } => Some(original) == branch,
+        _ => true,
+    })
+}
+
+/// Check the recorded directories, including the Git metadata. An unborn
+/// branch is part of a private folder's identity. A checkout may be on a
+/// different branch during recovery, so check its branch at the write.
+pub fn check_identity(user: &UserRepo, entries: &[JournalEntry]) -> Result<(), String> {
+    let changed =
+        "The folder or its Git history changed. Inspect the saved diff in a fresh session.";
+    let identity = user.identity().map_err(|_| changed)?;
+    let private = user
+        .is_private()
+        .then(|| user.branch())
+        .transpose()
+        .map_err(|_| changed)?;
+    let matches = |branch: &BranchState| match branch {
+        BranchState::Folder { .. } => private.as_ref() == Some(branch),
+        BranchState::Branch(_) | BranchState::Detached(_) => private.is_none(),
+    };
+    let mut recorded = false;
+    for e in entries {
+        let valid = match e {
+            JournalEntry::ScoutInit {
+                identity: Some(saved),
+                branch,
+                ..
+            } => {
+                recorded = true;
+                *saved == identity && branch.as_ref().is_some_and(matches)
+            }
+            JournalEntry::SessionInit { repo, branch, .. } => {
+                recorded = true;
+                repo == user.root() && matches(branch)
+            }
+            _ => true,
+        };
+        if !valid {
+            return Err(changed.into());
+        }
+    }
+    if !recorded && user.is_private() {
+        return Err(changed.into());
+    }
+    Ok(())
+}
+
+/// A parked checkout can contain files newly excluded while the session was
+/// closed. Refresh the omissions under the root lock before running any old
+/// driver or gate. This is a safety check only, never a sync of the live tree.
+pub(crate) async fn retired_copies<'a>(
+    entries: impl Iterator<Item = &'a JournalEntry>,
+    user: &UserRepo,
+    h: &Arc<HarnessRepo>,
+    paths: &ConfigPaths,
+    session: &str,
+    caps: fusor_git::Caps,
+    progress: impl FnMut(snapshot::Progress) -> bool + Send + 'static,
+) -> BTreeSet<TaskId> {
+    if !user.is_private() {
+        return BTreeSet::new();
+    }
+    let mut pending = BTreeMap::<TaskId, (GitSha, Option<GitSha>)>::new();
+    for entry in entries {
+        match entry {
+            JournalEntry::TaskClaimed { task, envelope, .. } => {
+                if let Some(base) = &envelope.base_sha {
+                    pending.insert(*task, (base.clone(), None));
+                }
+            }
+            JournalEntry::TaskResult { task, result } => {
+                if let Some((_, head)) = pending.get_mut(task) {
+                    head.clone_from(&result.head_sha);
+                }
+            }
+            JournalEntry::TaskMoved { task, to, .. } if to.is_terminal() => {
+                pending.remove(task);
+            }
+            _ => {}
+        }
+    }
+    let all: BTreeSet<_> = pending.keys().copied().collect();
+    if all.is_empty() {
+        return all;
+    }
+    let Ok(held) = LandingLock::acquire(&paths.fusor_dir, user, || {}).await else {
+        return all;
+    };
+    let (user, h, storage, session) = (
+        user.clone(),
+        h.clone(),
+        paths.fusor_dir.clone(),
+        session.to_owned(),
+    );
+    crate::supervisor::blocking(move || {
+        let ignore = fusor_git::fusorignore::SessionIgnore::load(
+            user.root(),
+            &storage,
+            None,
+            Some(&session),
+        )
+        .ok()?;
+        let pin = format!("refs/fusor/live/{session}/{:032x}", fastrand::u128(..));
+        snapshot::take_with_progress(&h, &user, &held, &pin, caps, &ignore, progress).ok()?;
+        h.unpin(&pin).ok()?;
+        let mut checked = BTreeMap::new();
+        let mut retired = BTreeSet::new();
+        for (task, (base, head)) in pending {
+            for sha in std::iter::once(base).chain(head) {
+                if !*checked
+                    .entry(sha.clone())
+                    .or_insert_with(|| user.check_base(&h, &sha).is_ok())
+                {
+                    retired.insert(task);
+                    break;
+                }
+            }
+        }
+        Some(retired)
+    })
+    .await
+    .flatten()
+    .unwrap_or(all)
+}
+
 /// Reconciles every lead session of `user`'s repo whose live lock is free (Ruling 38), as
 /// the module docs describe. `paths` names the Fusor directory and the tasks root;
 /// `finish_queue` finishes merge-queue entries (`fusor -p`), and `None` only reports them
@@ -256,7 +432,9 @@ pub async fn run(
         }
     };
     let repo = canonical(user.root());
-    let mut harness: Option<Arc<HarnessRepo>> = finish_queue.map(|d| d.harness.clone());
+    let scanner = finish_queue
+        .map(|d| d.scanner.clone())
+        .unwrap_or_else(|| Arc::new(Scanner::empty()));
     for (id, meta) in list.sessions {
         if meta.parent.is_some() {
             continue;
@@ -270,12 +448,32 @@ pub async fn run(
                 continue;
             }
         };
-        let ours = entries.iter().any(
-            |e| matches!(e, JournalEntry::SessionInit { repo: r, .. } if canonical(r) == repo),
-        );
-        if !ours {
+        let Some((branch, path)) = entries.iter().find_map(|e| match e {
+            JournalEntry::SessionInit {
+                repo: r,
+                branch,
+                harness_repo,
+                ..
+            } if canonical(r) == repo => Some((branch, harness_repo)),
+            _ => None,
+        }) else {
             continue;
-        }
+        };
+        // A private harness belongs to exactly one session. A queue prepared
+        // for a different history must never run its gates on these objects.
+        let finish_queue = finish_queue.filter(|d| d.harness.path() == path);
+        let h = match finish_queue {
+            Some(deps) => deps.harness.clone(),
+            None => match HarnessRepo::open_saved(&paths.fusor_dir, &repo, &name, branch, path) {
+                Ok(h) => Arc::new(h),
+                Err(e) => {
+                    report
+                        .errors
+                        .push((name, scanner.redact(&e.to_string()).text));
+                    continue;
+                }
+            },
+        };
         // A settled session is left alone: nothing is scanned, locked or written (review M2).
         if settled_journal(&name, &entries) {
             let dir = paths
@@ -283,16 +481,7 @@ pub async fn run(
                 .ok()
                 .map(|t| t.join(&name));
             let gates_left = dir.is_some_and(|d| gate_dirs_left(&d));
-            let h = match &harness {
-                Some(h) => Some(h.clone()),
-                None => HarnessRepo::open_or_create(&paths.fusor_dir, user)
-                    .ok()
-                    .map(Arc::new),
-            };
-            if harness.is_none() {
-                harness.clone_from(&h);
-            }
-            let pins_left = h.is_none_or(|h| pins_left(&h, &name));
+            let pins_left = pins_left(&h, &name);
             if !gates_left && !pins_left {
                 continue;
             }
@@ -308,20 +497,6 @@ pub async fn run(
                 continue;
             }
         };
-        let h = match &harness {
-            Some(h) => h.clone(),
-            None => match HarnessRepo::open_or_create(&paths.fusor_dir, user) {
-                Ok(h) => {
-                    let h = Arc::new(h);
-                    harness = Some(h.clone());
-                    h
-                }
-                Err(e) => {
-                    report.errors.push((name, e.to_string()));
-                    continue;
-                }
-            },
-        };
         let s = Session {
             store: store.clone(),
             lock: &lock,
@@ -330,9 +505,7 @@ pub async fn run(
             h,
             user: user.clone(),
             paths,
-            scanner: finish_queue
-                .map(|d| d.scanner.clone())
-                .unwrap_or_else(|| Arc::new(Scanner::empty())),
+            scanner: scanner.clone(),
         };
         let r = s.reconcile(finish_queue, &entries).await;
         report.scans += r.scans;
@@ -466,7 +639,7 @@ impl Session<'_> {
     }
 
     async fn reconcile(
-        &self,
+        mut self,
         finish_queue: Option<&QueueDeps>,
         entries: &[JournalEntry],
     ) -> SessionReconciled {
@@ -475,7 +648,13 @@ impl Session<'_> {
             ..SessionReconciled::default()
         };
         if let Err(e) = self.steps(finish_queue, &mut rep).await {
+            // A refusal before any recovery work (for example a replaced
+            // folder) is reported to the caller. Leave its journal intact.
+            let untouched = !rep.did_something();
             rep.errors.push(e);
+            if untouched {
+                return rep;
+            }
         }
         // Nothing is written to a session that needed nothing, except once, to record it
         // settled, so later runs skip it (review M2).
@@ -508,7 +687,7 @@ impl Session<'_> {
     }
 
     async fn steps(
-        &self,
+        &mut self,
         finish_queue: Option<&QueueDeps>,
         rep: &mut SessionReconciled,
     ) -> Result<(), String> {
@@ -582,36 +761,16 @@ impl Session<'_> {
                 marked: l.marked,
             })?;
         }
-        // 2. Landing and revert intents.
-        let landings = Landings::open(
-            self.store.clone(),
-            self.lock,
-            self.h.clone(),
-            self.user.clone(),
-            &self.id,
-        )
-        .map_err(|e| format!("reading the landings: {e}"))?;
-        for r in landings.settle_interrupted().await {
-            match r {
-                Ok(s) => rep.landings.push(s),
-                Err(e) => rep.errors.push(format!("settling a landing: {e}")),
-            }
-        }
-        // A revert pin outlives its revert's record only after a crash between the two
-        // (review m7): every one of a landing that is not still Interrupted goes.
-        let interrupted: Vec<LandingId> = landings
-            .list()
-            .into_iter()
-            .filter(|l| l.state == crate::landing::LandingState::Interrupted)
-            .map(|l| l.id)
-            .collect();
-        drop(landings);
+        // 2. A stale destination must not bypass cleanup of marked
+        // processes or gate directories. Keep revert pins if we cannot
+        // determine which intents are still interrupted.
+        let interrupted = self.settle(&entries, rep).await;
         // 3. Gate runs, before any queue entry is finished (Ruling 83).
         if let (Some(root), Some(dir)) = (&tasks_root, &session_dir) {
             self.remove_gate_runs(root, dir, rep);
         }
         drop(markers);
-        self.drop_refs(&interrupted, rep);
+        self.drop_refs(&interrupted?, rep);
         // 4. Orphans, and 5. the merge queue.
         for (id, t) in &tasks {
             if t.state.is_terminal() || matches!(t.state, TaskState::MergeQueue | TaskState::Parked)
@@ -625,7 +784,21 @@ impl Session<'_> {
         // those merges came before any queue entry finished now, and landings are numbered in
         // merge order (PR #54 G-a).
         self.repair(rep)?;
-        if let Some(deps) = finish_queue {
+        if let Some(deps) = finish_queue
+            && tasks.values().any(|t| t.state == TaskState::MergeQueue)
+            && retired_copies(
+                entries.iter(),
+                &deps.user,
+                &self.h,
+                self.paths,
+                &self.name,
+                deps.limits.capture,
+                |_| true,
+            )
+            .await
+            .iter()
+            .all(|id| tasks[id].state != TaskState::MergeQueue)
+        {
             // Each merge is recorded as soon as it is `Merged`, before the next entry
             // starts, so a reconcile cut short leaves none unrecorded (review M1).
             let mut recorded = Vec::new();
@@ -653,6 +826,44 @@ impl Session<'_> {
             .map(|(id, _)| id)
             .collect();
         Ok(())
+    }
+
+    /// Open and settle the session only after its processes have stopped.
+    /// Landings::open validates the recorded identity for all destinations.
+    async fn settle(
+        &mut self,
+        entries: &[JournalEntry],
+        rep: &mut SessionReconciled,
+    ) -> Result<Vec<LandingId>, String> {
+        if self.user.is_private() {
+            check_identity(&self.user, entries)?;
+            self.user = self
+                .user
+                .for_copy(self.paths, &self.name, &self.scanner)
+                .map_err(|e| self.scanner.redact(&e.to_string()).text)?;
+        }
+        let landings = Landings::open(
+            self.store.clone(),
+            self.lock,
+            self.h.clone(),
+            self.user.clone(),
+            &self.id,
+        )
+        .map_err(|e| format!("reading the landings: {e}"))?;
+        for r in landings.settle_interrupted().await {
+            match r {
+                Ok(s) => rep.landings.push(s),
+                Err(e) => rep.errors.push(format!("settling a landing: {e}")),
+            }
+        }
+        // A revert pin outlives its revert's record only after a crash between the two
+        // (review m7): every one of a landing that is not still Interrupted goes.
+        Ok(landings
+            .list()
+            .into_iter()
+            .filter(|l| l.state == crate::landing::LandingState::Interrupted)
+            .map(|l| l.id)
+            .collect())
     }
 
     /// Every cgroup the journal names for one of the session's marks, with its mark, adopted

@@ -803,7 +803,7 @@ impl<B: Backend + Clone> Chat<B> {
                 for line in app.panel.restore(rows, &mut w.cursor, &log) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
-                app.landings.restore(sup);
+                app.landings.restore(sup, &id);
                 if let Some(note) = app.landings.resume_note() {
                     app.transcript.note(&note);
                 }

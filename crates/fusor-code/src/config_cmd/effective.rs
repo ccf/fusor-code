@@ -133,9 +133,18 @@ pub(super) fn delegation(out: &mut Value, launch: &Launch, flags: &Options, role
         "live, read-only",
         "folder trust and models",
     );
-    let copy = reason.or_else(|| launch::private_repo(&launch.paths).err().map(str::to_owned));
     let source = "folder, models and Git";
-    let pending = "private copy, free space and snapshot checks pending";
+    let (copy, pending) = match reason {
+        Some(why) => (Some(why), ""),
+        None => match launch::private_repo(&launch.paths) {
+            Err(why) => (Some(why.to_owned()), ""),
+            Ok(repo) if repo.is_private() => (
+                None,
+                "private history outside the folder, free space and snapshot checks pending",
+            ),
+            Ok(_) => (None, "private copy, free space and snapshot checks pending"),
+        },
+    };
     out["delegation.privateQuery"] = status(copy.as_deref(), pending, source);
     let plan = out["permissions.defaultMode"]["value"] == PermissionMode::Plan.name();
     let edits = copy

@@ -525,7 +525,10 @@ async fn conflict_goes_to_lead_decision() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn changed_patch_id_goes_back_to_review() {
-    let h = with_lines(Opts::default()).await;
+    check_changed_patch(with_lines(Opts::default()).await).await;
+}
+
+async fn check_changed_patch(h: H) {
     let three = LINES.replace("3\n", "three\n");
     let five = LINES.replace("5\n", "five\n");
     to_review(&h, "t1", &[("f.txt", &three)], "grep -q three f.txt").await;
@@ -2822,4 +2825,42 @@ async fn the_queue_task_ends_with_the_supervisor() {
     drop(h);
     until("the supervisor to drop", || weak.upgrade().is_none()).await;
     until("the queue's task to end", || Arc::strong_count(&wake) == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_rebase_also_requires_review_of_the_changed_patch() {
+    let h = H::folder(Opts::default(), false).await;
+    std::fs::write(h.repo.user.join("f.txt"), LINES).unwrap();
+    check_changed_patch(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_folder_edit_during_review_does_not_deliver_an_old_result() {
+    let h = H::folder(Opts::default(), false).await;
+    let release = Arc::new(Notify::new());
+    let started = Arc::new(AtomicBool::new(false));
+    h.sup.set_before_delivery(held(&started, &release));
+    h.router.sidekick("t1", writes_done("withdraw this work"));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    until("the review packet", || started.load(Ordering::SeqCst)).await;
+    let cancel = h.tool(
+        "Delegate",
+        json!({"action":"cancel","task":"t1","reason":"withdraw"}),
+    );
+    let resume = async {
+        until_state(&h, 1, TaskState::Cancelled).await;
+        release.notify_one();
+    };
+    let (out, ()) = tokio::join!(cancel, resume);
+    assert!(!out.is_error, "{}", out.content);
+    h.sup.end_run(fusor_supervisor::RunEnd::Quit).await;
+    assert!(!h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::TaskResult {
+            task: TaskId(1),
+            ..
+        }
+    )));
+    assert!(!drain(&h).await.contains("withdraw this work"));
 }

@@ -20,16 +20,7 @@ pub(crate) fn journal_entry(scanner: &Scanner, e: &JournalEntry) -> JournalEntry
     };
     let mut e = e.clone();
     match &mut e {
-        JournalEntry::TaskResult { result, .. } => {
-            let report = &mut result.report;
-            r(&mut report.notes);
-            report.open_questions.iter_mut().for_each(r);
-            report.findings.iter_mut().for_each(|f| r(&mut f.quote));
-            for h in &mut result.review.hunks {
-                r(&mut h.header);
-                r(&mut h.text);
-            }
-        }
+        JournalEntry::TaskResult { result, .. } => task_result(scanner, result),
         JournalEntry::Approval { command, .. } => r(command),
         JournalEntry::ProcessLeftover { cmd, .. } => r(cmd),
         JournalEntry::CopyUnavailable { reason }
@@ -62,6 +53,20 @@ pub(crate) fn journal_entry(scanner: &Scanner, e: &JournalEntry) -> JournalEntry
         _ => {}
     }
     e
+}
+
+/// Redact before a gated result leaves its driver, including when no
+/// hunks fit the ordinary review packet.
+pub(crate) fn task_result(scanner: &Scanner, result: &mut fusor_protocol::task::TaskResult) {
+    let r = |s: &mut String| *s = scanner.redact(s).text;
+    let report = &mut result.report;
+    r(&mut report.notes);
+    report.open_questions.iter_mut().for_each(r);
+    report.findings.iter_mut().for_each(|f| r(&mut f.quote));
+    for h in &mut result.review.hunks {
+        r(&mut h.header);
+        r(&mut h.text);
+    }
 }
 
 /// `bytes` redacted, as one stream.

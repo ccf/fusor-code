@@ -66,10 +66,11 @@ for an answer.
 - **A private query** examines a proposed change in the sidekick's private copy.
   Fusor shows the commit the sidekick examined and discards any edits it made
   during the query.
-- **An edit** needs a supported Git checkout with a commit. The sidekick works in
-  a private copy, runs the brief's commands, fixes what fails and reports. If Fusor
-  cannot make a safe copy or lacks space, the lead can still ask a live scout and
-  make edits itself.
+- **An edit** runs in a private copy. In a plain folder or before the first commit,
+  Fusor uses Git to keep a private history under `~/.fusor/folders` (or
+  `$FUSOR_HOME/folders`). It leaves your staged changes alone. The sidekick runs
+  the brief's commands, fixes what fails and reports. If Git is unavailable or
+  Fusor cannot make a safe copy, the lead can still ask a live scout and edit.
 
 **Fusor itself**, the runtime between the two models, does the parts neither model is
 trusted to do. It checks each brief before a sidekick starts, runs the checks, builds the

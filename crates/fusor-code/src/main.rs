@@ -10,6 +10,7 @@ mod critic;
 mod defaults;
 mod first_run;
 mod headless;
+mod history;
 mod init_cmd;
 mod land_cmd;
 mod launch;
@@ -109,7 +110,7 @@ enum Command {
         #[command(flatten)]
         options: config_cmd::Options,
     },
-    /// This repo's landings across its sessions, addressed as `<session-tag>/L<n>`.
+    /// This folder's landings across its sessions, addressed as `<session-tag>/L<n>`.
     Land {
         #[command(subcommand)]
         command: LandCommand,
@@ -123,7 +124,12 @@ enum LandCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Reconcile this repo's ended sessions, as `apply` and `revert` do first, and list the
+    /// Inspect a saved change, even after the folder or its Git history changed.
+    Diff {
+        /// `<session-tag>/L<n>`, or `L<n>` when only one session has it.
+        landing: String,
+    },
+    /// Reconcile this folder's ended sessions, as `apply` and `revert` do first, and list the
     /// landings. It records each merge a run did not land as a held landing, and applies,
     /// reverts and lands nothing.
     Reconcile,
@@ -169,6 +175,7 @@ fn main() -> ExitCode {
         Some(Command::Config { options, .. }) => config_cmd::run(options),
         Some(Command::Land { command }) => match command {
             LandCommand::List { json } => land_cmd::list(json),
+            LandCommand::Diff { landing } => land_cmd::diff(&landing),
             LandCommand::Reconcile => land_cmd::reconcile(),
             LandCommand::Apply { landing } => land_cmd::apply(&landing),
             LandCommand::Revert { landing } => land_cmd::revert(landing.as_deref()),

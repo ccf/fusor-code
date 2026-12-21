@@ -219,6 +219,165 @@ fn held_run(env: &Env) -> Output {
     out
 }
 
+/// The same live files in a plain folder or staged on an unborn branch.
+fn before_history(unborn: bool) -> Env {
+    let env = fix_repo();
+    fs::remove_dir_all(env.repo_path().join(".git")).unwrap();
+    if unborn {
+        env.git_cmd(&["init", "-q", "-b", "main"]);
+        env.git_cmd(&["add", "a.txt"]);
+    }
+    env
+}
+
+#[test]
+fn saved_landing_uses_its_own_history_and_never_touches_the_index() {
+    for unborn in [false, true] {
+        let env = before_history(unborn);
+        let index = env.repo_path().join(".git/index");
+        let staged = fs::read(&index).ok();
+        script_fix(&env);
+        let out = env
+            .fusor()
+            .args(["-p", "fix a.txt", "--trust"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+        assert!(stderr(&out).contains("--land in-place"));
+        assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+        let tag = tag_of(&env.lead_dir());
+        let addr = format!("{tag}/L1");
+        assert_eq!(listed(&list_json(&env), &addr)["state"], "held");
+        let requests = env.requests().len();
+        for command in [&["reconcile"][..], &["apply", &addr]] {
+            let out = land(&env, command);
+            assert!(out.status.success(), "{}", trace(&env, &out));
+        }
+        assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+        let out = land(&env, &["revert", &addr]);
+        assert!(out.status.success(), "{}", trace(&env, &out));
+        assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+        assert_eq!(listed(&list_json(&env), &addr)["state"], "reverted");
+        assert_eq!(fs::read(&index).ok(), staged);
+        assert_eq!(env.repo_path().join(".git").exists(), unborn);
+        assert_eq!(env.requests().len(), requests);
+    }
+}
+
+#[test]
+fn saved_diff_survives_a_changed_root_or_history_without_permitting_writes() {
+    for change in [
+        "replace",
+        "init",
+        "first commit",
+        "switch branch",
+        "damaged",
+    ] {
+        let env = before_history(matches!(change, "first commit" | "switch branch"));
+        held_run(&env);
+        let addr = format!("{}/L1", tag_of(&env.lead_dir()));
+        let root = env.repo_path();
+        match change {
+            "replace" => {
+                fs::rename(&root, env.home.path().join("old")).unwrap();
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("a.txt"), "broken\n").unwrap();
+            }
+            "init" => {
+                env.git_cmd(&["init", "-q"]);
+            }
+            "first commit" => {
+                env.git_cmd(&["commit", "-qm", "first"]);
+            }
+            "switch branch" => {
+                env.git_cmd(&["symbolic-ref", "HEAD", "refs/heads/next"]);
+            }
+            _ => {
+                fs::create_dir(root.join(".git")).unwrap();
+            }
+        }
+        let journal = env.lead_dir().join("journal.jsonl");
+        let before = fs::read(&journal).unwrap();
+        assert_eq!(listed(&list_json(&env), &addr)["state"], "held");
+        let out = land(&env, &["diff", &addr]);
+        assert!(out.status.success(), "{}", trace(&env, &out));
+        assert!(stdout(&out).contains("-broken\n+fixed\n"), "{out:?}");
+        for action in ["apply", "revert"] {
+            let out = land(&env, &[action, &addr]);
+            assert!(!out.status.success(), "{}", trace(&env, &out));
+            assert!(stderr(&out).contains("fusor land diff"), "{out:?}");
+        }
+        assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+        assert_eq!(fs::read(&journal).unwrap(), before, "{change}");
+    }
+}
+
+#[test]
+fn saved_diff_respects_exclusions_added_after_the_hold() {
+    let env = before_history(false);
+    held_run(&env);
+    let root = env.repo_path();
+    for rule in [".fusorignore", ".gitignore"] {
+        fs::write(root.join(rule), "a.txt\n").unwrap();
+        let out = land(&env, &["diff", "L1"]);
+        assert!(!out.status.success(), "{rule}: {out:?}");
+        assert!(stdout(&out).is_empty());
+        assert!(!stderr(&out).contains("a.txt"));
+        fs::remove_file(root.join(rule)).unwrap();
+    }
+}
+
+#[test]
+fn in_place_data_edit_checks_headings_and_row_values_in_each_kind_of_folder() {
+    for history in ["plain", "unborn", "committed"] {
+        let env = if history == "committed" {
+            fix_repo()
+        } else {
+            before_history(history == "unborn")
+        };
+        let root = env.repo_path();
+        fs::write(root.join("notes.csv"), "item,qty\ntea,3\n").unwrap();
+        fs::write(
+            root.join("check.sh"),
+            "printf 'item,count\\ntea,3\\n' | cmp - notes.csv\n",
+        )
+        .unwrap();
+        env.script(vec![
+            (
+                LEAD,
+                lead_delegates(&brief(&["notes.csv"], &[CHECK]), vec![]),
+            ),
+            (
+                SIDEKICK,
+                sidekick(&[("notes.csv", "item,count\ntea,3\n")], &[]),
+            ),
+        ]);
+        let out = run(&env, "in-place", &[]);
+        assert!(out.status.success(), "{}", trace(&env, &out));
+        assert_eq!(
+            user_file(&env, "notes.csv").as_deref(),
+            Some("item,count\ntea,3\n")
+        );
+        let addr = format!("{}/L1", tag_of(&env.lead_dir()));
+        let diff = land(&env, &["diff", &addr]);
+        assert!(diff.status.success(), "{}", trace(&env, &diff));
+        assert!(
+            stdout(&diff).contains("-item,qty\n+item,count\n tea,3"),
+            "{diff:?}"
+        );
+        let redacted = env
+            .fusor()
+            .env("EXAMPLE_TOKEN", "item,count")
+            .args(["land", "diff", &addr])
+            .output()
+            .unwrap();
+        assert!(redacted.status.success(), "{redacted:?}");
+        assert!(!stdout(&redacted).contains("item,count"));
+        assert!(stdout(&redacted).contains("[redacted: EXAMPLE_TOKEN]"));
+        assert_eq!(root.join(".git").exists(), history != "plain");
+    }
+}
+
 /// Two sessions made back to back, each with its Final held as L1. Returns their tags,
 /// oldest first.
 fn two_held_sessions() -> (Env, String, String) {
@@ -370,6 +529,24 @@ fn p_landing_conflict_exits_needs_you_and_reverts_with_one_command() {
 }
 
 // ---- apply ----
+
+#[test]
+fn a_checkout_hold_can_be_applied_after_switching_back() {
+    let env = fix_repo();
+    held_run(&env);
+    let addr = format!("{}/L1", tag_of(&env.lead_dir()));
+    let original = env.git_cmd(&["branch", "--show-current"]);
+    env.git_cmd(&["checkout", "-qb", "other"]);
+    let out = land(&env, &["apply", &addr]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Switch back"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("fresh session"));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    env.git_cmd(&["checkout", "-q", &original]);
+    let out = land(&env, &["apply", &addr]);
+    assert!(out.status.success(), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+}
 
 #[test]
 fn land_apply_lands_a_held_final() {
@@ -984,4 +1161,35 @@ fn a_refused_final_lists_its_merge_and_applies_it_once_listed() {
         json!("final_refused"),
         "its Final landing was refused",
     );
+}
+
+#[test]
+fn moving_the_original_folder_keeps_its_diff_available_for_inspection_only() {
+    let env = before_history(false);
+    held_run(&env);
+    let addr = format!("{}/L1", tag_of(&env.lead_dir()));
+    let journal = env.lead_dir().join("journal.jsonl");
+    let before = fs::read(&journal).unwrap();
+    let moved = env.home.path().join("renamed");
+    fs::rename(env.repo_path(), &moved).unwrap();
+    let in_folder = |args: &[&str]| {
+        env.fusor()
+            .current_dir(&moved)
+            .arg("land")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let list = in_folder(&["list", "--json"]);
+    let listing: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(listed(&listing, &addr)["state"], "held");
+    let diff = in_folder(&["diff", &addr]);
+    assert!(stdout(&diff).contains("-broken\n+fixed\n"), "{diff:?}");
+    for command in ["apply", "revert"] {
+        let out = in_folder(&[command, &addr]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(stderr(&out).contains("fusor land diff"), "{out:?}");
+    }
+    assert_eq!(fs::read(moved.join("a.txt")).unwrap(), b"broken\n");
+    assert_eq!(fs::read(journal).unwrap(), before);
 }

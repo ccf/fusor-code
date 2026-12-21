@@ -144,10 +144,30 @@ pub(super) fn original(
 impl Supervisor {
     /// Fold first. No driver, queue entry or fresh sidekick may run against a
     /// half-restored plan or an empty set of landings.
-    pub(super) fn restore(
+    pub(super) async fn restore(
         self: &Arc<Self>,
         journal: &[JournalRecord],
     ) -> Result<(), SupervisorError> {
+        let retired = match self.private.get() {
+            Some(copy) => {
+                crate::reconcile::retired_copies(
+                    journal.iter().map(|r| &r.entry),
+                    &copy.user,
+                    &copy.harness,
+                    &self.paths,
+                    &self.session,
+                    self.limits.capture,
+                    self.snapshot_progress(),
+                )
+                .await
+            }
+            None => BTreeSet::new(),
+        };
+        if !retired.is_empty() {
+            self.copy_unavailable(
+                "An earlier copy could not be verified. Its tasks remain stopped.",
+            );
+        }
         let mut st = lock(&self.state);
         if journal
             .iter()
@@ -169,7 +189,7 @@ impl Supervisor {
                 .unwrap_or(1)
                 + 1;
         }
-        let active = self.fold(&mut st, journal)?;
+        let active = self.fold(&mut st, journal, &retired)?;
         // Make the same repairs as a solo reopen. Fold each durable correction
         // into the task panel and tell the lead before starting any drivers.
         for entry in crate::reconcile::scout_repairs(journal) {
@@ -261,6 +281,7 @@ impl Supervisor {
         &self,
         st: &mut State,
         journal: &[JournalRecord],
+        retired: &BTreeSet<TaskId>,
     ) -> Result<Vec<TaskId>, SupervisorError> {
         let mut marks = BTreeMap::new();
         let mut spend = BTreeMap::new();
@@ -526,8 +547,8 @@ impl Supervisor {
             if task.state.is_terminal() || task.scout() {
                 continue;
             }
-            if self.private.get().is_none() {
-                // Missing history must never start a private driver on a new base.
+            if self.private.get().is_none() || retired.contains(&id) {
+                // Missing or retired history must never start a private driver on a new base.
                 task.unreconciled = true;
                 continue;
             }

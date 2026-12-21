@@ -230,6 +230,319 @@ fn plan_entries(j: &[JournalEntry]) -> Vec<PlanEntry> {
 
 // ---- landing at safe points ----
 
+async fn identity_change_at_second_write(change: &str) {
+    let h = H::folder(Opts::default(), change == "commit").await;
+    merge(&h, "t1", &[("a.txt", "one\n"), ("b.txt", "two\n")]).await;
+    let root = h.repo.user.clone();
+    let home = h.repo.home.clone();
+    let change_at_write = change.to_owned();
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::AtWrite(Arc::new(move |p| {
+            if p == Path::new("b.txt") {
+                assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\n");
+                match change_at_write.as_str() {
+                    "init" => {
+                        git(&home, &root, &["init", "-q", "-b", "main"]);
+                    }
+                    "commit" => {
+                        git(&home, &root, &["commit", "-qm", "first"]);
+                    }
+                    "rename" => fs::rename(&root, root.with_file_name("moved")).unwrap(),
+                    _ => unreachable!(),
+                }
+            }
+        }))));
+    safe_point(&h).await;
+    h.sup.landings().set_write_fault_for_tests(None);
+    let original = &h.repo.user;
+    let moved = original.with_file_name("moved");
+    let root = if change == "rename" { &moved } else { original };
+    assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one\n");
+    assert!(!root.join("b.txt").exists());
+    let journal = fusor_supervisor::landing::journal_landings(&h.journal()).unwrap();
+    let info = &journal.landings[0];
+    assert_eq!(info.landed, [PathBuf::from("a.txt")], "{info:?}");
+    assert_eq!(info.state, LandingState::Held(held(&h, 1)));
+    assert!(h.sup.run_report().private_history);
+    let note = fusor_supervisor::landing::inspection_note(
+        &h.lead.id().tag(),
+        info,
+        journal.private_history,
+    )
+    .unwrap();
+    assert!(note.contains("Fusor already wrote 1 file."), "{note}");
+    match change {
+        "init" => fs::remove_dir_all(original.join(".git")).unwrap(),
+        "commit" => {
+            ugit(&h, &["update-ref", "-d", "refs/heads/main"]);
+        }
+        "rename" => fs::rename(moved, original).unwrap(),
+        _ => unreachable!(),
+    }
+    assert_eq!(reopen(&h)[0].landed, info.landed);
+    let out = revert(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        LandingId(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, RevertOutcome::Reverted { restored, .. } if restored == info.landed));
+    assert!(!original.join("a.txt").exists());
+    assert!(!original.join("b.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_init_at_second_write_keeps_the_first_write_in_the_journal() {
+    identity_change_at_second_write("init").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_commit_at_second_write_keeps_the_first_write_in_the_journal() {
+    identity_change_at_second_write("commit").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_rename_at_second_write_keeps_the_first_write_in_the_journal() {
+    identity_change_at_second_write("rename").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_folder_undo_interrupted_between_restores_finishes_once() {
+    let h = H::folder(Opts::default(), false).await;
+    merge(&h, "t1", &[("a.txt", "one\n"), ("b.txt", "two\n")]).await;
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::AtWrite(Arc::new(|p| {
+            assert_ne!(p, Path::new("b.txt"), "crash before second restore");
+        }))));
+    let result = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(reopen(&h)[0].state, LandingState::Interrupted);
+    assert_eq!(user_file(&h, "a.txt"), None);
+    assert_eq!(user_file(&h, "b.txt").as_deref(), Some("two\n"));
+    let after = tip(&h);
+    let opened = fusor_supervisor::landing::Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        h.lead.id(),
+    )
+    .unwrap();
+    let settled = opened.settle_interrupted().await;
+    assert_eq!(settled.len(), 1);
+    let undo = settled[0].as_ref().unwrap();
+    assert!(
+        undo.revert && undo.moved.is_empty() && undo.stage_kept.is_none(),
+        "{undo:?}"
+    );
+    assert_eq!(reopen(&h)[0].state, LandingState::Reverted);
+    assert_eq!(user_file(&h, "a.txt"), None);
+    assert_eq!(user_file(&h, "b.txt"), None);
+    assert!(opened.settle_interrupted().await.is_empty());
+    assert_eq!(tip(&h), after);
+    assert_eq!(revert_counts(&h).1, 1);
+    assert!(!h.repo.user.join(".git").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_landing_interrupted_after_one_write_recovers_and_reverts() {
+    let h = H::folder(Opts::default(), true).await;
+    ugit(&h, &["add", "README.md"]);
+    let index = h.repo.user.join(".git/index");
+    let staged = fs::read(&index).unwrap();
+    merge(&h, "t1", &[("a.txt", "one\n"), ("b.txt", "two\n")]).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("b.txt".into())));
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Interrupted);
+    assert_eq!(user_file(&h, "a.txt").as_deref(), Some("one\n"));
+    assert_eq!(user_file(&h, "b.txt"), None);
+    let session = h.lead_id().parse().unwrap();
+    let opened = fusor_supervisor::landing::Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        &session,
+    )
+    .unwrap();
+    let settled = opened.settle_interrupted().await;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].as_ref().unwrap().state, LandingState::Landed);
+    assert_eq!(user_file(&h, "b.txt").as_deref(), Some("two\n"));
+    assert!(opened.settle_interrupted().await.is_empty());
+    assert_eq!(reopen(&h)[0].landed.len(), 2);
+    let result = opened
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        LandingOutcome::Reverted(RevertOutcome::Reverted { .. })
+    ));
+    assert_eq!(user_file(&h, "a.txt"), None);
+    assert_eq!(user_file(&h, "b.txt"), None);
+    assert_eq!(fs::read(index).unwrap(), staged);
+    assert_eq!(ugit(&h, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert!(!h.repo.user.join(".git/refs/heads/main").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_with_recorded_identity_disallows_even_private_undo_after_branch_change() {
+    let h = H::new(Opts::production()).await;
+    merge(&h, "t1", &[("done.txt", "done\n")]).await;
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    let before = tip(&h);
+    ugit(&h, &["checkout", "-q", "-b", "changed"]);
+    let result = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    assert_eq!(tip(&h), before);
+    assert_eq!(user_file(&h, "done.txt").as_deref(), Some("done\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_undo_does_not_remove_a_concurrent_edit_or_cross_a_new_repository() {
+    for init in [false, true] {
+        let h = H::folder(Opts::default(), false).await;
+        merge(&h, "t1", &[("done.txt", "done\n")]).await;
+        safe_point(&h).await;
+        assert_eq!(state(&h, 1), LandingState::Landed);
+        let expected = if init {
+            ugit(&h, &["init", "-q", "-b", "main"]);
+            "done\n"
+        } else {
+            fs::write(h.repo.user.join("done.txt"), "mine\n").unwrap();
+            "mine\n"
+        };
+        let result = h
+            .sup
+            .landings()
+            .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+            .await;
+        if init {
+            assert!(result.is_err());
+            assert_eq!(state(&h, 1), LandingState::Landed);
+        } else {
+            assert!(matches!(
+                result,
+                Ok(LandingOutcome::Reverted(RevertOutcome::TreeMoved { .. }))
+            ));
+        }
+        assert_eq!(user_file(&h, "done.txt").as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_identity_changes_after_intent_hold_the_saved_range_without_a_write() {
+    for change in ["replace", "init", "commit", "switch"] {
+        let h = H::folder(Opts::default(), matches!(change, "commit" | "switch")).await;
+        merge(&h, "t1", &[("done.txt", "done\n")]).await;
+        let (home, root) = (h.repo.home.clone(), h.repo.user.clone());
+        h.sup
+            .landings()
+            .set_after_intent_for_tests(Some(Box::new(move || match change {
+                "replace" => {
+                    fs::rename(&root, root.with_file_name("previous")).unwrap();
+                    fs::create_dir(&root).unwrap();
+                }
+                "init" => {
+                    git(&home, &root, &["init", "-q", "-b", "main"]);
+                }
+                "commit" => {
+                    git(
+                        &home,
+                        &root,
+                        &["commit", "-q", "--allow-empty", "-m", "initial"],
+                    );
+                }
+                _ => {
+                    git(&home, &root, &["symbolic-ref", "HEAD", "refs/heads/new"]);
+                }
+            })));
+        safe_point(&h).await;
+        assert!(matches!(state(&h, 1), LandingState::Held(_)), "{change}");
+        assert_eq!(user_file(&h, "done.txt"), None, "{change}");
+        let (base, head) =
+            fusor_supervisor::landing::saved_range(&h.journal(), LandingId(1)).unwrap();
+        assert_eq!(blob_at(&h, &base, "done.txt"), None);
+        assert_eq!(blob_at(&h, &head, "done.txt").as_deref(), Some("done\n"));
+        assert!(
+            fs::read_dir(&h.repo.user).unwrap().all(|p| !p
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".stage"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_intent_cannot_override_a_new_ignore_or_attribute_rule() {
+    for (file, rule) in [
+        (".gitignore", "done.txt\n"),
+        (".gitattributes", "done.txt filter=private\n"),
+        (".fusorignore", "done.txt\n"),
+    ] {
+        let h = H::folder(Opts::default(), false).await;
+        merge(&h, "t1", &[("done.txt", "done\n")]).await;
+        let rules = h.repo.user.join(file);
+        h.sup
+            .landings()
+            .set_after_intent_for_tests(Some(Box::new(move || {
+                fs::write(&rules, rule).unwrap();
+            })));
+        safe_point(&h).await;
+        assert!(
+            matches!(held(&h, 1), HoldReason::WriteFailed { .. }),
+            "{file}"
+        );
+        assert_eq!(user_file(&h, "done.txt"), None, "{file}");
+        assert_eq!(user_file(&h, file).as_deref(), Some(rule));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_conflict_and_read_only_destinations_leave_the_change_held() {
+    for read_only in [false, true] {
+        let h = H::folder(Opts::default(), false).await;
+        merge(&h, "t1", &[("done.txt", "done\n")]).await;
+        if read_only {
+            fs::set_permissions(&h.repo.user, fs::Permissions::from_mode(0o555)).unwrap();
+        } else {
+            fs::write(h.repo.user.join("done.txt"), "lead\n").unwrap();
+        }
+        let events = safe_point(&h).await;
+        if read_only {
+            fs::set_permissions(&h.repo.user, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(held(&h, 1), HoldReason::WriteFailed { .. }));
+            assert!(events.contains("This folder is read-only."), "{events}");
+            assert_eq!(user_file(&h, "done.txt"), None);
+        } else {
+            assert!(matches!(held(&h, 1), HoldReason::TreeMoved { .. }));
+            assert_eq!(user_file(&h, "done.txt").as_deref(), Some("lead\n"));
+        }
+        assert!(events.contains(&format!("{}/L1", tag(&h))), "{events}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn attended_clean_merge_lands_between_lead_tool_calls() {
     let h = H::new(Opts::default()).await;
@@ -1022,6 +1335,56 @@ async fn revert_of_held_writes_superseding_commit_and_plan_entry() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_exclusion_refuses_undo_before_any_restore_or_ref_change() {
+    for private in [true, false] {
+        let h = if private {
+            H::folder(Opts::default(), false).await
+        } else {
+            H::new(Opts::default()).await
+        };
+        merge(&h, "t1", &[("a.md", "notes\n"), ("data.csv", "name\n")]).await;
+        safe_point(&h).await;
+        assert_eq!(state(&h, 1), LandingState::Landed);
+        let before = tip(&h);
+        let rules = h.repo.user.join(".gitignore");
+        fs::write(&rules, "*.csv\n").unwrap();
+        let result = h
+            .sup
+            .landings()
+            .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+            .await;
+        assert_eq!(
+            user_file(&h, "a.md").as_deref(),
+            Some("notes\n"),
+            "{result:?}"
+        );
+        assert_eq!(user_file(&h, "data.csv").as_deref(), Some("name\n"));
+        assert!(result.unwrap_err().to_string().contains("excluded"));
+        assert_eq!(state(&h, 1), LandingState::Landed);
+        assert_eq!(tip(&h), before);
+        assert_eq!(revert_counts(&h), (0, 0));
+
+        fs::remove_file(rules).unwrap();
+        let retry = h
+            .sup
+            .landings()
+            .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                retry,
+                LandingOutcome::Reverted(RevertOutcome::Reverted { .. })
+            ),
+            "{retry:?}"
+        );
+        assert_eq!(user_file(&h, "a.md"), None);
+        assert_eq!(user_file(&h, "data.csv"), None);
+        assert_eq!(revert_counts(&h), (1, 1));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn revert_of_landed_restores_files_unless_moved() {
     // Landed, untouched since: every landed file is restored.
     let h = with_lines(Opts::default()).await;
@@ -1651,6 +2014,208 @@ async fn fallback_writes_are_journalled() {
         inside.contains("written without an atomic call a.txt"),
         "{ev}"
     );
+}
+
+async fn queued_deletion_and_addition() -> H {
+    let h = H::try_new(Repo::with(&[("old.txt", "original\n")]), Opts::production())
+        .await
+        .unwrap();
+    merge_with(
+        &h,
+        "t1",
+        &[("new.txt", "added\n")],
+        &["rm old.txt"],
+        &common::brief(&["old.txt", "new.txt"], &["test -f new.txt"], false),
+    )
+    .await;
+    h
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_before_stage_creation_does_not_credit_the_persons_deletion() {
+    let h = queued_deletion_and_addition().await;
+    h.sup
+        .landings()
+        .set_after_intent_for_tests(Some(Box::new(|| panic!("crash before mkdir"))));
+    safe_point(&h).await;
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::LandingIntent { stage, .. } if !stage.try_exists().unwrap()
+    )));
+    assert_eq!(reopen(&h)[0].state, LandingState::Interrupted);
+    assert_eq!(user_file(&h, "old.txt").as_deref(), Some("original\n"));
+    assert_eq!(user_file(&h, "new.txt"), None);
+    fs::remove_file(h.repo.user.join("old.txt")).unwrap();
+
+    let opened = fusor_supervisor::landing::Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        h.lead.id(),
+    )
+    .unwrap();
+    let settled = opened.settle_interrupted().await;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(
+        settled[0].as_ref().unwrap().state,
+        LandingState::Held(HoldReason::TreeMoved {
+            paths: vec!["old.txt".into()],
+            landed_paths: vec![],
+        })
+    );
+    assert!(reopen(&h)[0].landed.is_empty());
+    assert_eq!(user_file(&h, "new.txt"), None);
+    let undo = opened
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(
+        undo,
+        LandingOutcome::Reverted(RevertOutcome::Reverted { restored, .. }) if restored.is_empty()
+    ));
+    assert_eq!(user_file(&h, "old.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_after_stage_cleanup_credits_the_deletion_and_undo_restores_it() {
+    let h = queued_deletion_and_addition().await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAfterCleanup));
+    safe_point(&h).await;
+    let journal = h.journal();
+    let stage = journal
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::LandingIntent { stage, .. } => Some(stage),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!stage.try_exists().unwrap());
+    assert!(terminals(&journal, 1).is_empty());
+    assert_eq!(reopen(&h)[0].state, LandingState::Interrupted);
+    assert_eq!(user_file(&h, "old.txt"), None);
+    assert_eq!(user_file(&h, "new.txt").as_deref(), Some("added\n"));
+
+    let opened = fusor_supervisor::landing::Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        h.lead.id(),
+    )
+    .unwrap();
+    let settled = opened.settle_interrupted().await;
+    assert_eq!(settled.len(), 1);
+    let recovered = settled[0].as_ref().unwrap();
+    assert_eq!(recovered.state, LandingState::Landed);
+    assert!(recovered.moved.is_empty());
+    assert_eq!(
+        reopen(&h)[0].landed,
+        [PathBuf::from("new.txt"), "old.txt".into()]
+    );
+    opened
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert_eq!(user_file(&h, "old.txt").as_deref(), Some("original\n"));
+    assert_eq!(user_file(&h, "new.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_crash_keeps_an_earlier_confirmed_deletion_for_undo() {
+    let h = H::try_new(Repo::with(&[("x.txt", "original\n")]), Opts::production())
+        .await
+        .unwrap();
+    merge_with(
+        &h,
+        "t1",
+        &[("b.txt", "added\n")],
+        &["rm x.txt"],
+        &common::brief(&["b.txt", "x.txt"], &["test -f b.txt"], false),
+    )
+    .await;
+    let crash = WriteFault::CrashAtRename("b.txt".into());
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(crash.clone()));
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Interrupted);
+    assert_eq!(user_file(&h, "x.txt"), None);
+    let open = || {
+        fusor_supervisor::landing::Landings::open(
+            h.repo.store.clone(),
+            h.lead.lock(),
+            h.repo.harness.clone(),
+            h.repo.repo.clone(),
+            h.lead.id(),
+        )
+        .unwrap()
+    };
+    let first = open();
+    first.set_write_fault_for_tests(Some(crash));
+    assert!(first.settle_interrupted().await[0].is_err());
+    drop(first);
+    let second = open();
+    let settled = second.settle_interrupted().await;
+    assert_eq!(settled[0].as_ref().unwrap().state, LandingState::Landed);
+    assert_eq!(user_file(&h, "b.txt").as_deref(), Some("added\n"));
+    second
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert_eq!(user_file(&h, "x.txt").as_deref(), Some("original\n"));
+    assert_eq!(user_file(&h, "b.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_never_recreates_a_file_the_person_deleted_during_landing() {
+    let h = H::try_new(
+        Repo::with(&[("x.txt", "x\n"), ("y.txt", "y\n")]),
+        Opts::default(),
+    )
+    .await
+    .unwrap();
+    merge_with(
+        &h,
+        "t1",
+        &[],
+        &["rm x.txt y.txt"],
+        &common::brief(&["x.txt", "y.txt"], &["test ! -f x.txt"], false),
+    )
+    .await;
+    let root = h.repo.user.clone();
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::AtWrite(Arc::new(move |p| {
+            if p == Path::new("y.txt") {
+                assert!(!root.join("x.txt").exists());
+                fs::remove_file(root.join(p)).unwrap();
+            }
+        }))));
+    safe_point(&h).await;
+    h.sup.landings().set_write_fault_for_tests(None);
+    assert_eq!(reopen(&h)[0].landed, [PathBuf::from("x.txt")]);
+    assert_eq!(
+        held(&h, 1),
+        HoldReason::TreeMoved {
+            paths: vec!["y.txt".into()],
+            landed_paths: vec!["x.txt".into()],
+        }
+    );
+    let result = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        LandingOutcome::Reverted(RevertOutcome::Reverted { .. })
+    ));
+    assert_eq!(user_file(&h, "x.txt").as_deref(), Some("x\n"));
+    assert_eq!(user_file(&h, "y.txt"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3305,10 +3870,9 @@ async fn a_landing_run_that_panics_tells_the_lead() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gitlink_replaced_by_files_keeps_its_files_on_the_integration_branch() {
-    // Independent check of 1578c01, G1: the merge removes gitlink d and adds d/x; the user
-    // approves, the gitlink's removal is left out and d/x is written into the submodule's
-    // directory. The sync base must not take d/x over gitlink d, or the next sync, whose
-    // snapshot still sees gitlink d, would undo the merge on the integration branch.
+    // A gitlink approval cannot authorize writes into a nested repository.
+    // Once it is an ordinary directory the sync base must not take d/x over
+    // gitlink d, or the next snapshot would undo the merge (1578c01, G1).
     let repo = Repo::new();
     let d = repo.user.join("d");
     git(
@@ -3367,6 +3931,25 @@ async fn a_gitlink_replaced_by_files_keeps_its_files_on_the_integration_branch()
     let id = h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
     safe_point(&h).await;
     assert!(matches!(held(&h, id.0), HoldReason::Flagged(_)));
+    let out = h
+        .sup
+        .landings()
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            LandingOutcome::Held {
+                reason: HoldReason::WriteFailed { .. },
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(user_file(&h, "d/x"), None);
+    assert_eq!(user_file(&h, "d/inner.txt").as_deref(), Some("inner\n"));
+    fs::rename(d.join(".git"), h.repo.root.join("inner.git")).unwrap();
     let out = h
         .sup
         .landings()

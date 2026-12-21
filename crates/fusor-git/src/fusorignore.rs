@@ -197,6 +197,13 @@ impl SessionIgnore {
         Ok((sources, self.generation_count()))
     }
 
+    /// Include exclusions the lead observed before the first private walk.
+    pub(crate) fn include(&self, other: &Self) {
+        for generation in other.generations().iter() {
+            self.remember(generation.sources.clone());
+        }
+    }
+
     pub(crate) fn remember(&self, sources: Sources) {
         if self.generations().iter().any(|g| g.sources == sources) {
             return;

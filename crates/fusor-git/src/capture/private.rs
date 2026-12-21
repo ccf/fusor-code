@@ -15,6 +15,9 @@ use fusor_secrets::Scanner;
 use ignore::gitignore::Gitignore;
 use sha2::{Digest, Sha256};
 
+mod destination;
+pub(crate) use destination::{CheckedRules, Destinations};
+
 use super::{
     AliasBudget, CHUNK, Capture, CaptureError, DataRef, DirectoryRules, FileLine, Hasher, Ignore,
     MAX_DEPTH, MODE_EXEC, MODE_FILE, SecretScan, Stream, add_rules, check_capture_ref,
@@ -210,8 +213,14 @@ impl History {
         for (i, path) in attrs.iter().enumerate() {
             if let Some(data) = read(path)? {
                 let info = i == 0 && !rules.info_exclude.is_empty();
-                Attributes::get(&mut attributes, request, rules.ignorecase, &data)?
-                    .external(info, &data)?;
+                Attributes::get(
+                    &mut attributes,
+                    request.repo,
+                    request.scanner,
+                    rules.ignorecase,
+                    &data,
+                )?
+                .external(info, &data)?;
             }
         }
         let digests = external_rules
@@ -509,7 +518,8 @@ impl Walk<'_, '_> {
                 has_attrs = true;
                 let attrs = Attributes::get(
                     &mut self.attributes,
-                    self.request,
+                    self.request.repo,
+                    self.request.scanner,
                     self.rules.sources.ignorecase,
                     &data,
                 )?;
@@ -576,7 +586,8 @@ impl Walk<'_, '_> {
         if depth == 0 && is_dir && name.starts_with(b".fusor-") && name.ends_with(b".stage") {
             return Ok(Some(Omission::LandingStage));
         }
-        if self.converted.contains(path)
+        if self.request.repo.omitted(path, is_dir)?
+            || self.converted.contains(path)
             || self.request.ignore.matches_as_written(path, is_dir)
             || self.rules.ignored(path, is_dir)
             || self.earlier.iter().any(|g| g.ignored(path, is_dir))
@@ -931,17 +942,18 @@ struct Attributes {
 impl Attributes {
     fn get<'a>(
         slot: &'a mut Option<Self>,
-        req: &Request<'_>,
+        repo: &HarnessRepo,
+        scanner: &Scanner,
         ignorecase: bool,
         data: &[u8],
     ) -> Result<&'a mut Self, CaptureError> {
-        if sensitive(req.scanner, data) {
+        if sensitive(scanner, data) {
             return Err(io::Error::other("cannot safely store sensitive attribute rules").into());
         }
         if let Some(attrs) = slot {
             return Ok(attrs);
         }
-        let (temp, repo, tip) = req.repo.rules_scratch(ignorecase)?;
+        let (temp, repo, tip) = repo.rules_scratch(ignorecase)?;
         Ok(slot.insert(Self {
             checker: None,
             repo,

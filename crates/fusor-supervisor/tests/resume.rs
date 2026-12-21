@@ -894,6 +894,31 @@ mod resume {
     }
 
     #[tokio::test]
+    async fn an_excluded_file_retires_a_parked_folder_copy_before_any_restart() {
+        let h = H::folder(Opts::default(), false).await;
+        h.router.sidekick("t1", vec![pause()]);
+        let step = h.add_step("make done.txt").await;
+        let out = h.start(&step, &done_brief()).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(h.next_events().await.is_some());
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        fs::write(h.repo.user.join(".gitignore"), "README.md\n").unwrap();
+        h.router.sidekick("t1", vec![pause()]);
+        let h = reopen(h).await;
+        assert!(restarts(&h).is_empty());
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Parked));
+        assert!(h.sup.unreconciled(TaskId(1)));
+        assert!(h.router.sidekick_requests("t1").is_empty());
+        // The next private task is free to use the safe tree.
+        h.router.sidekick("t2", writes_done("new copy"));
+        let step = h.add_step("different change").await;
+        let out = h.start(&step, &done_brief()).await;
+        assert!(!out.is_error, "{}", out.content);
+        h.until_state_within(2, S::Review, 60).await;
+        assert!(!h.task_dir(2).join("work/README.md").exists());
+    }
+
+    #[tokio::test]
     async fn park_and_quit_then_continue_restarts_tasks() {
         let h = running().await;
         let kept = h.task_dir(1).join("work/done.txt");
@@ -964,7 +989,15 @@ mod resume {
 
     #[tokio::test]
     async fn pending_landing_survives_resume() {
-        let h = H::new(Opts::default()).await;
+        resume_held(H::new(Opts::default()).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_folder_hold_survives_resume_and_uses_its_original_history() {
+        resume_held(H::folder(Opts::default(), false).await).await;
+    }
+
+    async fn resume_held(h: H) {
         h.router.sidekick("t1", writes_done("ready"));
         let s = h.add_step("write done.txt").await;
         assert!(!h.start(&s, &done_brief()).await.is_error);

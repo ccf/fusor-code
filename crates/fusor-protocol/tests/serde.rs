@@ -1036,6 +1036,7 @@ fn journal_fixture_round_trips_every_variant() {
     // Exhaustive, so a new variant fails to compile until the fixture covers it.
     fn name(e: &JournalEntry) -> &'static str {
         match e {
+            JournalEntry::SnapshotProgress { .. } => "snapshot_progress",
             JournalEntry::CopyUnavailable { .. } => "copy_unavailable",
             JournalEntry::ScoutInit { .. } => "scout_init",
             JournalEntry::ScoutChecked { .. } => "scout_checked",
@@ -1082,7 +1083,8 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::PlanAccessAnswer { .. } => "plan_access_answer",
         }
     }
-    const ALL: [&str; 43] = [
+    const ALL: [&str; 44] = [
+        "snapshot_progress",
         "copy_unavailable",
         "scout_init",
         "scout_checked",
@@ -1347,4 +1349,19 @@ fn live_command_observation_round_trips_with_exit_and_cuts() {
     });
     let read: LogEvent = serde_json::from_value(written.clone()).unwrap();
     assert_eq!(serde_json::to_value(read).unwrap(), written);
+}
+
+#[test]
+fn the_start_of_a_folder_session_keeps_its_identity_and_reads_legacy_entries() {
+    use fusor_protocol::journal::JournalEntry;
+    let old = json!({"type":"scout_init","root":"/minutes","policy_hashes":{}});
+    for branch in [json!(null), json!("refs/heads/main")] {
+        let mut start = old.clone();
+        start["identity"] = json!("2:3");
+        start["branch"] = json!({"folder":{"identity":"2:3","unborn":branch}});
+        let entry: JournalEntry = serde_json::from_value(start.clone()).unwrap();
+        assert_eq!(serde_json::to_value(entry).unwrap(), start);
+    }
+    let entry: JournalEntry = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(entry).unwrap(), old);
 }

@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::runner::{self, GitError, UserEnv, UserGit};
 
+mod edits;
+
 /// The ignore sources a capture or snapshot walk applies on top of each directory's
 /// `.gitignore`. [`UserRepo::ignore_sources`] fills the user repo's; callers push more (a task
 /// capture adds the harness repo's `info/exclude`, a snapshot the landing stage pattern).
@@ -42,12 +44,14 @@ const HOOK_MANAGERS: [&str; 3] = [".husky", "lefthook.yml", ".pre-commit-config.
 pub(crate) const CONVERSION_ATTRS: [&str; 5] =
     ["filter", "text", "eol", "ident", "working-tree-encoding"];
 
-/// The user's repo: its work tree root and a [`UserGit`] on its git dir.
+/// A live root, with the identity found at discovery and any session-private history.
 #[derive(Debug, Clone)]
 pub struct UserRepo {
     root: PathBuf,
     git: UserGit,
     common_dir: PathBuf,
+    identity: String,
+    history: edits::History,
 }
 
 /// Only the first two sources may use private history. Discovery errors stay errors.
@@ -222,11 +226,14 @@ impl UserRepo {
                 project_root.display()
             )));
         };
-        let repo = UserRepo {
+        let mut repo = UserRepo {
             root: Path::new(root).canonicalize()?,
             git: UserGit::new(Path::new(git_dir).canonicalize()?, env),
             common_dir: Path::new(common_dir).canonicalize()?,
+            identity: String::new(),
+            history: edits::History::Committed,
         };
+        repo.identity = repo.directory_identity()?;
         repo.refuse_unsupported()?;
         match repo.git.rev_parse(&["--verify", "-q", "HEAD^{commit}"]) {
             Ok(id) if GitSha::parse(&id).is_ok() => Ok(SourceRepo::Committed(repo)),
@@ -315,8 +322,14 @@ impl UserRepo {
         short_hash(&self.root)
     }
 
-    /// The checked-out branch's symbolic ref, or the detached `HEAD`'s commit.
+    /// The checked-out branch, detached commit, or verified absence of history.
     pub fn branch(&self) -> Result<BranchState, GitError> {
+        if let edits::History::Private { unborn, .. } = &self.history {
+            return Ok(BranchState::Folder {
+                identity: self.identity()?,
+                unborn: unborn.clone(),
+            });
+        }
         match self.git.symbolic_head()? {
             Some(r) => Ok(BranchState::Branch(r)),
             None => Ok(BranchState::Detached(self.head()?)),
@@ -337,9 +350,13 @@ impl UserRepo {
     /// `core.ignorecase`, with `extra` empty. A config that cannot be read is an error, not
     /// "unset": dropping the user's ignore rules would capture files they ignore.
     pub fn ignore_sources(&self) -> Result<IgnoreSources, GitError> {
+        if self.is_plain() {
+            return Ok(SourceRepo::Plain.rules(&self.root, self.git.env())?.0);
+        }
         let excludes_file = match self.git.config_get("core.excludesFile", Some("path"))? {
             Some(v) => Some(self.root.join(v)),
-            None => default_rules(self.git.env(), "ignore").filter(|p| p.is_file()),
+            // A missing default can appear while a landing is in progress.
+            None => default_rules(self.git.env(), "ignore"),
         };
         let ignorecase = self
             .git
@@ -357,6 +374,9 @@ impl UserRepo {
     /// user's `core.attributesFile` (or git's default, `$XDG_CONFIG_HOME/git/attributes` or
     /// `~/.config/git/attributes`). A config that cannot be read is an error.
     pub fn attribute_files(&self) -> Result<Vec<PathBuf>, GitError> {
+        if self.is_plain() {
+            return Ok(SourceRepo::Plain.rules(&self.root, self.git.env())?.1);
+        }
         let mut files = vec![self.common_dir.join("info").join("attributes")];
         match self.git.config_get("core.attributesFile", Some("path"))? {
             Some(v) => files.push(self.root.join(v)),

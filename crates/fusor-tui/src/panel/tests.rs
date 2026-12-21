@@ -2807,3 +2807,21 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
         "{all}"
     );
 }
+
+#[test]
+fn a_snapshot_shows_counts_while_running_and_never_replays_as_active() {
+    let records = [query_record(
+        1,
+        JournalEntry::SnapshotProgress {
+            entries: 4200,
+            bytes_read: 7 << 20,
+        },
+    )];
+    let mut progress = crate::QueryProgress::default();
+    assert_eq!(
+        progress.print_lines(&records),
+        ["Preparing a private copy · 4200 entries · 7 MiB read"]
+    );
+    assert_eq!(progress.lines(&records, false).len(), 1);
+    assert!(progress.restore(&records).is_empty());
+}

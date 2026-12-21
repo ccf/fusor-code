@@ -198,6 +198,14 @@ impl Crashed {
 /// Drops the live supervisor and everything holding it, as a crash would, and waits until
 /// the session's lock is free.
 async fn crash(h: H) -> Crashed {
+    assert!(matches!(
+        h.journal().first(),
+        Some(JournalEntry::ScoutInit {
+            identity: Some(_),
+            branch: Some(_),
+            ..
+        })
+    ));
     let session = h.lead_id();
     let integration_ref = h.sup.integration_ref().to_owned();
     let tasks = h.sup.tasks_root().to_path_buf();
@@ -389,7 +397,9 @@ const XY: &[(&str, &str)] = &[("x.txt", "x\n"), ("y.txt", "y\n")];
 
 /// A session whose t1 changed x.txt and y.txt (both in the first commit) and landed.
 async fn landed_xy() -> H {
-    let h = H::try_new(Repo::with(XY), Opts::default()).await.unwrap();
+    let h = H::try_new(Repo::with(XY), Opts::production())
+        .await
+        .unwrap();
     merge(&h, "t1", &[("x.txt", "X\n"), ("y.txt", "Y\n")], true).await;
     safe_point(&h).await;
     assert_eq!(
@@ -408,7 +418,7 @@ async fn marker_identities_are_journalled_when_made() {
     // Reconcile after a restart matches only identities journalled when the markers were
     // made (Ruling 73): the task's, and each gate run's, after its `GateRun` and before any
     // command could hold it.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     h.router.sidekick("t1", writes_done("ok"));
     let s = h.add_step("x").await;
     assert!(!h.start(&s, &done_brief()).await.is_error);
@@ -446,7 +456,7 @@ async fn marker_identities_are_journalled_when_made() {
 /// A session left with t1 (`files`, accepted by `test -f <first>`) in the merge queue, as a
 /// crash leaves it: the live queue is held so it never runs.
 async fn crashed_in_queue(files: &[(&str, &str)]) -> Crashed {
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     h.sup.hold_queue_for_tests(true);
     let names: Vec<&str> = files.iter().map(|f| f.0).collect();
     let b = brief(&names, &[&format!("test -f {}", names[0])], false);
@@ -489,7 +499,7 @@ fn reconciled_landings(j: &[JournalEntry]) -> Vec<(LandingId, TaskId, usize)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_never_applies_a_merge_twice() {
     // Review Focus 5: a crash after `update-ref` but before `Merged` is journalled.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     let (hr, iref, store, lead) = (
         h.repo.harness.clone(),
         h.sup.integration_ref().to_owned(),
@@ -558,7 +568,7 @@ async fn a_git_error_reading_ancestry_never_reruns_an_advanced_merge() {
     // error asking whether the tip holds the merge. Reading it as "not advanced" would run
     // the merge again on a tip that holds it. The entry is left, with the error, and the
     // next reconcile finishes it once.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     let (hr, iref, store, lead) = (
         h.repo.harness.clone(),
         h.sup.integration_ref().to_owned(),
@@ -670,7 +680,7 @@ async fn reconcile_finishes_merge_queue_entries() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reconcile_parks_orphans_kills_leftovers_and_keeps_dirs() {
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     // A process carrying t1's descriptor mark, outside its directory.
     let mut p = holding(&h.task_dir(1).join("mark"), Path::new("/"));
@@ -706,8 +716,31 @@ async fn reconcile_parks_orphans_kills_leftovers_and_keeps_dirs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replacing_git_does_not_skip_process_and_gate_cleanup() {
+    let h = H::new(Opts::production()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    let mut p = holding(&h.task_dir(1).join("mark"), Path::new("/"));
+    let c = crash(h).await;
+    let gate = c.tasks.join(&c.session).join(".gates/42");
+    fs::create_dir_all(&gate).unwrap();
+    fs::rename(c.repo.user.join(".git"), c.repo.root.join("old.git")).unwrap();
+    ugit(&c, &["init", "-q", "-b", "main"]);
+    ugit(&c, &["add", "README.md"]);
+    ugit(&c, &["commit", "-qm", "new history"]);
+    let user = fusor_git::UserRepo::discover_with(
+        &c.repo.user,
+        fusor_git::UserEnv::isolated(&c.repo.home),
+    )
+    .unwrap();
+    let r = reconcile::run(&c.repo.store, &c.repo.paths(None), &user, None).await;
+    assert!(r.session_error(&c.session).is_some(), "{r:?}");
+    assert!(!gate.exists());
+    assert!(p.dies().await, "the marked leftover survived");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reconcile_spares_unmarked_processes_in_kept_task_dirs() {
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     // A user's process in t1's checkout, carrying no mark.
     let work = h.task_dir(1).join("work");
@@ -758,7 +791,7 @@ async fn reconcile_kills_a_journalled_cgroups_members() {
         eprintln!("SKIP: {reason}");
         return;
     }
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     let mark = format!("{}/t1", h.lead_id());
     let dir = h
@@ -806,7 +839,7 @@ async fn reconcile_kills_a_journalled_cgroups_members() {
 /// format rules still apply, so a token in its arguments reaches the journal as a marker.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leftover_command_line_is_journalled_redacted() {
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     // A made-up GitHub-token-shaped string, split so this file never holds it whole. The
     // shell stays (the `:` after `sleep` keeps it from exec'ing), its argv holding the token.
@@ -847,7 +880,7 @@ async fn a_leftover_command_line_is_journalled_redacted() {
 async fn reconcile_never_adopts_a_marker_by_its_path() {
     // Carried item 5: a file put at the marker's path is not the marker journalled, so a
     // process holding it is not taken for the task's.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     let c = crash(h).await;
     let mark = c.task_dir(1).join("mark");
@@ -870,7 +903,7 @@ async fn reconcile_journals_what_a_journal_failure_stop_left() {
     // Ruling S28: the stop after a journal failure reaps live tasks but journals nothing
     // (Ruling 63); a marked process that escaped it (one that came up after its reap) is
     // killed and journalled by the next reconcile (Ruling 38).
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     let mark = h.task_dir(1).join("mark");
     let mut reaped = holding(&mark, Path::new("/"));
@@ -993,6 +1026,7 @@ async fn reconcile_cleans_leftover_gate_runs() {
         drop(mark);
         p
     };
+    ugit(&c, &["checkout", "-q", "-b", "other"]);
     let r = c.reconcile(true).await;
     let s = &r.sessions[0];
     assert!(p.dies().await, "the gate run's escapee survived");
@@ -1026,7 +1060,7 @@ async fn reconcile_cleans_leftover_gate_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reconcile_removes_landing_temp_files() {
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     merge(&h, "t1", &[("a.txt", "a\n"), ("b.txt", "b\n")], false).await;
     h.sup
         .landings()
@@ -1064,7 +1098,7 @@ async fn reconcile_removes_landing_temp_files() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reconcile_settles_a_partial_landing_with_a_user_edit() {
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     merge(
         &h,
         "t1",
@@ -1104,19 +1138,21 @@ async fn reconcile_settles_a_partial_landing_with_a_user_edit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn landing_crash_then_branch_switch_is_held() {
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     merge(&h, "t1", &[("f1.txt", "1\n"), ("f2.txt", "2\n")], false).await;
     h.sup
         .landings()
         .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("f2.txt".into())));
     safe_point(&h).await;
     let c = crash(h).await;
+    assert_eq!(stages(&c.repo.user).len(), 1);
     // A branch with the same contents.
     ugit(&c, &["checkout", "-q", "-b", "other"]);
     let intents =
         |j: &[JournalEntry]| count(j, |e| matches!(e, JournalEntry::LandingIntent { .. }));
     let before = intents(&c.journal());
     let r = c.reconcile(false).await;
+    assert!(stages(&c.repo.user).is_empty());
     // The branch check comes before any roll-forward: no new intent either.
     assert_eq!(intents(&c.journal()), before);
     assert_eq!(
@@ -1127,12 +1163,39 @@ async fn landing_crash_then_branch_switch_is_held() {
     );
     assert_eq!(c.user_file("f1.txt").as_deref(), Some("1\n"));
     assert_eq!(c.user_file("f2.txt"), None, "written on another branch");
+    assert!(c.reconcile(false).await.sessions.is_empty());
     // Back on the session's branch, the user reverts: file 1 is restored.
     ugit(&c, &["checkout", "-q", "main"]);
     let out = c.revert(1).await;
     assert!(matches!(out, RevertOutcome::Reverted { .. }), "{out:?}");
     assert_eq!(c.user_file("f1.txt"), None);
     assert_eq!(c.user_file("f2.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_switch_never_restores_a_stage_slot_into_the_new_checkout() {
+    let h = H::new(Opts::production()).await;
+    merge(&h, "t1", &[("README.md", "updated\n")], true).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("README.md".into())));
+    safe_point(&h).await;
+    let c = crash(h).await;
+    let stage = c.repo.user.join(&stages(&c.repo.user)[0]);
+    let slot = stage.join(fusor_git::land::slot_name(Path::new("README.md")));
+    // A swap caught a concurrent edit in the stage and died before putting it back.
+    fs::write(&slot, "racing edit\n").unwrap();
+    ugit(&c, &["checkout", "-q", "-b", "other"]);
+    fs::write(c.repo.user.join("README.md"), "updated\n").unwrap();
+    let r = c.reconcile(false).await;
+    assert_eq!(c.user_file("README.md").as_deref(), Some("updated\n"));
+    assert_eq!(fs::read_to_string(slot).unwrap(), "racing edit\n");
+    let settled = &r.sessions[0].landings[0];
+    assert!(matches!(
+        settled.state,
+        LandingState::Held(HoldReason::BranchChanged { .. })
+    ));
+    assert_eq!(settled.stage_kept.as_ref().unwrap().path, stage);
 }
 
 // ---- reverts ----
@@ -1352,7 +1415,7 @@ async fn revert_crash_before_the_ref_moves_is_abandoned() {
 async fn a_reconcile_cut_short_still_records_every_merge_once() {
     // Review M1: reconcile is dropped once t1 has `Merged` and t2's gates run; the next one
     // finishes t2. Each merge ends with one Held `Reconciled` landing.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     h.sup.hold_queue_for_tests(true);
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     to_review(
@@ -1429,7 +1492,7 @@ async fn a_reconcile_cut_short_still_records_every_merge_once() {
 async fn reconcile_holds_merges_and_queued_landings_no_record_covers() {
     // Review M1 (2) and m8: an ended session's Merged task with no landing, and a Merge
     // landing left Queued, are each held `Reconciled` once.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     merge(&h, "t1", &[("a.txt", "a\n")], false).await;
     // t1's landing L1 is queued and never ran (no safe point before the crash).
     let c = crash(h).await;
@@ -1454,7 +1517,7 @@ async fn reconcile_holds_merges_and_queued_landings_no_record_covers() {
     let h = H::new(Opts {
         attended: false,
         land: fusor_protocol::journal::LandMode::InPlace,
-        ..Opts::default()
+        ..Opts::production()
     })
     .await;
     merge(&h, "t1", &[("a.txt", "a\n")], false).await;
@@ -1483,7 +1546,7 @@ async fn a_final_left_queued_needs_no_reconcile_and_still_applies() {
     let h = H::new(Opts {
         attended: false,
         land: fusor_protocol::journal::LandMode::InPlace,
-        ..Opts::default()
+        ..Opts::production()
     })
     .await;
     merge(&h, "t1", &[("a.txt", "a\n")], false).await;
@@ -1550,7 +1613,7 @@ async fn a_marker_that_cannot_be_reopened_is_reported() {
     if rustix::process::geteuid().is_root() {
         return;
     }
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     let c = crash(h).await;
     let dir = c.task_dir(1);
@@ -1575,7 +1638,7 @@ async fn a_marker_that_cannot_be_reopened_is_reported() {
 async fn a_settled_session_is_left_untouched_and_unscanned() {
     // Review M2: once a session is settled, later reconciles write nothing to it, leave its
     // journal's mtime alone (gc ages sessions by it), and scan no process for it.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     let c = crash(h).await;
     let first = c.reconcile(true).await;
@@ -1588,6 +1651,9 @@ async fn a_settled_session_is_left_untouched_and_unscanned() {
         .join("journal.jsonl");
     let bytes = fs::read(&path).unwrap();
     let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    // Even changing directory identity must not raise a warning for a settled journal.
+    fs::rename(c.repo.user.join(".git"), c.repo.root.join("old.git")).unwrap();
+    ugit(&c, &["init", "-q", "-b", "other"]);
     for _ in 0..3 {
         let r = c.reconcile(true).await;
         assert_eq!(r.scans, 0, "a settled session was scanned: {r:?}");
@@ -1600,7 +1666,7 @@ async fn a_settled_session_is_left_untouched_and_unscanned() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_needs_nothing_gets_one_record_at_most() {
     // Review M2: a session that ended cleanly is recorded settled once, then never again.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     merge(&h, "t1", &[("a.txt", "a\n")], false).await;
     safe_point(&h).await;
     let c = crash(h).await;
@@ -1620,7 +1686,7 @@ async fn a_kept_stage_holds_the_roll_forward_with_no_new_intent() {
     // Review mutation M20: a stage `settle` keeps (it holds something the landing did not
     // write) is reported and never removed, and the roll-forward is held before any new
     // intent, rather than journalled and then refused by `apply`'s `mkdirat`.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     merge(&h, "t1", &[("a.txt", "a\n"), ("b.txt", "b\n")], false).await;
     h.sup
         .landings()
@@ -1655,7 +1721,7 @@ async fn a_breach_merge_gets_no_repaired_landing() {
     // Re-review N3: a merge whose task was moved out from under it (Task 17's breach) never
     // moves its task to Merged, so reconcile's repair gives it no landing.
     use std::sync::atomic::{AtomicBool, Ordering};
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     let (started, release) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(tokio::sync::Notify::new()),
@@ -1699,7 +1765,7 @@ async fn p_merged_then(
     let mut o = Opts {
         attended: false,
         land: fusor_protocol::journal::LandMode::InPlace,
-        ..Opts::default()
+        ..Opts::production()
     };
     o.allow.extend(allow.iter().map(|a| a.to_string()));
     let h = H::try_new(repo, o).await.unwrap();
@@ -1796,7 +1862,7 @@ async fn a_marker_journalled_without_its_birth_time_is_never_adopted() {
     // PR #54: a journal from before the birth time was journalled holds only `(dev, ino)`,
     // which a file made later can share; its marker is not adopted, and a process holding it
     // is reported, not killed.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     assert!(
         h.journal()
@@ -1843,7 +1909,7 @@ async fn gate_cleanup_never_follows_a_link() {
     // PR #54 G1: a crashed session's `.gates` or `.gates/logs` that is a link is reported,
     // and nothing it points at is removed.
     for which in [".gates", ".gates/logs"] {
-        let h = H::new(Opts::default()).await;
+        let h = H::new(Opts::production()).await;
         to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
         let c = crash(h).await;
         let outside = c
@@ -1888,7 +1954,7 @@ async fn reconcile_gate_cleanup_never_follows_links() {
     // tasks root. A link at each level the removal descends through is unlinked, never
     // followed. (A link above the runs, which refuses their removal and is reported, is
     // `gate_cleanup_never_follows_a_link`'s case.)
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     let c = crash(h).await;
     let outside = c.repo.root.join("outside-runs");
@@ -1934,7 +2000,7 @@ async fn a_second_crash_mid_roll_forward_keeps_what_the_first_landed() {
     // PR #54 G2: the landing writes `a.txt` and dies before `b.txt`; reconcile journals the
     // roll-forward's intent for `b.txt` alone and dies too; the user edits `b.txt`. The next
     // reconcile holds the landing with `a.txt` still landed, and a revert restores it.
-    let h = H::new(Opts::default()).await;
+    let h = H::new(Opts::production()).await;
     merge(&h, "t1", &[("a.txt", "a\n"), ("b.txt", "b\n")], false).await;
     h.sup
         .landings()
@@ -2101,7 +2167,7 @@ fn p_opts() -> Opts {
     Opts {
         attended: false,
         land: fusor_protocol::journal::LandMode::InPlace,
-        ..Opts::default()
+        ..Opts::production()
     }
 }
 

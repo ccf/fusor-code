@@ -1363,19 +1363,10 @@ impl Supervisor {
             checks: events::checks_line(&order, &checks),
             notes,
         };
-        let hook = lock(&self.before_delivery).as_ref().map(|h| h(id));
-        if let Some(h) = hook {
-            h.await;
-        }
-        self.hand_back(
-            id,
-            TaskState::Review,
-            Status::Done,
-            lead_report(),
-            flags,
-            Some((packet, checks, header)),
-            Extra::None,
-        );
+        let has_packet = packet.is_some();
+        let result = self.result(id, Status::Done, lead_report(), flags, packet, checks);
+        self.deliver_edit(TaskState::Review, result, has_packet, header, Extra::None)
+            .await;
     }
 
     /// Step 4: the merged-tree gates (Ruling 19), a baseline run at the tip then a compare

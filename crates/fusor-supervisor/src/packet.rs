@@ -120,7 +120,14 @@ pub fn build(
     let patch_id = diff::patch_id_of(h, &patch)?;
     let generated = Generated::at(h, base)?;
     let sections = sections(&patch, scanner)?;
-    let withheld = withheld(flags);
+    let mut withheld = withheld(flags);
+    // A later private walk may have retired a previously shareable path.
+    // The current packet and its stored patch must agree with ReadDiff.
+    for section in &sections {
+        if h.excluded(&section.path)? {
+            withheld.insert(&section.path, "excluded");
+        }
+    }
     let first = section_starts(&patch)
         .first()
         .copied()
@@ -281,11 +288,16 @@ pub fn read_diff(
     scanner: &Scanner,
     flags: &[Flag],
 ) -> Result<DiffPage, GitError> {
-    if let Some(kind) = withheld(flags).get(path) {
+    let reason = if h.excluded(path)? {
+        Some("excluded")
+    } else {
+        withheld(flags).get(path).copied()
+    };
+    if let Some(kind) = reason {
         return Ok(DiffPage {
             text: String::new(),
             next: None,
-            withheld: Some((*kind).to_owned()),
+            withheld: Some(kind.to_owned()),
         });
     }
     let patch = diff::patch(h, base, head)?;

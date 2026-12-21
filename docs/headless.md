@@ -11,9 +11,10 @@ the scout's question, active count, dated sources, checked quotes and omissions.
 Standard output still carries the answer or JSON.
 
 For edits and questions about a proposed change, the sidekick needs a
-private copy of a supported Git checkout with a commit. Each edit's checks
-must pass and the lead must accept its diff before it merges into a private
-integration branch. The lead's own edits go straight into your working tree.
+private copy. In a plain folder or before the first commit, Fusor uses Git
+to keep private history outside your folder. Each edit's checks must pass
+and the lead must accept its diff before it merges into a private integration
+branch. The lead's own edits go straight into your working tree.
 
 - `--land in-place` runs the final gates on the merged work, then writes it
   into your working tree. `--land hold` runs the same gates and records the
@@ -89,16 +90,17 @@ fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`
 With just an OpenAI key and `--model openai:gpt-6-luna`, Luna works alone
 because there is no default pair. In a supported Git checkout with history,
 a sidekick named by `--sidekick-model` or managed policy is required. If
-that sidekick cannot run, `-p` exits 2. Where only scouting is available, the
-lead can still run alone.
+that sidekick cannot run, `-p` exits 2. In a folder without history or where
+only scouting is available, the lead can still run alone.
 
 Outside a Git repository, or before its first commit, a pair starts with
-this note on standard error. Scouting shares the session budget with the lead
-and `fusor.delegation` stays `on`. Fusor checks the sidekick's access and price
-here too. If a script needs only the lead, pass `--no-delegate`.
+these lines on standard error when a copy is available. Both roles share
+the session budget and `fusor.delegation` stays `on`. Fusor checks the
+sidekick's access and price here too. If a script needs only the lead, pass `--no-delegate`.
 
 ```text
-fusor: This folder has no Git history. Your sidekick can scout and the lead can make edits.
+fusor: Your sidekick scouts in this folder. Edits use a private copy.
+fusor: This folder has no Git history. Fusor will keep its own outside the folder for edits.
 ```
 
 Other flags that matter for an unattended run:
@@ -299,8 +301,9 @@ with no metered entry. If Fusor cannot read the log, `fusor.plan_usage` is
 The `stream-json` line for a plan turn has `"billing": "plan"` and a `cost_usd`
 of `0`, a placeholder because Fusor cannot price the turn. Its `request` has
 `"max_tokens": null`. The new error classes are `sign_in_ended` and `plan_limit`.
-Opening the store upgrades it to schema 4. Older versions refuse the upgraded
-store. Log and journal lines that only need schema 2 or 3 keep that version.
+Opening the store upgrades it to schema 6 to record folder and Git identities.
+Older versions refuse the upgraded store. Log and journal lines keep the
+earliest schema that can read them.
 
 In `stream-json`, a `compaction_started` record gives the model, access
 (`metered` or `plan`), reason and message count. Its `seq` identifies the

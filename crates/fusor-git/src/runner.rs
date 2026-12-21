@@ -22,6 +22,8 @@ use std::process::{Command, Output, Stdio};
 
 use fusor_protocol::task::GitSha;
 
+mod config;
+
 /// `-c` hardening every runner passes before the subcommand.
 pub(crate) const HARDENING: [&str; 4] = [
     "-c",
@@ -584,12 +586,27 @@ fn config_get(mut cmd: Command, key: &str, ty: Option<&str>) -> Result<Option<St
 #[derive(Debug, Clone)]
 pub struct UserGit {
     git_dir: PathBuf,
+    folder: Option<PathBuf>,
     env: UserEnv,
 }
 
 impl UserGit {
     pub(crate) fn new(git_dir: PathBuf, env: UserEnv) -> UserGit {
-        UserGit { git_dir, env }
+        UserGit {
+            git_dir,
+            env,
+            folder: None,
+        }
+    }
+
+    /// No metadata exists. Resolve global and system configuration in the
+    /// live folder and keep repository-specific commands tied to its .git.
+    pub(crate) fn folder(root: &Path, env: UserEnv) -> UserGit {
+        UserGit {
+            git_dir: root.join(".git"),
+            env,
+            folder: Some(root.to_owned()),
+        }
     }
 
     pub fn git_dir(&self) -> &Path {
@@ -602,6 +619,8 @@ impl UserGit {
 
     /// The command used before the git dir is known: `rev-parse` discovery from `cwd`.
     pub(crate) fn discovery(env: &UserEnv, cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+        #[cfg(any(test, feature = "test-util"))]
+        crate::land::DISCOVERIES.with(|n| n.set(n.get() + 1));
         let mut cmd = base_command(cwd);
         env.apply(&mut cmd);
         cmd.arg("rev-parse").args(args);
@@ -610,6 +629,14 @@ impl UserGit {
     }
 
     fn command(&self, sub: &str) -> Command {
+        if sub == "config"
+            && let Some(root) = &self.folder
+        {
+            let mut cmd = base_command(root);
+            self.env.apply(&mut cmd);
+            cmd.arg(sub);
+            return cmd;
+        }
         let mut cmd = base_command(&self.git_dir);
         self.env.apply(&mut cmd);
         cmd.arg(git_dir_arg(&self.git_dir)).arg(sub);
@@ -625,8 +652,20 @@ impl UserGit {
 
     /// `git symbolic-ref -q HEAD`: `None` when `HEAD` is detached.
     pub fn symbolic_head(&self) -> Result<Option<String>, GitError> {
+        self.symbolic_ref("HEAD", true)
+    }
+
+    pub(crate) fn symbolic_ref(
+        &self,
+        name: &str,
+        recursive: bool,
+    ) -> Result<Option<String>, GitError> {
         let mut cmd = self.command("symbolic-ref");
-        cmd.args(["-q", "HEAD"]);
+        cmd.arg("-q");
+        if !recursive {
+            cmd.arg("--no-recurse");
+        }
+        cmd.args(["--", name]);
         let argv = argv(&cmd);
         let out = output(cmd, None)?;
         match out.status.code() {

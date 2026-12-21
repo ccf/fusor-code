@@ -39,12 +39,16 @@ impl QueryProgress {
     /// Interrupted scouts do not run again on resume. A later restart will
     /// have a new claim and its own observation IDs.
     pub(crate) fn restore(&mut self, records: &[JournalRecord]) -> Vec<String> {
-        let lines = self.lines(records, false);
+        let lines = self.render(records, false, true);
         self.live.clear();
         lines
     }
 
     pub(crate) fn lines(&mut self, records: &[JournalRecord], counts: bool) -> Vec<String> {
+        self.render(records, counts, false)
+    }
+
+    fn render(&mut self, records: &[JournalRecord], counts: bool, replay: bool) -> Vec<String> {
         // A withdrawal may follow the result in a saved journal. In particular, never
         // replay withdrawn quotes when resuming a session.
         let withdrawn: BTreeSet<_> = records
@@ -62,6 +66,15 @@ impl QueryProgress {
         for r in records {
             let before = self.active();
             match &r.entry {
+                JournalEntry::SnapshotProgress {
+                    entries,
+                    bytes_read,
+                } if !replay => {
+                    out.push(format!(
+                        "Preparing a private copy · {entries} entries · {} MiB read",
+                        bytes_read >> 20
+                    ));
+                }
                 JournalEntry::CopyUnavailable { reason } => out.push(shown_safely(reason)),
                 JournalEntry::TaskClaimed {
                     task,

@@ -832,6 +832,126 @@ fn crash_after_the_temps_settles_pending_and_rolls_forward() {
     assert_eq!(env.settle(&files).state, Settle::AllAfter);
 }
 
+fn with_landing_session(mut env: Env) -> Env {
+    let sessions = env.fx.fusor.join("sessions");
+    for dir in [&sessions, &sessions.join("s1")] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    env.lock = env.lock.with_session("s1").unwrap();
+    env
+}
+
+#[test]
+fn recording_deletions_clears_both_names_of_a_hard_link() {
+    let env = with_landing_session(setup(&[("first", FILE, b"one")]));
+    fs::hard_link(env.dir.join("first"), env.dir.join("second")).unwrap();
+    let files = [
+        env.change("first", Some((FILE, b"one")), None),
+        env.change("second", Some((FILE, b"one")), None),
+    ];
+    assert_eq!(env.apply(&files).unwrap().stage, StageStatus::Removed);
+}
+
+#[test]
+fn failed_deletion_record_keeps_the_original_in_the_owned_stage() {
+    let env = with_landing_session(setup(&[("old", FILE, b"original")]));
+    let files = [env.change("old", Some((FILE, b"original")), None)];
+    let stage = env.stage();
+    let key = land::slot_name(Path::new(&stage.nonce));
+    let blocked = env
+        .fx
+        .fusor
+        .join(format!("sessions/s1/landing-{key}.deletions"));
+    fs::create_dir(&blocked).unwrap();
+    let landed = env.apply(&files).unwrap();
+    assert!(matches!(landed.stage, StageStatus::NotRemoved { .. }));
+    assert_eq!(
+        fs::read(stage.path.join(land::slot_name(Path::new("old")))).unwrap(),
+        b"original"
+    );
+    fs::remove_dir(&blocked).unwrap();
+    let recover = || {
+        land::settle_interrupted(
+            &env.dir,
+            &env.h,
+            &env.lock,
+            &files,
+            &stage,
+            &env.branch(),
+            &[],
+        )
+    };
+    // Recovery must not replace a record it could not read with just the
+    // subset of originals still present after an earlier cleanup attempt.
+    fs::write(&blocked, b"truncated").unwrap();
+    assert!(matches!(recover().stage, StageStatus::NotRemoved { .. }));
+    assert_eq!(fs::read(&blocked).unwrap(), b"truncated");
+    fs::remove_file(&blocked).unwrap();
+    assert_eq!(recover().stage, StageStatus::Removed);
+    assert_eq!(recover().state, Settle::AllAfter);
+}
+
+#[test]
+fn only_a_deletion_renamed_into_the_owned_stage_counts_after_a_crash() {
+    let env = with_landing_session(setup(&[("first", FILE, b"one"), ("second", FILE, b"two")]));
+    let files = vec![
+        env.change("first", Some((FILE, b"one")), None),
+        env.change("second", Some((FILE, b"two")), None),
+    ];
+    env.apply_crashing(
+        &files,
+        &LandHooks {
+            at_write: Some(Box::new(|path| {
+                assert_ne!(path, Path::new("second"), "crash after the first deletion");
+                Ok(())
+            })),
+            ..LandHooks::default()
+        },
+    );
+    fs::remove_file(env.dir.join("second")).unwrap();
+    let settled = land::settle_interrupted(
+        &env.dir,
+        &env.h,
+        &env.lock,
+        &files,
+        &env.stage(),
+        &env.branch(),
+        &[],
+    );
+    assert_eq!(
+        settled.state,
+        Settle::Moved {
+            moved: paths(&["second"]),
+            landed: paths(&["first"]),
+        }
+    );
+    assert_eq!(settled.stage, StageStatus::Removed);
+    // A second crash before the terminal record must not turn the missing
+    // stage into evidence for the person's deletion.
+    let recover = |stage: &Stage| {
+        land::settle_interrupted(
+            &env.dir,
+            &env.h,
+            &env.lock,
+            &files,
+            stage,
+            &env.branch(),
+            &[],
+        )
+    };
+    assert_eq!(recover(&env.stage()).state, settled.state);
+    let mut other = env.stage();
+    other.nonce = "different-intent".into();
+    assert_eq!(
+        recover(&other).state,
+        Settle::Moved {
+            moved: paths(&["first", "second"]),
+            landed: vec![]
+        }
+    );
+}
+
 #[test]
 fn crash_between_delete_and_add_settles_pending() {
     let env = setup(&[("x", FILE, b"file\n")]);
@@ -965,6 +1085,306 @@ fn settle_never_removes_from_an_unowned_stage() {
         );
         assert_eq!(env.tree_state(), before, "settle removed something");
     }
+}
+
+#[test]
+fn a_global_config_override_can_exclude_the_second_write() {
+    change_config_override(
+        "a_global_config_override_can_exclude_the_second_write",
+        "GIT_CONFIG_GLOBAL",
+    );
+}
+
+#[test]
+fn a_system_config_override_can_exclude_the_second_write() {
+    change_config_override(
+        "a_system_config_override_can_exclude_the_second_write",
+        "GIT_CONFIG_SYSTEM",
+    );
+}
+
+fn change_config_override(test: &str, variable: &str) {
+    if !common::is_child() {
+        let fx = Fixture::new();
+        common::rerun_in_child(
+            test,
+            &[
+                ("HOME", fx.home.clone().into()),
+                ("XDG_CONFIG_HOME", fx.home.join(".config").into()),
+                ("GIT_CONFIG_GLOBAL", fx.home.join("custom-global").into()),
+                ("GIT_CONFIG_SYSTEM", fx.home.join("custom-system").into()),
+                ("GIT_CONFIG_NOSYSTEM", "0".into()),
+                ("GIT_CONFIG_COUNT", "0".into()),
+                ("GIT_CONFIG_PARAMETERS", "".into()),
+            ],
+        );
+        return;
+    }
+    let config = PathBuf::from(std::env::var_os(variable).unwrap());
+    fs::write(&config, "").unwrap();
+    let mut env = setup(&[]);
+    drop(env.lock);
+    env.user = UserRepo::discover(&env.dir).unwrap();
+    env.lock = LandingLock::for_tests(&env.fx.fusor, &env.user).unwrap();
+    change_selected_rule(&env, &config, "excludesFile");
+}
+
+#[test]
+fn a_repository_config_change_can_exclude_the_second_write() {
+    let env = setup(&[]);
+    change_selected_rule(&env, &env.dir.join(".git/config"), "excludesFile");
+}
+
+#[test]
+fn a_worktree_config_change_can_exclude_the_second_write() {
+    let env = setup(&[]);
+    env.fx
+        .git(&env.dir, &["config", "extensions.worktreeConfig", "true"]);
+    let config = env.dir.join(".git/config.worktree");
+    fs::write(&config, "").unwrap();
+    change_selected_rule(&env, &config, "excludesFile");
+}
+
+#[test]
+fn an_unresolvable_inactive_include_does_not_block_a_landing() {
+    let env = setup(&[]);
+    symlink("loop", env.fx.home.join("loop")).unwrap();
+    env.fx.global_config(
+        "[includeIf \"onbranch:unrelated\"]\n path = ~fusor-nonexistent-fixture/config\n path = /dev/null/config\n path = loop\n",
+    );
+    let files = [env.change("one", None, Some((FILE, b"first")))];
+    env.apply(&files).unwrap();
+    assert_eq!(env.read("one"), b"first");
+}
+
+#[test]
+fn an_included_config_can_apply_attributes_to_the_second_write() {
+    let env = setup(&[]);
+    env.fx
+        .global_config("[includeIf \"onbranch:main\"]\n path = conditional\n");
+    fs::write(
+        env.fx.home.join("conditional"),
+        "[include]\n path = settings\n",
+    )
+    .unwrap();
+    let config = env.fx.home.join("settings");
+    fs::write(&config, "").unwrap();
+    change_selected_rule(&env, &config, "attributesFile");
+}
+
+/// Leave both rule files alone throughout the landing. Only their selector
+/// changes, in place, so the config directory itself does not change.
+fn change_selected_rule(env: &Env, config: &Path, key: &str) {
+    let original = fs::read_to_string(config).unwrap();
+    let set = |rules: &Path| {
+        fs::write(
+            config,
+            format!("{original}\n[core]\n {key} = \"{}\"\n", rules.display()),
+        )
+    };
+    let initial = env.fx.home.join("initial");
+    let changed = env.fx.home.join("changed");
+    fs::write(&initial, "").unwrap();
+    let rule = if key == "attributesFile" {
+        "two filter=private\n"
+    } else {
+        "two\n"
+    };
+    fs::write(&changed, rule).unwrap();
+    set(&initial).unwrap();
+    exclude_second_write(env, || set(&changed).unwrap());
+}
+
+#[test]
+fn a_new_default_git_ignore_can_exclude_the_second_write() {
+    let env = setup(&[]);
+    let config = env.fx.home.join(".config/git");
+    fs::create_dir_all(&config).unwrap();
+    exclude_second_write(&env, || fs::write(config.join("ignore"), "two\n").unwrap());
+}
+
+fn exclude_second_write(env: &Env, change: impl Fn()) {
+    let files = [
+        env.change("one", None, Some((FILE, b"first"))),
+        env.change("two", None, Some((FILE, b"second"))),
+    ];
+    let result = env.apply_hooked(
+        &files,
+        &LandHooks {
+            at_write: Some(Box::new(|path| {
+                if path == Path::new("two") {
+                    assert_eq!(env.read("one"), b"first");
+                    change();
+                }
+                Ok(())
+            })),
+            ..LandHooks::default()
+        },
+    );
+    assert!(
+        matches!(&result, Err(LandError::Partial { renamed, error })
+            if *renamed == paths(&["one"]) && error.to_string().contains("excluded")),
+        "{result:?}"
+    );
+    assert_eq!(env.read("one"), b"first");
+    assert!(!env.exists("two"));
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn a_branch_change_at_the_second_write_leaves_a_partial_landing() {
+    let env = setup(&[]);
+    let files = vec![
+        env.change("one", None, Some((FILE, b"first"))),
+        env.change("two", None, Some((FILE, b"second"))),
+    ];
+    let hooks = LandHooks {
+        at_write: Some(Box::new(|p| {
+            if p == Path::new("two") {
+                env.fx
+                    .git(&env.dir, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+            }
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    assert!(matches!(
+        env.apply_hooked(&files, &hooks),
+        Err(LandError::Partial { renamed, .. }) if renamed == paths(&["one"])
+    ));
+    assert_eq!(env.read("one"), b"first");
+    assert!(!env.exists("two"));
+}
+
+#[test]
+fn a_branch_switch_before_an_addition_never_creates_its_parents() {
+    let env = setup(&[]);
+    let files = [env.change("new/sub/note", None, Some((FILE, b"ours")))];
+    let hooks = LandHooks {
+        before_rename: Some(Box::new(|_| {
+            env.fx.git(&env.dir, &["checkout", "-q", "-b", "other"]);
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    assert!(env.apply_hooked(&files, &hooks).is_err());
+    assert!(!env.exists("new"));
+}
+
+#[test]
+fn a_modification_never_recreates_a_parent_that_moved() {
+    let env = setup(&[("docs/note", FILE, b"before")]);
+    let files = [env.change("docs/note", Some((FILE, b"before")), Some((FILE, b"after")))];
+    let hooks = LandHooks {
+        before_rename: Some(Box::new(|_| {
+            fs::rename(env.dir.join("docs"), env.dir.join("moved"))
+        })),
+        ..LandHooks::default()
+    };
+    assert!(matches!(
+        env.apply_hooked(&files, &hooks),
+        Err(LandError::Moved { .. })
+    ));
+    assert!(!env.exists("docs"));
+    assert_eq!(env.read("moved/note"), b"before");
+}
+
+#[test]
+fn a_branch_switch_after_a_deletion_preserves_the_directory() {
+    let env = setup(&[("docs/note", FILE, b"before")]);
+    let files = [env.change("docs/note", Some((FILE, b"before")), None)];
+    let hooks = LandHooks {
+        wrote: Some(Box::new(|_, _| {
+            env.fx.git(&env.dir, &["checkout", "-q", "-b", "other"]);
+            assert!(env.exists("docs"));
+        })),
+        ..LandHooks::default()
+    };
+    let result = env.apply_hooked(&files, &hooks);
+    assert!(env.exists("docs"), "{result:?}");
+    assert!(!env.exists("docs/note"));
+}
+
+#[test]
+fn a_replaced_parent_or_new_nested_repository_stops_the_atomic_write() {
+    for replace in [false, true] {
+        let env = setup(&[]);
+        let files = vec![env.change("src/note", None, Some((FILE, b"ours")))];
+        let hooks = LandHooks {
+            at_write: Some(Box::new(|_| {
+                if replace {
+                    fs::rename(env.dir.join("src"), env.dir.join("old"))?;
+                    fs::create_dir(env.dir.join("src"))
+                } else {
+                    fs::create_dir(env.dir.join("src/.git"))
+                }
+            })),
+            ..LandHooks::default()
+        };
+        assert!(env.apply_hooked(&files, &hooks).is_err());
+        assert!(!env.exists("old/note") && !env.exists("src/note"));
+    }
+}
+
+#[test]
+fn an_excluded_addition_stops_the_plan_before_its_first_deletion() {
+    let env = setup(&[("old.txt", FILE, b"keep\n")]);
+    let files = vec![
+        env.change("old.txt", Some((FILE, b"keep\n")), None),
+        env.change("data.csv", None, Some((FILE, b"new\n"))),
+    ];
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(|| {
+            fs::write(env.dir.join(".gitignore"), "*.csv\n")
+        })),
+        ..LandHooks::default()
+    };
+    let result = env.apply_hooked(&files, &hooks);
+    assert!(matches!(result, Err(LandError::Io(_))), "{result:?}");
+    assert_eq!(env.read("old.txt"), b"keep\n");
+    assert!(!env.exists("data.csv"));
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn a_new_exclusion_stops_an_addition_even_when_its_path_is_absent() {
+    for (file, rule) in [
+        (".fusorignore", "src/\n"),
+        (".gitignore", "src/\n"),
+        ("src/.gitattributes", "note filter=private\n"),
+        ("src/.GITIGNORE", "note\n"),
+    ] {
+        let env = setup(&[]);
+        let files = vec![env.change("src/note", None, Some((FILE, b"ours")))];
+        let hooks = LandHooks {
+            at_write: Some(Box::new(|_| fs::write(env.dir.join(file), rule))),
+            ..LandHooks::default()
+        };
+        assert!(env.apply_hooked(&files, &hooks).is_err(), "{file}");
+        assert!(!env.exists("src/note"));
+    }
+}
+
+#[test]
+fn recovery_leaves_even_a_matching_stage_in_a_replaced_root_alone() {
+    let env = setup(&[]);
+    let files = vec![env.change("note", None, Some((FILE, b"ours")))];
+    env.apply_crashing(
+        &files,
+        &LandHooks {
+            after_temps: Some(Box::new(|| panic!("stop after staging"))),
+            ..LandHooks::default()
+        },
+    );
+    let old = env.dir.with_file_name("old");
+    fs::rename(&env.dir, &old).unwrap();
+    fs::create_dir(&env.dir).unwrap();
+    let stage = env.stage().path;
+    fs::rename(old.join(stage.file_name().unwrap()), &stage).unwrap();
+    let report = env.settle(&files);
+    assert!(matches!(report.stage, StageStatus::NotRemoved { .. }));
+    assert!(stage.join(".owner").exists());
+    assert!(stage.join(land::slot_name(Path::new("note"))).exists());
 }
 
 #[test]
@@ -2109,7 +2529,10 @@ fn a_branch_changed_landing_reports_its_stage() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::BranchChanged { stage }) => assert_eq!(stage, StageStatus::Removed),
+        Err(LandError::BranchChanged { stage, renamed }) => {
+            assert!(renamed.is_empty());
+            assert_eq!(stage, StageStatus::Removed);
+        }
         other => panic!("expected BranchChanged, got {other:?}"),
     }
 }

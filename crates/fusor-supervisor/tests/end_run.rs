@@ -13,7 +13,7 @@ use fusor_agent::Pause;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandMode, LandingId, LandingKind};
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{Flag, GitSha, TaskBrief, TaskId, TaskState};
-use fusor_supervisor::landing::LandingState;
+use fusor_supervisor::landing::{LandingState, Landings, Resolution, Resolver};
 use fusor_supervisor::{RunEnd, RunReport};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -382,6 +382,142 @@ async fn final_gates_have_their_own_run_and_logs() {
 }
 
 // ---- the Final landing ----
+
+async fn folder_with_merge(land: LandMode) -> H {
+    let h = H::folder(
+        Opts {
+            attended: false,
+            land,
+            ..Opts::default()
+        },
+        false,
+    )
+    .await;
+    merge(&h, "t1", &[("done.txt", "done\n")], &[], &[], &done_brief()).await;
+    h
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_final_checks_precede_hold_or_in_place_landing() {
+    for mode in [LandMode::Hold, LandMode::InPlace] {
+        let h = folder_with_merge(mode).await;
+        fs::write(h.repo.user.join("lead.txt"), "lead\n").unwrap();
+        let result = end(&h, RunEnd::Done).await;
+        assert_eq!(result.needs_you(), mode == LandMode::Hold, "{result:?}");
+        let j = h.journal();
+        let checked = j
+            .iter()
+            .position(|e| matches!(e, JournalEntry::FinalGates { passed: true, .. }))
+            .unwrap();
+        let queued = j
+            .iter()
+            .position(|e| matches!(e, JournalEntry::LandingQueued { .. }))
+            .unwrap();
+        assert!(checked < queued);
+        assert_eq!(user_file(&h, "lead.txt").as_deref(), Some("lead\n"));
+        if mode == LandMode::Hold {
+            assert_eq!(state(&h, 1), LandingState::Held(HoldReason::Requested));
+            assert_eq!(user_file(&h, "done.txt"), None);
+            assert!(
+                !j.iter()
+                    .any(|e| matches!(e, JournalEntry::LandingIntent { .. }))
+            );
+        } else {
+            assert_eq!(state(&h, 1), LandingState::Landed);
+            assert_eq!(user_file(&h, "done.txt").as_deref(), Some("done\n"));
+        }
+        assert!(!h.repo.user.join(".git").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_a_folder_hold_after_initialization_cannot_authorize_a_future_retry() {
+    let h = folder_with_merge(LandMode::Hold).await;
+    let report = end(&h, RunEnd::Done).await;
+    assert_eq!(report.held, vec![LandingId(1)]);
+    common::git(&h.repo.home, &h.repo.user, &["init", "-q", "-b", "main"]);
+    let result = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Apply, Resolver::User)
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state(&h, 1), LandingState::Held(HoldReason::Requested));
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::LandingApproved { .. }))
+    );
+    assert_eq!(user_file(&h, "done.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_folder_base_is_held_without_a_final_gate_checkout() {
+    let h = folder_with_merge(LandMode::InPlace).await;
+    fs::write(h.repo.user.join(".fusorignore"), "done.txt\n").unwrap();
+    let result = end(&h, RunEnd::Done).await;
+    assert_eq!(result.held, vec![LandingId(1)]);
+    let j = h.journal();
+    assert!(!j.iter().any(|e| matches!(
+        e,
+        JournalEntry::GateRun { task: None, .. } | JournalEntry::LandingIntent { .. }
+    )));
+    assert_eq!(user_file(&h, "done.txt"), None);
+    fs::remove_file(h.repo.user.join(".fusorignore")).unwrap();
+    assert_unchecked_final_stays_held(&h).await;
+}
+
+async fn assert_unchecked_final_stays_held(h: &H) {
+    let reopened = Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        &h.lead_id().parse().unwrap(),
+    )
+    .unwrap();
+    for l in [h.sup.landings(), &reopened] {
+        let result = l
+            .resolve(LandingId(1), Resolution::Apply, Resolver::User)
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(user_file(h, "done.txt"), None);
+    }
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::LandingApproved { .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_committed_root_or_branch_blocks_final_gates_and_later_approval() {
+    for replace in [true, false] {
+        let h = p_run(Repo::new(), LandMode::InPlace, false, &[]).await;
+        merge(&h, "t1", &[("done.txt", "done\n")], &[], &[], &done_brief()).await;
+        let root = &h.repo.user;
+        let old = root.with_file_name("previous");
+        if replace {
+            fs::rename(root, &old).unwrap();
+            fs::create_dir(root).unwrap();
+        } else {
+            common::git(&h.repo.home, root, &["checkout", "-q", "-b", "other"]);
+        }
+        let result = end(&h, RunEnd::Done).await;
+        assert_eq!(result.held, vec![LandingId(1)]);
+        assert!(!h.journal().iter().any(|e| matches!(
+            e,
+            JournalEntry::GateRun { task: None, .. } | JournalEntry::LandingIntent { .. }
+        )));
+        if replace {
+            fs::remove_dir(root).unwrap();
+            fs::rename(&old, root).unwrap();
+        } else {
+            common::git(&h.repo.home, root, &["checkout", "-q", "main"]);
+        }
+        assert_unchecked_final_stays_held(&h).await;
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn land_hold_records_a_held_final_landing() {
