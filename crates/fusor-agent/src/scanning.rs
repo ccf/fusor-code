@@ -60,18 +60,30 @@ impl Provider for ScanningProvider {
 /// the model, each system block, and every string, number and key of each message block and tool
 /// spec. A block that cannot be turned into JSON to be scanned is refused too.
 fn scan_request(scanner: &Scanner, req: &ModelRequest) -> Result<(), String> {
+    scan_input(scanner, &req.model, &req.system, &req.messages, &req.tools)
+}
+
+/// Apply the provider's exact backstop before retaining a prepared input,
+/// even while there is no client to send it.
+pub(crate) fn scan_input(
+    scanner: &Scanner,
+    model: &str,
+    system: &[fusor_provider::SystemBlock],
+    messages: &[fusor_protocol::Message],
+    tools: &[fusor_protocol::ToolSpec],
+) -> Result<(), String> {
     let hit = |s: &str| scanner.known_hits(s).into_iter().next().map(|h| h.kind);
     let held = |name: String| format!("it held the value of {name}");
-    if let Some(k) = hit(&req.model) {
+    if let Some(k) = hit(model) {
         return Err(held(k));
     }
-    if let Some(k) = req.system.iter().find_map(|b| hit(&b.text)) {
+    if let Some(k) = system.iter().find_map(|b| hit(&b.text)) {
         return Err(held(k));
     }
-    let blocks = req.messages.iter().flat_map(|m| &m.content);
+    let blocks = messages.iter().flat_map(|m| &m.content);
     for value in blocks
         .map(serde_json::to_value)
-        .chain(req.tools.iter().map(serde_json::to_value))
+        .chain(tools.iter().map(serde_json::to_value))
     {
         let value = value.map_err(|e| format!("it could not be scanned: {e}"))?;
         if let Some(k) = in_value(&value, &hit) {

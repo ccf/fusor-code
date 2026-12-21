@@ -1353,8 +1353,14 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         deps.live = Some(tx);
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                if let LiveEvent::RateLimitWait { provider, until } = ev {
-                    eprintln!("fusor: {}", output::wait_line(provider, until));
+                match ev {
+                    LiveEvent::RateLimitWait { provider, until } => {
+                        eprintln!("fusor: {}", output::wait_line(provider, until))
+                    }
+                    LiveEvent::SnapshotUnavailable => {
+                        eprintln!("fusor: {}", fusor_agent::changes::FALLBACK)
+                    }
+                    _ => {}
                 }
             }
         });

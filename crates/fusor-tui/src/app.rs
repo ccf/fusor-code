@@ -799,6 +799,9 @@ impl App {
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
             LiveEvent::SpendChanged => {}
+            LiveEvent::SnapshotUnavailable => {
+                self.transcript.aside_note(fusor_agent::changes::FALLBACK)
+            }
             LiveEvent::Context(reading) => self.status.context = Some(reading),
             // This accounts for a model response before its tools execute. Only
             // the end of the person's turn closes a run of tool-only responses.

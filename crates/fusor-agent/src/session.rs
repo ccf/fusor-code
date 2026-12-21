@@ -42,6 +42,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
+use crate::changes::{self, Tracker};
 use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
 use crate::live::{ContextReading, LiveEvent, SwitchDrop};
@@ -184,6 +185,7 @@ impl From<&TurnOutcome> for SessionOutcome {
 /// journal into the lead's session while the lead's `Session` holds it too (Ruling 65).
 #[derive(Clone)]
 pub struct CreatedSession {
+    snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState)>,
     skills: Option<fusor_config::skills::SkillCatalog>,
     id: SessionId,
     lock: Arc<LiveLock>,
@@ -200,6 +202,7 @@ impl CreatedSession {
             lock: Arc::new(lock),
             meta,
             skills: None,
+            snapshots: None,
         })
     }
 
@@ -216,6 +219,7 @@ impl CreatedSession {
             lock: Arc::new(lock),
             meta,
             skills: None,
+            snapshots: None,
         })
     }
 
@@ -235,7 +239,21 @@ impl CreatedSession {
             lock: Arc::new(lock),
             meta,
             skills: None,
+            snapshots: None,
         })
+    }
+
+    /// Snapshot discovery is lazy and independent of the delegation decision.
+    pub fn with_snapshots(
+        mut self,
+        paths: fusor_config::ConfigPaths,
+        trust: fusor_config::TrustState,
+        selected: bool,
+    ) -> Self {
+        self.snapshots =
+            (selected && self.meta.parent.is_none() && self.meta.role == AgentRole::Lead)
+                .then_some((paths, trust));
+        self
     }
 
     /// Bind only a lead to the catalog selected at launch under the current trust decision.
@@ -538,6 +556,7 @@ impl AccessSwitch {
 
 /// A lead session. It holds the session's live lock until it and every tool context drop.
 pub struct Session {
+    changes: Option<Tracker>,
     skills: Option<LeadSkills>,
     provider: Arc<dyn Provider>,
     access: AccessSwitch,
@@ -680,8 +699,13 @@ impl Session {
                 "the lead's meter limit must be its budget"
             );
         }
-        let (meta, lock, catalog) = match deps.session {
-            Some(created) => (created.meta, created.lock, created.skills),
+        let (meta, lock, catalog, snapshots) = match deps.session {
+            Some(created) => (
+                created.meta,
+                created.lock,
+                created.skills,
+                created.snapshots,
+            ),
             None => {
                 let meta = cfg.meta(
                     &deps.cwd,
@@ -692,7 +716,7 @@ impl Session {
                     None,
                 );
                 let (_, lock) = deps.store.create_session(&meta)?;
-                (meta, Arc::new(lock), None)
+                (meta, Arc::new(lock), None, None)
             }
         };
         let stored = deps.stored.unwrap_or_default();
@@ -791,6 +815,11 @@ impl Session {
             replay.restore_skill_prefix(&mut system);
         }
         let mut session = Self {
+            changes: snapshots
+                .filter(|_| cfg.role == AgentRole::Lead)
+                .map(|(paths, trust)| {
+                    Tracker::new(paths, trust, lock.id().to_string(), scanner.clone())
+                }),
             skills,
             prefix_len: size::prefix_len(&system, &specs),
             system,
@@ -1242,6 +1271,7 @@ impl Session {
         self.background.run = run.clone();
         self.arm(&run);
         let result = self.drive(prompt, &run).await;
+        self.release_request().await;
         let cleanup = self.stop_compaction().await;
         let mut outcome = match cleanup.and(result) {
             Ok(o) => o,
@@ -1278,6 +1308,31 @@ impl Session {
         outcome
     }
 
+    /// Prepare local evidence on a blocking thread while the request and
+    /// answer are pinned. Inactive for sessions without a selected critic.
+    pub fn on_proposal(&mut self, prepare: impl Fn(changes::Proposal<'_>) + Send + Sync + 'static) {
+        if let Some(changes) = &mut self.changes {
+            changes.prepare(Box::new(prepare));
+        }
+    }
+
+    async fn begin_request(&mut self) -> bool {
+        if let Some(changes) = &mut self.changes
+            && changes.start(&mut self.ctx).await
+            && !self.turn.is_cancelled()
+        {
+            self.show(LiveEvent::SnapshotUnavailable);
+            return true;
+        }
+        false
+    }
+
+    async fn release_request(&mut self) {
+        if let Some(changes) = &mut self.changes {
+            changes.release(&mut self.ctx).await;
+        }
+    }
+
     async fn drive(
         &mut self,
         prompt: String,
@@ -1290,6 +1345,9 @@ impl Session {
         content.push(text(prompt));
         // The prompt is the user's (or, for a sidekick, the lead's brief) and goes as given.
         let typed = [content.len() - 1];
+        if self.begin_request().await {
+            content.push(text(changes::FALLBACK.to_owned()));
+        }
         self.push_history(
             Message {
                 role: Role::User,
@@ -1643,6 +1701,15 @@ impl Session {
                 tokens: self.prompt_tokens,
                 estimated: false,
             });
+            // Mark the boundary before publishing TurnDone. Chat can still
+            // be busy for the entire capture, so its queue alone cannot tell
+            // whether a message belongs to this request or the next.
+            if matches!(stop, StopReason::EndTurn)
+                && self.changes.is_some()
+                && let Some(inbox) = &self.inbox
+            {
+                inbox.set_request_closing(true);
+            }
             self.show(LiveEvent::TurnDone {
                 usage,
                 cost_usd: cost,
@@ -1661,6 +1728,17 @@ impl Session {
             }
             let cut_off = match stop {
                 StopReason::EndTurn => {
+                    if let Some(changes) = &mut self.changes {
+                        let policy = self.overlay.apply(&self.policy, self.task);
+                        let warn = changes.propose(&self.ctx, policy).await;
+                        if self.turn.is_cancelled() {
+                            continue;
+                        }
+                        if warn {
+                            self.show(LiveEvent::SnapshotUnavailable);
+                            self.queue_events(vec![LeadEvent::runtime(changes::FALLBACK)]);
+                        }
+                    }
                     let done = TurnOutcome::Completed {
                         text: message_text(&message),
                     };
@@ -1736,6 +1814,9 @@ impl Session {
         if !matches!(why, Pause::EndTurn | Pause::Reported(_)) {
             self.estimate_context();
         }
+        if matches!(why, Pause::Interrupted) {
+            self.release_request().await;
+        }
         let Some(inbox) = self.inbox.clone() else {
             return Some(stop);
         };
@@ -1775,6 +1856,9 @@ impl Session {
                     {
                         skills.clear_limits();
                     }
+                    let new_request = matches!(why, Pause::Interrupted)
+                        || matches!(why, Pause::EndTurn)
+                            && ev.iter().any(|e| e.human && !e.steering);
                     self.queue_events(ev);
                     // Esc while idle at a plan stop cannot cancel the resend.
                     if matches!(why, Pause::PlanStopped(_))
@@ -1784,6 +1868,9 @@ impl Session {
                     }
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
+                    if new_request && self.begin_request().await {
+                        self.queue_events(vec![LeadEvent::runtime(changes::FALLBACK)]);
+                    }
                     self.show(LiveEvent::Resumed);
                     return None;
                 }
@@ -1794,6 +1881,11 @@ impl Session {
     /// Starts a turn: a fresh signal that `cancel` or the interrupt ends, which the tools
     /// run under too.
     fn arm(&mut self, cancel: &CancellationToken) {
+        if self.changes.is_some()
+            && let Some(inbox) = &self.inbox
+        {
+            inbox.set_request_closing(false);
+        }
         self.turn = match &self.interrupt {
             Some(i) => i.arm(cancel),
             None => cancel.child_token(),
@@ -2435,7 +2527,7 @@ impl Session {
             }
         }
         let skill_catalog = self.save_skill_catalog()?;
-        self.log(&LogEvent::HistoryMessage {
+        let seq = self.log(&LogEvent::HistoryMessage {
             skill_catalog,
             message: message.clone(),
             instructions: Some(instructions),
@@ -2443,6 +2535,13 @@ impl Session {
         })?;
         if message.role == Role::User {
             self.spoke = !typed.is_empty();
+            if let Some(changes) = &mut self.changes {
+                for &index in typed {
+                    if let ContentBlock::Text { text, .. } = &message.content[index] {
+                        changes.typed(seq, index, text);
+                    }
+                }
+            }
         }
         self.history.push(message);
         self.origins.push(None);

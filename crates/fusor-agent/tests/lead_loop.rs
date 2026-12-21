@@ -3594,3 +3594,661 @@ mod plan_access {
         assert!(!s.access_switch().on_plan());
     }
 }
+
+mod request_changes {
+    use super::*;
+    use fusor_agent::changes::{FALLBACK, REQUEST_LABEL, Revision};
+    use fusor_agent::{CreatedSession, Inbox, LeadEvent, Pause, SafePoint};
+    use fusor_config::TrustState;
+    use fusor_protocol::critic::Work;
+    use fusor_protocol::task::GitSha;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    type Between = Box<dyn FnOnce() -> Vec<LeadEvent> + Send>;
+    struct Messages {
+        between: Mutex<Option<Between>>,
+        waits: Mutex<VecDeque<Vec<LeadEvent>>>,
+    }
+
+    #[async_trait]
+    impl Inbox for Messages {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint {
+                events: self
+                    .between
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map_or_else(Vec::new, |f| f()),
+                deadline: false,
+            }
+        }
+        async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            assert_eq!(why, Pause::EndTurn);
+            self.waits.lock().unwrap().pop_front()
+        }
+    }
+
+    fn setup(
+        e: &Env,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+        messages: Messages,
+    ) -> (
+        Session,
+        Arc<FakeProvider>,
+        mpsc::UnboundedReceiver<LiveEvent>,
+    ) {
+        setup_with(e, script, messages, |_| {})
+    }
+
+    fn setup_with(
+        e: &Env,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+        messages: impl Inbox + 'static,
+        configure: impl FnOnce(&mut SessionDeps),
+    ) -> (
+        Session,
+        Arc<FakeProvider>,
+        mpsc::UnboundedReceiver<LiveEvent>,
+    ) {
+        let clock = Arc::new(FakeClock::new());
+        let (mut deps, fake, _) = deps_with(
+            e,
+            script,
+            policy(e, PermissionMode::BypassPermissions, false),
+            vec![],
+            None,
+            clock.clone(),
+        );
+        let paths = ConfigPaths {
+            home: e.base.join("home"),
+            claude_dir: e.base.join("home/.claude"),
+            fusor_dir: e.base.join("fusor"),
+            managed_dir: None,
+            cwd: e.root.clone(),
+            project_root: e.root.clone(),
+            tasks_dir: e.base.join("tasks"),
+        };
+        let meta = cfg().meta(
+            &e.root,
+            &e.root,
+            false,
+            clock.utc_now(),
+            AgentRole::Lead,
+            None,
+        );
+        deps.session = Some(
+            CreatedSession::lead(&e.store, meta)
+                .unwrap()
+                .with_snapshots(paths, TrustState::Trusted, true),
+        );
+        configure(&mut deps);
+        deps.inbox = Some(Arc::new(messages));
+        let (tx, rx) = mpsc::unbounded_channel();
+        deps.live = Some(tx);
+        (Session::new(deps, cfg()).unwrap(), fake, rx)
+    }
+
+    fn git(e: &Env, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", e.base.join("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&e.root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.com",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn write(id: &str, path: &str, body: &str) -> Result<ScriptedTurn, ProviderError> {
+        turn(
+            vec![tool_use(
+                id,
+                "Write",
+                json!({"file_path":path,"content":body}),
+            )],
+            StopReason::ToolUse,
+        )
+    }
+
+    #[tokio::test]
+    async fn commands_and_concurrent_changes_survive_steering_and_task_events_until_a_new_prompt() {
+        let e = env();
+        git(&e, &["init", "-q", "-b", "main"]);
+        fs::write(e.root.join("tracked"), "old").unwrap();
+        fs::write(e.root.join("dirty"), "base").unwrap();
+        git(&e, &["add", "."]);
+        git(&e, &["commit", "-qm", "base"]);
+        fs::write(e.root.join("dirty"), "staged").unwrap();
+        git(&e, &["add", "dirty"]);
+        fs::write(e.root.join("dirty"), "local").unwrap();
+        let index = fs::read(e.root.join(".git/index")).unwrap();
+        let script = vec![
+            write("w", "both", "lead"),
+            turn(
+                vec![tool_use(
+                    "b",
+                    "Bash",
+                    json!({"command":"printf from-command > new && rm tracked"}),
+                )],
+                StopReason::ToolUse,
+            ),
+            end("first"),
+            end("revised"),
+            write("f", "fix", "latest"),
+            end("fixed"),
+            end("second"),
+        ];
+        let path = e.root.join("both");
+        let messages = Messages {
+            between: Mutex::new(Some(Box::new(move || {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "lead");
+                fs::write(path, "lead and human").unwrap();
+                vec![
+                    LeadEvent::runtime("not the goal"),
+                    LeadEvent::human("also this"),
+                ]
+            }))),
+            waits: Mutex::new(VecDeque::from([
+                vec![LeadEvent::steering("one more thing")],
+                vec![LeadEvent::runtime("task result")],
+                vec![
+                    LeadEvent::runtime("event"),
+                    LeadEvent::human("next request"),
+                ],
+            ])),
+        };
+        let (mut lead, fake, _) = setup(&e, script, messages);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lead.on_proposal(move |proposal| {
+            assert_eq!(proposal.revision.label(), REQUEST_LABEL);
+            let Revision::Snapshots {
+                repo,
+                before,
+                after,
+                delta,
+            } = proposal.revision
+            else {
+                panic!()
+            };
+            for pin in [before, after] {
+                assert_eq!(
+                    repo.resolve(&pin.reference).unwrap().as_ref(),
+                    Some(&pin.commit)
+                );
+            }
+            let files = delta
+                .changes
+                .iter()
+                .map(|c| {
+                    let read = |(_, sha): &(u32, String)| {
+                        repo.read_blob(&GitSha::parse(sha).unwrap()).unwrap()
+                    };
+                    (
+                        c.path.clone(),
+                        (c.before.as_ref().map(read), c.after.as_ref().map(read)),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            tx.send((
+                proposal.work,
+                proposal.goal.to_owned(),
+                before.reference.clone(),
+                files,
+            ))
+            .unwrap();
+        });
+        assert_eq!(
+            lead.run("do this".into(), CancellationToken::new()).await,
+            completed("second")
+        );
+        assert_eq!(fake.requests().len(), 7);
+        let mut expected = BTreeMap::from([
+            (
+                PathBuf::from("both"),
+                (None, Some(b"lead and human".to_vec())),
+            ),
+            ("new".into(), (None, Some(b"from-command".to_vec()))),
+            ("tracked".into(), (Some(b"old".to_vec()), None)),
+        ]);
+        let id = e
+            .store
+            .read_log(lead.id())
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| {
+                if let LogEvent::HistoryMessage { typed: Some(t), .. } = r.event {
+                    Some(Work::Request {
+                        seq: r.seq,
+                        block: *t.first()?,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(id.len(), 4);
+        let (work, goal, base, files) = rx.try_recv().unwrap();
+        assert_eq!(work, id[0]);
+        assert_eq!(goal, "do this\nalso this");
+        assert_eq!(files, expected);
+        let goal = format!("{goal}\none more thing");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (work, goal.clone(), base.clone(), expected.clone())
+        );
+        expected.insert("fix".into(), (None, Some(b"latest".to_vec())));
+        assert_eq!(rx.try_recv().unwrap(), (work, goal, base.clone(), expected));
+        let (work, goal, fresh, files) = rx.try_recv().unwrap();
+        assert_eq!(work, id[3]);
+        assert!(matches!(work, Work::Request { block: 1, .. }));
+        assert_eq!(goal, "next request");
+        assert_ne!(fresh, base);
+        assert!(files.is_empty());
+        assert_eq!(fs::read(e.root.join(".git/index")).unwrap(), index);
+    }
+
+    #[tokio::test]
+    async fn a_branch_change_and_its_reversal_compare_against_one_request_baseline() {
+        let e = Arc::new(env());
+        git(&e, &["init", "-q", "-b", "main"]);
+        fs::write(e.root.join("dirty"), "base").unwrap();
+        git(&e, &["add", "."]);
+        git(&e, &["commit", "-qm", "base"]);
+        git(&e, &["checkout", "-qb", "other"]);
+        fs::write(e.root.join("on-other"), "new").unwrap();
+        git(&e, &["add", "."]);
+        git(&e, &["commit", "-qm", "other"]);
+        git(&e, &["checkout", "-q", "main"]);
+        fs::write(e.root.join("dirty"), "local").unwrap();
+
+        let switch = e.clone();
+        let messages = Messages {
+            between: Mutex::new(Some(Box::new(move || {
+                git(&switch, &["checkout", "-q", "other"]);
+                Vec::new()
+            }))),
+            waits: Mutex::new(VecDeque::from([vec![LeadEvent::runtime("try again")]])),
+        };
+        let (mut lead, fake, _) = setup(
+            &e,
+            vec![
+                turn(
+                    vec![tool_use("r", "Read", json!({"file_path":"dirty"}))],
+                    StopReason::ToolUse,
+                ),
+                end("changed"),
+                end("undone"),
+            ],
+            messages,
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lead.on_proposal(move |p| {
+            let Revision::Snapshots { before, delta, .. } = p.revision else {
+                panic!()
+            };
+            let files = delta
+                .changes
+                .iter()
+                .map(|c| c.path.clone())
+                .collect::<Vec<_>>();
+            if !files.is_empty() {
+                git(&e, &["checkout", "-q", "main"]);
+            }
+            tx.send((p.work, before.reference.clone(), files)).unwrap();
+        });
+        assert_eq!(
+            lead.run("switch".into(), CancellationToken::new()).await,
+            completed("undone")
+        );
+        let (work, pin, files) = rx.try_recv().unwrap();
+        assert_eq!(files, [PathBuf::from("on-other")]);
+        assert_eq!(rx.try_recv().unwrap(), (work, pin, vec![]));
+        assert_eq!(fake.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_releases_both_pins_before_waiting_and_restarts_with_a_fresh_baseline() {
+        struct Interrupted(Arc<Mutex<Vec<PathBuf>>>);
+        #[async_trait]
+        impl Inbox for Interrupted {
+            async fn at_safe_point(&self) -> SafePoint {
+                SafePoint::default()
+            }
+            async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+                if why == Pause::EndTurn {
+                    return None;
+                }
+                assert_eq!(why, Pause::Interrupted);
+                let pins = self.0.lock().unwrap();
+                assert_eq!(pins.len(), 2);
+                assert!(pins.iter().all(|p| !p.exists()));
+                Some(vec![LeadEvent::human("next")])
+            }
+        }
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        let pins = Arc::new(Mutex::new(Vec::new()));
+        let interrupt = Arc::new(fusor_agent::TurnInterrupt::new());
+        let (mut lead, fake, _) = setup_with(
+            &e,
+            vec![
+                write("w", "old-request", "first"),
+                end("interrupted"),
+                end("done"),
+            ],
+            Interrupted(pins.clone()),
+            |deps| deps.interrupt = Some(interrupt.clone()),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lead.on_proposal(move |p| {
+            let Revision::Snapshots {
+                repo,
+                before,
+                after,
+                delta,
+            } = p.revision
+            else {
+                panic!()
+            };
+            if p.goal == "first" {
+                let refs = [before, after].map(|s| repo.path().join(&s.reference));
+                assert!(refs.iter().all(|p| p.exists()));
+                pins.lock().unwrap().extend(refs);
+                interrupt.fire();
+            }
+            tx.send((
+                p.work,
+                p.goal.to_owned(),
+                before.reference.clone(),
+                delta.changes.len(),
+            ))
+            .unwrap();
+        });
+        assert_eq!(
+            lead.run("first".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let first = rx.try_recv().unwrap();
+        let next = rx.try_recv().unwrap();
+        assert_eq!(first.3, 1);
+        assert_eq!(next.1, "next");
+        assert_ne!(first.0, next.0);
+        assert_ne!(first.2, next.2);
+        assert_eq!(next.3, 0);
+        assert_eq!(fake.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn private_snapshots_cover_plain_and_unborn_folders() {
+        for unborn in [false, true] {
+            let e = env();
+            fs::remove_dir(e.root.join(".git")).unwrap();
+            if unborn {
+                git(&e, &["init", "-q", "-b", "main"]);
+            }
+            let (mut lead, _, _) = setup(
+                &e,
+                vec![write("w", "created", "content"), end("finished")],
+                Messages {
+                    between: Mutex::new(None),
+                    waits: Mutex::default(),
+                },
+            );
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            lead.on_proposal(move |p| {
+                let Revision::Snapshots {
+                    repo,
+                    before,
+                    after,
+                    delta,
+                } = p.revision
+                else {
+                    panic!()
+                };
+                assert_eq!(delta.changes[0].path, PathBuf::from("created"));
+                tx.send([before, after].map(|pin| repo.path().join(&pin.reference)))
+                    .unwrap();
+            });
+            assert_eq!(
+                lead.run("create".into(), CancellationToken::new()).await,
+                completed("finished")
+            );
+            assert_eq!(e.root.join(".git").exists(), unborn);
+            for pin in rx.try_recv().unwrap() {
+                assert!(!pin.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn either_failed_capture_uses_successful_writes_only_even_when_none_were_recorded() {
+        for baseline_fails in [true, false] {
+            let e = env();
+            fs::remove_dir(e.root.join(".git")).unwrap();
+            // The source opens successfully. A dangling rules file makes only
+            // the selected walk fail. Respect omissions from the other walk.
+            fs::write(e.root.join(".gitignore"), "ignored.txt\nother-private\n").unwrap();
+            fs::write(e.root.join("ignored.txt"), "private").unwrap();
+            fs::create_dir(e.root.join("other-private")).unwrap();
+            fs::create_dir(e.root.join("sub")).unwrap();
+            let marker = e.root.join("sub/.gitignore");
+            if baseline_fails {
+                std::os::unix::fs::symlink("missing", &marker).unwrap();
+            }
+            let root = e.root.clone();
+            let messages = Messages {
+                between: Mutex::new(Some(Box::new(move || {
+                    if baseline_fails {
+                        fs::remove_file(marker).unwrap();
+                    } else {
+                        std::os::unix::fs::symlink("missing", marker).unwrap();
+                    }
+                    fs::write(root.join("from-elsewhere"), "missing").unwrap();
+                    Vec::new()
+                }))),
+                waits: Mutex::new(VecDeque::from([vec![LeadEvent::human("answer only")]])),
+            };
+            let (mut lead, fake, mut live) = setup(
+                &e,
+                vec![
+                    write("w", "direct", "first"),
+                    write("w2", "direct", "last"),
+                    write("w3", "other-private/file", "ignore my change"),
+                    end("done"),
+                    end("ok"),
+                ],
+                messages,
+            );
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            lead.on_proposal(move |p| {
+                if baseline_fails && p.goal == "answer only" {
+                    // The folder is usable again for the next request.
+                    let Revision::Snapshots { delta, .. } = p.revision else {
+                        panic!()
+                    };
+                    assert!(delta.changes.is_empty());
+                    tx.send(BTreeMap::new()).unwrap();
+                } else {
+                    assert_eq!(p.revision.label(), FALLBACK);
+                    let Revision::Recorded { edits, omitted, .. } = p.revision else {
+                        panic!()
+                    };
+                    if p.goal == "write" {
+                        assert!(!omitted.contains(&PathBuf::from("ignored.txt")));
+                        assert!(omitted.contains(&PathBuf::from("other-private/file")));
+                    }
+                    let mut visible = edits.clone();
+                    visible.retain(|path, _| !omitted.contains(path));
+                    tx.send(visible).unwrap();
+                }
+            });
+            assert_eq!(
+                lead.run("write".into(), CancellationToken::new()).await,
+                completed("ok")
+            );
+            assert_eq!(fake.requests().len(), 5);
+            let files = rx.try_recv().unwrap();
+            assert_eq!(files.len(), 1);
+            let direct = &files[&PathBuf::from("direct")];
+            assert!(direct.before.is_none());
+            assert_eq!(direct.after.as_deref(), Some(b"last".as_slice()));
+            assert!(rx.try_recv().unwrap().is_empty());
+            assert!(
+                std::iter::from_fn(|| live.try_recv().ok())
+                    .any(|ev| matches!(ev, LiveEvent::SnapshotUnavailable))
+            );
+            assert!(
+                fake.requests()
+                    .last()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .any(|b| matches!(b,ContentBlock::Text{text,..} if text==FALLBACK))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_preparation_checks_the_effective_policy_at_the_proposal() {
+        use fusor_agent::critic::{Context, Review};
+        use fusor_git::fusorignore::SessionIgnore;
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        let mut changed = policy(&e, PermissionMode::BypassPermissions, false);
+        changed.deny.push(
+            fusor_policy::parse_rule(
+                "Read(/closed.txt)",
+                fusor_config::RuleOrigin {
+                    scope: Scope::Flag,
+                    base_dir: e.root.clone(),
+                },
+            )
+            .unwrap(),
+        );
+        let overlay = Arc::new(PolicyOverlay::new());
+        let update = overlay.clone();
+        let messages = Messages {
+            between: Mutex::new(Some(Box::new(move || {
+                update.set_base(Some(changed));
+                Vec::new()
+            }))),
+            waits: Mutex::default(),
+        };
+        let (mut lead, fake, _) = setup_with(
+            &e,
+            vec![
+                write("a", "closed.txt", "withheld words"),
+                write("b", "open.txt", "included words"),
+                end("done"),
+            ],
+            messages,
+            |deps| deps.overlay = overlay,
+        );
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lead.on_proposal(move |p| {
+            let input = Review {
+                model: &cfg().model,
+                prices: &prices(),
+                instructions: &[],
+                context_percent: 75,
+                depth: Default::default(),
+                policy: p.policy,
+                ignore: &ignore,
+                scanner: p.scanner,
+                nonces: &Default::default(),
+            }
+            .prepare(p.goal, p.revision, Context::default())
+            .unwrap();
+            tx.send(serde_json::to_string(&input.message).unwrap())
+                .unwrap();
+        });
+        assert_eq!(
+            lead.run(
+                "update closed.txt and open.txt".into(),
+                CancellationToken::new()
+            )
+            .await,
+            completed("done")
+        );
+        let prepared = rx.try_recv().unwrap();
+        assert!(!prepared.contains("closed.txt") && !prepared.contains("withheld words"));
+        assert!(prepared.contains("included words"));
+        assert_eq!(fake.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_walk_still_blocks_copies_of_ignored_recorded_edits() {
+        use fusor_agent::critic::{Context, Review};
+        use fusor_git::fusorignore::SessionIgnore;
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        fs::write(e.root.join(".gitignore"), "private\n").unwrap();
+        fs::write(e.root.join("private"), "original withheld").unwrap();
+        let bad = e.root.join(".gitignore");
+        let messages = Messages {
+            between: Mutex::new(Some(Box::new(move || {
+                fs::remove_file(&bad).unwrap();
+                std::os::unix::fs::symlink("missing", &bad).unwrap();
+                Vec::new()
+            }))),
+            waits: Mutex::default(),
+        };
+        let (mut lead, _, _) = setup(
+            &e,
+            vec![
+                turn(
+                    vec![tool_use("read", "Read", json!({"file_path":"private"}))],
+                    StopReason::ToolUse,
+                ),
+                write("a", "private", "changed withheld"),
+                write("b", "copy", "original withheld"),
+                write("c", "valid", "visible"),
+                end("done"),
+            ],
+            messages,
+        );
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        lead.on_proposal(move |p| {
+            assert_eq!(p.revision.label(), FALLBACK);
+            let input = Review {
+                model: &cfg().model,
+                prices: &prices(),
+                instructions: &[],
+                context_percent: 75,
+                depth: Default::default(),
+                policy: p.policy,
+                ignore: &ignore,
+                scanner: p.scanner,
+                nonces: &Default::default(),
+            }
+            .prepare(p.goal, p.revision, Context::default())
+            .unwrap();
+            tx.send(serde_json::to_string(&input.message).unwrap())
+                .unwrap();
+        });
+        assert_eq!(
+            lead.run("update".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let message = rx.try_recv().unwrap();
+        assert!(message.contains("visible"));
+        assert!(!message.contains("original withheld") && !message.contains("changed withheld"));
+    }
+}

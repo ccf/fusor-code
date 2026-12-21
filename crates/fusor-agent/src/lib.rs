@@ -1,8 +1,10 @@
 //! The lead agent loop.
 
 pub mod approval;
+pub mod changes;
 mod compact;
 mod compactions;
+pub mod critic;
 mod fake;
 pub mod inbox;
 pub mod live;

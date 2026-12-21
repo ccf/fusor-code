@@ -2071,7 +2071,7 @@ async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
     let cancel = tokio_util::sync::CancellationToken::new();
     assert_eq!(
         inbox.wait(fusor_agent::Pause::EndTurn, &cancel).await,
-        Some(vec![fusor_agent::LeadEvent::human("queued")])
+        Some(vec![fusor_agent::LeadEvent::steering("queued")])
     );
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
     assert!(a.busy, "the lead works on the queued message");

@@ -9,6 +9,7 @@ use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::edits::Original;
 use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file, replace_file};
 
 pub(crate) struct Write;
@@ -81,18 +82,36 @@ pub(crate) fn write(
         }
         let meta = regular_file(&canonical)?;
         ctx.check_fresh(&canonical, &meta)?;
-        replace_file(
-            &canonical,
-            content,
-            Some(meta.permissions().mode() & 0o7777),
-        )
+        replace_existing(ctx, path, &canonical, &meta, None, content)
     } else {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        replace_file(path, content, None)
+        ctx.with_edit(path, Original::Create, Some(content), || {
+            replace_file(path, content, None)
+        })
     }
     .map_err(|e| e.to_string())?;
     let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
     Ok((canonical, meta))
+}
+
+/// Write needs a separate read for the fallback. Edit and apply_patch already
+/// have the original bytes and can use exactly what they matched against.
+pub(crate) fn replace_existing(
+    ctx: &ToolCtx,
+    path: &Path,
+    canonical: &Path,
+    meta: &Metadata,
+    loaded: Option<&[u8]>,
+    content: &[u8],
+) -> std::io::Result<Metadata> {
+    let original = match loaded {
+        Some(bytes) => Original::Loaded(canonical, bytes),
+        None => Original::Overwrite(canonical),
+    };
+    let mode = meta.permissions().mode() & 0o7777;
+    ctx.with_edit(path, original, Some(content), || {
+        replace_file(canonical, content, Some(mode))
+    })
 }

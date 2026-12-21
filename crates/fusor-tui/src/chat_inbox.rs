@@ -20,8 +20,13 @@ pub struct Steering {
 
 #[derive(Debug, Default)]
 struct Queue {
-    /// Not yet taken, oldest first.
+    /// Steering for the current request, oldest first.
     pending: Vec<String>,
+    /// After TurnDone chat can still look busy during the closing snapshot.
+    /// These messages need their own request even if a task or some earlier
+    /// steering resumes the closing request first.
+    next_request: Vec<String>,
+    closing: bool,
     /// The inbox resumed an ended turn with queued messages the app has not seen sent yet.
     resuming: bool,
 }
@@ -29,20 +34,27 @@ struct Queue {
 impl Steering {
     /// Queues a message for the lead.
     pub fn push(&self, text: String) {
-        self.lock().pending.push(text);
+        let mut q = self.lock();
+        if q.closing {
+            q.next_request.push(text);
+        } else {
+            q.pending.push(text);
+        }
+        drop(q);
         self.added.notify_one();
     }
 
     /// The messages not yet taken.
     pub fn pending(&self) -> Vec<String> {
-        self.lock().pending.clone()
+        let q = self.lock();
+        q.pending.iter().chain(&q.next_request).cloned().collect()
     }
 
     /// Whether the lead goes on after its end of turn: messages are queued for it, or the
     /// inbox has already resumed it with some.
     pub fn will_resume(&self) -> bool {
         let q = self.lock();
-        q.resuming || !q.pending.is_empty()
+        q.resuming || !q.pending.is_empty() || !q.next_request.is_empty()
     }
 
     /// The app saw the resume through: the lead sent the messages, or its turn was
@@ -53,7 +65,10 @@ impl Steering {
 
     /// Removes and returns the messages not yet taken: they never reach the lead.
     pub fn take_back(&self) -> Vec<String> {
-        std::mem::take(&mut self.lock().pending)
+        let mut q = self.lock();
+        let mut texts = std::mem::take(&mut q.pending);
+        texts.append(&mut q.next_request);
+        texts
     }
 
     /// Takes the pending messages for the lead.
@@ -63,13 +78,18 @@ impl Steering {
 
     /// Takes the pending messages to resume an ended turn with, and notes the resume in the
     /// same step, so the app never sees an empty queue and no resume.
-    fn take_to_resume(&self) -> Vec<String> {
+    fn take_to_resume(&self) -> Option<(Vec<String>, bool)> {
         let mut q = self.lock();
-        let taken = std::mem::take(&mut q.pending);
-        if !taken.is_empty() {
-            q.resuming = true;
-        }
-        taken
+        let steering = !q.pending.is_empty();
+        let taken = if steering {
+            std::mem::take(&mut q.pending)
+        } else if !q.next_request.is_empty() {
+            std::mem::take(&mut q.next_request)
+        } else {
+            return None;
+        };
+        q.resuming = true;
+        Some((taken, steering))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
@@ -235,7 +255,7 @@ impl ChatInbox {
             }
             let texts = tokio::select! {
                 _ = wake => continue,
-                texts = self.next_or_queued(cancel) => texts?,
+                texts = self.next_or_queued(cancel) => texts?.0,
             };
             let events = self.deliver(texts, cancel).await?;
             if !events.is_empty() {
@@ -271,24 +291,39 @@ impl ChatInbox {
 
     /// The person's next messages: those queued while the lead worked, or else the next
     /// sent, whichever comes first. `None` on a quit, a closed channel or `cancel`.
-    async fn next_or_queued(&self, cancel: &CancellationToken) -> Option<Vec<String>> {
+    async fn next_or_queued(&self, cancel: &CancellationToken) -> Option<(Vec<String>, bool)> {
         loop {
-            let queued = self.steer.take_to_resume();
-            if !queued.is_empty() {
-                return Some(queued);
+            if let Some(batch) = self.steer.take_to_resume() {
+                return Some(batch);
             }
             let mut rx = self.user.lock().await;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return None,
                 m = rx.recv() => return match m {
-                    Some(UserInput::Message(t)) => Some(vec![t]),
+                    Some(UserInput::Message(t)) => Some((vec![t], false)),
                     Some(UserInput::Quit) | None => None,
                 },
                 // Taken at the loop's top; a stale wake finds nothing and waits again.
                 _ = self.steer.added.notified() => {}
             }
         }
+    }
+
+    // Steering can arrive after the last tool boundary. Preserve that distinction
+    // even when the supervisor journals it and returns it alongside task events.
+    async fn resume_end(
+        &self,
+        (texts, steering): (Vec<String>, bool),
+        cancel: &CancellationToken,
+    ) -> Option<Vec<LeadEvent>> {
+        let mut events = self.deliver(texts, cancel).await?;
+        if steering {
+            for event in &mut events {
+                event.steering = event.human;
+            }
+        }
+        Some(events)
     }
 
     /// `texts` for the lead: through the supervisor, which journals them and whose inbox
@@ -313,6 +348,10 @@ impl ChatInbox {
 
 #[async_trait]
 impl Inbox for ChatInbox {
+    fn set_request_closing(&self, closing: bool) {
+        self.steer.lock().closing = closing;
+    }
+
     async fn at_safe_point(&self) -> SafePoint {
         let queued = self.steer.take();
         // With a supervisor the messages are journalled and its safe point returns them.
@@ -363,7 +402,7 @@ impl Inbox for ChatInbox {
             let texts = if self.sup.is_none() {
                 vec![self.next(cancel).await?]
             } else {
-                self.next_or_queued(cancel).await?
+                self.next_or_queued(cancel).await?.0
             };
             return self.deliver(texts, cancel).await;
         }
@@ -378,12 +417,12 @@ impl Inbox for ChatInbox {
                     _ => {}
                 },
                 texts = self.next_or_queued(cancel) => {
-                    return self.deliver(texts?, cancel).await;
+                    return self.resume_end(texts?, cancel).await;
                 }
             }
         }
         let texts = self.next_or_queued(cancel).await?;
-        self.deliver(texts, cancel).await
+        self.resume_end(texts, cancel).await
     }
 }
 
@@ -560,6 +599,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_queued_during_a_closing_capture_resumes_with_a_fresh_request() {
+        use crate::tests::{end, env, launch};
+        use fusor_agent::{CreatedSession, FakeProvider, Session, TurnOutcome, changes::Revision};
+        use fusor_config::{ConfigPaths, StdFs, TrustState};
+        use fusor_protocol::AgentRole;
+
+        let e = env();
+        std::fs::remove_dir(e.root.join(".git")).unwrap();
+        let vars = [("HOME".to_owned(), e.base.join("home").display().to_string())].into();
+        let paths = ConfigPaths::from_env(&vars, &e.root, &StdFs::new(&vars));
+        let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+        let mut l = launch(&e, fake.clone(), None);
+        let meta = l.cfg.meta(
+            &e.root,
+            &e.root,
+            false,
+            l.deps.clock.utc_now(),
+            AgentRole::Lead,
+            None,
+        );
+        l.deps.session = Some(
+            CreatedSession::lead(&e.store, meta)
+                .unwrap()
+                .with_snapshots(paths, TrustState::Trusted, true),
+        );
+        let (inbox, user) = ChatInbox::new(None, None);
+        let steer = inbox.steering();
+        l.deps.inbox = Some(Arc::new(inbox));
+        let mut session = Session::new(l.deps, l.cfg).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let edit = e.root.join("between");
+        session.on_proposal(move |p| {
+            let Revision::Snapshots { before, delta, .. } = p.revision else {
+                panic!()
+            };
+            if p.goal == "first" {
+                // TurnDone already happened, but chat is still busy. Its next
+                // input goes through the queue and ChatInbox::resume_end.
+                std::fs::write(&edit, "already present at second request").unwrap();
+                steer.push("second".into());
+                user.send(UserInput::Quit).unwrap();
+            }
+            tx.send((
+                p.work,
+                p.goal.to_owned(),
+                before.reference.clone(),
+                delta.changes.len(),
+            ))
+            .unwrap();
+        });
+        assert_eq!(
+            session.run("first".into(), l.cancel).await,
+            TurnOutcome::Completed { text: "two".into() }
+        );
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second.1, "second");
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.2, second.2);
+        assert_eq!(second.3, 0);
+        assert_eq!(fake.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn steering_and_a_later_request_never_share_a_resume() {
+        let (inbox, _tx) = ChatInbox::new(None, None);
+        let cancel = CancellationToken::new();
+        let steer = inbox.steering();
+        steer.push("continue".into());
+        inbox.set_request_closing(true);
+        steer.push("fresh".into());
+        assert_eq!(steer.pending(), ["continue", "fresh"]);
+        assert_eq!(
+            inbox.wait(Pause::EndTurn, &cancel).await,
+            Some(vec![LeadEvent::steering("continue")])
+        );
+        inbox.set_request_closing(false);
+        steer.resumed();
+        assert!(steer.will_resume());
+        assert!(inbox.at_safe_point().await.events.is_empty());
+        inbox.set_request_closing(true);
+        assert_eq!(
+            inbox.wait(Pause::EndTurn, &cancel).await,
+            Some(vec![LeadEvent::human("fresh")])
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_during_resumed_work_reaches_the_next_tool_boundary() {
+        let (inbox, _tx) = ChatInbox::new(None, None);
+        let cancel = CancellationToken::new();
+        let steer = inbox.steering();
+        steer.push("A".into());
+        inbox.set_request_closing(true);
+        steer.push("B".into());
+        assert_eq!(
+            inbox.wait(Pause::EndTurn, &cancel).await,
+            Some(vec![LeadEvent::steering("A")])
+        );
+        inbox.set_request_closing(false);
+        steer.resumed();
+
+        // The lead is working on A. Only B arrived during the capture.
+        steer.push("C".into());
+        assert_eq!(inbox.at_safe_point().await.events, [LeadEvent::human("C")]);
+        assert_eq!(steer.pending(), ["B"]);
+        inbox.set_request_closing(true);
+        assert_eq!(
+            inbox.wait(Pause::EndTurn, &cancel).await,
+            Some(vec![LeadEvent::human("B")])
+        );
+        assert!(steer.pending().is_empty());
+    }
+
+    #[tokio::test]
     async fn queued_messages_go_at_the_safe_point_and_not_after_an_interrupt() {
         let (inbox, tx) = ChatInbox::new(None, None);
         let cancel = CancellationToken::new();
@@ -587,7 +741,7 @@ mod tests {
         tokio::task::yield_now().await;
         steer.push("d".into());
         let (_, got) = waiting.await.unwrap();
-        assert_eq!(got, Some(vec![LeadEvent::human("d")]));
+        assert_eq!(got, Some(vec![LeadEvent::steering("d")]));
         // The app is told the lead goes on, though the queue is empty.
         assert!(steer.pending().is_empty());
         assert!(steer.will_resume());

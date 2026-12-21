@@ -10,6 +10,7 @@ license = "Apache-2.0"
 repository = "https://github.com/ccf/fusor-code"
 
 [workspace.dependencies]
+aho-corasick = "1.1.5"
 assert_cmd = "2.2.2"
 async-trait = "0.1.92"
 clap = { version = "4.6.7", features = ["derive"] }
@@ -61,7 +62,7 @@ rust_decimal = { version = "1.43.0", features = ["serde", "serde-with-str"] }
 # JSON Schema for the model-written task contract.
 schemars = "1.2.3"
 serde_ignored = "0.1.14"
-# Edit diffs in the TUI.
+# Edit diffs for the TUI and critic.
 similar = "3.2.1"
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -502,6 +502,39 @@ fn over_hard_limit_is_too_large_not_summarized() {
 }
 
 #[test]
+fn ordinary_review_keeps_its_default_limits_even_for_a_full_packet() {
+    let fx = Fx::new();
+    let b = brief(&["large"], &["true"], false);
+    let limits = Limits::default();
+    assert_eq!(
+        (limits.diff_max_lines, limits.diff_max_bytes),
+        (3_000, 1 << 20)
+    );
+    let build = |contents: &str| {
+        let head = fx.commit(&fx.base, &[("large", Some(contents))]);
+        packet::build(
+            &fx.h,
+            &fx.base,
+            &head,
+            &b,
+            &[],
+            true,
+            &limits,
+            &Scanner::empty(),
+        )
+    };
+    assert!(build(&"a\n".repeat(3_000)).is_ok());
+    assert!(matches!(
+        build(&"a\n".repeat(3_001)),
+        Err(PacketError::TooLarge(t)) if t.lines == 3_001
+    ));
+    assert!(matches!(
+        build(&"a".repeat(1 << 20)),
+        Err(PacketError::TooLarge(t)) if t.bytes == limits.diff_max_bytes + 1
+    ));
+}
+
+#[test]
 fn packet_patch_id_matches_diff_patch_id() {
     let fx = Fx::new();
     let head = fx.commit(&fx.base, &[("src/a.rs", Some("a\n")), ("README.md", None)]);
@@ -1936,6 +1969,8 @@ fn a_file_flagged_secret_content_is_withheld_whole() {
         path: "k.pem".into(),
         kind: "private_key".into(),
     }];
+    let withheld = diff::withheld(&flags);
+    assert_eq!(withheld[Path::new("k.pem")], "secret_content");
     let b = brief(&["k.pem", "src/a.rs"], &["true"], false);
     let leaks = |t: &str| t.contains("FAKEKEY");
     for sample in [false, true] {
@@ -1962,7 +1997,7 @@ fn a_file_flagged_secret_content_is_withheld_whole() {
             .iter()
             .find(|o| o.path == Path::new("k.pem"))
             .expect("k.pem is in omitted");
-        assert_eq!(o.reason.as_deref(), Some("secret_content"));
+        assert_eq!(o.reason.as_deref(), withheld.get(o.path.as_path()).copied());
         let a = p.omitted.iter().find(|o| o.path == Path::new("src/a.rs"));
         assert!(a.is_none(), "{:?}", p.omitted);
         let stored = String::from_utf8(bytes).unwrap();
@@ -2019,6 +2054,8 @@ fn removing_a_keys_header_redacts_its_later_hunks() {
         "{raw}"
     );
     assert!(raw.contains(&format!("-{}", body[30])), "{raw}");
+    let section = diff::redact_section(&Scanner::empty(), &raw);
+    assert!(!section.hits.is_empty());
     let b = brief(&["k.pem"], &["true"], false);
     for sample in [false, true] {
         let (p, bytes) = packet::build(
@@ -2037,6 +2074,7 @@ fn removing_a_keys_header_redacts_its_later_hunks() {
         }
         let stored = String::from_utf8(bytes).unwrap();
         assert!(!stored.contains("FAKEKEY"), "{stored}");
+        assert_eq!(stored, section.text);
     }
     let page = read_diff(
         &fx.h,

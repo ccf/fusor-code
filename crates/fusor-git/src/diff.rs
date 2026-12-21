@@ -3,15 +3,37 @@
 //! external diff drivers and textconv never run, and renames are not detected, so a rename is
 //! a deletion and an addition everywhere.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fusor_protocol::journal::FileChange;
-use fusor_protocol::task::{ChangeKind, DiffStat, GitSha};
+use fusor_protocol::task::{ChangeKind, DiffStat, Flag, GitSha};
+use fusor_secrets::{Redacted, Scanner};
 
 use crate::harness::HarnessRepo;
 use crate::runner::GitError;
+
+/// Files whose entire diff must be withheld because capture found a secret
+/// in the full blob. A hunk alone may lack the header that identifies a key.
+/// A review using two captures must check both flag sets.
+pub fn withheld(flags: &[Flag]) -> BTreeMap<&Path, &'static str> {
+    flags
+        .iter()
+        .filter_map(|f| match f {
+            Flag::SecretContent { path, .. } => Some((path.as_path(), "secret_content")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Redact one complete file section before splitting it into hunks, numbering
+/// lines or paging it. An unterminated key consumes only this file's section.
+/// This complements full-blob scanning and [`withheld`].
+pub fn redact_section(scanner: &Scanner, text: &str) -> Redacted {
+    scanner.redact(text)
+}
 
 /// The unified diff from `from` to `to` (`diff-tree -r -p --binary --full-index`), with binary
 /// changes as git binary patches.
