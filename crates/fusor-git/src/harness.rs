@@ -632,6 +632,21 @@ impl HarnessRepo {
     /// The entries that differ between trees (or commits) `old` and `new`, recursively and
     /// without rename or copy detection (`diff-tree -r -z --no-renames --raw`).
     pub fn diff_tree(&self, old: &GitSha, new: &GitSha) -> Result<Vec<TreeChange>, GitError> {
+        let mut changes = Vec::new();
+        self.visit_diff_tree(old, new, |change| {
+            changes.push(change);
+            Ok(())
+        })?;
+        Ok(changes)
+    }
+
+    /// Visit each record as it is parsed so a snapshot comparison can stop early.
+    pub(crate) fn visit_diff_tree(
+        &self,
+        old: &GitSha,
+        new: &GitSha,
+        visit: impl FnMut(TreeChange) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         let args = [
             "diff-tree",
             "-r",
@@ -644,32 +659,43 @@ impl HarnessRepo {
             new.as_str(),
         ]
         .map(OsStr::new);
-        let out = self.git.run(&args, None)?;
+        crate::diff::read_diff(self, &args, |stdout| {
+            Self::parse_diff_tree(io::BufReader::new(stdout), visit)?;
+            Ok(Some(()))
+        })?;
+        Ok(())
+    }
+
+    fn parse_diff_tree(
+        reader: impl io::BufRead,
+        mut visit: impl FnMut(TreeChange) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         let bad = |detail: &[u8]| GitError::Output {
             argv: vec!["diff-tree".into()],
             detail: String::from_utf8_lossy(detail).into_owned(),
         };
-        let mut changes = Vec::new();
-        let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
-        while let Some(meta) = fields.next() {
-            let path = fields.next().ok_or_else(|| bad(meta))?;
-            let meta = std::str::from_utf8(meta).map_err(|_| bad(meta))?;
+        let mut fields = reader
+            .split(0)
+            .filter(|f| !matches!(f, Ok(s) if s.is_empty()));
+        while let Some(meta) = fields.next().transpose()? {
+            let path = fields.next().transpose()?.ok_or_else(|| bad(&meta))?;
+            let meta = std::str::from_utf8(&meta).map_err(|_| bad(&meta))?;
             let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
             let [old_mode, new_mode, old_sha, new_sha, status] = parts[..] else {
                 return Err(bad(meta.as_bytes()));
             };
             let mode = |m: &str| u32::from_str_radix(m, 8).map_err(|_| bad(meta.as_bytes()));
             let sha = |s: &str| GitSha::parse(s).map_err(|_| bad(meta.as_bytes()));
-            changes.push(TreeChange {
+            visit(TreeChange {
                 old_mode: mode(old_mode)?,
                 new_mode: mode(new_mode)?,
                 old_sha: sha(old_sha)?,
                 new_sha: sha(new_sha)?,
                 status: status.chars().next().ok_or_else(|| bad(meta.as_bytes()))?,
-                path: PathBuf::from(OsStr::from_bytes(path)),
-            });
+                path: PathBuf::from(OsStr::from_bytes(&path)),
+            })?;
         }
-        Ok(changes)
+        Ok(())
     }
 
     /// Writes an unsigned commit of `tree` with `parents` and `message`, authored and

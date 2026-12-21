@@ -1,6 +1,7 @@
 //! A critic can stop waiting for a landing or cancel a work-tree walk.
 mod common;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -9,8 +10,8 @@ use std::time::Duration;
 
 use common::Fixture;
 use fusor_config::{ConfigPaths, StdFs, TrustState};
-use fusor_git::snapshot::{Progress, SnapshotSource};
-use fusor_git::{Caps, LandingLock, UserEnv};
+use fusor_git::snapshot::{LiveSnapshot, Progress, SnapshotSource};
+use fusor_git::{Caps, CaptureError, LandingLock, UserEnv};
 use fusor_secrets::Scanner;
 
 fn source(fx: &Fixture, root: &Path) -> SnapshotSource {
@@ -27,6 +28,191 @@ fn source(fx: &Fixture, root: &Path) -> SnapshotSource {
         UserEnv::isolated(&fx.home),
     )
     .unwrap()
+}
+
+fn assert_cancelled(result: Result<LiveSnapshot, CaptureError>) {
+    let error = result.unwrap_err();
+    assert!(matches!(&error, CaptureError::Io(e) if e.kind() == std::io::ErrorKind::Interrupted));
+    assert_eq!(error.to_string(), "capture failed: snapshot cancelled");
+}
+
+fn cancel_rule_replay(committed: bool) {
+    let fx = Fixture::new();
+    let root = if committed {
+        fx.user_repo("project")
+    } else {
+        let root = fx.root.join("project");
+        fs::create_dir(&root).unwrap();
+        root
+    };
+    let mut source = source(&fx, &root);
+    source.take(Caps::default(), |_| true).unwrap();
+    let repo = source.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    for i in 0..16 {
+        let dir = root.join(format!("dir-{i}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".gitignore"), "").unwrap();
+    }
+    // The last file is the only new nonempty blob. Rechecking directories
+    // must poll for cancellation without adding to the walk's counts.
+    fs::write(root.join("zz-last"), "last").unwrap();
+    let mut finished = None;
+    let mut polls = 0;
+    let result = source.take(Caps::default(), |p| {
+        if p.bytes_streamed == 4 {
+            assert_eq!(*finished.get_or_insert(p), p);
+            polls += 1;
+        }
+        polls < 8
+    });
+    assert_cancelled(result);
+    assert_eq!(polls, 8);
+    assert_eq!(fx.refs(&repo), refs);
+
+    // Cancel at the last opportunity on a repeat of the same walk.
+    let mut total = 0;
+    source
+        .take(Caps::default(), |p| {
+            if p.bytes_streamed == 4 {
+                total += 1;
+            }
+            true
+        })
+        .unwrap();
+    // One report at the end of the walk, at least 17 directories, and a
+    // final check before publication.
+    assert!(total >= 19);
+    let refs = fx.refs(&repo);
+    fs::write(root.join("zz-last"), "next").unwrap();
+    let result = source.take(Caps::default(), |p| {
+        if p.bytes_streamed == 4 {
+            total -= 1;
+        }
+        total != 0
+    });
+    assert_cancelled(result);
+    assert_eq!(fx.refs(&repo), refs);
+}
+
+#[test]
+fn cancelling_committed_rule_replay_or_publication_leaves_no_ref() {
+    cancel_rule_replay(true);
+}
+
+#[test]
+fn cancelling_private_rule_replay_or_publication_leaves_no_ref() {
+    cancel_rule_replay(false);
+}
+
+#[test]
+fn cancelling_while_collecting_and_writing_deletions_stops_fast_import() {
+    let fx = Fixture::new();
+    let root = fx.user_repo("project");
+    let removed = root.join("removed");
+    fs::create_dir(&removed).unwrap();
+    for i in 0..1024 {
+        fs::write(removed.join(i.to_string()), "").unwrap();
+    }
+    fx.git(&root, &["add", "removed"]);
+    fx.git(&root, &["commit", "-qm", "base"]);
+    let mut source = source(&fx, &root);
+    source.take(Caps::default(), |_| true).unwrap();
+    let repo = source.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    fs::remove_dir_all(removed).unwrap();
+    fs::write(root.join("zz-last"), "last").unwrap();
+    // Four batches of deletions, first identified against the base and
+    // then written to Git, with just two directories to recheck in between.
+    for stop in [2, 10] {
+        let mut polls = 0;
+        let result = source.take(Caps::default(), |p| {
+            if p.bytes_streamed == 4 {
+                polls += 1;
+            }
+            polls != stop
+        });
+        assert_cancelled(result);
+        assert_eq!(polls, stop);
+        assert_eq!(fx.refs(&repo), refs);
+    }
+}
+
+#[test]
+fn cancelling_while_writing_private_file_lines_stops_before_rule_replay() {
+    let fx = Fixture::new();
+    let root = fx.root.join("project");
+    fs::create_dir(&root).unwrap();
+    let mut source = source(&fx, &root);
+    source.take(Caps::default(), |_| true).unwrap();
+    let repo = source.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    for i in 0..768 {
+        fs::write(root.join(i.to_string()), "").unwrap();
+    }
+    fs::write(root.join("zz-last"), "last").unwrap();
+    let mut polls = 0;
+    let mut probes = 0;
+    let result = source.take_with_space(
+        Caps::default(),
+        |p| {
+            if p.bytes_streamed == 4 {
+                polls += 1;
+            }
+            polls < 3
+        },
+        |dir| {
+            if dir == fx.fusor {
+                probes += 1;
+            }
+            Ok(u64::MAX)
+        },
+    );
+    assert_cancelled(result);
+    assert_eq!(probes, 1);
+    assert_eq!(fx.refs(&repo), refs);
+}
+
+#[test]
+fn cancelling_private_spool_import_leaves_no_ref_or_cache_entry() {
+    let fx = Fixture::new();
+    let root = fx.root.join("project");
+    fs::create_dir(&root).unwrap();
+    let mut source = source(&fx, &root);
+    source.set_cache_clock_for_tests(i64::MAX, false, None);
+    source.take(Caps::default(), |_| true).unwrap();
+    let repo = source.repo().unwrap().path().to_owned();
+    let refs = fx.refs(&repo);
+    let size = 8 << 20;
+    fs::File::create(root.join("large"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    // The second free space probe follows the walk and writing the spool.
+    // Only a single directory needs rechecking before import.
+    let probes = Cell::new(0);
+    let mut polls = 0;
+    let result = source.take_with_space(
+        Caps::default(),
+        |p| {
+            if probes.get() == 2 {
+                assert_eq!(p.bytes_streamed, size);
+                polls += 1;
+            }
+            polls < 5
+        },
+        |dir| {
+            if dir == fx.fusor {
+                probes.set(probes.get() + 1);
+            }
+            Ok(u64::MAX)
+        },
+    );
+    assert_cancelled(result);
+    assert_eq!(polls, 5);
+    assert_eq!(fx.refs(&repo), refs);
+    let retry = source.take(Caps::default(), |_| true).unwrap();
+    assert_eq!(retry.bytes_streamed, size);
 }
 
 #[test]

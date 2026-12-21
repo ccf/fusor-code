@@ -602,6 +602,49 @@ fn refresh_rescans_bytes_before_reusing_an_object() {
 }
 
 #[test]
+fn comparison_cancels_while_processing_omissions_and_changed_files() {
+    use fusor_git::GitError;
+    use std::io::ErrorKind;
+
+    let fx = Fixture::new();
+    let root = fx.root.join("folder");
+    fs::create_dir(&root).unwrap();
+    let mut s = source(&fx, &root);
+    let before = take(&mut s);
+    for i in 0..600 {
+        symlink("missing", root.join(format!("link-{i}"))).unwrap();
+        fs::write(root.join(format!("file-{i}")), "data").unwrap();
+    }
+    let after = take(&mut s);
+    let repo = s.repo().unwrap().path();
+    let refs = fx.refs(repo);
+    // Each pass must check for cancellation before it runs to completion.
+    for (start, end) in [(0, 600), (600, 1200)] {
+        let mut seen = 0;
+        let result = s.changes_with_progress(&before, &after, |p| {
+            seen = p.entries;
+            seen <= start
+        });
+        let err = result.unwrap_err();
+        assert!(matches!(err, GitError::Io(ref e) if e.kind() == ErrorKind::Interrupted));
+        assert_eq!(err.to_string(), "snapshot cancelled");
+        assert!(seen < end, "cancelled too late at {seen}");
+    }
+    assert_eq!(fx.refs(repo), refs);
+    let mut seen = 0;
+    let result = s
+        .changes_with_progress(&before, &after, |p| {
+            seen = p.entries;
+            true
+        })
+        .unwrap();
+    assert_eq!(seen, 1200);
+    assert_eq!(result.changes.len(), 600);
+    assert_eq!(result.withheld.len(), 600);
+    assert_eq!(result, s.changes(&before, &after).unwrap());
+}
+
+#[test]
 fn comparison_reports_blind_spots_in_both_directions_even_when_git_sees_no_change() {
     let fx = Fixture::new();
     let root = fx.root.join("folder");
@@ -810,8 +853,7 @@ fn a_late_nested_attributes_change_refuses_the_committed_snapshot() {
     );
 }
 
-#[test]
-fn a_changed_scanner_still_refuses_the_entire_snapshot() {
+fn change_scanner_after_read(poll: usize) {
     let fx = Fixture::new();
     let root = fx.root.join("folder");
     fs::create_dir(&root).unwrap();
@@ -829,8 +871,12 @@ fn a_changed_scanner_still_refuses_the_entire_snapshot() {
     let refs = fx.refs(&repo);
     let value = "fixture-learned-during-capture";
     fs::write(root.join("note"), value).unwrap();
+    let mut reports = 0;
     let result = s.take(Caps::default(), |p| {
         if p.bytes_read > 0 {
+            reports += 1;
+        }
+        if reports == poll {
             scanner.learn("fixture", value);
         }
         true
@@ -844,6 +890,17 @@ fn a_changed_scanner_still_refuses_the_entire_snapshot() {
     assert_eq!(fx.refs(&repo), refs);
     let next = take(&mut s);
     assert_eq!(next.omissions[Path::new("note")], Omission::SecretContent);
+}
+
+#[test]
+fn a_changed_scanner_still_refuses_the_entire_snapshot() {
+    change_scanner_after_read(1);
+}
+
+#[test]
+fn a_scanner_update_after_rule_replay_also_refuses_the_snapshot() {
+    // End of walk, the one directory's recheck, then the import.
+    change_scanner_after_read(3);
 }
 
 #[test]

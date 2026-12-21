@@ -473,15 +473,16 @@ fn run(
         .map(|()| w.keep_listed())
         .and_then(|()| w.walk(&root, b"", false, 0));
     let walked = walked.and_then(|()| {
-        let deletes: Vec<Vec<u8>> = w
-            .base
-            .entries
-            .keys()
-            .filter(|p| !w.accounted.contains(*p))
-            .cloned()
-            .collect();
-        for p in &deletes {
-            w.charge(p);
+        let mut deletes = Vec::new();
+        let base_entries = std::mem::take(&mut w.base.entries);
+        for (i, path) in base_entries.into_keys().enumerate() {
+            if i % 256 == 255 {
+                w.report().map_err(|e| Fatal::Capture(e.into()))?;
+            }
+            if !w.accounted.contains(&path) {
+                w.charge(&path);
+                deletes.push(path);
+            }
         }
         w.check_charged(b"").map_err(|e| match e {
             Skip::Fatal(f) => f,
@@ -492,12 +493,17 @@ fn run(
             (listed.validate)().map_err(Fatal::Capture)?;
         }
         w.ignore.validate_external().map_err(Fatal::Capture)?;
-        rules::validate(&root, &w.rule_checks, caps).map_err(Fatal::Capture)?;
-        let files = std::mem::take(&mut w.files);
+        let mut poll = || w.counts.report(w.progress);
+        rules::validate(&root, &w.rule_checks, caps, &mut poll).map_err(Fatal::Capture)?;
         w.stream
-            .commit(to_ref, msg, base, &deletes, &files)
+            .commit(Some(to_ref), msg, base, &deletes, &w.files, poll)
             .and_then(|()| w.stream.out.flush())
-            .map_err(Fatal::Write)
+            .map_err(|e| match e.kind() {
+                // A cancelled commit has no `done`. Kill the importer instead
+                // of closing its input and reporting Git's premature EOF.
+                io::ErrorKind::Interrupted => Fatal::Capture(e.into()),
+                _ => Fatal::Write(e),
+            })
     });
     let (flags, streamed) = (std::mem::take(&mut w.flags), w.counts.bytes_streamed);
     drop(w);
@@ -879,34 +885,31 @@ impl<W: Write> Stream<W> {
         self.out.write_all(b"\n")
     }
 
-    /// The commit: deletions first, so a path that changed between file and directory is
-    /// removed before its replacement is written.
-    fn commit(
-        &mut self,
-        to_ref: &str,
-        msg: &str,
-        base: &GitSha,
-        deletes: &[Vec<u8>],
-        files: &[FileLine],
-    ) -> io::Result<()> {
-        self.write_commit(to_ref, msg, base, deletes, files, false)
-    }
-
     /// Get the commit ID without asking fast-import to publish a ref. Git
     /// can absolutize a ref lock's path even with a descriptor-pinned cwd.
-    fn private_commit(&mut self, msg: &str, base: &GitSha, files: &[FileLine]) -> io::Result<()> {
-        self.write_commit("refs/fusor/import", msg, base, &[], files, true)
+    fn private_commit(
+        &mut self,
+        msg: &str,
+        base: &GitSha,
+        files: &[FileLine],
+        poll: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.commit(None, msg, base, &[], files, poll)
     }
 
-    fn write_commit(
+    /// Write deletions before replacements. With no destination ref, return
+    /// the commit mark and clear the temporary ref before ending the stream.
+    fn commit(
         &mut self,
-        to_ref: &str,
+        to_ref: Option<&str>,
         msg: &str,
         base: &GitSha,
         deletes: &[Vec<u8>],
         files: &[FileLine],
-        return_mark: bool,
+        mut poll: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
+        let return_mark = to_ref.is_none();
+        let to_ref = to_ref.unwrap_or("refs/fusor/import");
         writeln!(self.out, "commit {to_ref}")?;
         if return_mark {
             writeln!(self.out, "mark :{}", self.next_mark)?;
@@ -923,14 +926,20 @@ impl<W: Write> Stream<W> {
         self.out.write_all(msg.as_bytes())?;
         write!(self.out, "\nfrom {base}\n")?;
         let mut line = Vec::new();
-        for path in deletes {
+        for (i, path) in deletes.iter().enumerate() {
+            if i % 256 == 255 {
+                poll()?;
+            }
             line.clear();
             line.extend_from_slice(b"D ");
             quote(path, &mut line);
             line.push(b'\n');
             self.out.write_all(&line)?;
         }
-        for f in files {
+        for (i, f) in files.iter().enumerate() {
+            if i % 256 == 255 {
+                poll()?;
+            }
             line.clear();
             match &f.data {
                 DataRef::Object(sha) => write!(line, "M {:o} {sha} ", f.mode)?,
@@ -942,6 +951,8 @@ impl<W: Write> Stream<W> {
         }
         if return_mark {
             write!(self.out, "\nget-mark :{}\nreset {to_ref}\n", self.next_mark)?;
+        } else {
+            poll()?;
         }
         // With `--done`, a stream that ends before this line commits nothing.
         self.out.write_all(b"\ndone\n")
@@ -1321,13 +1332,7 @@ impl Walker<'_, '_> {
         // reserve() charges the entire blob before the first chunk is sent.
         let mut counts = self.counts;
         counts.bytes_streamed -= self.stream.owed;
-        if !(self.progress)(counts) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "snapshot cancelled",
-            ));
-        }
-        Ok(())
+        counts.report(self.progress)
     }
 
     fn read_chunk(&mut self, len: usize) -> Result<(), Fatal> {
@@ -2516,11 +2521,12 @@ mod tests {
         }
         let deletes: Vec<Vec<u8>> = names.iter().map(|n| n.to_vec()).collect();
         s.commit(
-            "refs/fusor/capture/s/t/1",
+            Some("refs/fusor/capture/s/t/1"),
             "msg\noption x\n",
             &base,
             &deletes,
             &files,
+            || Ok(()),
         )
         .unwrap();
         out

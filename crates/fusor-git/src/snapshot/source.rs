@@ -90,6 +90,18 @@ pub struct Progress {
     pub bytes_streamed: u64,
 }
 
+impl Progress {
+    pub(crate) fn report(self, progress: &mut dyn FnMut(Self) -> bool) -> io::Result<()> {
+        if !progress(self) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot cancelled",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A pinned version of the live folder. Keep the reference while a request or
 /// recovery might still need it. Omitted paths are local data and may be sensitive.
 #[derive(Clone)]
@@ -421,9 +433,10 @@ impl SnapshotSource {
     }
 
     /// Take a new snapshot without advancing any integration branch. Return
-    /// false from the callback to cancel. Both walks report counts while
-    /// listing and reading. With Git history the callback also runs while
-    /// waiting for the landing lock.
+    /// false from the callback to cancel. Counts advance while listing and
+    /// reading, then stay at their final values during validation and import.
+    /// The callback runs once more just before publication. With Git history
+    /// it also runs while waiting for the landing lock.
     pub fn take(
         &mut self,
         caps: Caps,
@@ -457,9 +470,7 @@ impl SnapshotSource {
             total_streamed: caps.total_streamed.min(limits.total_streamed),
             entries: caps.entries.min(limits.entries),
         };
-        if !progress(Progress::default()) {
-            return Err(io::Error::other("snapshot cancelled").into());
-        }
+        Progress::default().report(&mut progress)?;
         let (root, source) = loc.check()?;
         let (project, storage, _) = &loc.dirs;
         let reference = format!(
@@ -547,17 +558,34 @@ impl SnapshotSource {
         before: &LiveSnapshot,
         after: &LiveSnapshot,
     ) -> Result<SnapshotChanges, GitError> {
+        self.changes_with_progress(before, after, |_| true)
+    }
+
+    /// Like [Self::changes], with a callback that can return false to cancel.
+    /// Entries count omissions from both snapshots and Git diff records
+    /// processed, including paths that occur more than once. Byte counts stay zero.
+    pub fn changes_with_progress(
+        &self,
+        before: &LiveSnapshot,
+        after: &LiveSnapshot,
+        mut progress: impl FnMut(Progress) -> bool,
+    ) -> Result<SnapshotChanges, GitError> {
         let h = self
             .repo()
             .filter(|h| h.path() == before.repo && h.path() == after.repo)
             .ok_or_else(|| GitError::Refused("snapshots belong to different histories".into()))?;
-        let mut changes = crate::diff::changes(h, &before.tree, &after.tree)?;
+        let mut counts = Progress::default();
+        counts.report(&mut progress)?;
         let mut withheld = BTreeMap::new();
         for path in before.omissions.keys().chain(after.omissions.keys()) {
             withheld.entry(path.clone()).or_insert_with(|| Withheld {
                 before: before.omission(path),
                 after: after.omission(path),
             });
+            counts.entries += 1;
+            if counts.entries.is_multiple_of(256) {
+                counts.report(&mut progress)?;
+            }
         }
         // Git also reports paths below an omitted directory as deleted. A
         // committed capture can store a link or gitlink directly in the tree.
@@ -566,7 +594,13 @@ impl SnapshotSource {
             Some((0o160000, _)) => Some(Omission::NestedRepository),
             _ => None,
         };
-        changes.retain(|c| {
+        let mut changes = Vec::new();
+        counts.report(&mut progress)?;
+        crate::diff::visit_changes(h, &before.tree, &after.tree, |c| {
+            counts.entries += 1;
+            if counts.entries.is_multiple_of(256) {
+                counts.report(&mut progress)?;
+            }
             let mut reason = Withheld {
                 before: before.omission(&c.path).or_else(|| by_mode(&c.before)),
                 after: after.omission(&c.path).or_else(|| by_mode(&c.after)),
@@ -575,14 +609,16 @@ impl SnapshotSource {
                 if !self.history.excluded(&c.path)
                     && !self.ignore.matches_as_written(&c.path, false)
                 {
-                    return true;
+                    changes.push(c);
+                    return Ok(());
                 }
                 reason.before = Some(Omission::Ignored);
                 reason.after = Some(Omission::Ignored);
             }
-            withheld.insert(c.path.clone(), reason);
-            false
-        });
+            withheld.insert(c.path, reason);
+            Ok(())
+        })?;
+        counts.report(&mut progress)?;
         Ok(SnapshotChanges { changes, withheld })
     }
 }

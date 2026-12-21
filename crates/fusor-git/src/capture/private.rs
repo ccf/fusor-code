@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,6 +38,30 @@ struct Generation {
 }
 
 impl Generation {
+    // A generation can contain one digest per directory. Keep comparisons
+    // interruptible even when every rule is unchanged.
+    fn already_seen(
+        &self,
+        earlier: &[Self],
+        poll: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        'generations: for g in earlier {
+            if self.sources != g.sources || self.digests.len() != g.digests.len() {
+                continue;
+            }
+            for (i, (a, b)) in self.digests.iter().zip(&g.digests).enumerate() {
+                if i % 256 == 255 {
+                    poll()?;
+                }
+                if a != b {
+                    continue 'generations;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn ignored(&self, path: &Path, is_dir: bool) -> bool {
         let dirs = path
             .ancestors()
@@ -258,12 +282,23 @@ impl History {
             request,
         };
         w.directory(root, Path::new(""), 0)?;
-        let bytes_streamed = w.counts.bytes_streamed;
+        let counts = w.counts;
         w.stream
-            .private_commit("fusor: folder snapshot\n", w.request.base, &w.files)?;
+            .private_commit("fusor: folder snapshot\n", w.request.base, &w.files, || {
+                counts.report(w.request.progress)
+            })?;
         w.stream.out.flush()?;
         drop(w);
         spool.rewind()?;
+        let mut poll = || {
+            counts.report(request.progress)?;
+            if scanner.revision() != scan_revision {
+                return Err(io::Error::other(
+                    "secret scan rules changed during snapshot",
+                ));
+            }
+            Ok(())
+        };
         validate()?;
         for (path, data) in external_rules {
             if git_rules(&path)? != data {
@@ -274,24 +309,24 @@ impl History {
                 .into());
             }
         }
-        super::rules::validate(root, &rule_checks, request.caps)?;
-        if scanner.revision() != scan_revision {
-            return Err(io::Error::other("secret scan rules changed during snapshot").into());
-        }
-        if !self
-            .generations
-            .iter()
-            .any(|g| g.sources == generation.sources && g.digests == generation.digests)
-        {
-            self.generations.push(generation);
-        }
+        super::rules::validate(root, &rule_checks, request.caps, &mut poll)?;
+        let remember = !generation.already_seen(&self.generations, &mut poll)?;
+        poll()?;
         let mut git = h.private_import()?;
-        io::copy(&mut spool, git.input())?;
+        // The spool can be as large as the entire snapshot. Dropping the
+        // unfinished importer on cancellation kills it and reaps the child.
+        while io::copy(&mut (&mut spool).take(CHUNK as u64), git.input())? == CHUNK as u64 {
+            poll()?;
+        }
         let commit = git.finish_mark().map_err(fast_import_error)?;
         let tree = h
             .resolve(&format!("{commit}^{{tree}}"))?
             .ok_or_else(|| GitError::Refused("missing snapshot tree".into()))?;
+        poll()?;
         h.pin(request.reference, &commit)?;
+        if remember {
+            self.generations.push(generation);
+        }
         self.cache_repo = Some(repo_id);
         self.cache_before = cutoff;
         self.cache = cache;
@@ -299,7 +334,7 @@ impl History {
             commit,
             tree,
             flags: Vec::new(),
-            bytes_streamed,
+            bytes_streamed: counts.bytes_streamed,
         })
     }
 }
@@ -373,10 +408,7 @@ impl Walk<'_, '_> {
     }
 
     fn report(&mut self) -> io::Result<()> {
-        if !(self.request.progress)(self.counts) {
-            return Err(io::Error::other("snapshot cancelled"));
-        }
-        Ok(())
+        self.counts.report(self.request.progress)
     }
 
     fn charge(&mut self, path: &Path, amount: u64) -> Result<(), CaptureError> {
@@ -594,7 +626,6 @@ impl Walk<'_, '_> {
         path: &Path,
         st: &Stat,
     ) -> Result<Option<Omission>, EntryError> {
-        use std::io::Read;
         // Fake only the cache's timestamps. Keep the actual descriptor and
         // live entry checks in force while reading the file.
         let stamp = *st;
@@ -932,7 +963,7 @@ impl Attributes {
             data: DataRef::Mark(mark),
             path: path.as_os_str().as_bytes().to_vec(),
         };
-        stream.private_commit("attributes\n", &self.tip, &[file])?;
+        stream.private_commit("attributes\n", &self.tip, &[file], || Ok(()))?;
         self.tip = proc.finish_mark()?;
         Ok(())
     }

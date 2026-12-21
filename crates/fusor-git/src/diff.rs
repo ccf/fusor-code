@@ -40,7 +40,24 @@ pub fn patch_capped(
         .chain([from.as_str(), to.as_str()])
         .map(OsStr::new)
         .collect::<Vec<_>>();
-    let (mut child, argv) = h.git().spawn_reader(&args)?;
+    read_diff(h, &args, |stdout| {
+        let mut out = Vec::new();
+        stdout
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut out)?;
+        Ok((out.len() as u64 <= max_bytes).then_some(out))
+    })
+}
+
+/// Stream the diff so a size limit or a cancelled comparison can stop Git
+/// without waiting for the rest of the tree. None means the reader stopped early.
+pub(crate) fn read_diff<T>(
+    h: &HarnessRepo,
+    args: &[&OsStr],
+    read: impl FnOnce(std::process::ChildStdout) -> Result<Option<T>, GitError>,
+) -> Result<Option<T>, GitError> {
+    use std::io::Read;
+    let (mut child, argv) = h.git().spawn_reader(args)?;
     let stderr = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -48,20 +65,16 @@ pub fn patch_capped(
             buf
         })
     });
-    let mut out = Vec::new();
-    let read = match child.stdout.take() {
-        Some(stdout) => stdout
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut out),
-        None => Ok(0),
+    let result = match child.stdout.take() {
+        Some(stdout) => read(stdout),
+        None => Err(std::io::Error::other("missing diff output").into()),
     };
-    if out.len() as u64 > max_bytes {
+    if !matches!(result, Ok(Some(_))) {
         let _ = child.kill();
         let _ = child.wait();
         let _ = stderr.map(std::thread::JoinHandle::join);
-        return Ok(None);
+        return result;
     }
-    read.map_err(GitError::Io)?;
     let status = child.wait().map_err(GitError::Io)?;
     let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
     if !status.success() {
@@ -71,7 +84,7 @@ pub fn patch_capped(
             stderr: String::from_utf8_lossy(&err).into_owned(),
         });
     }
-    Ok(Some(out))
+    result
 }
 
 /// `diff-tree` arguments for a patch, before the two commits.
@@ -175,12 +188,25 @@ pub fn stat(h: &HarnessRepo, from: &GitSha, to: &GitSha) -> Result<Vec<DiffStat>
 /// Every path that differs between `from` and `to`, with each side as `(mode, object ID)` and
 /// `None` for absent, in `diff-tree` order (by path).
 pub fn changes(h: &HarnessRepo, from: &GitSha, to: &GitSha) -> Result<Vec<FileChange>, GitError> {
-    Ok(h.diff_tree(from, to)?
-        .into_iter()
-        .map(|c| FileChange {
+    let mut changes = Vec::new();
+    visit_changes(h, from, to, |change| {
+        changes.push(change);
+        Ok(())
+    })?;
+    Ok(changes)
+}
+
+pub(crate) fn visit_changes(
+    h: &HarnessRepo,
+    from: &GitSha,
+    to: &GitSha,
+    mut visit: impl FnMut(FileChange) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    h.visit_diff_tree(from, to, |c| {
+        visit(FileChange {
             before: (c.status != 'A').then(|| (c.old_mode, c.old_sha.to_string())),
             after: (c.status != 'D').then(|| (c.new_mode, c.new_sha.to_string())),
             path: c.path,
         })
-        .collect())
+    })
 }

@@ -82,25 +82,49 @@ impl DirectoryRules {
         });
     }
 
-    fn verify(&self, dir: &Dir, path: &Path, remaining: &mut u64) -> io::Result<()> {
+    fn verify(
+        &self,
+        dir: &Dir,
+        path: &Path,
+        remaining: &mut u64,
+        poll: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         let current = dir.stat()?;
         if (current.dev, current.ino) != self.id {
             return Err(io::Error::other("directory replaced"));
         }
-        let entries = dir.names(usize::try_from(*remaining).unwrap_or(usize::MAX))?;
+        let mut listed = 0usize;
+        let entries = dir.names_while(usize::try_from(*remaining).unwrap_or(usize::MAX), || {
+            listed += 1;
+            if listed.is_multiple_of(256) {
+                poll()?;
+            }
+            Ok(())
+        })?;
         *remaining = remaining
             .checked_sub(entries.len() as u64)
             .ok_or_else(|| io::Error::other("entry limit exceeded, try a smaller folder"))?;
-        let mut names = entries.iter().filter(|n| is_rule(n));
-        for expected in &self.names {
-            if names.next() != Some(expected) {
-                return Err(changed(&path.join(OsStr::from_bytes(expected))));
+        let mut expected = self.names.iter();
+        for (i, name) in entries.iter().enumerate() {
+            if i % 256 == 255 {
+                poll()?;
+            }
+            if !is_rule(name) {
+                continue;
+            }
+            let old = expected.next();
+            if old != Some(name) {
+                let changed_name = old.unwrap_or(name);
+                return Err(changed(&path.join(OsStr::from_bytes(changed_name))));
             }
         }
-        if let Some(extra) = names.next() {
-            return Err(changed(&path.join(OsStr::from_bytes(extra))));
+        if let Some(missing) = expected.next() {
+            return Err(changed(&path.join(OsStr::from_bytes(missing))));
         }
-        for rule in &self.files {
+        for (i, rule) in self.files.iter().enumerate() {
+            if i % 256 == 255 {
+                poll()?;
+            }
             let file = path.join(OsStr::from_bytes(&rule.name));
             if !rule
                 .matches(dir, current.dev)
@@ -120,11 +144,13 @@ pub(super) fn validate(
     root: &Dir,
     checks: &[DirectoryRules],
     caps: Caps,
+    poll: &mut dyn FnMut() -> io::Result<()>,
 ) -> Result<(), CaptureError> {
     let mut remaining = caps.entries;
     let mut stack: Vec<Dir> = Vec::new();
     let mut path = PathBuf::from(".");
     for check in checks {
+        poll()?;
         if check.depth > 0 {
             while stack.len() >= check.depth {
                 stack.pop();
@@ -150,8 +176,11 @@ pub(super) fn validate(
             stack.push(parent.open_dir(name).map_err(context)?);
         }
         check
-            .verify(stack.last().unwrap_or(root), &path, &mut remaining)
+            .verify(stack.last().unwrap_or(root), &path, &mut remaining, poll)
             .map_err(|e| {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    return e;
+                }
                 io::Error::new(
                     e.kind(),
                     format!("cannot verify Git rules in {}: {e}", path.display()),
