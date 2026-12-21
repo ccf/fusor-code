@@ -14,6 +14,8 @@ use crate::lock::LandingLock;
 use crate::runner::{self, GitError, HarnessGit};
 use crate::user_repo::{CONVERSION_ATTRS, ConversionChecker, UserRepo, converts};
 
+mod private;
+
 /// Headroom kept free on `fusor_dir`'s filesystem on top of the user's object size (Ruling 91).
 const CLONE_HEADROOM: u64 = 1 << 30;
 
@@ -175,6 +177,10 @@ impl HarnessRepo {
 
     fn open(fusor_dir: &Path, path: &Path) -> Result<HarnessRepo, GitError> {
         let git = HarnessGit::new(fusor_dir, path)?;
+        Self::from_git(git)
+    }
+
+    fn from_git(git: HarnessGit) -> Result<HarnessRepo, GitError> {
         let format = git.run_str(&["rev-parse", "--show-object-format"])?;
         let object_format = match format.as_str() {
             "sha1" => ObjectFormat::Sha1,
@@ -1175,7 +1181,7 @@ fn process_running(pid: libc::pid_t) -> bool {
 }
 
 /// Bytes available to an unprivileged user on `path`'s filesystem.
-fn free_bytes(path: &Path) -> io::Result<u64> {
+pub(crate) fn free_bytes(path: &Path) -> io::Result<u64> {
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
     // SAFETY: `statvfs` is plain old data, so all zeroes is a valid value to be overwritten.

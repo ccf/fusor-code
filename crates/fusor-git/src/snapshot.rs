@@ -1,4 +1,5 @@
-//! Snapshots of the user's work tree (Rulings 26, 33 and 48): the capture walk over the user's
+//! [Live snapshots](SnapshotSource) with or without Git history. In a work tree with
+//! history (Rulings 26, 33 and 48), [take] runs the capture walk over the user's
 //! tree, committed in the harness repo on top of the user's `HEAD`. The user's index is never
 //! read or written, and git is never given the work tree.
 
@@ -18,6 +19,9 @@ use crate::lock::LandingLock;
 use crate::runner::GitError;
 use crate::user_repo::UserRepo;
 use crate::walk::Dir;
+
+mod source;
+pub use source::{LiveSnapshot, Omission, Progress, SnapshotSource};
 
 /// The landing stages at the top of the user's tree (Ruling 61), which no snapshot holds.
 /// Anchored at the root, where [`crate::land::stage_dir`] puts them.
@@ -69,6 +73,22 @@ pub fn take(
     caps: Caps,
     ignore: &SessionIgnore,
 ) -> Result<Snapshot, CaptureError> {
+    let c = take_capture(h, user, lock, to_ref, caps, ignore)?;
+    Ok(Snapshot {
+        commit: c.commit,
+        tree: c.tree,
+        flags: c.flags,
+    })
+}
+
+fn take_capture(
+    h: &HarnessRepo,
+    user: &UserRepo,
+    lock: &LandingLock,
+    to_ref: &str,
+    caps: Caps,
+    ignore: &SessionIgnore,
+) -> Result<crate::Capture, CaptureError> {
     lock.check(h, Some(user)).map_err(CaptureError::Io)?;
     ignore.refresh().map_err(|e| {
         CaptureError::Io(std::io::Error::other(format!(
@@ -129,7 +149,7 @@ pub fn take(
     let mut attrs = user.conversion_checker(&base)?;
     let listed = |p: &Path, is_dir: bool| ignore.matches_as_written(p, is_dir);
     let links = |p: &Path, target: &Path| ignore.link_listed(user.root(), p, target);
-    let c = capture_listed(
+    capture_listed(
         h,
         user.root(),
         &base,
@@ -148,12 +168,7 @@ pub fn take(
         },
         // The user's own tree: nothing in it lands through a snapshot, so it is not scanned.
         None,
-    )?;
-    Ok(Snapshot {
-        commit: c.commit,
-        tree: c.tree,
-        flags: c.flags,
-    })
+    )
 }
 
 /// Captures a task's `work/` to `to_ref` on top of `base`, a harness commit (Rulings 25 and

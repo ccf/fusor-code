@@ -63,6 +63,11 @@ impl LandingLock {
     /// Takes the lock, blocking, for tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn for_tests(fusor_dir: &Path, user: &UserRepo) -> io::Result<LandingLock> {
+        Self::blocking(fusor_dir, user)
+    }
+
+    /// For synchronous snapshots already running off the async runtime.
+    pub(crate) fn blocking(fusor_dir: &Path, user: &UserRepo) -> io::Result<LandingLock> {
         let file = open(fusor_dir, user)?;
         file.lock()?;
         Ok(LandingLock {

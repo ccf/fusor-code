@@ -965,6 +965,7 @@ version = "0.5.0"
 dependencies = [
  "caseless",
  "fastrand",
+ "fusor-config",
  "fusor-git",
  "fusor-protocol",
  "fusor-secrets",

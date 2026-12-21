@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::fs::ReadFs;
@@ -63,6 +63,38 @@ impl ConfigPaths {
         self.check_overlap(canonical_prefix(&self.tasks_dir), user_repo)
     }
 
+    /// The project, Fusor home and tasks root for a trusted folder snapshot. Resolves
+    /// aliases without creating anything. Use the returned paths for creation and
+    /// repeat the check afterwards, before writing any history.
+    pub fn snapshot_dirs(&self) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+        let project = canonical_directory(&self.project_root)?;
+        let home = directory_prefix(&self.home)?;
+        if crate::trust::too_broad(&project, &home) || contains_alias(&project, &home)? {
+            return Err(io::Error::other(format!(
+                "refusing to snapshot {}: the root, home or an ancestor of home",
+                project.display()
+            )));
+        }
+        let storage = directory_prefix(&self.fusor_dir)?;
+        let tasks = directory_prefix(&self.tasks_dir)?;
+        let claude = directory_prefix(&self.claude_dir)?;
+        for (a, b) in [
+            (&project, &storage),
+            (&project, &tasks),
+            (&storage, &tasks),
+            (&claude, &tasks),
+        ] {
+            if contains_alias(a, b)? || contains_alias(b, a)? {
+                return Err(io::Error::other(format!(
+                    "cannot prepare a snapshot because {} overlaps {}",
+                    a.display(),
+                    b.display()
+                )));
+            }
+        }
+        Ok((project, storage, tasks))
+    }
+
     /// Creates the tasks root (mode 0700 for every directory it creates) and returns its
     /// canonical path, for `TasksRoot::open`. Refuses a root that lies inside, or contains,
     /// `fusor_dir`, `claude_dir` or `user_repo`, each of which would deny or capture the
@@ -104,6 +136,60 @@ impl ConfigPaths {
         }
         Ok(root)
     }
+}
+
+/// Only a genuinely missing suffix of ordinary names may be appended. A dangling
+/// link, inaccessible prefix or unresolved `..` could hide an overlap.
+fn directory_prefix(path: &Path) -> io::Result<PathBuf> {
+    // Strip trailing slashes so lstat sees a final link, even a dangling one.
+    let path: PathBuf = std::path::absolute(path)?.components().collect();
+    let mut prefix = path.as_path();
+    loop {
+        match prefix.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.file_name().is_some() => {
+                prefix = prefix.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+            Ok(_) => break,
+        }
+    }
+    let mut dir = canonical_directory(prefix)?;
+    if prefix != path {
+        dir.push(path.strip_prefix(prefix).map_err(io::Error::other)?);
+    }
+    Ok(dir)
+}
+
+fn canonical_directory(path: &Path) -> io::Result<PathBuf> {
+    let dir = path.canonicalize()?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
+/// Canonical names catch links. Also check the directory itself against existing
+/// ancestors, as a bind mount can give one directory two canonical names.
+fn contains_alias(dir: &Path, path: &Path) -> io::Result<bool> {
+    if folded(path).starts_with(folded(dir)) {
+        return Ok(true);
+    }
+    let identity = |p: &Path| match p.metadata() {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    if let Some(id) = identity(dir)? {
+        for ancestor in path.ancestors() {
+            if identity(ancestor)? == Some(id) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Why the tasks root cannot be used.

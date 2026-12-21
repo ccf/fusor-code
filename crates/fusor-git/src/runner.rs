@@ -2,7 +2,8 @@
 //! so there are three, each with its own environment:
 //!
 //! - [`HarnessGit`] runs bare-repo plumbing and `fetch` against a harness repo under
-//!   `<fusor_dir>/repos/`, with no system or global config and an empty `HOME`.
+//!   `<fusor_dir>/repos/` or `<fusor_dir>/folders/<hash>/`, with no system or global
+//!   config and an empty `HOME`.
 //! - `BorrowerGit` (in `borrower.rs`, crate-private) runs Spike 17's checkout recipe in a fresh
 //!   task directory, with the same isolation, before the directory is handed over.
 //! - [`UserGit`] reads the user's repo with its real `HOME`, `XDG_CONFIG_HOME` and system config,
@@ -314,6 +315,12 @@ impl HarnessGit {
     /// harness repo's (`<hash>.git`) or a temp clone's (`.tmp-*`).
     pub fn new(fusor_dir: &Path, git_dir: &Path) -> Result<HarnessGit, GitError> {
         let repos = fusor_dir.join("repos").canonicalize()?;
+        Self::in_directory(&repos, git_dir)
+    }
+
+    /// The harness has checked `repos` as a canonical storage directory, shared by
+    /// ordinary harnesses or private to one folder.
+    pub(crate) fn in_directory(repos: &Path, git_dir: &Path) -> Result<HarnessGit, GitError> {
         let refuse = || {
             GitError::Refused(format!(
                 "{} is not a harness repo under {}",
@@ -324,10 +331,10 @@ impl HarnessGit {
         let canonical = git_dir.canonicalize().map_err(|_| refuse())?;
         let name = canonical.file_name().and_then(OsStr::to_str).unwrap_or("");
         let named = name.ends_with(".git") || name.starts_with(".tmp-");
-        if canonical.parent() != Some(repos.as_path()) || !named || !canonical.is_dir() {
+        if canonical.parent() != Some(repos) || !named || !canonical.is_dir() {
             return Err(refuse());
         }
-        let empty_home = empty_home(fusor_dir)?;
+        let empty_home = home_in(repos)?;
         Ok(HarnessGit {
             git_dir: canonical,
             empty_home,
@@ -408,7 +415,11 @@ pub(crate) fn git_dir_arg(dir: &Path) -> OsString {
 
 /// `<fusor_dir>/repos/.home`, an empty directory used as `HOME` by the isolated runners.
 pub(crate) fn empty_home(fusor_dir: &Path) -> io::Result<PathBuf> {
-    let home = fusor_dir.join("repos").join(".home");
+    home_in(&fusor_dir.join("repos"))
+}
+
+fn home_in(repos: &Path) -> io::Result<PathBuf> {
+    let home = repos.join(".home");
     match std::fs::DirBuilder::new().mode(0o700).create(&home) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -496,7 +507,43 @@ impl UserEnv {
     }
 
     fn apply(&self, cmd: &mut Command) {
-        cmd.envs(self.vars.iter().map(|(k, v)| (k, v)));
+        cmd.envs(self.vars.iter().map(|(k, v)| (k, v)))
+            .env("GIT_NO_LAZY_FETCH", "1");
+    }
+
+    /// Outside a repository, Git still reads the person's global and system config.
+    pub(crate) fn folder_config(
+        &self,
+        root: &Path,
+        key: &str,
+        ty: &str,
+    ) -> Result<Option<String>, GitError> {
+        let mut cmd = base_command(root);
+        self.apply(&mut cmd);
+        cmd.arg("config");
+        config_get(cmd, key, Some(ty))
+    }
+}
+
+fn config_get(mut cmd: Command, key: &str, ty: Option<&str>) -> Result<Option<String>, GitError> {
+    if let Some(ty) = ty {
+        cmd.arg(format!("--type={ty}"));
+    }
+    // A configured pathname may itself end in a newline.
+    cmd.args(["--null", "--get", key]);
+    let argv = argv(&cmd);
+    let mut out = output(cmd, None)?;
+    match out.status.code() {
+        Some(0) if out.stderr.is_empty() && out.stdout.pop() == Some(0) => {
+            String::from_utf8(out.stdout)
+                .map(Some)
+                .map_err(|_| GitError::Output {
+                    argv,
+                    detail: "not UTF-8".into(),
+                })
+        }
+        Some(1) if out.stderr.is_empty() && out.stdout.is_empty() => Ok(None),
+        _ => Err(failed(argv, &out)),
     }
 }
 
@@ -559,23 +606,51 @@ impl UserGit {
         }
     }
 
-    /// `git config [--type=<ty>] --get <key>`: `None` when unset. The value is the last one
+    /// Check the direct target, without following a second symbolic ref. A broken
+    /// object, a malformed ref or an error reading the ref store is not absence.
+    pub(crate) fn unborn_branch(&self, common_dir: &Path) -> Result<String, GitError> {
+        let mut cmd = self.command("symbolic-ref");
+        cmd.args(["--no-recurse", "HEAD"]);
+        let branch = stdout_line(&run_checked(cmd, None)?, "symbolic-ref")?;
+        let mut check = self.command("check-ref-format");
+        check.arg(&branch);
+        if !branch.starts_with("refs/heads/") || !output(check, None)?.status.success() {
+            return Err(GitError::Refused(
+                "HEAD does not name a valid branch".into(),
+            ));
+        }
+        // show-ref --exists distinguishes a missing ref (2) from a failed lookup (1).
+        // Git 2.40-2.42 has only --verify, which also calls a broken loose ref missing.
+        let mut show = self.command("show-ref");
+        show.args(["--exists", &branch]);
+        let out = output(show, None)?;
+        let missing = match out.status.code() {
+            Some(2) => true,
+            Some(129) => {
+                let mut verify = self.command("show-ref");
+                verify.args(["--verify", "--quiet", "--", &branch]);
+                let out = output(verify, None)?;
+                out.status.code() == Some(1) && out.stderr.is_empty()
+            }
+            _ => false,
+        };
+        if !missing
+            || !matches!(common_dir.join(&branch).symlink_metadata(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(GitError::Refused(
+                "cannot verify that the branch is absent".into(),
+            ));
+        }
+        Ok(branch)
+    }
+
+    /// `git config [--type=<ty>] --null --get <key>`: `None` when unset. The value is the last one
     /// git finds across system, global, repo and worktree config. For `core.hooksPath` and
     /// `core.fsmonitor` that is the runner's own `-c` value; read those with
     /// [`UserGit::config_get_regexp`], which leaves those values out.
     pub fn config_get(&self, key: &str, ty: Option<&str>) -> Result<Option<String>, GitError> {
-        let mut cmd = self.command("config");
-        if let Some(ty) = ty {
-            cmd.arg(format!("--type={ty}"));
-        }
-        cmd.args(["--get", key]);
-        let argv = argv(&cmd);
-        let out = output(cmd, None)?;
-        match out.status.code() {
-            Some(0) => Ok(Some(stdout_line(&out, "config")?)),
-            Some(1) => Ok(None),
-            _ => Err(failed(argv, &out)),
-        }
+        config_get(self.command("config"), key, ty)
     }
 
     /// `git config --null --show-scope --get-regexp <regex>` as `(scope, key, value)`, leaving

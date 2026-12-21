@@ -44,6 +44,8 @@ use crate::secret::is_secret_name;
 use crate::user_repo::IgnoreSources;
 use crate::walk::{self, Dir, Kind, Stat};
 
+pub(crate) mod private;
+
 /// Size limits for one capture (Ruling 49).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
@@ -111,14 +113,17 @@ impl fmt::Display for CaptureError {
         match self {
             CaptureError::TotalCap { path, cap } => write!(
                 f,
-                "capture refused: {} would pass the {cap}-byte total cap",
+                "capture refused: {} would pass the {cap}-byte total cap, try a smaller folder",
                 path.display()
             ),
             CaptureError::TooManyFlags { cap } => {
                 write!(f, "capture refused: it raised more than {cap} flags")
             }
             CaptureError::EntryCap { cap } => {
-                write!(f, "capture refused: the tree holds more than {cap} entries")
+                write!(
+                    f,
+                    "capture refused: the tree holds more than {cap} entries, try a smaller folder"
+                )
             }
             CaptureError::FastImport(m) => write!(f, "capture failed in fast-import: {m}"),
             CaptureError::Io(e) => write!(f, "capture failed: {e}"),
@@ -128,6 +133,12 @@ impl fmt::Display for CaptureError {
 }
 
 impl std::error::Error for CaptureError {}
+
+impl From<io::Error> for CaptureError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
 
 impl From<GitError> for CaptureError {
     fn from(e: GitError) -> Self {
@@ -625,6 +636,14 @@ impl Ignore {
                 format!("{}: {e}", p.display()),
             ))),
         };
+        Self::with_reader(root, src, read)
+    }
+
+    fn with_reader(
+        root: &Path,
+        src: &IgnoreSources,
+        mut read: impl FnMut(&Path) -> Result<Option<Vec<u8>>, CaptureError>,
+    ) -> Result<Ignore, CaptureError> {
         let mut ig = Ignore {
             root: root.to_path_buf(),
             icase: src.ignorecase,
@@ -637,21 +656,21 @@ impl Ignore {
         for line in &src.extra {
             add_lines(&mut b, line.as_bytes());
         }
-        ig.extra = build(&b);
+        ig.extra = b.build().map_err(io::Error::other)?;
         let mut b = ig.builder(root);
         for p in &src.info_exclude {
             if let Some(d) = read(p)? {
                 add_lines(&mut b, &d);
             }
         }
-        ig.info_exclude = build(&b);
+        ig.info_exclude = b.build().map_err(io::Error::other)?;
         let mut b = ig.builder(root);
         if let Some(p) = &src.excludes_file
             && let Some(d) = read(p)?
         {
             add_lines(&mut b, &d);
         }
-        ig.excludes_file = build(&b);
+        ig.excludes_file = b.build().map_err(io::Error::other)?;
         Ok(ig)
     }
 
@@ -662,10 +681,19 @@ impl Ignore {
     }
 
     fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
+        self.ignored_with(path, is_dir, self.dirs.iter().rev())
+    }
+
+    fn ignored_with<'a>(
+        &'a self,
+        path: &[u8],
+        is_dir: bool,
+        dirs: impl Iterator<Item = &'a Gitignore>,
+    ) -> bool {
         let full = self.root.join(OsStr::from_bytes(path));
         let full = PathBuf::from(rule_text(full.as_os_str().as_bytes()));
         let sets = std::iter::once(&self.extra)
-            .chain(self.dirs.iter().rev())
+            .chain(dirs)
             .chain([&self.info_exclude, &self.excludes_file]);
         for set in sets {
             let m = set.matched(&full, is_dir);
