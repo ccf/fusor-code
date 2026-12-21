@@ -319,6 +319,12 @@ fn remove(root: &TasksRoot, parent: &Path, name: &str, hook: Hook) -> io::Result
     remove_entry(&dir, &parent.join(name), name.as_bytes(), hook)
 }
 
+/// Same no-follow cleanup for a temporary bare repo under a pinned directory.
+pub(crate) fn remove_scratch(parent: &OwnedFd, name: &str) -> io::Result<()> {
+    single_name(name.as_bytes())?;
+    remove_entry(parent, Path::new(name), name.as_bytes(), &|_, _| {})
+}
+
 /// Opening flags for a directory being removed: as [`DIR_FLAGS`], and never blocking on a
 /// FIFO swapped in for it.
 const REMOVE_FLAGS: libc::c_int = DIR_FLAGS | libc::O_NONBLOCK;

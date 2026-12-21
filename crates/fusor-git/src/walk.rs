@@ -116,7 +116,17 @@ pub(crate) struct Dir {
     fd: OwnedFd,
 }
 
+#[cfg(test)]
+thread_local! {
+    // Simulate a different mount ID without changing the entry's device or inode.
+    pub(crate) static TEST_MOUNT: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Dir {
+    pub(crate) fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+
     /// Opens the tree's root; its last component must not be a link.
     pub fn open_root(path: &Path) -> io::Result<Dir> {
         let c = cstr(path.as_os_str().as_bytes())?;
@@ -147,6 +157,55 @@ impl Dir {
             )
         })?;
         Ok(Stat::from_raw(&st))
+    }
+
+    /// Capture and rule validation check each edge before entering it. On Linux a bind
+    /// mount can share the parent's device, but has a different mount ID.
+    pub(crate) fn crosses_mount(
+        &self,
+        name: &[u8],
+        root_dev: u64,
+        stat: &Stat,
+    ) -> io::Result<bool> {
+        if stat.dev != root_dev {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        if TEST_MOUNT.get() == Some((stat.dev, stat.ino)) {
+            return Ok(true);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(parent) = self.mount_id(c".")? {
+            return Ok(self.mount_id(cstr(name)?.as_c_str())? != Some(parent));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = name;
+        Ok(false)
+    }
+
+    /// Kernels without statx or STATX_MNT_ID leave the device check in force.
+    #[cfg(target_os = "linux")]
+    fn mount_id(&self, name: &std::ffi::CStr) -> io::Result<Option<u64>> {
+        // SAFETY: statx is plain data.
+        let mut st: libc::statx = unsafe { std::mem::zeroed() };
+        // musl may lack the statx symbol. Call the kernel directly.
+        // SAFETY: the descriptor is open, name is NUL-terminated and the
+        // output buffer lives for the whole call. statx returns 0 or -1.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                self.as_raw_fd(),
+                name.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+                libc::STATX_MNT_ID,
+                &raw mut st,
+            )
+        };
+        match check(result as libc::c_int) {
+            Ok(_) => Ok((st.stx_mask & libc::STATX_MNT_ID != 0).then_some(st.stx_mnt_id)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn openat(&self, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
@@ -204,6 +263,15 @@ impl Dir {
     /// `max + 1` names, so a caller that gets more than `max` knows the directory is over its
     /// budget without holding all of it.
     pub fn names(&self, max: usize) -> io::Result<Vec<Vec<u8>>> {
+        self.names_while(max, || Ok(()))
+    }
+
+    /// Report entries during readdir, including in a single very large directory.
+    pub fn names_while(
+        &self,
+        max: usize,
+        mut tick: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Vec<Vec<u8>>> {
         // A fresh descriptor for the listing, so `closedir` owns it and this one stays open.
         let fd = self.openat(b".", DIR_FLAGS)?;
         let raw = fd.as_raw_fd();
@@ -229,6 +297,9 @@ impl Dir {
             // SAFETY: `ent` points at a valid dirent whose `d_name` is NUL-terminated.
             let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
             if name != b"." && name != b".." {
+                if let Err(e) = tick() {
+                    break Err(e);
+                }
                 names.push(name.to_vec());
                 if names.len() > max {
                     break Ok(());
@@ -266,6 +337,36 @@ fn set_errno(v: libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::Dir;
+
+    #[test]
+    fn a_private_walk_checks_the_device_and_does_not_follow_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("file"), "").unwrap();
+        std::os::unix::fs::symlink("missing", tmp.path().join("link")).unwrap();
+        let dir = Dir::open_root(tmp.path()).unwrap();
+        let dev = dir.stat().unwrap().dev;
+        for name in [b"file", b"link"] {
+            let st = dir.lstat(name).unwrap();
+            assert!(!dir.crosses_mount(name, dev, &st).unwrap());
+            assert!(dir.crosses_mount(name, dev ^ 1, &st).unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_ids_detect_a_crossing_even_when_the_devices_match() {
+        let root = Dir::open_root(std::path::Path::new("/")).unwrap();
+        let Ok(mut st) = root.lstat(b"proc") else {
+            return;
+        };
+        let dev = root.stat().unwrap().dev;
+        if st.dev == dev || root.mount_id(c".").unwrap().is_none() {
+            return;
+        }
+        // Simulate a same-device bind mount with /proc's real mount ID.
+        st.dev = dev;
+        assert!(root.crosses_mount(b"proc", dev, &st).unwrap());
+    }
 
     #[test]
     fn a_listing_stops_one_past_its_budget() {

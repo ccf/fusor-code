@@ -1605,3 +1605,67 @@ fn capture_does_not_flag_an_unchanged_file() {
         path: "huge.txt".into()
     }));
 }
+
+#[test]
+fn task_capture_rechecks_the_rules_used_before_a_later_entry() {
+    for external in [true, false] {
+        let env = setup(&[]);
+        env.write("early/note", b"newly excluded");
+        env.write("z", b"later entry");
+        let src = env.src();
+        let rule = if external {
+            src.info_exclude.last().unwrap().clone()
+        } else {
+            env.dir.join("early/.gitignore")
+        };
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        fs::write(&rule, "#ote\n").unwrap();
+        let mut changed = false;
+        let capture = capture_with_hook(
+            &env.h,
+            &env.dir,
+            &env.base,
+            REF,
+            &src,
+            &BTreeMap::new(),
+            Caps::default(),
+            "capture\n",
+            &mut |p| {
+                if p == Path::new("z") {
+                    changed = true;
+                    fs::write(&rule, "note\n").unwrap();
+                }
+            },
+        );
+        assert!(changed);
+        assert!(capture.is_err(), "{rule:?}: {capture:?}");
+        assert!(!env.ref_exists());
+    }
+}
+
+#[test]
+fn a_gitignore_link_replaced_by_a_regular_file_cannot_hide_new_rules() {
+    let env = setup(&[]);
+    env.write("early/note", b"private");
+    env.write("z", b"later entry");
+    let rule = env.dir.join("early/.gitignore");
+    symlink("missing", &rule).unwrap();
+    let result = capture_with_hook(
+        &env.h,
+        &env.dir,
+        &env.base,
+        REF,
+        &env.src(),
+        &BTreeMap::new(),
+        Caps::default(),
+        "capture\n",
+        &mut |p| {
+            if p == Path::new("z") {
+                fs::remove_file(&rule).unwrap();
+                fs::write(&rule, "note\n").unwrap();
+            }
+        },
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert!(!env.ref_exists());
+}

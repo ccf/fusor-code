@@ -62,9 +62,9 @@ impl std::error::Error for FusorIgnoreError {}
 
 /// The text one read of the two files gave: `None` for a missing file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Sources {
-    user: Option<Vec<u8>>,
-    repo: Option<Vec<u8>>,
+pub(crate) struct Sources {
+    pub user: Option<Vec<u8>>,
+    pub repo: Option<Vec<u8>>,
 }
 
 /// One read of the files, compiled. A path is listed when any matcher ignores it.
@@ -135,8 +135,26 @@ impl SessionIgnore {
         adding_only: bool,
     ) -> Result<SessionIgnore, FusorIgnoreError> {
         let sources = read_sources(user_root, fusor_dir)?;
+        Ok(Self::from_sources(
+            user_root,
+            fusor_dir,
+            tasks_root,
+            session,
+            adding_only,
+            sources,
+        ))
+    }
+
+    pub(crate) fn from_sources(
+        user_root: &Path,
+        fusor_dir: &Path,
+        tasks_root: Option<&Path>,
+        session: Option<&str>,
+        adding_only: bool,
+        sources: Sources,
+    ) -> Self {
         let generation = compile(user_root, sources, adding_only);
-        Ok(SessionIgnore {
+        SessionIgnore {
             user_root: user_root.to_path_buf(),
             canonical_root: fs::canonicalize(user_root).unwrap_or_else(|_| user_root.into()),
             fusor_dir: fusor_dir.to_path_buf(),
@@ -144,7 +162,7 @@ impl SessionIgnore {
             session: session.map(str::to_owned),
             adding_only,
             generations: RwLock::new(vec![generation]),
-        })
+        }
     }
 
     /// How many `!` lines of the repo's file were dropped, in the generation that dropped
@@ -166,15 +184,28 @@ impl SessionIgnore {
     /// at that same spelling of the root, which [`SessionIgnore::matches_as_written`] joins to.
     pub fn refresh(&self) -> Result<(), FusorIgnoreError> {
         let sources = read_sources(&self.user_root, &self.fusor_dir)?;
+        self.remember(sources);
+        Ok(())
+    }
+
+    /// Compare both the current files and the session's matcher. Returning to
+    /// previously seen text does not add a generation, and another reader can
+    /// add a generation while a capture is in flight.
+    pub(crate) fn capture_state(&self) -> Result<(Sources, usize), FusorIgnoreError> {
+        let sources = read_sources(&self.user_root, &self.fusor_dir)?;
+        self.remember(sources.clone());
+        Ok((sources, self.generation_count()))
+    }
+
+    pub(crate) fn remember(&self, sources: Sources) {
         if self.generations().iter().any(|g| g.sources == sources) {
-            return Ok(());
+            return;
         }
         let generation = compile(&self.user_root, sources, self.adding_only);
         let mut gens = self.generations.write().unwrap_or_else(|e| e.into_inner());
         if !gens.iter().any(|g| g.sources == generation.sources) {
             gens.push(generation);
         }
-        Ok(())
     }
 
     /// Whether `rel` (relative to the user root) is listed: any generation matches it or any

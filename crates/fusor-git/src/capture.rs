@@ -41,8 +41,13 @@ use crate::gitname::{self, GitName};
 use crate::harness::{HARNESS_IDENT, HarnessRepo, ObjectFormat};
 use crate::runner::GitError;
 use crate::secret::is_secret_name;
+use crate::snapshot::Progress;
 use crate::user_repo::IgnoreSources;
 use crate::walk::{self, Dir, Kind, Stat};
+
+pub(crate) mod private;
+mod rules;
+use rules::DirectoryRules;
 
 /// Size limits for one capture (Ruling 49).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,14 +116,17 @@ impl fmt::Display for CaptureError {
         match self {
             CaptureError::TotalCap { path, cap } => write!(
                 f,
-                "capture refused: {} would pass the {cap}-byte total cap",
+                "capture refused: {} would pass the {cap}-byte total cap, try a smaller folder",
                 path.display()
             ),
             CaptureError::TooManyFlags { cap } => {
                 write!(f, "capture refused: it raised more than {cap} flags")
             }
             CaptureError::EntryCap { cap } => {
-                write!(f, "capture refused: the tree holds more than {cap} entries")
+                write!(
+                    f,
+                    "capture refused: the tree holds more than {cap} entries, try a smaller folder"
+                )
             }
             CaptureError::FastImport(m) => write!(f, "capture failed in fast-import: {m}"),
             CaptureError::Io(e) => write!(f, "capture failed: {e}"),
@@ -128,6 +136,12 @@ impl fmt::Display for CaptureError {
 }
 
 impl std::error::Error for CaptureError {}
+
+impl From<io::Error> for CaptureError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
 
 impl From<GitError> for CaptureError {
     fn from(e: GitError) -> Self {
@@ -216,6 +230,7 @@ pub fn capture(
         None,
         None,
         Some(scanner),
+        &mut |_| true,
     )
 }
 
@@ -258,6 +273,7 @@ pub fn capture_with_attrs(
         None,
         None,
         Some(scanner),
+        &mut |_| true,
     )
 }
 
@@ -271,6 +287,8 @@ pub(crate) type LinkListedFn<'a> = dyn Fn(&Path, &Path) -> bool + 'a;
 
 /// What `.fusorignore` (Ruling S13) takes out of a capture.
 pub(crate) struct Listed<'a> {
+    /// Recheck the sources read by the snapshot caller before committing.
+    pub validate: &'a dyn Fn() -> Result<(), CaptureError>,
     /// Whether a path is listed. A listed path the walk finds is left out, with every base
     /// entry under it kept, and never read.
     pub matches: &'a ListedFn<'a>,
@@ -305,6 +323,7 @@ pub(crate) fn capture_listed(
     redefined: &BTreeSet<String>,
     listed: &Listed<'_>,
     scanner: Option<&Scanner>,
+    progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Capture, CaptureError> {
     run(
         h,
@@ -321,6 +340,7 @@ pub(crate) fn capture_listed(
         None,
         Some(listed),
         scanner,
+        progress,
     )
 }
 
@@ -356,6 +376,7 @@ pub fn capture_with_hook(
         None,
         None,
         None,
+        &mut |_| true,
     )
 }
 
@@ -376,6 +397,7 @@ fn run(
     root_dev: Option<u64>,
     listed: Option<&Listed<'_>>,
     scanner: Option<&Scanner>,
+    progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Capture, CaptureError> {
     // Only a capture that checks new files' attributes guards against changed
     // `.gitattributes` too (the snapshot of the user's tree).
@@ -434,9 +456,10 @@ fn run(
         accounted: BTreeSet::new(),
         flags: Vec::new(),
         too_many_flags: false,
-        streamed: 0,
+        progress,
+        counts: Progress::default(),
+        rule_checks: Vec::new(),
         charged: 0,
-        entries_seen: 0,
         root_dev,
         hook,
         new_file,
@@ -450,33 +473,45 @@ fn run(
         .map(|()| w.keep_listed())
         .and_then(|()| w.walk(&root, b"", false, 0));
     let walked = walked.and_then(|()| {
-        let deletes: Vec<Vec<u8>> = w
-            .base
-            .entries
-            .keys()
-            .filter(|p| !w.accounted.contains(*p))
-            .cloned()
-            .collect();
-        for p in &deletes {
-            w.charge(p);
+        let mut deletes = Vec::new();
+        let base_entries = std::mem::take(&mut w.base.entries);
+        for (i, path) in base_entries.into_keys().enumerate() {
+            if i % 256 == 255 {
+                w.report().map_err(|e| Fatal::Capture(e.into()))?;
+            }
+            if !w.accounted.contains(&path) {
+                w.charge(&path);
+                deletes.push(path);
+            }
         }
         w.check_charged(b"").map_err(|e| match e {
             Skip::Fatal(f) => f,
             Skip::Refuse(r) => Fatal::Capture(CaptureError::Io(io::Error::other(r))),
         })?;
-        let files = std::mem::take(&mut w.files);
+        w.report().map_err(|e| Fatal::Capture(e.into()))?;
+        if let Some(listed) = listed {
+            (listed.validate)().map_err(Fatal::Capture)?;
+        }
+        w.ignore.validate_external().map_err(Fatal::Capture)?;
+        let mut poll = || w.counts.report(w.progress);
+        rules::validate(&root, &w.rule_checks, caps, &mut poll).map_err(Fatal::Capture)?;
         w.stream
-            .commit(to_ref, msg, base, &deletes, &files)
+            .commit(Some(to_ref), msg, base, &deletes, &w.files, poll)
             .and_then(|()| w.stream.out.flush())
-            .map_err(Fatal::Write)
+            .map_err(|e| match e.kind() {
+                // A cancelled commit has no `done`. Kill the importer instead
+                // of closing its input and reporting Git's premature EOF.
+                io::ErrorKind::Interrupted => Fatal::Capture(e.into()),
+                _ => Fatal::Write(e),
+            })
     });
-    let (flags, streamed) = (std::mem::take(&mut w.flags), w.streamed);
+    let (flags, streamed) = (std::mem::take(&mut w.flags), w.counts.bytes_streamed);
     drop(w);
     match walked {
         Ok(()) => {}
         Err(Fatal::Capture(e)) => {
-            // No `done` was sent, so the kill leaves no ref, and fast-import keeps none of
-            // the blobs it was sent (see `FastImport::kill`).
+            // No `done` was sent, so the kill leaves no ref. Objects already written
+            // by Git can remain unreferenced until cleanup.
             proc.kill();
             return Err(e);
         }
@@ -514,7 +549,7 @@ fn fast_import_error(e: GitError) -> CaptureError {
 
 /// Refuses a ref outside `refs/fusor/` or one that is not a plain ref name, so it can go into
 /// the stream unquoted.
-fn check_capture_ref(name: &str) -> Result<(), GitError> {
+pub(crate) fn check_capture_ref(name: &str) -> Result<(), GitError> {
     let refuse = || GitError::Refused(format!("{name:?} is not a capture ref under refs/fusor/"));
     let Some(rest) = name.strip_prefix("refs/fusor/") else {
         return Err(refuse());
@@ -575,6 +610,7 @@ struct Ignore {
     dirs: Vec<Gitignore>,
     info_exclude: Gitignore,
     excludes_file: Gitignore,
+    external: Vec<(PathBuf, Option<[u8; 32]>)>,
 }
 
 /// Bytes as text the `ignore` crate can take. Its matcher works on bytes, so valid UTF-8 is
@@ -614,17 +650,45 @@ pub(crate) fn add_rules(b: &mut GitignoreBuilder, data: &[u8], negations: bool) 
     }
 }
 
+fn rule_digest(data: &[u8]) -> [u8; 32] {
+    sha2::Sha256::digest(data).into()
+}
+
 impl Ignore {
     fn new(root: &Path, src: &IgnoreSources) -> Result<Ignore, CaptureError> {
-        let read = |p: &Path| match std::fs::read(p) {
-            Ok(d) => Ok(Some(d)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            // Dropping the user's rules would capture files they ignore.
-            Err(e) => Err(CaptureError::Io(io::Error::new(
-                e.kind(),
-                format!("{}: {e}", p.display()),
-            ))),
-        };
+        let mut external = Vec::new();
+        let mut ignore = Self::with_reader(root, src, |path| {
+            let bytes = Self::read_external(path)?;
+            external.push((path.to_owned(), bytes.as_deref().map(rule_digest)));
+            Ok(bytes)
+        })?;
+        ignore.external = external;
+        Ok(ignore)
+    }
+
+    fn read_external(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        read_rules_file(path, MAX_IGNORE_FILE)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    }
+
+    fn validate_external(&self) -> Result<(), CaptureError> {
+        for (path, digest) in &self.external {
+            if Self::read_external(path)?.as_deref().map(rule_digest) != *digest {
+                return Err(io::Error::other(format!(
+                    "Git rules file {} changed during capture",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn with_reader(
+        root: &Path,
+        src: &IgnoreSources,
+        mut read: impl FnMut(&Path) -> Result<Option<Vec<u8>>, CaptureError>,
+    ) -> Result<Ignore, CaptureError> {
         let mut ig = Ignore {
             root: root.to_path_buf(),
             icase: src.ignorecase,
@@ -632,26 +696,27 @@ impl Ignore {
             dirs: Vec::new(),
             info_exclude: Gitignore::empty(),
             excludes_file: Gitignore::empty(),
+            external: Vec::new(),
         };
         let mut b = ig.builder(root);
         for line in &src.extra {
             add_lines(&mut b, line.as_bytes());
         }
-        ig.extra = build(&b);
+        ig.extra = b.build().map_err(io::Error::other)?;
         let mut b = ig.builder(root);
         for p in &src.info_exclude {
             if let Some(d) = read(p)? {
                 add_lines(&mut b, &d);
             }
         }
-        ig.info_exclude = build(&b);
+        ig.info_exclude = b.build().map_err(io::Error::other)?;
         let mut b = ig.builder(root);
         if let Some(p) = &src.excludes_file
             && let Some(d) = read(p)?
         {
             add_lines(&mut b, &d);
         }
-        ig.excludes_file = build(&b);
+        ig.excludes_file = b.build().map_err(io::Error::other)?;
         Ok(ig)
     }
 
@@ -662,10 +727,19 @@ impl Ignore {
     }
 
     fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
+        self.ignored_with(path, is_dir, self.dirs.iter().rev())
+    }
+
+    fn ignored_with<'a>(
+        &'a self,
+        path: &[u8],
+        is_dir: bool,
+        dirs: impl Iterator<Item = &'a Gitignore>,
+    ) -> bool {
         let full = self.root.join(OsStr::from_bytes(path));
         let full = PathBuf::from(rule_text(full.as_os_str().as_bytes()));
         let sets = std::iter::once(&self.extra)
-            .chain(self.dirs.iter().rev())
+            .chain(dirs)
             .chain([&self.info_exclude, &self.excludes_file]);
         for set in sets {
             let m = set.matched(&full, is_dir);
@@ -744,8 +818,8 @@ fn quoted_len(path: &[u8]) -> u64 {
 
 /// The `fast-import` stream. Its only commands are `blob` and `commit`, with `M` and `D` file
 /// lines; paths are always C-quoted and payloads always exactly as long as their `data` line.
-pub(crate) struct Stream<'a> {
-    out: &'a mut dyn Write,
+pub(crate) struct Stream<W> {
+    out: W,
     next_mark: u64,
     /// Bytes still owed to the open blob's payload.
     owed: u64,
@@ -768,8 +842,8 @@ pub(crate) fn quote(path: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-impl<'a> Stream<'a> {
-    pub(crate) fn new(out: &'a mut dyn Write) -> Stream<'a> {
+impl<W: Write> Stream<W> {
+    pub(crate) fn new(out: W) -> Self {
         Stream {
             out,
             next_mark: 1,
@@ -811,36 +885,61 @@ impl<'a> Stream<'a> {
         self.out.write_all(b"\n")
     }
 
-    /// The commit: deletions first, so a path that changed between file and directory is
-    /// removed before its replacement is written.
+    /// Get the commit ID without asking fast-import to publish a ref. Git
+    /// can absolutize a ref lock's path even with a descriptor-pinned cwd.
+    fn private_commit(
+        &mut self,
+        msg: &str,
+        base: &GitSha,
+        files: &[FileLine],
+        poll: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.commit(None, msg, base, &[], files, poll)
+    }
+
+    /// Write deletions before replacements. With no destination ref, return
+    /// the commit mark and clear the temporary ref before ending the stream.
     fn commit(
         &mut self,
-        to_ref: &str,
+        to_ref: Option<&str>,
         msg: &str,
         base: &GitSha,
         deletes: &[Vec<u8>],
         files: &[FileLine],
+        mut poll: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
+        let return_mark = to_ref.is_none();
+        let to_ref = to_ref.unwrap_or("refs/fusor/import");
+        writeln!(self.out, "commit {to_ref}")?;
+        if return_mark {
+            writeln!(self.out, "mark :{}", self.next_mark)?;
+        }
         let (name, email) = HARNESS_IDENT;
         let when = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         write!(
             self.out,
-            "commit {to_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n",
+            "committer {name} <{email}> {when} +0000\ndata {}\n",
             msg.len()
         )?;
         self.out.write_all(msg.as_bytes())?;
         write!(self.out, "\nfrom {base}\n")?;
         let mut line = Vec::new();
-        for path in deletes {
+        for (i, path) in deletes.iter().enumerate() {
+            if i % 256 == 255 {
+                poll()?;
+            }
             line.clear();
             line.extend_from_slice(b"D ");
             quote(path, &mut line);
             line.push(b'\n');
             self.out.write_all(&line)?;
         }
-        for f in files {
+        for (i, f) in files.iter().enumerate() {
+            if i % 256 == 255 {
+                poll()?;
+            }
             line.clear();
             match &f.data {
                 DataRef::Object(sha) => write!(line, "M {:o} {sha} ", f.mode)?,
@@ -849,6 +948,11 @@ impl<'a> Stream<'a> {
             quote(&f.path, &mut line);
             line.push(b'\n');
             self.out.write_all(&line)?;
+        }
+        if return_mark {
+            write!(self.out, "\nget-mark :{}\nreset {to_ref}\n", self.next_mark)?;
+        } else {
+            poll()?;
         }
         // With `--done`, a stream that ends before this line commits nothing.
         self.out.write_all(b"\ndone\n")
@@ -930,18 +1034,18 @@ struct Walker<'a, 'h> {
     ignore: Ignore,
     format: ObjectFormat,
     caps: Caps,
-    stream: Stream<'a>,
+    stream: Stream<&'a mut dyn Write>,
     files: Vec<FileLine>,
     /// Base paths the commit already accounts for; the rest are deleted.
     accounted: BTreeSet<Vec<u8>>,
     flags: Vec<Flag>,
     /// A flag past [`MAX_FLAGS`] was raised.
     too_many_flags: bool,
-    /// Content bytes streamed.
-    streamed: u64,
+    progress: &'h mut dyn FnMut(Progress) -> bool,
+    counts: Progress,
+    rule_checks: Vec<DirectoryRules>,
     /// Bytes charged to the total cap: content plus each line's path and overhead.
     charged: u64,
-    entries_seen: u64,
     root_dev: u64,
     hook: &'h mut dyn FnMut(&Path),
     new_file: &'h mut NewFileAttrs<'h>,
@@ -971,11 +1075,6 @@ fn flag_path(f: &Flag) -> Option<&Path> {
         | Flag::Filtered { path, .. } => Some(path),
         _ => None,
     }
-}
-
-/// Whether an entry lies on another filesystem than the tree's root.
-fn crosses_device(root_dev: u64, st: &Stat) -> bool {
-    st.dev != root_dev
 }
 
 /// Attributes git uses only to show, diff, merge or archive content, never to convert it.
@@ -1053,9 +1152,9 @@ pub(crate) fn read_rules_at(dir: &Dir, name: &[u8], cap: u64) -> io::Result<Opti
 /// so no text is kept.
 ///
 /// The exact name is read as [`read_rules_at`] reads it, and an error says why it cannot be
-/// read safely, one on another device than `root_dev` included: a FUSE or stalled remote
+/// read safely, including one across a mount boundary: a FUSE or stalled remote
 /// mount could block the read. An alias gives nothing when it is not a file, is on another
-/// device, cannot be read, or would take the aliases past `cap` bytes together: the walk
+/// mount, cannot be read, or would take the aliases past `cap` bytes together: the walk
 /// flags the first and holds the tree under the others ([`AliasBudget`]), so no macro it
 /// might define can let a file through.
 pub(crate) fn root_macros(
@@ -1078,11 +1177,11 @@ pub(crate) fn root_macros(
             Err(e) if exact => return Err(e),
             Err(_) => continue,
         };
-        if crosses_device(root_dev, &st) {
-            if exact {
-                return Err(io::Error::other("is on another filesystem"));
-            }
-            continue;
+        match dir.crosses_mount(name, root_dev, &st) {
+            Ok(false) => {}
+            Ok(true) if exact => return Err(io::Error::other("is on another filesystem or mount")),
+            Err(e) if exact => return Err(e),
+            _ => continue,
         }
         if !exact && budget.charge(st.size).is_err() {
             continue;
@@ -1094,12 +1193,11 @@ pub(crate) fn root_macros(
     Ok(found)
 }
 
-/// Reads a rules file outside the tree (`info/attributes`, the user's global attributes
-/// file), which git follows through a link: opened `O_NONBLOCK | O_NOCTTY`, so a FIFO cannot
-/// block, then required by `fstat` to be a regular file of at most `cap` bytes. `None` if
-/// there is none.
+/// Git follows links to external ignore and attribute files. Open non-blocking so a FIFO
+/// cannot stall the read. Accept regular files up to `cap` bytes and the null device
+/// (empty rules). A missing source gives `None`.
 pub(crate) fn read_rules_file(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     let f = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
@@ -1109,14 +1207,20 @@ pub(crate) fn read_rules_file(path: &Path, cap: u64) -> io::Result<Option<Vec<u8
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let st = walk::fstat(&f)?;
-    if st.kind != Kind::File {
+    let st = f.metadata()?;
+    if st.file_type().is_char_device() {
+        let null = std::fs::metadata("/dev/null")?;
+        if null.file_type().is_char_device() && st.rdev() == null.rdev() {
+            return Ok(Some(Vec::new()));
+        }
+    }
+    if !st.is_file() {
         return Err(io::Error::other("is not a regular file"));
     }
-    if st.size > cap {
+    if st.len() > cap {
         return Err(io::Error::other(format!("is over {cap} bytes")));
     }
-    read_whole(&f, st.size).map(Some)
+    read_whole(&f, st.len()).map(Some)
 }
 
 /// Git's blanks in an attributes file: a form feed or other ASCII white space is not one.
@@ -1224,6 +1328,21 @@ fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 impl Walker<'_, '_> {
+    fn report(&mut self) -> io::Result<()> {
+        // reserve() charges the entire blob before the first chunk is sent.
+        let mut counts = self.counts;
+        counts.bytes_streamed -= self.stream.owed;
+        counts.report(self.progress)
+    }
+
+    fn read_chunk(&mut self, len: usize) -> Result<(), Fatal> {
+        self.counts.bytes_read += len as u64;
+        if len == CHUNK {
+            self.report().map_err(|e| Fatal::Capture(e.into()))?;
+        }
+        Ok(())
+    }
+
     /// Records a flag, charging its path and [`LINE_OVERHEAD`] to the total cap like a stream
     /// line. Past [`MAX_FLAGS`] it is not kept but marks the capture for refusal, which
     /// [`Walker::check_charged`] enforces with the total cap.
@@ -1346,12 +1465,22 @@ impl Walker<'_, '_> {
         if prefix.is_empty() {
             (self.hook)(Path::new(""));
         }
-        let budget = self.caps.entries.saturating_sub(self.entries_seen);
-        let names = match dir.names(usize::try_from(budget).unwrap_or(usize::MAX)) {
+        let budget = self.caps.entries.saturating_sub(self.counts.entries);
+        let names = dir.names_while(usize::try_from(budget).unwrap_or(usize::MAX), || {
+            self.counts.entries += 1;
+            if self.counts.entries % 256 == 1 {
+                self.report()?;
+            }
+            Ok(())
+        });
+        let names = match names {
             Ok(n) => n,
-            // The root unreadable, or descriptors exhausted: R4-1 cannot hold for what was not
-            // seen, so nothing is committed.
-            Err(e) if prefix.is_empty() || walk::exhausted(&e) => {
+            // Cancellation in a subdirectory must abort the whole capture too.
+            Err(e)
+                if prefix.is_empty()
+                    || walk::exhausted(&e)
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
                 return Err(Fatal::Capture(CaptureError::Io(e)));
             }
             Err(e) => {
@@ -1361,8 +1490,7 @@ impl Walker<'_, '_> {
                 return Ok(());
             }
         };
-        self.entries_seen += names.len() as u64;
-        if self.entries_seen > self.caps.entries {
+        if self.counts.entries > self.caps.entries {
             return Err(Fatal::Capture(CaptureError::EntryCap {
                 cap: self.caps.entries,
             }));
@@ -1373,6 +1501,8 @@ impl Walker<'_, '_> {
         // are picked with the filesystems' own fold ([`fold::rules_fold_bytes`]: case, canonical
         // normalization and HFS+'s ignored code points), no wider, so a name no filesystem
         // serves as `.gitignore` (`\u{ff0e}gitignore`) cannot change what is captured.
+        let mut checks = DirectoryRules::new(dir, &path_buf(prefix), depth, &names)
+            .map_err(|e| Fatal::Capture(e.into()))?;
         let mut read = Vec::new();
         // An alias whose rules cannot be read safely leaves out every untracked path in this
         // directory, as if ignored: its rules are unknown, and keeping the directory at its
@@ -1383,7 +1513,7 @@ impl Walker<'_, '_> {
             .iter()
             .filter(|n| !in_ignored && fold::rules_fold_bytes(n) == ".gitignore");
         for name in ignore_files {
-            match self.read_gitignore(dir, prefix, name, &mut budget)? {
+            match self.read_gitignore(dir, prefix, name, &mut budget, &mut checks)? {
                 Rules::Read(gi) => read.push(gi),
                 Rules::None => {}
                 // Keeping the whole tree at its base would look like "no changes", so at the
@@ -1417,13 +1547,16 @@ impl Walker<'_, '_> {
                 .iter()
                 .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
             {
-                if let Some(reason) = self.check_attributes(dir, prefix, name, &mut budget)? {
+                if let Some(reason) =
+                    self.check_attributes(dir, prefix, name, &mut budget, &mut checks)?
+                {
                     self.attrs_taint.push(reason);
                     tainted = true;
                     break;
                 }
             }
         }
+        self.rule_checks.push(checks);
         let result = self.walk_names(dir, prefix, &names, in_ignored || unknown_rules, depth);
         if tainted {
             self.attrs_taint.pop();
@@ -1441,7 +1574,10 @@ impl Walker<'_, '_> {
         depth: usize,
     ) -> Result<(), Fatal> {
         let mut embedded = false;
-        for name in names {
+        for (i, name) in names.iter().enumerate() {
+            if i % 256 == 0 {
+                self.report().map_err(|e| Fatal::Capture(e.into()))?;
+            }
             let path = join(prefix, name);
             match gitname::classify(name) {
                 GitName::Exact => {
@@ -1485,7 +1621,7 @@ impl Walker<'_, '_> {
     /// Reads `<prefix><name>` (a `.gitignore`, spelled as listed) as data through `dir`. Like
     /// git, never through a link: a symlinked one is flagged and not followed (the link itself
     /// is captured as a link), and the directory is walked without it. Rules that cannot be
-    /// read safely (on another device, over the size cap, not a regular file, changed or
+    /// read safely (across a mount, over the size cap, not a regular file, changed or
     /// unreadable) are never read and keep the whole directory at its base: walking it without
     /// them could capture what they ignore. For an alias (a name not spelled exactly
     /// `.gitignore`) such rules leave out every untracked path in the directory instead, and
@@ -1497,6 +1633,7 @@ impl Walker<'_, '_> {
         prefix: &[u8],
         name: &[u8],
         budget: &mut AliasBudget,
+        checks: &mut DirectoryRules,
     ) -> Result<Rules, Fatal> {
         let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
@@ -1510,18 +1647,23 @@ impl Walker<'_, '_> {
             };
             let st = dir.lstat(name).map_err(unreadable)?;
             if name != b".gitignore" && !matches!(st.kind, Kind::File | Kind::Symlink) {
+                checks.record(name, st, None);
                 self.refuse(&path, ALIAS_NOT_A_FILE);
                 return Ok(Rules::None);
             }
-            if crosses_device(self.root_dev, &st) {
+            if dir
+                .crosses_mount(name, self.root_dev, &st)
+                .map_err(unreadable)?
+            {
                 self.flag(Flag::CrossDevice {
                     path: path_buf(&path),
                 });
-                return Ok(Rules::KeepBase("is on another filesystem".into()));
+                return Ok(Rules::KeepBase("is on another filesystem or mount".into()));
             }
             match st.kind {
                 Kind::File => {}
                 Kind::Symlink => {
+                    checks.record(name, st, None);
                     self.flag(Flag::Symlink {
                         path: path_buf(&path),
                     });
@@ -1553,6 +1695,7 @@ impl Walker<'_, '_> {
             if !ok {
                 return Err(refuse("changed while being read"));
             }
+            checks.record(name, fst, Some(&data));
             let mut b = self
                 .ignore
                 .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
@@ -1590,6 +1733,7 @@ impl Walker<'_, '_> {
         prefix: &[u8],
         name: &[u8],
         budget: &mut AliasBudget,
+        checks: &mut DirectoryRules,
     ) -> Result<Option<String>, Fatal> {
         let path = join(prefix, name);
         let shown = String::from_utf8_lossy(&path).into_owned();
@@ -1598,15 +1742,19 @@ impl Walker<'_, '_> {
             let st = dir.lstat(name)?;
             // Only a directory: git reads a FIFO alias (`check-attr` gives its filter).
             if name != b".gitattributes" && st.kind == Kind::Dir {
+                checks.record(name, st, None);
                 self.refuse(&path, ALIAS_NOT_A_FILE);
                 return Ok(None);
             }
-            if crosses_device(self.root_dev, &st) {
-                return Err(Skip::Refuse("is on another filesystem".into()));
+            if dir.crosses_mount(name, self.root_dev, &st)? {
+                return Err(Skip::Refuse("is on another filesystem or mount".into()));
             }
             match st.kind {
                 Kind::File => {}
-                Kind::Symlink => return Ok(None),
+                Kind::Symlink => {
+                    checks.record(name, st, None);
+                    return Ok(None);
+                }
                 _ => return Err(Skip::Refuse("is not a regular file".into())),
             }
             if st.size > cap {
@@ -1628,6 +1776,7 @@ impl Walker<'_, '_> {
             })? {
                 return Err(Skip::Refuse("changed while being read".into()));
             }
+            checks.record(name, fst, Some(&data));
             let mut h = Hasher::blob(self.format, data.len() as u64);
             h.update(&data);
             // Only the exact name is exempt when committed: `check-attr --source=<base>` reads
@@ -1698,7 +1847,7 @@ impl Walker<'_, '_> {
         // A mount point inside the tree (a FUSE or bind mount) is never entered or read: its
         // reads can block, and it can serve content from outside the tree. An ignored one
         // (a `node_modules` volume) was left out above without a flag.
-        if crosses_device(self.root_dev, &st) {
+        if dir.crosses_mount(name, self.root_dev, &st)? {
             self.flag(Flag::CrossDevice {
                 path: path_buf(path),
             });
@@ -1831,6 +1980,7 @@ impl Walker<'_, '_> {
             return Ok(None);
         }
         let target = dir.readlink(name)?;
+        self.counts.bytes_read += target.len() as u64;
         if target.len() as u64 > self.caps.per_file {
             self.oversize(path);
             return Ok(None);
@@ -1872,7 +2022,7 @@ impl Walker<'_, '_> {
                 cap: self.caps.total_streamed,
             })));
         }
-        self.streamed += len;
+        self.counts.bytes_streamed += len;
         self.charged = charged;
         Ok(())
     }
@@ -1915,7 +2065,7 @@ impl Walker<'_, '_> {
                 let mut h = Hasher::blob(format, len);
                 if !read_exact_len(&f, len, |b| {
                     h.update(b);
-                    Ok(())
+                    self.read_chunk(b.len())
                 })? {
                     return Err(Skip::Refuse("changed during capture".into()));
                 }
@@ -1952,14 +2102,18 @@ impl Walker<'_, '_> {
             .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
         let mut h = Hasher::blob(format, len);
         let mut scan = SecretScan::new(self.scanner);
-        let stream = &mut self.stream;
         let read = read_exact_len(&f, len, |b| {
             h.update(b);
             scan.push(b);
-            stream.payload(b).map_err(Fatal::Write)
+            self.stream.payload(b).map_err(Fatal::Write)?;
+            self.read_chunk(b.len())
         });
-        // Whatever happened, the payload is completed to its declared length.
-        stream
+        // A fatal error stops the importer. Otherwise keep its framing intact
+        // even if the file grew or shrank under us.
+        if let Err(Skip::Fatal(e)) = read {
+            return Err(Skip::Fatal(e));
+        }
+        self.stream
             .end_blob()
             .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
         let consistent = read? && first.is_none_or(|id| id == h.finish());
@@ -2048,10 +2202,9 @@ mod device_tests {
         assert!(ok, "git {args:?}");
     }
 
-    #[test]
-    fn entries_on_another_device_are_never_entered_and_keep_their_base() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tmp = tmp.path().canonicalize().unwrap();
+    fn device_fixture() -> (tempfile::TempDir, std::path::PathBuf, HarnessRepo) {
+        let fixture = tempfile::tempdir().unwrap();
+        let tmp = fixture.path().canonicalize().unwrap();
         let home = tmp.join("home");
         let repo = tmp.join("u");
         std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -2063,6 +2216,46 @@ mod device_tests {
         git(&repo, &home, &["commit", "-q", "-m", "base"]);
         let user = UserRepo::discover_with(&repo, UserEnv::isolated(&home)).unwrap();
         let h = HarnessRepo::open_or_create(&tmp.join("fusor"), &user).unwrap();
+        (fixture, repo, h)
+    }
+
+    #[test]
+    fn same_device_mounts_keep_the_base_without_failing_rule_validation() {
+        use crate::walk::TEST_MOUNT;
+        use std::os::unix::fs::MetadataExt;
+
+        let (_tmp, repo, h) = device_fixture();
+        let base = h.resolve("HEAD").unwrap().unwrap();
+        std::fs::write(repo.join("src/.gitignore"), "*.log\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "withheld").unwrap();
+        std::fs::write(repo.join("a.txt"), "changed").unwrap();
+        for (i, path) in ["src", "src/.gitignore"].into_iter().enumerate() {
+            let st = std::fs::metadata(repo.join(path)).unwrap();
+            TEST_MOUNT.set(Some((st.dev(), st.ino())));
+            let result = super::capture(
+                &h,
+                &repo,
+                &base,
+                &format!("refs/fusor/capture/{i}"),
+                &IgnoreSources::default(),
+                &BTreeMap::new(),
+                Caps::default(),
+                "capture",
+                &fusor_secrets::Scanner::empty(),
+            );
+            TEST_MOUNT.set(None);
+            let c = result.unwrap();
+            assert!(c.flags.contains(&Flag::CrossDevice { path: path.into() }));
+            let files = h.ls_tree(&c.tree).unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(h.read_blob(&files[0].sha).unwrap(), b"changed");
+            assert_eq!(h.read_blob(&files[1].sha).unwrap(), b"x\n");
+        }
+    }
+
+    #[test]
+    fn entries_on_another_device_are_never_entered_and_keep_their_base() {
+        let (_tmp, repo, h) = device_fixture();
         let base = h.resolve("HEAD").unwrap().unwrap();
         // Changes the walk must not see.
         std::fs::write(repo.join("a.txt"), b"changed\n").unwrap();
@@ -2090,6 +2283,7 @@ mod device_tests {
             Some(u64::MAX),
             None,
             None,
+            &mut |_| true,
         )
         .unwrap();
         let base_tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
@@ -2124,6 +2318,7 @@ mod device_tests {
             None,
             None,
             None,
+            &mut |_| true,
         )
         .unwrap();
         assert!(c.flags.is_empty(), "{:?}", c.flags);
@@ -2167,6 +2362,7 @@ mod device_tests {
             Some(u64::MAX),
             None,
             None,
+            &mut |_| true,
         );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .unwrap();
@@ -2186,6 +2382,17 @@ mod device_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_rules_recognize_the_null_device_through_a_link_but_reject_other_devices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rules");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert_eq!(super::read_rules_file(&path, 0).unwrap(), Some(vec![]));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        let err = super::read_rules_file(&path, 0).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
 
     /// A tree root holding `files` (name, bytes), opened as the walk opens it.
     fn root_with(files: &[(&str, &[u8])]) -> (tempfile::TempDir, crate::walk::Dir, u64) {
@@ -2314,11 +2521,12 @@ mod tests {
         }
         let deletes: Vec<Vec<u8>> = names.iter().map(|n| n.to_vec()).collect();
         s.commit(
-            "refs/fusor/capture/s/t/1",
+            Some("refs/fusor/capture/s/t/1"),
             "msg\noption x\n",
             &base,
             &deletes,
             &files,
+            || Ok(()),
         )
         .unwrap();
         out

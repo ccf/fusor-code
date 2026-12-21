@@ -50,6 +50,110 @@ pub struct UserRepo {
     common_dir: PathBuf,
 }
 
+/// Only the first two sources may use private history. Discovery errors stay errors.
+#[derive(Debug, Clone)]
+pub(crate) enum SourceRepo {
+    Plain,
+    Unborn(UserRepo, String),
+    Committed(UserRepo),
+}
+
+/// Classify the entire trusted root. Discovery that reaches another work tree
+/// must not expand the walk or treat a subdirectory as independent of its repo.
+pub(crate) fn classify(root: &Path, env: UserEnv) -> Result<SourceRepo, GitError> {
+    let refused = || {
+        GitError::Refused(format!(
+            "cannot verify the Git metadata for {}",
+            root.display()
+        ))
+    };
+    let mut marker = false;
+    for dir in root.ancestors() {
+        match dir.join(".git").symlink_metadata() {
+            Ok(m) if dir == root && (m.is_file() || m.is_dir()) => {
+                marker = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(refused()),
+        }
+    }
+    let source = UserRepo::probe(root, env, |repo| {
+        format!(
+            "cannot verify HEAD as a commit or an unborn branch for a snapshot of {}",
+            repo.root.display()
+        )
+    })?;
+    match source.user() {
+        None if !marker => Ok(source),
+        Some(user) if marker && user.root() == root => Ok(source),
+        _ => Err(refused()),
+    }
+}
+
+/// Even a dangling .git link rules out a plain folder. A damaged bare repo
+/// (including one with no HEAD) can be invisible to discovery. Two of its
+/// three structural entries suffice for uncertainty.
+fn no_git_metadata(dir: &Path) -> bool {
+    let mut entries = 0;
+    for name in [".git", "HEAD", "refs", "objects"] {
+        match dir.join(name).symlink_metadata() {
+            Ok(_) if name == ".git" => return false,
+            Ok(_) => entries += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    entries < 2
+}
+
+impl SourceRepo {
+    pub(crate) fn user(&self) -> Option<&UserRepo> {
+        match self {
+            Self::Plain => None,
+            Self::Unborn(user, _) | Self::Committed(user) => Some(user),
+        }
+    }
+
+    /// Resolve locations only. The bounded walk must distinguish a missing file
+    /// from an unsafe one, even for the implicit XDG defaults.
+    pub(crate) fn rules(
+        &self,
+        root: &Path,
+        env: &UserEnv,
+    ) -> Result<(IgnoreSources, Vec<PathBuf>), GitError> {
+        let user = self.user();
+        let get = |key: &str, ty: &str| match user {
+            Some(repo) => repo.git.config_get(key, Some(ty)),
+            None => env.folder_config(root, key, ty),
+        };
+        let info = |name: &str| user.map(|repo| repo.common_dir.join("info").join(name));
+        let global = |key: &str, name: &str| -> Result<_, GitError> {
+            Ok(match get(key, "path")? {
+                Some(v) => Some(root.join(v)),
+                None => default_rules(env, name),
+            })
+        };
+        let mut attrs: Vec<_> = info("attributes").into_iter().collect();
+        attrs.extend(global("core.attributesFile", "attributes")?);
+        let rules = IgnoreSources {
+            info_exclude: info("exclude").into_iter().collect(),
+            excludes_file: global("core.excludesFile", "ignore")?,
+            ignorecase: get("core.ignorecase", "bool")?.as_deref() == Some("true"),
+            extra: Vec::new(),
+        };
+        Ok((rules, attrs))
+    }
+}
+
+fn default_rules(env: &UserEnv, name: &str) -> Option<PathBuf> {
+    let base = match env.xdg_config_home() {
+        Some(x) => x.to_path_buf(),
+        None => env.home()?.join(".config"),
+    };
+    Some(base.join("git").join(name))
+}
+
 impl UserRepo {
     /// Finds the repo holding `project_root`, with the process's `HOME`, `XDG_CONFIG_HOME` and
     /// git config variables, and refuses the repos in Ruling 40. A git older than
@@ -65,29 +169,25 @@ impl UserRepo {
     }
 
     fn discover_in(project_root: &Path, env: UserEnv) -> Result<UserRepo, GitError> {
+        match Self::probe(project_root, env, Self::no_commits)? {
+            SourceRepo::Committed(repo) => Ok(repo),
+            SourceRepo::Unborn(repo, _) => Err(GitError::NoCommits(repo.no_commits())),
+            SourceRepo::Plain => Err(GitError::NotAWorkTree(format!(
+                "{} is not inside a git work tree",
+                project_root.display()
+            ))),
+        }
+    }
+
+    fn probe(
+        project_root: &Path,
+        env: UserEnv,
+        head_refusal: fn(&Self) -> String,
+    ) -> Result<SourceRepo, GitError> {
         // Before discovery, whose `rev-parse --path-format` needs git 2.31, so an old git
         // gets the version message rather than "not a work tree".
         runner::require_git_version()?;
-        // A damaged repository or one git refuses to open does not need `git init`.
-        // So a `.git` entry in the root or in any directory above it keeps the refusal:
-        // a directory, a file or a link, dangling or not. The walk reads each entry
-        // itself, follows no link and ends at the filesystem root. Nor does a repository
-        // git finds but that has no work tree here (a bare one) need it. Only a definite
-        // absence gets that advice.
-        let no_git_entry = |dir: &Path| {
-            matches!(dir.join(".git").symlink_metadata(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        };
-        let no_tree = |reason| {
-            if project_root.ancestors().all(no_git_entry)
-                && UserGit::discovery(&env, project_root, &["--git-dir"]).is_err()
-            {
-                GitError::NotAWorkTree(reason)
-            } else {
-                GitError::Refused(reason)
-            }
-        };
-        let out = UserGit::discovery(
+        let out = match UserGit::discovery(
             &env,
             project_root,
             &[
@@ -96,16 +196,28 @@ impl UserRepo {
                 "--git-common-dir",
                 "--show-toplevel",
             ],
-        )
-        .map_err(|e| {
-            no_tree(format!(
-                "{} is not inside a git work tree: {e}",
-                project_root.display()
-            ))
-        })?;
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                let reason = format!(
+                    "{} is not inside a git work tree: {e}",
+                    project_root.display()
+                );
+                // Git's C-locale no-repository diagnosis only. A refusal, a failed
+                // spawn, a signal or unreadable output cannot prove absence.
+                let absent = matches!(&e, GitError::Failed { code: Some(128), stderr, .. }
+                    if stderr.trim_end() == "fatal: not a git repository (or any of the parent directories): .git"
+                    || (stderr.starts_with("fatal: not a git repository (or any parent up to mount point ")
+                        && stderr.trim_end().ends_with("Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).")));
+                if absent && project_root.ancestors().all(no_git_metadata) {
+                    return Ok(SourceRepo::Plain);
+                }
+                return Err(GitError::Refused(reason));
+            }
+        };
         let lines: Vec<&str> = out.lines().collect();
         let [git_dir, common_dir, root] = lines[..] else {
-            return Err(no_tree(format!(
+            return Err(GitError::Refused(format!(
                 "{} is not inside a git work tree",
                 project_root.display()
             )));
@@ -116,11 +228,30 @@ impl UserRepo {
             common_dir: Path::new(common_dir).canonicalize()?,
         };
         repo.refuse_unsupported()?;
-        Ok(repo)
+        match repo.git.rev_parse(&["--verify", "-q", "HEAD^{commit}"]) {
+            Ok(id) if GitSha::parse(&id).is_ok() => Ok(SourceRepo::Committed(repo)),
+            // Quiet verification can still emit config warnings. Exit 1 calls
+            // for checking the symbolic branch and its missing target.
+            Err(GitError::Failed { code: Some(1), .. }) => {
+                let branch = repo
+                    .git
+                    .unborn_branch(&repo.common_dir)
+                    .map_err(|_| GitError::Refused(head_refusal(&repo)))?;
+                Ok(SourceRepo::Unborn(repo, branch))
+            }
+            _ => Err(GitError::Refused(head_refusal(&repo))),
+        }
+    }
+
+    fn no_commits(&self) -> String {
+        format!(
+            "{} has no commits yet; delegation needs a commit to start from",
+            self.root.display()
+        )
     }
 
     /// Ruling 40: partial clones, sparse checkouts and `core.autocrlf=true` are refused until
-    /// tested. A repo with no commits is refused too, since nothing can be fed from it.
+    /// tested. These checks apply before the first commit too.
     fn refuse_unsupported(&self) -> Result<(), GitError> {
         let refuse = |what: &str| {
             Err(GitError::Refused(format!(
@@ -128,25 +259,6 @@ impl UserRepo {
                 self.root.display()
             )))
         };
-        if self
-            .git
-            .rev_parse(&["--verify", "-q", "HEAD^{commit}"])
-            .is_err()
-        {
-            let reason = format!(
-                "{} has no commits yet; delegation needs a commit to start from",
-                self.root.display()
-            );
-            // Only an unborn branch has no `HEAD` to resolve at all. A `HEAD` that
-            // resolves to a commit git cannot read is damage, and a first commit is not
-            // its cure.
-            let unborn = self.git.rev_parse(&["--verify", "-q", "HEAD"]).is_err();
-            return Err(if unborn {
-                GitError::NoCommits(reason)
-            } else {
-                GitError::Refused(reason)
-            });
-        }
         let promisor = self
             .git
             .config_get_regexp(r"^remote\..*\.promisor$")?
@@ -227,7 +339,7 @@ impl UserRepo {
     pub fn ignore_sources(&self) -> Result<IgnoreSources, GitError> {
         let excludes_file = match self.git.config_get("core.excludesFile", Some("path"))? {
             Some(v) => Some(self.root.join(v)),
-            None => self.default_excludes_file(),
+            None => default_rules(self.git.env(), "ignore").filter(|p| p.is_file()),
         };
         let ignorecase = self
             .git
@@ -248,23 +360,9 @@ impl UserRepo {
         let mut files = vec![self.common_dir.join("info").join("attributes")];
         match self.git.config_get("core.attributesFile", Some("path"))? {
             Some(v) => files.push(self.root.join(v)),
-            None => {
-                let base = match self.git.env().xdg_config_home() {
-                    Some(x) => Some(x.to_path_buf()),
-                    None => self.git.env().home().map(|h| h.join(".config")),
-                };
-                files.extend(base.map(|b| b.join("git").join("attributes")));
-            }
+            None => files.extend(default_rules(self.git.env(), "attributes")),
         }
         Ok(files)
-    }
-
-    fn default_excludes_file(&self) -> Option<PathBuf> {
-        let base = match self.git.env().xdg_config_home() {
-            Some(x) => x.to_path_buf(),
-            None => self.git.env().home()?.join(".config"),
-        };
-        Some(base.join("git").join("ignore")).filter(|p| p.is_file())
     }
 
     /// Rule 4: the in-tree program paths of every command-valued git setting in effect for the
@@ -593,4 +691,165 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn git(root: &Path, args: &[&str]) {
+        let mut cmd = runner::base_command(root);
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", root)
+            .args(args);
+        runner::run_checked(cmd, None).unwrap();
+    }
+
+    #[test]
+    fn plain_folder_rules_include_personal_defaults_even_for_a_dangling_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let root = home.join("work");
+        let defaults = home.join(".config/git");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&defaults).unwrap();
+        symlink("missing", defaults.join("ignore")).unwrap();
+        let env = UserEnv::isolated(&home);
+        let source = classify(&root, env.clone()).unwrap();
+        assert!(matches!(source, SourceRepo::Plain));
+        let (rules, attrs) = source.rules(&root, &env).unwrap();
+        assert_eq!(rules.excludes_file, Some(defaults.join("ignore")));
+        assert!(rules.info_exclude.is_empty());
+        assert_eq!(attrs, [defaults.join("attributes")]);
+
+        fs::write(
+            home.join(".gitconfig"),
+            "[core]\nexcludesFile = ~/exclude\nattributesFile = ~/attrs\nignorecase = true\n",
+        )
+        .unwrap();
+        let (rules, attrs) = source.rules(&root, &env).unwrap();
+        assert!(rules.ignorecase);
+        assert_eq!(rules.excludes_file, Some(home.join("exclude")));
+        assert_eq!(attrs, [home.join("attrs")]);
+        // A quoted trailing newline is part of the pathname.
+        fs::write(
+            home.join(".gitconfig"),
+            "[core]\nexcludesFile = \"~/exclude\\n\"\n",
+        )
+        .unwrap();
+        let (rules, _) = source.rules(&root, &env).unwrap();
+        assert_eq!(rules.excludes_file, Some(home.join("exclude\n")));
+        fs::write(home.join(".gitconfig"), "[bad").unwrap();
+        assert!(source.rules(&root, &env).is_err());
+    }
+
+    #[test]
+    fn deprecation_warnings_do_not_change_discovery_or_hide_an_unborn_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = UserEnv::isolated(&root);
+        git(&root, &["init", "-q", "-b", "main"]);
+        // Git can warn about this global setting even in rev-parse --quiet.
+        fs::write(root.join(".gitconfig"), "[core]\nfsyncObjectFiles = true\n").unwrap();
+        assert!(matches!(
+            classify(&root, env.clone()).unwrap(),
+            SourceRepo::Unborn(_, branch) if branch == "refs/heads/main"
+        ));
+        let expected = format!(
+            "{} has no commits yet; delegation needs a commit to start from",
+            root.display()
+        );
+        assert!(matches!(
+            UserRepo::discover_with(&root, env.clone()),
+            Err(GitError::NoCommits(msg)) if msg == expected
+        ));
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+        );
+        let repo = UserRepo::discover_with(&root, env.clone()).unwrap();
+        let SourceRepo::Committed(source) = classify(&root, env).unwrap() else {
+            panic!("expected a committed checkout")
+        };
+        assert_eq!(repo.root(), root);
+        assert_eq!(repo.head().unwrap(), source.head().unwrap());
+    }
+
+    #[test]
+    fn snapshot_refusal_for_a_broken_head_does_not_recommend_a_first_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join(".git/refs/heads/main"), "a".repeat(40)).unwrap();
+        let error = classify(&root, UserEnv::isolated(&root))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("snapshot") && error.contains("HEAD"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("delegation") && !error.contains("no commits"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unborn_requires_a_missing_branch_target_and_a_supported_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let classify_here = || classify(&root, UserEnv::isolated(&root));
+        git(&root, &["init", "-q", "-b", "main"]);
+        let SourceRepo::Unborn(repo, branch) = classify_here().unwrap() else {
+            panic!()
+        };
+        assert_eq!(branch, "refs/heads/main");
+        assert_eq!(repo.root(), root);
+        git(&root, &["config", "core.sparseCheckout", "true"]);
+        assert!(classify_here().is_err());
+        git(&root, &["config", "--unset", "core.sparseCheckout"]);
+        for value in ["invalid", "ref: refs/heads/missing", &"a".repeat(40)] {
+            fs::write(root.join(".git/refs/heads/main"), value).unwrap();
+            assert!(classify_here().is_err(), "{value}");
+        }
+        fs::remove_file(root.join(".git/refs/heads/main")).unwrap();
+        for value in [
+            "ref: refs/tags/unknown",
+            "ref: refs/heads/x..y",
+            &"b".repeat(40),
+        ] {
+            fs::write(root.join(".git/HEAD"), value).unwrap();
+            assert!(classify_here().is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn refusal_or_damage_does_not_turn_a_repository_into_a_plain_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let classify_here = || classify(&root, UserEnv::isolated(&root));
+        symlink("missing", root.join(".git")).unwrap();
+        assert!(classify_here().is_err());
+        fs::remove_file(root.join(".git")).unwrap();
+        git(&root, &["init", "-q", "--bare"]);
+        assert!(classify_here().is_err());
+        fs::remove_file(root.join("HEAD")).unwrap();
+        assert!(classify_here().is_err());
+        assert!(matches!(
+            UserRepo::discover_with(&root, UserEnv::isolated(&root)),
+            Err(GitError::Refused(_))
+        ));
+    }
 }

@@ -966,11 +966,13 @@ version = "0.6.0"
 dependencies = [
  "caseless",
  "fastrand",
+ "fusor-config",
  "fusor-git",
  "fusor-protocol",
  "fusor-secrets",
  "ignore",
  "libc",
+ "rustix",
  "sha1",
  "sha2 0.11.1",
  "tempfile",

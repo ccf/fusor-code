@@ -63,8 +63,29 @@ impl LandingLock {
     /// Takes the lock, blocking, for tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn for_tests(fusor_dir: &Path, user: &UserRepo) -> io::Result<LandingLock> {
+        Self::blocking(fusor_dir, user, || true)
+    }
+
+    /// Synchronous snapshots run off the async runtime, but must still honour
+    /// cancellation while another session holds the landing lock.
+    pub(crate) fn blocking(
+        fusor_dir: &Path,
+        user: &UserRepo,
+        mut keep_waiting: impl FnMut() -> bool,
+    ) -> io::Result<LandingLock> {
         let file = open(fusor_dir, user)?;
-        file.lock()?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::Error(e)) => return Err(e),
+                Err(TryLockError::WouldBlock) => {
+                    if !keep_waiting() {
+                        return Err(io::Error::other("snapshot cancelled"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
         Ok(LandingLock {
             file,
             repo_hash: user.repo_hash(),

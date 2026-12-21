@@ -155,3 +155,66 @@ fn check_tasks_dir_sees_through_symlinks() {
         assert_eq!(named, repo_private);
     }
 }
+
+#[test]
+fn snapshot_dirs_resolve_aliases_without_creating_storage() {
+    let t = Tree::new();
+    let link = t.home.join("alias");
+    std::os::unix::fs::symlink(&t.repo, &link).unwrap();
+    let storage = t.home.join("new/fusor");
+    let mut paths = t.paths(&[("FUSOR_HOME", storage.to_str().unwrap())]);
+    paths.project_root = link.clone();
+    let expected = (t.repo.clone(), storage.clone(), paths.tasks_dir.clone());
+    assert_eq!(paths.snapshot_dirs().unwrap(), expected);
+    assert!(!t.home.join("new").exists());
+    assert!(!paths.tasks_dir.exists());
+    fs::create_dir_all(&storage).unwrap();
+    assert_eq!(paths.snapshot_dirs().unwrap(), expected);
+
+    paths.fusor_dir = link.join("storage");
+    assert!(paths.snapshot_dirs().is_err());
+    assert!(!t.repo.join("storage").exists());
+    paths.fusor_dir = storage;
+    paths.tasks_dir = link.join("tasks");
+    assert!(paths.snapshot_dirs().is_err());
+    assert!(!t.repo.join("tasks").exists());
+}
+
+#[test]
+fn snapshot_dirs_refuse_overlap_and_broad_roots() {
+    let t = Tree::new();
+    let mut paths = t.paths(&[]);
+    for root in [&t.home, t.home.parent().unwrap(), Path::new("/")] {
+        paths.project_root = root.to_path_buf();
+        assert!(paths.snapshot_dirs().is_err(), "{}", root.display());
+    }
+    paths.project_root = t.repo.clone();
+    for tasks in [
+        paths.fusor_dir.join("tasks"),
+        paths.claude_dir.join("tasks"),
+        t.home.join(".FUSOR/tasks"),
+        t.repo.parent().unwrap().to_path_buf(),
+    ] {
+        paths.tasks_dir = tasks;
+        assert!(paths.snapshot_dirs().is_err(), "{:?}", paths.tasks_dir);
+    }
+    paths.tasks_dir = t.home.join("state");
+    paths.fusor_dir = paths.tasks_dir.join("fusor");
+    assert!(paths.snapshot_dirs().is_err());
+    paths.fusor_dir = t.repo.clone();
+    paths.project_root = t.repo.join("project");
+    fs::create_dir(&paths.project_root).unwrap();
+    assert!(paths.snapshot_dirs().is_err());
+}
+
+#[test]
+fn snapshot_dirs_refuse_uncertain_prefixes() {
+    let t = Tree::new();
+    let mut paths = t.paths(&[]);
+    std::os::unix::fs::symlink("missing", t.home.join("broken")).unwrap();
+    fs::write(t.home.join("file"), "").unwrap();
+    for suffix in ["broken/store", "broken/", "file/store", "missing/../store"] {
+        paths.fusor_dir = t.home.join(suffix);
+        assert!(paths.snapshot_dirs().is_err(), "{suffix}");
+    }
+}

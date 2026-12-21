@@ -20,6 +20,8 @@
 //! repos/<hash>.land.lock               its landing lock (Ruling 32)
 //! repos/.tmp-<hash>-<pid>-<random>     a harness repo being cloned
 //! repos/.home                          the empty HOME of the isolated runners
+//! folders/<hash>/<session>.git         private history for a folder without a commit
+//! folders/<hash>/.home                 empty HOME for that folder's isolated runner
 //! ```
 
 mod borrower;

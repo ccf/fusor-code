@@ -11,9 +11,11 @@ description = "Git checkouts and change capture for Fusor tasks"
 caseless.workspace = true
 fastrand.workspace = true
 ignore.workspace = true
+fusor-config.workspace = true
 fusor-protocol.workspace = true
 fusor-secrets.workspace = true
 libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 sha1.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt"] }
@@ -21,13 +23,14 @@ unicode-normalization.workspace = true
 
 [features]
 # Exposes `LandingLock::for_tests`, `capture_with_hook`, `land::apply_with_hooks` with
-# `LandHooks`, `HarnessRepo::open_or_create_with_probe`, `UserRepo::discover_with` and
-# `HarnessRepo::fail_is_ancestor_for_tests`, `TasksRoot::open_with_hook` and
-# `task_fs::remove_tree_with_hook` to tests.
+# `LandHooks`, `HarnessRepo::open_or_create_with_probe`, `UserRepo::discover_with`,
+# `HarnessRepo::fail_is_ancestor_for_tests`, `TasksRoot::open_with_hook`,
+# `task_fs::remove_tree_with_hook`, `SnapshotSource::new_with_env`,
+# `SnapshotSource::take_with_space` and `SnapshotSource::set_cache_clock_for_tests` to tests.
 test-util = []
 
 [dev-dependencies]
+tempfile.workspace = true
 # Self-dependency so this crate's own integration tests get `test-util`.
 fusor-git = { path = ".", features = ["test-util"] }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
