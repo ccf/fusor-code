@@ -288,6 +288,7 @@ async fn answer(mut stream: TcpStream, status: &'static str, body: &'static str)
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::ErrorKind;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
@@ -305,6 +306,30 @@ mod tests {
     const GOOD: &str = "state=fake-state&code=fake-code-1&client_id=fake-client";
     const SHORT: Duration = Duration::from_millis(200);
 
+    // Another test can claim the port as soon as it is released. Observe the
+    // listener dropped by this future instead of probing the address afterward.
+    tokio::task_local! {
+        static DROPPED: Cell<Option<SocketAddr>>;
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            let _ = DROPPED.try_with(|slot| slot.set(Some(self.addr)));
+        }
+    }
+
+    impl Listener {
+        pub(crate) async fn observe_drop<T>(
+            future: impl Future<Output = T>,
+        ) -> (T, Option<SocketAddr>) {
+            DROPPED
+                .scope(Cell::new(None), async {
+                    (future.await, DROPPED.with(Cell::get))
+                })
+                .await
+        }
+    }
+
     async fn start(limits: Limits) -> (SocketAddr, JoinHandle<Callback>) {
         let listener = Listener::bind(Port::Given(0)).await.unwrap();
         let addr = listener.socket.local_addr().unwrap();
@@ -315,8 +340,12 @@ mod tests {
             format!("http://127.0.0.1:{}/auth/callback", addr.port())
         );
         assert!(!uri.contains("localhost"));
-        let task =
-            tokio::spawn(async move { listener.wait_within("fake-state", &limits).await.unwrap() });
+        let task = tokio::spawn(async move {
+            let wait = listener.wait_within("fake-state", &limits);
+            let (result, dropped) = Listener::observe_drop(wait).await;
+            assert_eq!(dropped, Some(addr));
+            result.unwrap()
+        });
         (addr, task)
     }
 
@@ -379,10 +408,6 @@ mod tests {
         };
         assert!(code.expose_secret() == "fake-code-1");
         assert!(matches!(client_id, ClientId::Given(id) if id == "fake-client"));
-        assert_eq!(
-            TcpStream::connect(addr).await.err().unwrap().kind(),
-            ErrorKind::ConnectionRefused
-        );
 
         for (raw, expected) in [
             ("access_denied", "access_denied"),

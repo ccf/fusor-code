@@ -386,6 +386,7 @@ mod tests {
 
     use super::*;
     use crate::chatgpt::fake::{Browser, FakeIssuer, browse};
+    use crate::chatgpt::listener::Listener;
 
     impl LoginArgs {
         // With a loopback issuer, the real issuer and opener future is never polled.
@@ -456,18 +457,17 @@ mod tests {
                 port = url::Url::parse(&redirect).unwrap().port().unwrap();
                 false
             };
-            let result = LoginArgs {
+            let login = LoginArgs {
                 no_browser: true,
                 ..args()
-            }
-            .sign_in_with(&cmd, fake.client(), true, show, never)
-            .await
-            .err()
-            .unwrap();
+            };
+            let sign_in = login.sign_in_with(&cmd, fake.client(), true, show, never);
+            let (result, dropped) = Listener::observe_drop(sign_in).await;
+            let result = result.err().unwrap();
             assert_eq!(result.0, 1);
             assert!(result.1.starts_with("Could not show the sign-in page."));
             assert_ne!(port, 0);
-            assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+            assert_eq!(dropped, Some(([127, 0, 0, 1], port).into()));
         }
         assert_eq!(fake.requests_to("/v1/models").await, 0);
         assert!(fake.token_bodies().await.is_empty());
