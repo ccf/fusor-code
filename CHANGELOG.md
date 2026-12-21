@@ -5,6 +5,8 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 
 - Chat and `-p` stderr show the scout's question, sources, checked quotes and

@@ -16,7 +16,7 @@ would review the work for mistakes the pair missed. The aim is to pass more task
 than the best single model on the same budget per task.
 
 > [!NOTE]
-> Fusor is at version 0.5.0, an early release for macOS and Linux. Lines marked
+> Fusor is at version 0.6.0, an early release for macOS and Linux. Lines marked
 > <sup>soon</sup> describe planned features. See [Status](#status).
 
 ## Install
@@ -311,10 +311,10 @@ and instructions and run the lead alone. Read
 
 ## Status
 
-The current release is 0.5.0. It supports interactive chat, unattended runs, delegation
+The current release is 0.6.0. It supports interactive chat, unattended runs, delegation
 and landings on macOS on Apple silicon and on Linux. You can choose to have Fusor
-remember a trusted folder. A bare `fusor` with no credentials offers a choice
-between ChatGPT and a key. See the [0.5.0 notes](CHANGELOG.md#050---2026-12-19).
+remember a trusted folder. A sidekick can scout read-only in any trusted folder,
+with or without git history. See the [0.6.0 notes](CHANGELOG.md#060---2026-12-20).
 Lines marked <sup>soon</sup> are not in a release yet.
 See the [roadmap](docs/roadmap.md) for what's planned and in what order.
 
