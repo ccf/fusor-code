@@ -3290,3 +3290,92 @@ fn profile_level_comes_from_a_fusor_layer() {
     assert_eq!(merged.profile_level().as_deref(), Some("max"));
     assert!(!report.file_errors.is_empty(), "{report:?}");
 }
+
+#[test]
+fn critic_models_keep_each_file_in_order_and_require_fusor_and_trust() {
+    let t = Tree::new();
+    for file in [t.user(), t.local(), t.project()] {
+        write(&file, json!({"critic":{"model":"opus","depth":"diff"}}));
+    }
+    let (s, _) = load(&t, None);
+    assert!(s.critic_choices().next().is_none());
+    assert!(s.value.get("critic").is_none());
+
+    let files = [
+        (t.managed_file(), Scope::Managed, "sol"),
+        (t.flag(), Scope::Flag, "astra"),
+        (t.fusor_local(), Scope::FusorLocal, "none"),
+        (t.fusor_project(), Scope::FusorProject, "auto"),
+        (
+            t.fusor_user(),
+            Scope::FusorUser,
+            "anthropic:claude-fable-5-2",
+        ),
+    ];
+    for (file, _, name) in &files {
+        write(file, json!({"critic":{"model":name}}));
+    }
+    for trust in [TrustState::Trusted, TrustState::Untrusted] {
+        let (s, _) = load_settings(&t.paths(), &std_fs(), trust, Some(&t.flag()));
+        assert_eq!(
+            s.critic_choices()
+                .map(|c| (c.file, c.scope, c.value))
+                .collect::<Vec<_>>(),
+            files
+                .iter()
+                .filter(|(_, scope, _)| trust == TrustState::Trusted || !scope.is_repo())
+                .map(|(file, scope, name)| (file.as_path(), *scope, *name))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn critic_controls_are_personal_even_beside_a_valid_folder_model() {
+    let t = Tree::new();
+    let controls = json!({"depth":"diff","timeoutSeconds":1,"contextPercent":99,
+        "rounds":2,"maxFindings":10,"maxProblemChars":20});
+    for file in [t.fusor_local(), t.fusor_project()] {
+        let mut critic = controls.clone();
+        critic["model"] = json!("auto");
+        write(&file, json!({"critic":critic}));
+    }
+    let (s, report) = load(&t, None);
+    assert_eq!(s.value["critic"], json!({"model":"auto"}));
+    for file in [t.fusor_local(), t.fusor_project()] {
+        for field in controls.as_object().unwrap().keys() {
+            assert!(
+                report
+                    .refused_repo_keys
+                    .contains(&key(&file, &format!("/critic/{field}")))
+            );
+        }
+    }
+    for file in [t.fusor_user(), t.flag(), t.managed_file()] {
+        write(&file, json!({"critic":controls}));
+        let (s, _) = load(&t, Some(&t.flag()));
+        for (field, value) in controls.as_object().unwrap() {
+            assert_eq!(s.value["critic"][field], *value);
+            assert_eq!(s.sources[&format!("/critic/{field}")].1, file);
+        }
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn invalid_critic_limits_are_reported_without_masking_valid_lower_values() {
+    let t = Tree::new();
+    let valid = json!({"depth":"context","timeoutSeconds":100,"contextPercent":1,
+        "rounds":1,"maxFindings":1,"maxProblemChars":1});
+    write(&t.fusor_user(), json!({"critic":valid}));
+    for bad in [
+        json!({"depth":"wide","timeoutSeconds":0,"contextPercent":100,"rounds":3,"maxFindings":0,"maxProblemChars":0}),
+        json!({"depth":1,"timeoutSeconds":1.5,"contextPercent":0,"rounds":0,"maxFindings":-1,"maxProblemChars":"2"}),
+    ] {
+        write(&t.flag(), json!({"critic":bad}));
+        let (s, report) = load(&t, Some(&t.flag()));
+        assert_eq!(s.value["critic"], valid);
+        assert_eq!(report.file_errors.len(), 6, "{report:?}");
+        assert!(s.critic_choices().next().is_none());
+    }
+}

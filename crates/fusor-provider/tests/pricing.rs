@@ -764,6 +764,24 @@ fn prices_key_by_provider_and_bare_means_anthropic() {
 }
 
 #[test]
+fn an_anthropic_id_containing_a_colon_requires_its_exact_qualified_price() {
+    let mut table = builtin();
+    let model = fusor_protocol::ModelRef {
+        provider: ProviderId::Anthropic,
+        model: "openai:gpt-6.3-astra".into(),
+    };
+    assert!(table.lookup(&model.model).is_some());
+    assert!(matches!(
+        table.require_ref(&model),
+        Err(PriceError::Missing { model }) if model == "anthropic:openai:gpt-6.3-astra"
+    ));
+
+    let custom = table.require("claude-opus-5-5").unwrap().clone();
+    table.models.insert(model.to_string(), custom.clone());
+    assert_eq!(table.lookup_ref(&model), Some(&custom));
+}
+
+#[test]
 fn every_builtin_model_has_a_context_window() {
     let t = builtin();
     for (model, p) in &t.models {

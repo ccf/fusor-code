@@ -455,11 +455,17 @@ impl PriceTable {
         })
     }
 
-    /// The price of `model` at its provider: the `provider:model` key, else, for an
-    /// Anthropic model, the bare model id (Ruling P2).
+    /// Try `provider:model` first, then a bare Anthropic id (Ruling P2).
+    /// A bare id that starts with a provider name, such as `openai:gpt-x`, would
+    /// match another provider's qualified row, so it needs its exact qualified price.
+    /// Other colons, such as a window suffix in `claude-x:1m`, keep the bare lookup.
     pub fn lookup_ref(&self, model: &ModelRef) -> Option<&ModelPrice> {
+        let names_a_provider = model
+            .model
+            .split_once(':')
+            .is_some_and(|(head, _)| ProviderId::ALL.iter().any(|p| p.as_str() == head));
         self.lookup(&model.to_string()).or_else(|| {
-            (model.provider == ProviderId::Anthropic)
+            (model.provider == ProviderId::Anthropic && !names_a_provider)
                 .then(|| self.lookup(&model.model))
                 .flatten()
         })

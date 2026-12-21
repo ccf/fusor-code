@@ -192,6 +192,15 @@ impl Selection {
         provider == ProviderId::OpenAi && self.access == Some(Access::ChatGpt)
     }
 
+    /// Keep the payer selected at launch even when a spare key exists.
+    pub fn payer(&self, provider: ProviderId) -> fusor_protocol::Access {
+        if self.uses_plan(provider) {
+            fusor_protocol::Access::Plan
+        } else {
+            fusor_protocol::Access::Metered
+        }
+    }
+
     pub fn available(&self, keys: &ProviderKeys) -> BTreeSet<ProviderId> {
         let mut available = keys.available();
         // Even a blocked plan must win the direct pairing before it stops.
@@ -199,6 +208,10 @@ impl Selection {
             available.insert(ProviderId::OpenAi);
         }
         available
+    }
+
+    pub fn plan_unchecked(&self) -> bool {
+        self.launch_sub().is_some() && self.models.is_none()
     }
 
     /// Check the scanned client once per launch. Keep failures too, so that a
@@ -210,7 +223,7 @@ impl Selection {
         scanner: &Scanner,
         ended: impl FnOnce() -> Result<SignInFix, String>,
     ) {
-        if self.launch_sub().is_some() && self.models.is_none() {
+        if self.plan_unchecked() {
             if provider.access() != fusor_provider::Access::Plan {
                 self.models = Some(Err(LIST_FAILED.into()));
                 return;

@@ -49,7 +49,7 @@ use crate::headless::{
     run_limits, run_profile, start_delegation, stored_keys, with_flag,
 };
 use crate::prechat::Asker;
-use crate::{Launch as Process, exit, first_run, login, stats};
+use crate::{Launch as Process, critic, exit, first_run, login, stats};
 
 /// Who the session runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +60,11 @@ pub(crate) enum LaunchMode {
     Interactive,
 }
 
-fn safe_line(text: &str, scanner: &Scanner) -> String {
+pub(crate) fn safe_line(text: &str, scanner: &Scanner) -> String {
     fusor_tui::shown_safely(&scanner.redact(text).text)
 }
 
-fn model_label(
+pub(crate) fn model_label(
     model: Option<&ModelRef>,
     origin: &ModelSource,
     paths: &fusor_config::ConfigPaths,
@@ -1036,8 +1036,7 @@ async fn assemble(
             crate::launch_plan::check_candidate(m, &prices, &available)
         })
         .map_err(fail)?;
-    let print_needs_list = || {
-        let available = selection.available(&access.0);
+    let needs_list = || {
         let choices = ModelChoices {
             resuming: resume.is_some(),
             flags: (lead_flag, sidekick_flag),
@@ -1045,31 +1044,55 @@ async fn assemble(
             env: &launch.env,
             available: &available,
         };
-        let choose = |delegate| {
-            choices.choose_models(
-                delegate,
-                Some(&|m| crate::launch_plan::check_candidate(m, &prices, &available)),
-                &mut Skipped::default(),
-            )
+        let check = |m: &ModelRef| {
+            crate::launch_plan::check_candidate(m, &prices, &available)?;
+            selection.check_role_offline(m, &access.1)
         };
         // As in launch_plan, a malformed sidekick must not mask the lead.
-        match choose(false) {
-            Ok(m) => {
-                selection.uses_plan(m.lead.model.provider)
-                    || (may_delegate
-                        && choose(true).is_ok_and(|pair| {
-                            pair.sidekick
-                                .is_some_and(|m| selection.uses_plan(m.provider))
-                        }))
-            }
+        let mut skipped = Skipped::default();
+        let mut models = match choices.choose_models(false, Some(&check), &mut skipped) {
+            Ok(models) => models,
             // The planner checks the solo lead before it can suggest it.
-            Err(crate::headless::ModelError::NoPairing(_)) => true,
-            Err(_) => false,
+            Err(crate::headless::ModelError::NoPairing(_)) => return Ok(true),
+            Err(_) => return Ok(!print),
+        };
+        let lead = &models.lead.model;
+        // Until a critic client exists, stop before the first request even
+        // when only plan membership remains to be checked. Never advertise
+        // an unchecked plan candidate as an available auto pick.
+        let mut critic_skips = Vec::new();
+        if check(lead).is_ok()
+            && let Ok((choice, automatic)) = choices.choose_critic(
+                lead,
+                &args.critic,
+                check,
+                |name| proposal.refused_alias(name),
+                &mut critic_skips,
+            )
+            && let Some(candidate) = choice.model
+        {
+            for reason in skipped.lead.iter().chain(&critic_skips) {
+                eprintln!("fusor: {}", safe_line(reason, &access.1));
+            }
+            if automatic && !selection.uses_plan(candidate.model.provider) {
+                let note = critic::explain(lead, Some(&candidate.model));
+                eprintln!("fusor: {}", safe_line(&note, &access.1));
+            }
+            return Err(stop(critic::UNAVAILABLE.into()));
         }
+        Ok(!print
+            || selection.uses_plan(lead.provider)
+            || (may_delegate
+                && choices
+                    .add_sidekick(&mut models, Some(&check), &mut skipped)
+                    .is_ok()
+                && models
+                    .sidekick
+                    .is_some_and(|m| selection.uses_plan(m.provider))))
     };
-    if let Some(backend) = preparing.backend
-        && selection.launch_sub().is_some()
-        && (!print || print_needs_list())
+    if selection.plan_unchecked()
+        && needs_list()?
+        && let Some(backend) = preparing.backend
     {
         if resumed.is_none() && early_store.is_none() {
             early_store = Some(open_store()?);
@@ -1268,6 +1291,24 @@ async fn assemble(
     if let Err(e) = built(&model) {
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
+    }
+    let mut critic_notes = Vec::new();
+    let critic = ctx
+        .critic(
+            &model,
+            &args.critic,
+            (&keys, &scanner),
+            |name| proposal.refused_alias(name),
+            asker.as_mut(),
+            &mut critic_notes,
+        )
+        .await;
+    for note in &critic_notes {
+        eprintln!("fusor: {note}");
+    }
+    left_out.extend(critic_notes);
+    if critic.map_err(stop)?.is_some() {
+        return Err(stop(critic::UNAVAILABLE.into()));
     }
     // Resolve the two effort requests separately. Provider builders apply each model's clamp.
     let (profile, level_name) = run_profile(

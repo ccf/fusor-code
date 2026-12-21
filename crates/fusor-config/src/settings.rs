@@ -105,6 +105,13 @@ pub const FUSOR_KEYS: &[&str] = &[
     "providers.*",
     "lead.model",
     "sidekick.model",
+    "critic.model",
+    "critic.depth",
+    "critic.timeoutSeconds",
+    "critic.contextPercent",
+    "critic.rounds",
+    "critic.maxFindings",
+    "critic.maxProblemChars",
     "pairEffort",
     "modelAliases.*",
     "importedFolders.*",
@@ -161,6 +168,12 @@ const REPO_REFUSED_KEYS: &[&str] = &[
     "modelAliases",
     "importedFolders",
     "output.capChars",
+    "critic.depth",
+    "critic.timeoutSeconds",
+    "critic.contextPercent",
+    "critic.rounds",
+    "critic.maxFindings",
+    "critic.maxProblemChars",
     // Hands remote credentials to sidekicks (Ruling 16).
     "sidekick.keepRemoteCredentials",
     "skipDangerousModePermissionPrompt",
@@ -649,6 +662,7 @@ impl FileChoice {
 struct RoleChoices {
     lead: Vec<FileChoice>,
     sidekick: Vec<FileChoice>,
+    critic: Vec<FileChoice>,
     effort_pointer: Option<&'static str>,
 }
 
@@ -668,6 +682,9 @@ impl RoleChoices {
                 choices
                     .sidekick
                     .push(layer.choice("/sidekick/model", model));
+            }
+            if let Some(model) = role("critic") {
+                choices.critic.push(layer.choice("/critic/model", model));
             }
             if choices.effort_pointer.is_none() {
                 choices.effort_pointer = if value.contains_key("pairEffort") {
@@ -795,6 +812,35 @@ impl MergedSettings {
             AgentRole::Sidekick => &self.roles.sidekick,
         };
         choices.iter().map(FileChoice::setting)
+    }
+
+    /// A critic reviews the work without a session role of its own.
+    pub fn critic_choices(&self) -> impl Iterator<Item = Setting<'_, &str>> {
+        self.roles.critic.iter().map(FileChoice::setting)
+    }
+
+    pub fn critic_depth(&self) -> Option<Setting<'_, &str>> {
+        self.setting("/critic/depth", Value::as_str)
+    }
+
+    pub fn critic_timeout_seconds(&self) -> Option<Setting<'_, u64>> {
+        self.setting("/critic/timeoutSeconds", Value::as_u64)
+    }
+
+    pub fn critic_context_percent(&self) -> Option<Setting<'_, u8>> {
+        self.setting("/critic/contextPercent", |v| v.as_u64()?.try_into().ok())
+    }
+
+    pub fn critic_rounds(&self) -> Option<Setting<'_, u8>> {
+        self.setting("/critic/rounds", |v| v.as_u64()?.try_into().ok())
+    }
+
+    pub fn critic_max_findings(&self) -> Option<Setting<'_, usize>> {
+        self.setting("/critic/maxFindings", cap_chars_of)
+    }
+
+    pub fn critic_max_problem_chars(&self) -> Option<Setting<'_, usize>> {
+        self.setting("/critic/maxProblemChars", cap_chars_of)
     }
 
     /// The lead after comparing `lead.model` and `model` in file order.
@@ -1711,7 +1757,7 @@ fn repo_refused_keys(scope: Scope) -> Vec<Vec<&'static str>> {
     }
     if !scope.is_fusor_layer() {
         // Keep reporting forbidden role settings in Claude files.
-        lists.push(&["lead.model", "sidekick.model"]);
+        lists.push(&["lead.model", "sidekick.model", "critic.model"]);
     }
     lists.into_iter().flatten().map(|k| segments(k)).collect()
 }
@@ -1786,6 +1832,12 @@ impl Known {
             keys.push(vec!["autoCompactBackgroundEnabled"]);
         }
         if matches!(scope, Scope::Managed | Scope::Flag) {
+            keys.extend(
+                FUSOR_KEYS
+                    .iter()
+                    .filter(|k| k.starts_with("critic."))
+                    .map(|k| segments(k)),
+            );
             // Accept the role settings without admitting personal provider or sandbox keys.
             keys.extend(
                 [
@@ -1947,7 +1999,7 @@ fn read_cache_pins(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 17] = [
+    let checks: [(&[&str], &str, Check); 24] = [
         (&["updateCheck"], "a boolean", Value::is_boolean),
         (
             &["autoCompactBackgroundEnabled"],
@@ -1999,6 +2051,25 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
         ),
         (&["lead", "model"], "a string", Value::is_string),
         (&["sidekick", "model"], "a string", Value::is_string),
+        (&["critic", "model"], "a string", Value::is_string),
+        (&["critic", "depth"], "context or diff", |v| {
+            matches!(v.as_str(), Some("context" | "diff"))
+        }),
+        (&["critic", "timeoutSeconds"], "a positive integer", |v| {
+            v.as_u64().is_some_and(|n| n > 0)
+        }),
+        (&["critic", "contextPercent"], "1 to 99", |v| {
+            matches!(v.as_u64(), Some(1..=99))
+        }),
+        (&["critic", "rounds"], "1 or 2", |v| {
+            matches!(v.as_u64(), Some(1 | 2))
+        }),
+        (&["critic", "maxFindings"], "a positive integer", |v| {
+            cap_chars_of(v).is_some()
+        }),
+        (&["critic", "maxProblemChars"], "a positive integer", |v| {
+            cap_chars_of(v).is_some()
+        }),
         (&["profile", "level"], "standard or max", |v| {
             matches!(v.as_str(), Some("standard" | "max"))
         }),

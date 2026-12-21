@@ -23,6 +23,20 @@ Options:
           Run the lead alone. It edits the working tree directly and needs no `--land`
       --sidekick-model <ID>
           The sidekick model, an alias or `provider:model` (default: the `sidekick.model` setting, else the default pairing's sidekick)
+      --critic-model <ID>
+          Choose a critic by alias, provider:model, auto or none (default). Review is not yet available
+      --critic-depth <CRITIC_DEPTH>
+          Include surrounding code, commands and the draft (context), or only the diff [possible values: context, diff]
+      --critic-timeout-seconds <CRITIC_TIMEOUT_SECONDS>
+          Seconds per round, including any retry
+      --critic-context-percent <CRITIC_CONTEXT_PERCENT>
+          Percentage of the critic's window for input
+      --critic-rounds <CRITIC_ROUNDS>
+          Review once, or allow a second round after fixes
+      --critic-max-findings <CRITIC_MAX_FINDINGS>
+          Maximum findings in one reply
+      --critic-max-problem-chars <CRITIC_MAX_PROBLEM_CHARS>
+          Maximum characters in each problem description
       --approve-exec-config
           Approve executable-config changes (build scripts, hooks, CI config) up front, so an unattended run merges and lands them. For eval and CI runs only; needs -p. Deny rules, removed tests and gate overrides still stop it
       --output-format <OUTPUT_FORMAT>
