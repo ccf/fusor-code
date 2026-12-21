@@ -374,6 +374,33 @@ mod resume {
     }
 
     #[tokio::test]
+    async fn a_first_snapshot_interrupted_after_progress_leaves_the_plan_resumable() {
+        let h = H::new(Opts::production()).await;
+        let step = h.add_step("write done.txt").await;
+        // The process exited during the walk, before a base or a task existed.
+        append(
+            &h,
+            J::SnapshotProgress {
+                entries: 1,
+                bytes_read: 6,
+            },
+        );
+
+        let h = reopen(h).await;
+        assert!(h.sup.task_rows().is_empty());
+        assert!(
+            !h.journal()
+                .iter()
+                .any(|e| matches!(e, J::SessionInit { .. }))
+        );
+        h.router.sidekick("t1", writes_done("ready"));
+        let out = h.start(&step, &done_brief()).await;
+        assert!(!out.is_error, "{}", out.content);
+        h.next_events().await.unwrap();
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Review));
+    }
+
+    #[tokio::test]
     async fn journal_fold_restores_task_states() {
         let h = H::new(Opts::default()).await;
         h.add_step("one").await;
