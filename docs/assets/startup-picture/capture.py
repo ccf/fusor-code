@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from render import BANNER, layout, plain, render
+from render import BANNER, COLS, PANE_ROWS, layout, plain, render
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -153,7 +153,7 @@ def capture(binary):
                 command + list(args), cwd=project, env=env, encoding="utf-8", timeout=10
             )
 
-        tmux("new-session", "-d", "-x", "76", "-y", "34", "/bin/sh", "-i")
+        tmux("new-session", "-d", "-x", str(COLS), "-y", str(PANE_ROWS), "/bin/sh", "-i")
         try:
             prompt, banner = record(tmux, Path(env["FUSOR_HOME"]))
             return prompt, banner, str(project)

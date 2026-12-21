@@ -16,6 +16,10 @@ to keep private history outside your folder. Each edit's checks must pass
 and the lead must accept its diff before it merges into a private integration
 branch. The lead's own edits go straight into your working tree.
 
+- Use `fusor -p PROMPT --resume ID` to continue a session in the same project.
+  The session keeps its history and earlier spend counts toward its budget.
+  `stream-json` emits only new log events before the result. The session
+  picker and `--continue` remain interactive.
 - `--land in-place` runs the final gates on the merged work, then writes it
   into your working tree. `--land hold` runs the same gates and records the
   result as a held landing for you to apply later. Omitting `--land` has the
@@ -301,7 +305,7 @@ with no metered entry. If Fusor cannot read the log, `fusor.plan_usage` is
 The `stream-json` line for a plan turn has `"billing": "plan"` and a `cost_usd`
 of `0`, a placeholder because Fusor cannot price the turn. Its `request` has
 `"max_tokens": null`. The new error classes are `sign_in_ended` and `plan_limit`.
-Opening the store upgrades it to schema 6 to record folder and Git identities.
+Opening the store upgrades it to schema 7 for folder identities and critic records.
 Older versions refuse the upgraded store. Log and journal lines keep the
 earliest schema that can read them.
 

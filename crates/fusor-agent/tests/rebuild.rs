@@ -337,7 +337,7 @@ fn legacy_and_linked_compactions_share_a_log() {
     fs::write(&path, &old).unwrap();
 
     let store = SessionStore::open(tmp.path()).unwrap();
-    assert_eq!(fs::read(marker).unwrap(), br#"{"schema":6}"#);
+    assert_eq!(fs::read(marker).unwrap(), br#"{"schema":7}"#);
     assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
     assert_eq!(fs::read(blob).unwrap(), prefix);
     let legacy = rebuild_requests(&store, &id).unwrap();
@@ -470,6 +470,7 @@ mod origins {
                 append(event);
             }
             append(&LogEvent::HistoryMessage {
+                review: None,
                 skill_catalog: None,
                 message: Message {
                     role: Role::User,
@@ -579,4 +580,41 @@ mod origins {
             ]
         );
     }
+}
+
+#[test]
+fn critic_charges_link_to_attempts_not_lead_turns_or_the_current_model() {
+    use fusor_agent::{billed_costs, critic_costs};
+    use fusor_protocol::{Billing, Timestamp, Usage, critic::Outcome};
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+    use fusor_store::LogRecord;
+    use rust_decimal::Decimal;
+    let record = |seq, request, cost_usd: Option<Decimal>| LogRecord {
+        seq,
+        ts: Timestamp::now(),
+        schema: 7,
+        event: LogEvent::CriticFinished {
+            request,
+            usage: Some(Usage::default()),
+            cost_usd,
+            billing: cost_usd.is_none().then_some(Billing::Plan),
+            duration_ms: 50,
+            outcome: Outcome::Failure("dropped".into()),
+            closed: seq != 2,
+        },
+    };
+    let first = record(2, 1, Some(Decimal::ONE));
+    let log = [
+        first.clone(),
+        first,
+        record(4, 3, Some(Decimal::TWO)),
+        record(6, 5, None),
+    ];
+    assert_eq!(
+        critic_costs(&log).collect::<Vec<_>>(),
+        [Decimal::ONE, Decimal::TWO]
+    );
+    let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    assert_eq!(billed_costs(&log, &prices).count(), 0);
+    assert_eq!(critic_costs(&[]).count(), 0);
 }

@@ -2850,3 +2850,113 @@ fn a_carried_lead_effort_never_reaches_the_sidekick() {
         claude.to_string()
     );
 }
+
+#[test]
+fn trusted_astra_with_a_sidekick_discloses_all_roles_without_a_request() {
+    let env = fix_repo();
+    let dir = env.repo_path().join(".fusor");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
+    let out = env
+        .fusor()
+        .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+        .args([
+            "-p",
+            PROMPT,
+            "--trust",
+            "--model",
+            "opus",
+            "--sidekick-model",
+            "haiku",
+        ])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert!(err.contains("fusor: Lead      Opus 5.5       --model               Anthropic API key
+fusor: Sidekick  Haiku 5.5      --sidekick-model      Anthropic API key
+fusor: Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key
+fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"),"{err}");
+    assert!(err.contains("Critic review is not available in this build."));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty() && env.sessions().is_empty());
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn print_resume_discloses_once_before_reopening_and_restarting_a_waiting_sidekick() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    // Leave a real private checkout with the sidekick waiting on a reply.
+    // Neither provider can finish before we simulate the crash.
+    let held = delayed(end_turn("late", cheap()), Duration::from_secs(120));
+    let mut lead_script = lead_delegates(&brief(&["a.txt"], &[CHECK], false));
+    lead_script.insert(2, held.clone());
+    let mut worker = sidekick(&[("a.txt", "fixed\n")], &[]);
+    worker.insert(0, held);
+    env.script(vec![(LEAD, lead_script), (SIDEKICK, worker)]);
+    let mut child = env
+        .fusor_std()
+        .args(["-p", PROMPT, "--land", "hold", "--trust"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while env.requests_for(SIDEKICK).is_empty() || env.requests_for(LEAD).len() < 3 {
+        if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+            let _ = child.kill();
+            panic!(
+                "task never started: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let lead = env.lead_dir();
+    let name = lead.file_name().unwrap().to_str().unwrap();
+    let resume = || run(&env, "hold", &["--resume", name]);
+    let disclosure = |err: &str| {
+        let mut offset = 0;
+        for prefix in [
+            "fusor: Lead ",
+            "fusor: Sidekick ",
+            "fusor: Critic    None",
+            "fusor: sending code to ",
+        ] {
+            assert_eq!(err.matches(prefix).count(), 1, "{err}");
+            let pos = err.find(prefix).unwrap();
+            assert!(pos >= offset, "{err}");
+            offset = pos;
+        }
+        offset
+    };
+    // Reopening is the first step that can grant the supervisor this task.
+    // Hold the lock so the test can observe the ordering without a race.
+    let store = fusor_store::SessionStore::open(&env.fusor_dir()).unwrap();
+    let lock = store.lock_session(&name.parse().unwrap()).unwrap().unwrap();
+    let blocked = resume();
+    let err = stderr(&blocked);
+    assert!(!blocked.status.success());
+    assert!(
+        disclosure(&err) < err.find("open elsewhere").unwrap(),
+        "{err}"
+    );
+    drop(lock);
+    let before = env.requests_for(SIDEKICK).len();
+    let out = resume();
+    let err = stderr(&out);
+    disclosure(&err);
+    assert!(
+        journal(&env).iter().any(|r| r["event"] == "Restart"),
+        "{}",
+        trace(&env, &out)
+    );
+    assert!(
+        env.requests_for(SIDEKICK).len() > before,
+        "{}",
+        trace(&env, &out)
+    );
+    assert_eq!(json_out(&out.stdout)["session_id"], name);
+}

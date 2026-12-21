@@ -1480,6 +1480,92 @@ async fn status_shows_the_profile_and_level() {
 }
 
 #[tokio::test]
+async fn status_names_the_critic_even_without_delegation() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::default());
+    for source in [
+        "built-in default",
+        "--critic-model",
+        ".fusor/settings.local.json",
+        "session",
+    ] {
+        let mut l = launch(&e, fake.clone(), None);
+        if source != "built-in default" {
+            l.critic = crate::CriticChoice::Off(source.into());
+        }
+        let mut c = chat(l);
+        c.send("/status");
+        assert!(has(
+            &c.committed(),
+            &format!("Critic    None      {source}")
+        ));
+        assert!(fake.requests().is_empty());
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn status_gives_the_critic_route_source_payer_and_depth() {
+    use fusor_protocol::{Access, critic::Depth};
+
+    for (provider, model, access, depth, expected) in [
+        (
+            ProviderId::OpenAi,
+            "gpt-6.3-astra",
+            Access::Metered,
+            Depth::default(),
+            "Critic: GPT-6.3 Astra · OpenAI API key · context",
+        ),
+        (
+            ProviderId::OpenAi,
+            "gpt-6.3-astra",
+            Access::Plan,
+            Depth::Diff,
+            "Critic: GPT-6.3 Astra · OpenAI ChatGPT plan · diff",
+        ),
+        (
+            ProviderId::OpenRouter,
+            "openai/gpt-6-luna",
+            Access::Metered,
+            Depth::Context,
+            "Critic: GPT-6 Luna · OpenAI through OpenRouter API key · context",
+        ),
+    ] {
+        let e = env();
+        let fake = Arc::new(FakeProvider::default());
+        let mut l = launch(&e, fake.clone(), None);
+        l.providers.openai_label = if access == Access::Plan {
+            crate::OpenAiLabel::Plan
+        } else {
+            crate::OpenAiLabel::Plain
+        };
+        l.critic = crate::CriticChoice::Active(crate::CriticRole {
+            model: ModelRef {
+                provider,
+                model: model.into(),
+            },
+            source: ".fusor/settings.json".into(),
+            access,
+            depth,
+        });
+        l.text.destinations = |_, _, _, critic| {
+            let critic = critic.unwrap();
+            format!("{} from {}", critic.model, critic.source)
+        };
+        let mut c = crate::tests::chat_sized(l, 110, 30);
+        c.send("/status");
+        let rows = c.committed();
+        assert!(has(&rows, expected), "{rows:?}");
+        assert!(has(
+            &rows,
+            &format!("code goes to: {provider}:{model} from .fusor/settings.json")
+        ));
+        assert!(fake.requests().is_empty());
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn status_says_why_delegation_is_off() {
     for reason in [
         "not a git repository",

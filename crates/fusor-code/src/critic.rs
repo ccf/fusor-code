@@ -4,16 +4,18 @@
 
 pub(crate) mod snapshots;
 
-use fusor_config::Scope;
-use fusor_protocol::{Access, ModelRef, ProviderId};
+use fusor_config::{ConfigPaths, Scope};
+use fusor_protocol::critic::Depth;
+use fusor_protocol::{Access, LogEvent, ModelRef, ProviderId};
 use fusor_provider::catalogue::{MODELS, Tier};
 use fusor_provider::models::{same_model, upstream};
 use fusor_secrets::Scanner;
+use fusor_store::{SessionId, SessionStore};
 use fusor_tui::model_name;
 
 use crate::headless::{
-    CriticArgs, CriticControls, ModelChoices, ModelSource, ProviderKeys, ResolvedModel, RoleChoice,
-    choose_from,
+    CriticArgs, CriticControls, CriticDepth, ModelChoices, ModelSource, ProviderKeys,
+    ResolvedModel, RoleChoice, choose_from,
 };
 use crate::launch::{model_label, safe_line};
 use crate::launch_plan::{Interactive, Prompts};
@@ -24,10 +26,81 @@ pub(crate) const UNAVAILABLE: &str = "Critic review is not available in this bui
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Selected {
     pub resolved: ResolvedModel,
+    pub access: Access,
+}
+
+/// An explicit None and an automatic choice with no available model have
+/// different meanings on resume, even though neither enables review now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub selected: Option<Selected>,
     pub source: ModelSource,
     pub automatic: bool,
-    pub access: Access,
     pub controls: CriticControls,
+}
+
+impl Choice {
+    pub fn model(&self) -> Option<&ModelRef> {
+        self.selected.as_ref().map(|s| &s.resolved.model)
+    }
+
+    fn depth(&self) -> Depth {
+        match self.controls.depth {
+            CriticDepth::Context => Depth::Context,
+            CriticDepth::Diff => Depth::Diff,
+        }
+    }
+
+    pub fn role(&self, paths: &ConfigPaths, scanner: &Scanner) -> fusor_tui::CriticChoice {
+        let (_, source) = model_label(self.model(), &self.source, paths);
+        let source = safe_line(&source, scanner);
+        let Some(selected) = &self.selected else {
+            return fusor_tui::CriticChoice::Off(source);
+        };
+        fusor_tui::CriticChoice::Active(fusor_tui::CriticRole {
+            model: selected.resolved.model.clone(),
+            source,
+            access: selected.access,
+            depth: self.depth(),
+        })
+    }
+
+    pub fn event(&self, paths: &ConfigPaths, scanner: &Scanner) -> Option<LogEvent> {
+        // Omission inherits on the next launch. Never turn the built-in
+        // fallback into a deliberate session choice.
+        if self.source == ModelSource::Default {
+            return None;
+        }
+        let model = self.model();
+        let (_, source) = model_label(model, &self.source, paths);
+        Some(LogEvent::CriticChanged {
+            choice: if self.automatic {
+                "auto".into()
+            } else if let Some(s) = &self.selected {
+                let suffix = if s.resolved.one_m { "[1m]" } else { "" };
+                format!("{}{suffix}", s.resolved.model)
+            } else {
+                "none".into()
+            },
+            source: safe_line(&source, scanner),
+            model: model.cloned(),
+            depth: self.depth(),
+            destination: model.map(|m| fusor_tui::sent_to(&fusor_provider::Destination::of(m))),
+            payer: self.selected.as_ref().map(|s| s.access),
+        })
+    }
+}
+
+/// Keep the last choice, never the previous payer, depth or round allowance.
+pub(crate) fn recorded(store: &SessionStore, id: &SessionId) -> Result<Option<String>, u8> {
+    let log = store.read_log(id).map_err(|e| {
+        eprintln!("fusor: cannot read the log of session {id}: {e}");
+        crate::exit::FAILED
+    })?;
+    Ok(log.into_iter().rev().find_map(|r| match r.event {
+        LogEvent::CriticChanged { choice, .. } => Some(choice),
+        _ => None,
+    }))
 }
 
 /// One usable route per row, in catalogue order. Within a row try direct first.
@@ -88,10 +161,10 @@ fn resolved(model: ModelRef) -> ResolvedModel {
 impl ModelChoices<'_> {
     /// Apply the same precedence, alias and fallback rules to a local preview
     /// and to the final choice with exact plan membership.
-    pub(crate) fn choose_critic(
+    pub(crate) fn choose_critic<'a>(
         &self,
         lead: &ModelRef,
-        args: &CriticArgs,
+        sources: impl Iterator<Item = (&'a str, ModelSource)>,
         available: impl Fn(&ModelRef) -> Result<(), String>,
         refused_alias: impl Fn(&str) -> Option<String>,
         skipped: &mut Vec<String>,
@@ -103,29 +176,24 @@ impl ModelChoices<'_> {
             available(model)
         };
         let mut automatic = false;
-        let choice = choose_from(
-            args.choices(self.settings, None),
-            Some(&check),
-            skipped,
-            |name, source| {
-                automatic = name == Some("auto");
-                let model = match name {
-                    None | Some("none") => None,
-                    Some("auto") => alternatives(lead, &available).next().map(resolved),
-                    Some(name) => {
-                        if let Some(reason) = refused_alias(name) {
-                            return Err(reason);
-                        }
-                        Some(self.named(name, &source).map_err(|e| e.to_string())?)
+        let choice = choose_from(sources, Some(&check), skipped, |name, source| {
+            automatic = name == Some("auto");
+            let model = match name {
+                None | Some("none") => None,
+                Some("auto") => alternatives(lead, &available).next().map(resolved),
+                Some(name) => {
+                    if let Some(reason) = refused_alias(name) {
+                        return Err(reason);
                     }
-                };
-                Ok(RoleChoice {
-                    model,
-                    source,
-                    label: None,
-                })
-            },
-        )?;
+                    Some(self.named(name, &source).map_err(|e| e.to_string())?)
+                }
+            };
+            Ok(RoleChoice {
+                model,
+                source,
+                label: None,
+            })
+        })?;
         if let Some(model) = &choice.model
             && choice.source.folder().is_none()
             && let Err(why) = check(&model.model)
@@ -140,12 +208,12 @@ impl Interactive<'_> {
     pub(crate) async fn critic(
         &self,
         lead: &ModelRef,
-        args: &CriticArgs,
+        (args, session): (&CriticArgs, Option<&str>),
         (keys, scanner): (&ProviderKeys, &Scanner),
         refused_alias: impl Fn(&str) -> Option<String>,
         io: Option<&mut impl Prompts>,
         notes: &mut Vec<String>,
-    ) -> Result<Option<Selected>, String> {
+    ) -> Result<Choice, String> {
         let available = self.selection.available(keys);
         let check = |model: &ModelRef| self.check_folder(model, &available);
         let choices = ModelChoices {
@@ -156,7 +224,13 @@ impl Interactive<'_> {
             flags: self.flags,
         };
         let mut skipped = Vec::new();
-        let result = choices.choose_critic(lead, args, check, refused_alias, &mut skipped);
+        let result = choices.choose_critic(
+            lead,
+            args.choices(self.settings, session),
+            check,
+            refused_alias,
+            &mut skipped,
+        );
         notes.extend(skipped.iter().map(|s| safe_line(s, scanner)));
         let (model, source, automatic) = match result {
             Ok((choice, automatic)) => (choice.model, choice.source, automatic),
@@ -182,13 +256,15 @@ impl Interactive<'_> {
             let explanation = explain(lead, model.as_ref().map(|m| &m.model));
             notes.push(safe_line(&explanation, scanner));
         }
-        Ok(model.map(|model| Selected {
-            access: self.selection.payer(model.model.provider),
-            resolved: model,
+        Ok(Choice {
+            selected: model.map(|resolved| Selected {
+                access: self.selection.payer(resolved.model.provider),
+                resolved,
+            }),
             source,
             automatic,
             controls: args.controls(self.settings),
-        }))
+        })
     }
 }
 

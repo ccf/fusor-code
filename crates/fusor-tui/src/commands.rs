@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use fusor_agent::{AccessSwitch, ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+use fusor_protocol::critic::Depth;
 use fusor_protocol::journal::JournalEntry;
-use fusor_protocol::{ModelRef, ProviderId};
+use fusor_protocol::{Access, ModelRef, ProviderId};
 use fusor_provider::models::parse_model_ref;
 use fusor_provider::{Destination, Provider};
 use fusor_store::{LiveLock, SessionStore};
@@ -18,7 +19,7 @@ use fusor_supervisor::{ModeSwitch, Supervisor};
 use crate::app::App;
 use crate::models::{PICKER_FLOOR, Picker, Warning};
 use crate::status::SANDBOX;
-use crate::{OpenAiLabel, TuiText};
+use crate::{CriticChoice, CriticRole, OpenAiLabel, TuiText};
 
 pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
@@ -44,6 +45,7 @@ pub struct Controls {
     pub lock: Arc<LiveLock>,
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
+    pub critic: CriticChoice,
     pub delegation_off: Option<String>,
     pub profile: String,
     pub text: TuiText,
@@ -518,6 +520,22 @@ fn stats(app: &mut App) {
     notes(app, &lines);
 }
 
+impl CriticRole {
+    fn status(&self) -> String {
+        let name = crate::model_name(&self.model);
+        let destination = crate::sent_to(&Destination::of(&self.model));
+        let payer = match self.access {
+            Access::Metered => "API key",
+            Access::Plan => "ChatGPT plan",
+        };
+        let depth = match self.depth {
+            Depth::Context => "context",
+            Depth::Diff => "diff",
+        };
+        format!("Critic: {name} · {destination} {payer} · {depth}")
+    }
+}
+
 fn status(app: &mut App) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
@@ -552,16 +570,32 @@ fn status(app: &mut App) {
     if app.panel.scouts > 0 {
         lines.push(format!("active scouts: {}", app.panel.scouts));
     }
+    let label = ctl.openai_label();
+    let critic = match &ctl.critic {
+        CriticChoice::Off(source) => {
+            lines.push(format!("Critic    None      {source}"));
+            None
+        }
+        CriticChoice::Active(role) => {
+            let mut role = role.clone();
+            // Confirming a plan-to-key switch changes every direct OpenAI role.
+            if role.model.provider == ProviderId::OpenAi {
+                role.access = match label {
+                    OpenAiLabel::Plan => Access::Plan,
+                    OpenAiLabel::Key | OpenAiLabel::Plain => Access::Metered,
+                };
+            }
+            lines.push(role.status());
+            Some(role)
+        }
+    };
     lines.push(SANDBOX.into());
-    lines.push(format!(
-        "code goes to: {}",
-        (ctl.text.destinations)(&ctl.model, ctl.sidekick.as_ref(), ctl.openai_label())
-    ));
+    let destinations = |lead: &ModelRef| {
+        (ctl.text.destinations)(lead, ctl.sidekick.as_ref(), label, critic.as_ref())
+    };
+    lines.push(format!("code goes to: {}", destinations(&ctl.model)));
     if let Some(next) = waiting.filter(|m| Destination::of(m) != Destination::of(&ctl.model)) {
-        lines.push(format!(
-            "code will go to: {}",
-            (ctl.text.destinations)(&next, ctl.sidekick.as_ref(), ctl.openai_label())
-        ));
+        lines.push(format!("code will go to: {}", destinations(&next)));
     }
     lines.extend(crate::plan_prompt::status_lines(app));
     notes(app, &lines);

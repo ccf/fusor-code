@@ -435,7 +435,7 @@ fn projected_destinations(
     } else {
         fusor_tui::OpenAiLabel::Plain
     };
-    Ok(destinations(lead, sidekick, label))
+    Ok(destinations(lead, sidekick, label, None))
 }
 
 pub fn run(non_interactive: bool) -> u8 {
@@ -1028,7 +1028,7 @@ impl Review<'_> {
                 });
             match ready {
                 Ok(model) => {
-                    let where_to = destinations(model, sidekick.as_ref(), selection.label());
+                    let where_to = destinations(model, sidekick.as_ref(), selection.label(), None);
                     println!("Code goes to: {}", safe(&where_to));
                     if proposal.effort().is_some() {
                         println!("Shared effort: {}", effort.as_deref().unwrap_or("unset"));

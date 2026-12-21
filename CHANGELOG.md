@@ -7,6 +7,8 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
+- Use `fusor -p PROMPT --resume ID` to continue a session unattended. The
+  launch lists the roles and destinations before any waiting task restarts.
 - A sidekick can edit in a trusted folder without a repository or before
   the first commit. Fusor uses Git to keep private history outside the
   folder and leaves staged changes alone. Use `fusor land diff <landing>`
@@ -18,9 +20,9 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
-- Opening the session store upgrades it to schema 6 to record folder and
-  Git identities. This version reads earlier sessions. Older versions
-  refuse to open the upgraded store.
+- Opening the session store upgrades it to schema 7 for folder and Git
+  identities and critic records. This version reads earlier sessions.
+  Older versions refuse to open the upgraded store.
 
 ## [0.6.0] - 2026-12-20
 

@@ -34,6 +34,15 @@ impl Record for LogRecord {
 
     fn write_schema(body: &LogEvent) -> u32 {
         match body {
+            LogEvent::CriticChanged { .. }
+            | LogEvent::CriticStarted { .. }
+            | LogEvent::CriticRequested { .. }
+            | LogEvent::CriticFinished { .. }
+            | LogEvent::CriticSkipped { .. }
+            | LogEvent::CriticFixed { .. }
+            | LogEvent::HistoryMessage {
+                review: Some(_), ..
+            } => 7,
             LogEvent::ScoutObservation { .. } => 5,
             LogEvent::CompactionStarted { model: Some(_), .. }
             | LogEvent::ModelTurn {
@@ -83,6 +92,13 @@ impl SessionStore {
     /// lines (ending in a newline) are committed records.
     pub fn log_path(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("log.jsonl")
+    }
+
+    /// Offset immediately after the last committed record. A resumed
+    /// stream starts here, even when the next append repairs a torn line.
+    pub fn log_end(&self, id: &SessionId) -> Result<u64, StoreError> {
+        jsonl::read_from::<LogRecord>(&self.log_path(id), &self.session_dir(id), 0)
+            .map(|(_, offset)| offset)
     }
 
     /// Reads the session's log. A torn final line is dropped; any other bad line is an error.

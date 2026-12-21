@@ -67,6 +67,8 @@ pub enum LiveEvent {
     SpendChanged,
     /// Review can only see the request's recorded direct edits.
     SnapshotUnavailable,
+    /// A recovery or logging limitation that does not end the lead session.
+    CriticNotice(&'static str),
     /// An ordinary model turn finished and was charged.
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.

@@ -128,6 +128,7 @@ fn added(data: impl AsRef<[u8]>) -> RecordedEdit {
 
 fn recorded(edits: &Edits) -> Revision<'_> {
     Revision::Recorded {
+        resumed: false,
         edits,
         omitted: &[],
         limit: None,
@@ -652,6 +653,7 @@ fn a_failed_capture_reports_its_limit_and_keeps_omitted_aliases_private() {
         .prepare(
             "also see alias.txt",
             Revision::Recorded {
+                resumed: false,
                 edits: &edits,
                 omitted: &["alias.txt".into()],
                 limit: Some(fusor_agent::changes::CaptureLimit::Entries),

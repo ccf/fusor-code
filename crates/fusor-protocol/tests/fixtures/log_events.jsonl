@@ -11,3 +11,10 @@
 {"type":"session_ended","outcome":{"failed":{"class":"auth"}}}
 {"type":"session_resumed","model":{"provider":"openai","model":"gpt-5.5"},"fusor_version":"0.0.1"}
 {"type":"model_switch","role":"lead","from":{"provider":"openai","model":"gpt-5.5"},"to":{"provider":"openai","model":"gpt-6-luna"},"fusion":"luna+sonnet","profile":"work","prompt_tokens":42000,"estimate_usd":"0.42","confirmed":true}
+{"type":"critic_changed","choice":"auto","source":"--critic-model","model":{"provider":"openai","model":"gpt-6.3-astra"},"depth":"diff","destination":"OpenAI","payer":"metered"}
+{"type":"critic_started","work":{"request":{"seq":1,"block":0}},"baseline":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint":{"sha256":"11aa","len":100},"rounds":2}
+{"type":"critic_requested","lead_session":"0190c3a2-7b1e-7c00-9f3c-9f3c2a71d0e4","work":{"request":{"seq":1,"block":0}},"round":1,"attempt":1,"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","depth":"diff","limits":{"timeout_seconds":300,"reply":{"max_findings":32,"max_problem_chars":2000},"max_tokens":1024},"context_percent":75,"window":128000,"effort":"high","model":{"provider":"openai","model":"gpt-6.3-astra"},"route":"openai","access":"metered","omissions":"1 file withheld.","instructions":{"sha256":"22bb","len":30},"message":{"sha256":"33cc","len":400},"content_sha256":"44dd","evidence_sha256":"55ee"}
+{"type":"critic_finished","request":15,"usage":{"input":100,"cache_writes":{},"cache_read":0,"output":20,"thinking":null},"cost_usd":"0.04","duration_ms":123,"outcome":{"findings":[{"path":"a.rs","line":7,"severity":"major","problem":"Missing bounds check."}]},"closed":true}
+{"type":"history_message","message":{"role":"user","content":[{"type":"text","text":"Review"}]},"review":15,"typed":[]}
+{"type":"critic_fixed","request":15,"findings":[1]}
+{"type":"critic_skipped","work":{"task":"t2"},"reason":"empty diff"}

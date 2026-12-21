@@ -824,24 +824,24 @@ mod tests {
         let dir = &launch.paths.fusor_dir;
         let root = dir.join("store.json");
         let marker = || fs::read_to_string(&root).unwrap();
-        fs::write(&root, r#"{"schema":7}"#).unwrap();
+        fs::write(&root, r#"{"schema":8}"#).unwrap();
         let blocked = args()
             .sign_in_with(&cmd, fake.client(), true, |_, _, _| panic!(), never)
             .await
             .err()
             .unwrap();
         assert_eq!(blocked.0, 1);
-        assert!(blocked.1.starts_with("fusor: session store schema 7"));
+        assert!(blocked.1.starts_with("fusor: session store schema 8"));
         let discovery = "/.well-known/openid-configuration";
         assert_eq!(fake.requests_to(discovery).await, 0);
-        assert_eq!(marker(), r#"{"schema":7}"#);
+        assert_eq!(marker(), r#"{"schema":8}"#);
         fs::write(&root, r#"{"schema":2}"#).unwrap();
         assert_eq!(cmd.status().0, 0);
         assert_eq!(marker(), r#"{"schema":2}"#);
         let mut shown = false;
         let show = |_: Option<&str>, url: &str, _| {
             assert!(url.starts_with(&fake.uri()));
-            assert_eq!(marker(), r#"{"schema":6}"#);
+            assert_eq!(marker(), r#"{"schema":7}"#);
             assert!(!store::path(dir).exists());
             shown = true;
             false

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 504" width="720" height="504" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 754 538" width="754" height="538" role="img" aria-labelledby="title desc">
 <title id="title">Fusor starting in a terminal</title>
 <desc id="desc">The command fusor is typed. Fusor asks whether to trust the files in the folder, and one Enter answers yes and remembers it. Fusor draws its launch banner and opens a chat ready for a prompt.</desc>
 <style>
@@ -99,10 +99,10 @@
 @keyframes kc{0%{opacity:0}47.163%{opacity:1}61.092%{opacity:0}66.401%{opacity:1}71.711%{opacity:0}77.021%{opacity:1}82.331%{opacity:0}87.64%{opacity:1}92.95%{opacity:0}98.26%{opacity:1}}
 @media (prefers-reduced-motion:reduce){.t>*{animation:none}.t>.z{opacity:1}}
 </style>
-<rect x="0.5" y="0.5" width="719" height="503" rx="10" fill="#0d1117" stroke="#30363d"/>
-<path d="M0.5 34.5H719.5" stroke="#21262d"/>
+<rect x="0.5" y="0.5" width="753" height="537" rx="10" fill="#0d1117" stroke="#30363d"/>
+<path d="M0.5 34.5H753.5" stroke="#21262d"/>
 <circle cx="20" cy="17" r="5.5" fill="#30363d"/><circle cx="38" cy="17" r="5.5" fill="#30363d"/><circle cx="56" cy="17" r="5.5" fill="#30363d"/>
-<text x="360" y="21" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#7d8590">fusor</text>
+<text x="377" y="21" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#7d8590">fusor</text>
 <g class="t" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace" font-size="14" fill="#c9d1d9" xml:space="preserve" style="white-space:pre">
 <text class="k0" y="61"><tspan x="40.8">$</tspan></text>
 <text class="k1" y="61"><tspan x="40.8" textLength="25.2">$ f</tspan></text>
@@ -113,9 +113,9 @@
 <text class="k6" y="78"><tspan x="40.8" textLength="319.2">Do you trust the files in this folder?</tspan></text>
 <text class="k6" y="112">  <tspan x="57.6" textLength="151.2">/Users/you/src/app</tspan></text>
 <text class="k6" y="146"><tspan x="40.8" textLength="604.8">Fusor will load this folder's instruction files, including ones added or</tspan></text>
-<text class="k6" y="163"><tspan x="40.8" textLength="579.6">changed later, and the model reads them as your own instructions. Its</tspan></text>
-<text class="k6" y="180"><tspan x="40.8" textLength="579.6">settings approve no command and set no permission mode today. If that</tspan></text>
-<text class="k6" y="197"><tspan x="40.8" textLength="319.2">changes, Fusor asks before using them.</tspan></text>
+<text class="k6" y="163"><tspan x="40.8" textLength="520.8">changed later, and skills that guide the model like CLAUDE.md.</tspan></text>
+<text class="k6" y="180"><tspan x="40.8" textLength="630">Your request and permissions still apply. This folder's settings approve no</tspan></text>
+<text class="k6" y="197"><tspan x="40.8" textLength="630">command and set no permission mode today. Fusor asks first if that changes.</tspan></text>
 <text class="k7" y="231"><tspan x="40.8" textLength="336">❯ 1. Yes, trust this folder (remembered)</tspan></text>
 <text class="k7" y="248">  <tspan x="57.6" textLength="243.6">2. Yes, for this session only</tspan></text>
 <text class="k7" y="265">  <tspan x="57.6" textLength="336">3. No, start without this folder's files</tspan></text>
@@ -123,13 +123,13 @@
 <text class="k8" y="316"><tspan x="40.8" textLength="630" fill="#7d8590">keys active in a moment · Enter chooses the marked row. ↑ ↓ or 1 to 4 move.</tspan></text>
 <text class="k9" y="316"><tspan x="40.8" textLength="411.6">Enter chooses the marked row. ↑ ↓ or 1 to 4 move.</tspan></text>
 <text class="k10" y="231"><tspan x="40.8" textLength="58.8">Saving…</tspan></text>
-<text class="k11" y="231"><tspan x="40.8" textLength="638.4">Trusted /Users/you/src/app. Fusor asks again only if its settings change. fu</tspan></text>
-<text class="k11" y="248"><tspan x="40.8" textLength="243.6">sor trust --forget undoes it.</tspan></text>
-<text class="k12 z" y="401"><tspan x="40.8" textLength="638.4" fill="#7d8590">────────────────────────────────────────────────────────────────────────────</tspan></text>
-<text class="k12 z" y="418"><tspan x="40.8" fill="#39c5cf" font-weight="bold">›</tspan></text>
-<text class="k12 z" y="435"><tspan x="40.8" textLength="638.4" fill="#7d8590">────────────────────────────────────────────────────────────────────────────</tspan></text>
-<text class="k12 z" y="452"><tspan x="40.8" textLength="42" fill="#ffd166" font-weight="bold">Ready</tspan> <tspan x="91.2" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="108" textLength="42" fill="#3b9dff">Lead:</tspan> <tspan x="158.4" textLength="67.2">Opus 5.5</tspan> <tspan x="234" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="250.8" textLength="58.8" fill="#3b9dff">Effort:</tspan> <tspan x="318" textLength="50.4">Medium</tspan> <tspan x="376.8" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="393.6" textLength="67.2" fill="#3b9dff">Context:</tspan> <tspan x="469.2" textLength="16.8">0%</tspan> <tspan x="494.4" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="511.2" textLength="42" fill="#3b9dff">Cost:</tspan> <tspan x="561.6" textLength="42">$0.00</tspan></text>
-<text class="k12 z" y="469"><tspan x="40.8" textLength="42" fill="#3b9dff">Mode:</tspan> <tspan x="91.2" textLength="58.8">Default</tspan> <tspan x="158.4" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="175.2" textLength="92.4" fill="#3b9dff">Delegation:</tspan> <tspan x="276" textLength="16.8">On</tspan> <tspan x="301.2" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="318" textLength="67.2" fill="#3b9dff">Sandbox:</tspan> <tspan x="393.6" textLength="25.2">Off</tspan> <tspan x="427.2" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="444" textLength="117.6" fill="#3b9dff">Auto reviewer:</tspan> <tspan x="570" textLength="25.2">Off</tspan></text>
+<text class="k11" y="231"><tspan x="40.8" textLength="663.6">Trusted /Users/you/src/app. Fusor asks again only if its settings change. fusor</tspan></text>
+<text class="k11" y="248"><tspan x="40.8" textLength="210">trust --forget undoes it.</tspan></text>
+<text class="k12 z" y="435"><tspan x="40.8" textLength="672" fill="#7d8590">────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text class="k12 z" y="452"><tspan x="40.8" fill="#39c5cf" font-weight="bold">›</tspan></text>
+<text class="k12 z" y="469"><tspan x="40.8" textLength="672" fill="#7d8590">────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text class="k12 z" y="486"><tspan x="40.8" textLength="42" fill="#ffd166" font-weight="bold">Ready</tspan> <tspan x="91.2" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="108" textLength="42" fill="#3b9dff">Lead:</tspan> <tspan x="158.4" textLength="67.2">Opus 5.5</tspan> <tspan x="234" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="250.8" textLength="58.8" fill="#3b9dff">Effort:</tspan> <tspan x="318" textLength="50.4">Medium</tspan> <tspan x="376.8" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="393.6" textLength="67.2" fill="#3b9dff">Context:</tspan> <tspan x="469.2" textLength="16.8">0%</tspan> <tspan x="494.4" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="511.2" textLength="42" fill="#3b9dff">Cost:</tspan> <tspan x="561.6" textLength="42">$0.00</tspan></text>
+<text class="k12 z" y="503"><tspan x="40.8" textLength="42" fill="#3b9dff">Mode:</tspan> <tspan x="91.2" textLength="58.8">Default</tspan> <tspan x="158.4" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="175.2" textLength="92.4" fill="#3b9dff">Delegation:</tspan> <tspan x="276" textLength="16.8">On</tspan> <tspan x="301.2" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="318" textLength="67.2" fill="#3b9dff">Sandbox:</tspan> <tspan x="393.6" textLength="25.2">Off</tspan> <tspan x="427.2" fill="#3b9dff" fill-opacity="0.55">·</tspan> <tspan x="444" textLength="117.6" fill="#3b9dff">Auto reviewer:</tspan> <tspan x="570" textLength="25.2">Off</tspan></text>
 <path class="k13" fill="#b1d8ff" d="M57.6 48h8.7v17.3h-8.7zM57.6 65h8.7v17.3h-8.7zM57.6 82h8.7v17.3h-8.7zM57.6 99h8.7v17.3h-8.7zM57.6 116h8.7v17.3h-8.7z"/>
 <path class="k13" fill="#adceef" d="M402 71.45h6.25v1.1h-6.25zM407.15 71.45h1.1v10.55h-1.1zM402 74.45h3.25v1.1h-3.25zM404.15 74.45h1.1v7.55h-1.1zM404.15 82h1.1v7.55h-1.1zM407.15 82h1.1v10.55h-1.1zM402 88.45h3.25v1.1h-3.25zM402 91.45h6.25v1.1h-6.25zM402 105.45h6.25v1.1h-6.25zM407.15 105.45h1.1v10.55h-1.1zM402 108.45h3.25v1.1h-3.25zM404.15 108.45h1.1v7.55h-1.1zM404.15 116h1.1v17h-1.1zM407.15 116h1.1v17h-1.1zM62.75 133h1.1v7.55h-1.1zM404.15 133h1.1v7.55h-1.1zM59.75 133h1.1v10.55h-1.1zM407.15 133h1.1v10.55h-1.1zM62.75 139.45h3.25v1.1h-3.25zM402 139.45h3.25v1.1h-3.25zM59.75 142.45h6.25v1.1h-6.25zM402 142.45h6.25v1.1h-6.25z"/>
 <path class="k14" fill="#a6d3ff" d="M57.6 48h8.7v17.3h-8.7zM57.6 65h8.7v17.3h-8.7zM57.6 82h8.7v17.3h-8.7zM57.6 99h8.7v17.3h-8.7zM57.6 116h8.7v17.3h-8.7z"/>
@@ -576,13 +576,15 @@
 <text class="k43 z" y="282">  <tspan x="57.6" textLength="260.4" fill="#7d8590">fusor trust --forget undoes it.</tspan></text>
 <text class="k43 z" y="316">  <tspan x="57.6" textLength="520.8" fill="#7d8590">Lead      Opus 5.5   ~/.fusor/settings.json  Anthropic API key</tspan></text>
 <text class="k43 z" y="333">  <tspan x="57.6" textLength="520.8" fill="#7d8590">Sidekick  Haiku 5.5  ~/.fusor/settings.json  Anthropic API key</tspan></text>
-<text class="k43 z" y="350">  <tspan x="57.6" textLength="520.8" fill="#7d8590">Your sidekick scouts in this folder. Edits use a private copy.</tspan></text>
+<text class="k43 z" y="350">  <tspan x="57.6" textLength="310.8" fill="#7d8590">Critic    None       built-in default</tspan></text>
+<text class="k43 z" y="367">  <tspan x="57.6" textLength="630" fill="#7d8590">sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)</tspan></text>
+<text class="k43 z" y="384">  <tspan x="57.6" textLength="520.8" fill="#7d8590">Your sidekick scouts in this folder. Edits use a private copy.</tspan></text>
 <rect class="k0" x="57.6" y="48" width="8.4" height="17" fill="#c9d1d9"/>
 <rect class="k1" x="66" y="48" width="8.4" height="17" fill="#c9d1d9"/>
 <rect class="k2" x="74.4" y="48" width="8.4" height="17" fill="#c9d1d9"/>
 <rect class="k3" x="82.8" y="48" width="8.4" height="17" fill="#c9d1d9"/>
 <rect class="k4" x="91.2" y="48" width="8.4" height="17" fill="#c9d1d9"/>
 <rect class="k44" x="99.6" y="48" width="8.4" height="17" fill="#c9d1d9"/>
-<rect class="kc z" x="57.6" y="405" width="8.4" height="17" fill="#c9d1d9"/>
+<rect class="kc z" x="57.6" y="439" width="8.4" height="17" fill="#c9d1d9"/>
 </g>
 </svg>

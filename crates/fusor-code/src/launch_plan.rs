@@ -2147,7 +2147,7 @@ mod tests {
             &mut self,
             lead: &str,
             flags: &[&str],
-        ) -> Result<Option<crate::critic::Selected>, String> {
+        ) -> Result<crate::critic::Choice, String> {
             use clap::Parser;
             let args =
                 crate::Cli::parse_from(std::iter::once("fusor").chain(flags.iter().copied()))
@@ -2176,7 +2176,7 @@ mod tests {
             let result = ctx
                 .critic(
                     &lead,
-                    &args,
+                    (&args, None),
                     (&self.access.0, &self.access.1),
                     |_| None,
                     Some(&mut self.io),
@@ -2192,9 +2192,25 @@ mod tests {
     const ROUTED_OPUS: &str = "openrouter:anthropic/claude-opus-5.5";
 
     #[tokio::test]
+    async fn an_automatic_critic_records_the_choice_and_actual_plan_model_separately() {
+        use fusor_protocol::{Access, LogEvent, critic::Depth};
+        let mut chat = on_plan(&[Anthropic, OpenAi], signed_in(), &["gpt-6.2-sol"]);
+        let choice = chat.critic("opus", AUTO_CRITIC).await.unwrap();
+        let event = choice.event(&chat.launch.paths, &chat.access.1).unwrap();
+        assert!(matches!(event, LogEvent::CriticChanged {
+            choice, source, depth: Depth::Context, model: Some(model), destination: Some(to), payer: Some(Access::Plan)
+        } if choice == "auto" && source == "--critic-model" && model.model == "gpt-6.2-sol" && to == "OpenAI"));
+    }
+
+    #[tokio::test]
     async fn critic_auto_keeps_the_checked_payer_and_only_uses_listed_models() {
         let mut chat = on_plan(&[Anthropic, OpenAi], signed_in(), &["gpt-6.2-sol"]);
-        let choice = chat.critic("opus", AUTO_CRITIC).await.unwrap().unwrap();
+        let choice = chat
+            .critic("opus", AUTO_CRITIC)
+            .await
+            .unwrap()
+            .selected
+            .unwrap();
         assert_eq!(choice.resolved.model.model, "gpt-6.2-sol");
         assert_eq!(choice.access, fusor_protocol::Access::Plan);
         let err = chat
@@ -2207,7 +2223,7 @@ mod tests {
             json!({"critic":{"model":"astra"}}),
         );
         chat.file(SAVED, json!({"critic":{"model":"sol"}}));
-        let choice = chat.critic("opus", &[]).await.unwrap().unwrap();
+        let choice = chat.critic("opus", &[]).await.unwrap();
         assert!(
             chat.io
                 .lines
@@ -2219,7 +2235,10 @@ mod tests {
             choice.source,
             ModelSource::File(Scope::FusorUser, _)
         ));
-        assert_eq!(choice.access, fusor_protocol::Access::Plan);
+        assert_eq!(
+            choice.selected.unwrap().access,
+            fusor_protocol::Access::Plan
+        );
         assert!(chat.io.questions.is_empty());
     }
 
@@ -2227,7 +2246,14 @@ mod tests {
     async fn critic_auto_runs_out_of_alternatives_and_never_uses_a_sidekick_tier_row() {
         for listed in [&["gpt-6.2-sol"][..], &["gpt-6.2-sol", SIDEKICK]] {
             let mut chat = on_plan(&[OpenAi], signed_in(), listed);
-            assert!(chat.critic("sol", AUTO_CRITIC).await.unwrap().is_none());
+            let choice = chat.critic("sol", AUTO_CRITIC).await.unwrap();
+            assert!(choice.selected.is_none());
+            assert!(matches!(
+                choice.event(&chat.launch.paths, &chat.access.1),
+                Some(fusor_protocol::LogEvent::CriticChanged {
+                    choice, model: None, payer: None, destination: None, ..
+                }) if choice == "auto"
+            ));
             assert_eq!(
                 chat.io.lines,
                 ["Critic off. No other lead-tier model is available."]
@@ -2240,19 +2266,30 @@ mod tests {
     async fn critic_prefers_direct_within_a_row_and_excludes_the_routed_lead() {
         use ProviderId::OpenRouter;
         let mut chat = Chat::new(&[Anthropic, OpenRouter], &[]);
-        let direct = chat.critic("fable", AUTO_CRITIC).await.unwrap().unwrap();
+        let direct = chat
+            .critic("fable", AUTO_CRITIC)
+            .await
+            .unwrap()
+            .selected
+            .unwrap();
         assert_eq!(
             direct.resolved.model.to_string(),
             "anthropic:claude-opus-5-5"
         );
         let mut chat = Chat::new(&[OpenAi, OpenRouter], &[]);
-        let routed = chat.critic("sol", AUTO_CRITIC).await.unwrap().unwrap();
+        let routed = chat
+            .critic("sol", AUTO_CRITIC)
+            .await
+            .unwrap()
+            .selected
+            .unwrap();
         assert_eq!(routed.resolved.model.to_string(), ROUTED_OPUS);
         assert_eq!(routed.access, fusor_protocol::Access::Metered);
         let chosen = chat
             .critic(ROUTED_OPUS, AUTO_CRITIC)
             .await
             .unwrap()
+            .selected
             .unwrap();
         assert_eq!(chosen.resolved.model.model, "gpt-6.3-astra");
         assert!(
@@ -2276,7 +2313,13 @@ mod tests {
         let prices = chat.prices.as_mut().unwrap();
         let price = prices.lookup(ROUTED_OPUS).unwrap().clone();
         prices.models.insert(lead.into(), price);
-        assert!(chat.critic(lead, AUTO_CRITIC).await.unwrap().is_none());
+        assert!(
+            chat.critic(lead, AUTO_CRITIC)
+                .await
+                .unwrap()
+                .selected
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2289,9 +2332,14 @@ mod tests {
             SAVED,
             json!({"modelAliases":{"opus":"custom-id"},"critic":{"model":"best[1M]"}}),
         );
-        let choice = chat.critic("fable", &[]).await.unwrap().unwrap();
-        assert_eq!(choice.resolved.model.to_string(), "anthropic:custom-id");
-        assert!(choice.resolved.one_m);
+        let choice = chat.critic("fable", &[]).await.unwrap();
+        assert!(
+            matches!(choice.event(&chat.launch.paths, &chat.access.1), Some(fusor_protocol::LogEvent::CriticChanged {
+            choice, .. }) if choice == "anthropic:custom-id[1m]")
+        );
+        let selected = choice.selected.unwrap();
+        assert_eq!(selected.resolved.model.to_string(), "anthropic:custom-id");
+        assert!(selected.resolved.one_m);
         assert_eq!(choice.controls.depth, crate::headless::CriticDepth::Context);
         assert!(chat.io.questions.is_empty());
     }
@@ -2301,8 +2349,8 @@ mod tests {
         let mut chat = Chat::new(&[Anthropic], &[]);
         chat.file(SAVED, json!({"critic":{"model":"claude-unpriced"}}));
         chat.io.answer = Some(Answer::Row(0));
-        let choice = chat.critic("opus", &[]).await.unwrap().unwrap();
-        assert_eq!(choice.resolved.model.model, "claude-fable-5-2");
+        let choice = chat.critic("opus", &[]).await.unwrap();
+        assert_eq!(choice.model().unwrap().model, "claude-fable-5-2");
         assert!(matches!(choice.source, ModelSource::Session));
         let q = &chat.io.questions[0];
         assert!(q.text[0].contains("no price"));
@@ -2310,7 +2358,7 @@ mod tests {
         assert!(q.rows[0].label.contains("Fable"));
         assert!(q.rows[1].label.contains("None"));
         chat.io.answer = Some(Answer::Row(1));
-        assert!(chat.critic("opus", &[]).await.unwrap().is_none());
+        assert!(chat.critic("opus", &[]).await.unwrap().selected.is_none());
         chat.io.answer = Some(Answer::Esc);
         assert!(chat.critic("opus", &[]).await.is_err());
         assert!(

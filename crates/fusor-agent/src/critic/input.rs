@@ -9,6 +9,7 @@ use std::path::Path;
 use fusor_protocol::critic::SentLines;
 use fusor_protocol::{ContentBlock, Message, Role};
 use fusor_secrets::Scanner;
+use fusor_store::SessionStore;
 
 use super::access::{Access, CommandEvidence};
 use super::files::{File, Files, Line};
@@ -418,6 +419,19 @@ pub(super) fn pack(
         notes,
         tokens: 0,
         window,
+        model: review.model.clone(),
+        depth: review.depth,
+        context_percent: review.context_percent,
+        instructions: serde_json::to_vec(
+            &review
+                .instructions
+                .iter()
+                .map(|block| (&block.text, block.cache))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| "cannot record critic instructions")?,
+        content_sha256: String::new(),
+        evidence_sha256: String::new(),
         sent: SentLines::default(),
         hidden: files.hidden,
         scanner: review.scanner.clone(),
@@ -493,6 +507,10 @@ pub(super) fn pack(
         if out.tokens > limit {
             return Err("critic input exceeds its window share");
         }
+        // A fresh nonce must not change either comparison. Include goal
+        // and coverage in the delivery check but not in proof of a fix.
+        out.content_sha256 = SessionStore::content_digest(body.as_bytes());
+        out.evidence_sha256 = SessionStore::content_digest(packed.body.as_bytes());
         out.message = Some(msg);
         out.sent = packed.sent;
         return Ok(out);

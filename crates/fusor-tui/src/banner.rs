@@ -600,7 +600,7 @@ mod tests {
     }
 
     // The README opens with a picture of Fusor starting, built from captures of the
-    // real program. Its last frame must match the resting banner and both status rows.
+    // real program. Its last frame must match the resting banner, roles and status rows.
     #[tokio::test]
     async fn the_readme_logo_is_the_launch_banner() {
         use super::picture::{WIDTH, resting_rows};
@@ -635,15 +635,33 @@ mod tests {
         let rows = resting_rows(svg);
         let banner = frame(None, WIDTH, env!("CARGO_PKG_VERSION"), "~/src/app");
         // The wordmark, tagline and version, including the blank rows between them.
-        for (r, line) in banner.iter().enumerate().take(10) {
+        for (r, line) in banner.iter().enumerate() {
             assert_eq!(rows[r], line.to_string().trim_end(), "row {r}");
         }
         assert_eq!(svg.matches("Fusor Code").count(), 1);
 
+        assert_eq!(
+            rows[12..14]
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+            "Trusted /Users/you/src/app. Fusor asks again only if its settings change. fusor trust --forget undoes it."
+        );
+        assert_eq!(
+            rows[15..20],
+            [
+                "  Lead      Opus 5.5   ~/.fusor/settings.json  Anthropic API key",
+                "  Sidekick  Haiku 5.5  ~/.fusor/settings.json  Anthropic API key",
+                "  Critic    None       built-in default",
+                "  sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)",
+                "  Your sidekick scouts in this folder. Edits use a private copy.",
+            ]
+        );
         let e = env();
         let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
         c.app.status.delegating = true;
-        assert_eq!(rows[23..25], c.app.status_rows(WIDTH));
+        assert_eq!(rows[25..27], c.app.status_rows(WIDTH));
         c.quit().await;
     }
 }

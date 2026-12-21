@@ -1570,15 +1570,19 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 }
                 assert_eq!(
                     lines.next(),
-                    Some("fusor: sending code to openai (lead gpt-6-luna, ChatGPT plan)")
-                );
-                assert_eq!(
-                    lines.next(),
-                    Some("fusor: Lead      GPT-6 Luna  --model        OpenAI ChatGPT plan")
+                    Some("fusor: Lead      GPT-6 Luna  --model           OpenAI ChatGPT plan")
                 );
                 assert_eq!(
                     lines.next(),
                     Some("fusor: Sidekick  None        --no-delegate")
+                );
+                assert_eq!(
+                    lines.next(),
+                    Some("fusor: Critic    None        built-in default")
+                );
+                assert_eq!(
+                    lines.next(),
+                    Some("fusor: sending code to openai (lead gpt-6-luna, ChatGPT plan)")
                 );
                 assert!(lines.next().unwrap().starts_with("fusor: cost "), "{err}");
             }

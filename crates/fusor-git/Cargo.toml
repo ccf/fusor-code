@@ -16,6 +16,8 @@ fusor-protocol.workspace = true
 fusor-secrets.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt"] }

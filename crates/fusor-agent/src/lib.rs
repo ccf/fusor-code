@@ -30,7 +30,9 @@ pub use prompt::{
     lead_system_prompt_with_attribution, sidekick_system, sidekick_system_with_attribution,
     system_prompt, tag_escaped,
 };
-pub use rebuild::{billed_attempts, billed_costs, has_plan_records, rebuild_requests};
+pub use rebuild::{
+    billed_attempts, billed_costs, critic_costs, has_plan_records, rebuild_requests,
+};
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{
     AccessSwitch, CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError,

@@ -36,6 +36,21 @@ pub fn has_plan_records(log: &[LogRecord]) -> bool {
     })
 }
 
+/// A critic attempt is charged by its request sequence, independently of
+/// a lead or sidekick using the same model. Missing results incur no known cost.
+pub fn critic_costs(log: &[LogRecord]) -> impl Iterator<Item = Decimal> + '_ {
+    let mut counted = std::collections::HashSet::new();
+    log.iter().filter_map(move |r| match r.event {
+        LogEvent::CriticFinished {
+            request,
+            cost_usd,
+            billing: None,
+            ..
+        } if counted.insert(request) => cost_usd,
+        _ => None,
+    })
+}
+
 /// The lead's metered attempts in log order, excluding plan records. A completed
 /// turn has its own logged cost. A failure with usage is priced at the model it logged,
 /// falling back to the lead's model in use at the time. Its cost is unknown if that
@@ -139,6 +154,8 @@ pub(crate) struct Turn {
 /// turns and spend, and the prompt size of its last ordinary turn.
 #[derive(Default)]
 pub(crate) struct Replay {
+    pub(crate) reviews: crate::critic::Book,
+    pub(crate) active: Option<crate::changes::Recovery>,
     pub(crate) skill_catalog: Option<BlobRef>,
     pub(crate) history: Vec<Message>,
     pub(crate) origins: Vec<Option<Destination>>,
@@ -177,12 +194,37 @@ impl Replay {
     ) -> Result<Self, StoreError> {
         let log = store.read_log(id)?;
         let mut replay = Self {
-            spend: billed_costs(&log, prices).flatten().sum(),
+            spend: billed_costs(&log, prices)
+                .flatten()
+                .chain(critic_costs(&log))
+                .sum(),
+            reviews: crate::critic::Book::rebuild(&log),
             ..Self::default()
         };
-        for row in classify_compactions(&log) {
+        let mut after_answer = 0;
+        for (i, row) in classify_compactions(&log).enumerate() {
             let (record, info) = row?;
+            let answer = info.summary.is_none()
+                && matches!(
+                    record.event,
+                    LogEvent::ModelTurn {
+                        stop: fusor_protocol::StopReason::EndTurn,
+                        ..
+                    }
+                );
             replay.step(record, info)?;
+            // An answer is durable before the session ends. A summary also
+            // ends with EndTurn, and a paused exchange may still owe results.
+            if answer
+                && !replay
+                    .history
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.role == Role::Assistant)
+                    .any(crate::session::has_tool_use)
+            {
+                after_answer = i + 1;
+            }
             if let LogEvent::ToolResult {
                 pointer: Some(blob),
                 pointer_source,
@@ -201,6 +243,7 @@ impl Replay {
                 }
             }
         }
+        replay.active = crate::changes::Recovery::from_log(&log[after_answer..]);
         // The lead can resume alone when delegation is off or its journal
         // unreadable. In the latter case no supervisor pointer grants access.
         for record in store.read_journal(id).unwrap_or_default() {

@@ -16,10 +16,11 @@ use crate::walk::Dir;
 use crate::{Caps, CaptureError, GitError, HarnessRepo, LandingLock, UserEnv, UserRepo};
 
 mod edits;
+mod recovery;
 
 /// A path left out of a comparison still occupies its name in the live folder.
 /// A directory entry stands for its entire subtree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Omission {
     GitMetadata,
     LandingStage,

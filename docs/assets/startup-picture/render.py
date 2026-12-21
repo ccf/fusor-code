@@ -1,6 +1,7 @@
 """Turn the captured tmux panes into a self-contained, looping terminal picture."""
 
 import re
+import textwrap
 from collections import defaultdict
 from itertools import groupby
 from xml.sax.saxutils import escape
@@ -39,9 +40,15 @@ BANNER = [
     55.782,
 ]
 BLINK = [61.092, 66.401, 71.711, 77.021, 82.331, 87.64, 92.95, 98.26]
-COLS, ROWS = 76, 26
+# 20 rows of banner and launch notes, with room for the full destination.
+COLS, TRANSCRIPT = 80, 20
+PANE_ROWS = TRANSCRIPT + 16  # The delegating chat's live region.
+EDITOR_ROW = TRANSCRIPT + 3  # Two blank rows followed by the editor's rule.
+ROWS = EDITOR_ROW + 5
 W, H = 8.4, 17
 LEFT, TOP = 40.8, 48
+WIDTH = round(2 * LEFT + COLS * W)
+HEIGHT = TOP + ROWS * H + 14
 GLYPHS = "█═║╔╗╚╝"
 DISPLAY_PATH = "/Users/you/src/app"
 ANSI = {6: "#39c5cf", 15: "#ffffff"}
@@ -89,15 +96,15 @@ def plain(row):
 
 def layout(pane, project, chat):
     rows = list(cells(pane))
-    if len(rows) != 34:
-        raise ValueError("Expected a 34-row tmux pane")
+    if len(rows) != PANE_ROWS:
+        raise ValueError(f"Expected a {PANE_ROWS}-row tmux pane")
     if chat:
         # Keep the top of the transcript. Drop only blank space, leaving
         # two empty rows above the editor even before the launch notes appear.
         editor = next(i for i, row in enumerate(rows) if plain(row).startswith("›")) - 1
-        if any(rows[18:editor]) or any(rows[editor + 5 :]):
+        if any(rows[TRANSCRIPT:editor]) or any(rows[editor + 5 :]):
             raise ValueError("Unexpected content around the chat input")
-        rows = rows[:20] + rows[editor : editor + 5]
+        rows = rows[: EDITOR_ROW - 1] + rows[editor : editor + 5]
 
     for i, row in enumerate(rows):
         if project not in plain(row):
@@ -108,12 +115,14 @@ def layout(pane, project, chat):
         end = i + 1
         while end < len(rows) and rows[end]:
             end += 1
-        text = "".join(plain(line[indent:]) for line in rows[i:end])
-        text = text.replace(project, DISPLAY_PATH)
+        # tmux trims a space falling exactly at the right edge. Restore
+        # those spaces before substituting the shorter path and rewrapping.
         width = COLS - indent
+        text = "".join(plain(line[indent:]).ljust(width) for line in rows[i:end])
+        text = text.replace(project, DISPLAY_PATH)
         rows[i:end] = [
-            row[:indent] + [(ch, row[indent][1]) for ch in text[start : start + width]]
-            for start in range(0, len(text), width)
+            row[:indent] + [(ch, row[indent][1]) for ch in line]
+            for line in textwrap.wrap(text, width)
         ]
     if len(rows) < ROWS:
         rows.extend([[]] * (ROWS - len(rows)))
@@ -229,7 +238,7 @@ def animation(frames, fade):
     for item, start, end in sorted(runs, key=lambda run: run[0].startswith("<rect")):
         if "Fusor Code" in item:
             name, times = "kn", fade
-        elif item == cursor(21, 2):
+        elif item == cursor(EDITOR_ROW, 2):
             name = "kc"
             times = {0: 0, start: 1}
             times.update({time: i % 2 for i, time in enumerate(BLINK)})
@@ -274,12 +283,12 @@ def render(prompt, banner, project):
         if rows[9]:
             fade[start] = round(tagline_level(rows) / brightness, 2)
             rows[9] = last[9]
-        frames.append((start, end, [*elements(rows), cursor(21, 2)]))
+        frames.append((start, end, [*elements(rows), cursor(EDITOR_ROW, 2)]))
 
     css, drawing = animation(frames, fade)
     if project in drawing or "fusor-picture-" in drawing:
         raise ValueError("Temporary path in picture")
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 504" width="720" height="504" role="img" aria-labelledby="title desc">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}" height="{HEIGHT}" role="img" aria-labelledby="title desc">
 <title id="title">Fusor starting in a terminal</title>
 <desc id="desc">The command fusor is typed. Fusor asks whether to trust the files in the folder, and one Enter answers yes and remembers it. Fusor draws its launch banner and opens a chat ready for a prompt.</desc>
 <style>
@@ -287,10 +296,10 @@ def render(prompt, banner, project):
 {css}
 @media (prefers-reduced-motion:reduce){{.t>*{{animation:none}}.t>.z{{opacity:1}}}}
 </style>
-<rect x="0.5" y="0.5" width="719" height="503" rx="10" fill="#0d1117" stroke="#30363d"/>
-<path d="M0.5 34.5H719.5" stroke="#21262d"/>
+<rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{HEIGHT - 1}" rx="10" fill="#0d1117" stroke="#30363d"/>
+<path d="M0.5 34.5H{WIDTH - 0.5}" stroke="#21262d"/>
 <circle cx="20" cy="17" r="5.5" fill="#30363d"/><circle cx="38" cy="17" r="5.5" fill="#30363d"/><circle cx="56" cy="17" r="5.5" fill="#30363d"/>
-<text x="360" y="21" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#7d8590">fusor</text>
+<text x="{WIDTH / 2:g}" y="21" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#7d8590">fusor</text>
 <g class="t" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace" font-size="14" fill="#c9d1d9" xml:space="preserve" style="white-space:pre">
 {drawing}
 </g>

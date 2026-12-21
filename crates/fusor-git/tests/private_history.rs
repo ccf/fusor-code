@@ -49,6 +49,104 @@ fn files(s: &SnapshotSource, snapshot: &LiveSnapshot) -> BTreeMap<PathBuf, Vec<u
         .collect()
 }
 
+#[test]
+fn checkpoint_recovers_the_pinned_tree_and_accumulated_exclusions() {
+    for committed in [false, true] {
+        let fx = Fixture::new();
+        let root = if committed {
+            fx.user_repo("project")
+        } else {
+            fx.root.join("project")
+        };
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".fusorignore"), "future-*\n# private comment\n").unwrap();
+        fs::write(root.join("src/.gitignore"), "/new-*\n!new-ok\n").unwrap();
+        fs::write(root.join("note"), "original text").unwrap();
+        symlink("absent", root.join("link")).unwrap();
+        let mut first = source(&fx, &root);
+        take(&mut first);
+        fs::remove_file(root.join(".fusorignore")).unwrap();
+        fs::remove_file(root.join("src/.gitignore")).unwrap();
+        let before = take(&mut first);
+        let bytes = first.checkpoint(&before).unwrap();
+        let json = String::from_utf8_lossy(&bytes);
+        assert!(!json.contains("original text"));
+        assert!(!json.contains("private comment"));
+        drop(first);
+        fs::write(root.join("note"), "changed").unwrap();
+        fs::write(root.join("future-secret"), "hidden").unwrap();
+        fs::write(root.join("src/new-secret"), "hidden").unwrap();
+        fs::write(root.join("src/new-ok"), "visible").unwrap();
+        let mut resumed = source(&fx, &root);
+        let baseline = resumed.restore(&bytes).unwrap();
+        assert_eq!(baseline.commit, before.commit);
+        assert_eq!(baseline.tree, before.tree);
+        assert_eq!(baseline.reference, before.reference);
+        assert_eq!(baseline.flags, before.flags);
+        assert_eq!(baseline.omissions, before.omissions);
+        let after = take(&mut resumed);
+        let delta = resumed.changes(&baseline, &after).unwrap();
+        let changed: Vec<_> = delta.changes.iter().map(|c| c.path.as_path()).collect();
+        assert!(changed.contains(&Path::new("note")));
+        assert!(changed.contains(&Path::new("src/new-ok")));
+        assert!(!changed.contains(&Path::new("future-secret")));
+        if !committed {
+            assert!(!changed.contains(&Path::new("src/new-secret")));
+        }
+    }
+}
+
+#[test]
+fn checkpoint_refuses_another_session_a_changed_root_or_a_lost_pin() {
+    let fx = Fixture::new();
+    let root = fx.user_repo("project");
+    let mut first = source(&fx, &root);
+    let before = take(&mut first);
+    let bytes = first.checkpoint(&before).unwrap();
+    let mut other = SnapshotSource::new_with_env(
+        &paths(&fx, &root),
+        TrustState::Trusted,
+        "other-session",
+        &Scanner::empty(),
+        UserEnv::isolated(&fx.home),
+    )
+    .unwrap();
+    assert!(other.restore(&bytes).is_err());
+    assert!(other.repo().is_none());
+    let different = fx.user_repo("different");
+    assert!(source(&fx, &different).restore(&bytes).is_err());
+    fs::write(root.join("new"), "after").unwrap();
+    let after = take(&mut first);
+    let repo = first.repo().unwrap();
+    repo.update_ref(&before.reference, &after.commit, Some(&before.commit))
+        .unwrap();
+    assert!(source(&fx, &root).restore(&bytes).is_err());
+    assert_eq!(repo.resolve(&before.reference).unwrap(), Some(after.commit));
+    repo.unpin(&before.reference).unwrap();
+    assert!(source(&fx, &root).restore(&bytes).is_err());
+}
+
+#[test]
+fn checkpoint_checks_sensitive_names_before_json_escaping() {
+    let fx = Fixture::new();
+    let root = fx.root.join("folder");
+    fs::create_dir(&root).unwrap();
+    let secret = "secret-\"fixture-value";
+    fs::write(root.join(secret), "hidden").unwrap();
+    let scanner = Scanner::empty();
+    scanner.learn("fixture", secret);
+    let mut s = SnapshotSource::new_with_env(
+        &paths(&fx, &root),
+        TrustState::Trusted,
+        "session",
+        &scanner,
+        UserEnv::isolated(&fx.home),
+    )
+    .unwrap();
+    let before = take(&mut s);
+    assert!(s.checkpoint(&before).is_err());
+}
+
 // Include directories, dot files, the index and git internals, and never follow links.
 type Tree = BTreeMap<PathBuf, (u32, i64, i64, Vec<u8>)>;
 fn tree(root: &Path) -> Tree {

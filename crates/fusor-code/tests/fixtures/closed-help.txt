@@ -64,7 +64,7 @@ Options:
   -c, --continue
           Continue the most recent session started in this folder
   -r, --resume [<ID>]
-          Resume a session: the one with this id, or one chosen from this folder's sessions
+          Resume a session by ID, or choose one interactively. In -p the ID is required
   -h, --help
           Print help
   -V, --version

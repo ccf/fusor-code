@@ -598,6 +598,7 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
         .append(
             &lock,
             &LogEvent::HistoryMessage {
+                review: None,
                 skill_catalog: None,
                 message: fusor_protocol::Message {
                     role: Role::User,
@@ -871,6 +872,7 @@ fn only_the_first_user_message_of_an_unmarked_log_has_a_legacy_prefix() {
         ts: Timestamp::now(),
         schema: fusor_store::SCHEMA_VERSION,
         event: LogEvent::HistoryMessage {
+            review: None,
             skill_catalog: None,
             message: fusor_protocol::Message {
                 role: Role::User,

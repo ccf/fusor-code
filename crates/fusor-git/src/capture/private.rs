@@ -32,12 +32,48 @@ use crate::walk::{self, Dir, Kind, Stat};
 use crate::{Caps, GitError, HarnessRepo, IgnoreSources, LINE_OVERHEAD, fold};
 
 /// Keep each set of Git ignores together, so a negation only applies to
-/// patterns from the same walk. Retain matchers, not copies of rule files.
+/// patterns from the same walk.
 struct Generation {
     sources: IgnoreSources,
     digests: BTreeMap<PathBuf, [u8; 32]>,
     ignore: Ignore,
     local: BTreeMap<PathBuf, Vec<Gitignore>>,
+    saved: SavedRules,
+}
+
+/// Private walks have no extra rules. Keep global excludes, info/exclude
+/// and directory patterns in ascending priority, just like local matchers.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SavedRules {
+    ignorecase: bool,
+    patterns: Vec<(PathBuf, String)>,
+}
+
+impl SavedRules {
+    fn add(&mut self, dir: &Path, data: &[u8], negations: bool) {
+        let text = super::saved_patterns(data, negations);
+        if !text.is_empty() {
+            self.patterns.push((dir.to_owned(), text));
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Exclusions {
+    generations: Vec<SavedRules>,
+    converted: BTreeSet<PathBuf>,
+}
+
+impl Exclusions {
+    pub(crate) fn sensitive(&self, scanner: &Scanner) -> bool {
+        let sensitive_path = |p: &PathBuf| sensitive(scanner, p.as_os_str().as_bytes());
+        self.converted.iter().any(sensitive_path)
+            || self.generations.iter().any(|g| {
+                g.patterns
+                    .iter()
+                    .any(|(dir, rules)| sensitive_path(dir) || sensitive(scanner, rules.as_bytes()))
+            })
+    }
 }
 
 impl Generation {
@@ -141,6 +177,50 @@ pub(crate) struct Request<'a> {
 }
 
 impl History {
+    pub(crate) fn exclusions(&self) -> Exclusions {
+        let mut generations = vec![];
+        for g in &self.generations {
+            if !g.saved.patterns.is_empty() && !generations.contains(&g.saved) {
+                generations.push(g.saved.clone());
+            }
+        }
+        Exclusions {
+            generations,
+            converted: self.converted.clone(),
+        }
+    }
+
+    pub(crate) fn restore(root: &Path, exclusions: Exclusions) -> Result<Self, CaptureError> {
+        let mut history = History {
+            converted: exclusions.converted,
+            ..History::default()
+        };
+        for saved in exclusions.generations {
+            let sources = IgnoreSources {
+                ignorecase: saved.ignorecase,
+                ..IgnoreSources::default()
+            };
+            let ignore = Ignore::with_reader(root, &sources, |_| Ok(None))?;
+            let mut local = BTreeMap::<_, Vec<_>>::new();
+            for (dir, rules) in &saved.patterns {
+                let mut builder = ignore.builder(&root.join(dir));
+                add_rules(&mut builder, rules.as_bytes(), true);
+                local
+                    .entry(dir.clone())
+                    .or_default()
+                    .push(builder.build().map_err(io::Error::other)?);
+            }
+            history.generations.push(Generation {
+                sources,
+                digests: BTreeMap::new(),
+                ignore,
+                local,
+                saved,
+            });
+        }
+        Ok(history)
+    }
+
     fn cutoff(&self, root: &Dir) -> i64 {
         let start = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -223,6 +303,15 @@ impl History {
                 .external(info, &data)?;
             }
         }
+        let mut saved = SavedRules {
+            ignorecase: rules.ignorecase,
+            patterns: Vec::new(),
+        };
+        for path in rules.excludes_file.iter().chain(&rules.info_exclude) {
+            if let Some(Some(data)) = external_rules.get(path) {
+                saved.add(Path::new(""), data, true);
+            }
+        }
         let digests = external_rules
             .iter()
             .filter_map(|(p, data)| {
@@ -235,6 +324,7 @@ impl History {
             digests,
             ignore,
             local: BTreeMap::new(),
+            saved,
         };
         let previous = self
             .cache
@@ -527,6 +617,7 @@ impl Walk<'_, '_> {
             } else {
                 let mut builder = self.rules.ignore.builder(&self.request.root.join(path));
                 add_rules(&mut builder, &data, name == b".gitignore");
+                self.rules.saved.add(path, &data, name == b".gitignore");
                 self.rules
                     .digests
                     .insert(rule_path, Sha256::digest(&data).into());

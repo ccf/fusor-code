@@ -110,14 +110,42 @@ fn astra_starts_a_solo_chat_by_id_or_alias() {
         );
         rig.assert_launch_row("Lead GPT-6.3 Astra --model OpenAI API key");
         rig.assert_launch_row("Sidekick None --no-delegate");
+        rig.assert_launch_row("Critic None built-in default");
         rig.see("Delegation: Off");
+        rig.send("/status\r");
+        rig.see("Critic    None      built-in default");
         rig.send("hello\r");
         rig.see("from Astra");
         rig.quit();
     }
 }
 
-/// Leave room for the plan notice, a fallback explanation and both roles.
+#[test]
+fn a_trusted_repository_critic_stops_before_the_first_turn() {
+    let home = Rig::home(false, vec![]);
+    trust::commit(&home);
+    let project = home.path().join("project");
+    let dir = project.join(".fusor");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
+    let mut rig = Rig::bare_fresh(
+        home,
+        &project,
+        &["--trust", "--model", "opus", "--no-delegate"],
+        &[KEY, ("OPENAI_API_KEY", "sk-FAKE-openai")],
+        "Critic review is not available in this build.",
+    );
+    rig.wait_for_exit(2);
+    rig.assert_no_chat();
+    let (before, _) = rig
+        .output
+        .split_once("Critic review is not available in this build.")
+        .unwrap();
+    assert!(before.contains("Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key"));
+    assert!(before.contains("sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"));
+}
+
+/// Leave room for the plan notice, a fallback explanation and all three roles.
 fn repository_chat(home: &Arc<TempDir>, flags: &[&str], env: &[(&str, &str)]) -> Rig {
     let mut cmd = CommandBuilder::new(fusor());
     cmd.arg("--trust");
@@ -1379,8 +1407,21 @@ fn a_first_sign_in_can_add_an_anthropic_key_and_save_the_pair() {
         signin_home(json!({"maxBudgetUsd":1,"providers":{"anthropic":{"baseUrl":anthropic.url}}}));
     trust::commit(&home);
     let project = home.path().join("project");
+    // Keep the plan and budget notes visible above the roles, destination,
+    // private-copy note and the delegating chat's 16-row live region.
+    let launch = |env: &[(&str, &str)], first: &str| {
+        Rig::start_command(
+            open_size(100, 30),
+            None,
+            home.clone(),
+            project.clone(),
+            CommandBuilder::new(fusor()),
+            env,
+            first,
+        )
+    };
     let env = [SIGNIN, DISPLAY, NO_PAUSE, NO_BURST];
-    let mut rig = Rig::bare_fresh(home.clone(), &project, &[], &env, TRUST_FOOTER);
+    let mut rig = launch(&env, TRUST_FOOTER);
     yes(&mut rig);
     sign_in(&mut rig, false, true);
     answer(&mut rig, "2", "❯ 2. Enter an Anthropic key");
@@ -1401,13 +1442,7 @@ fn a_first_sign_in_can_add_an_anthropic_key_and_save_the_pair() {
         settings_value(&rig)["sidekick"]["model"],
         "openai:gpt-6-luna"
     );
-    let mut again = Rig::bare_fresh(
-        home,
-        &project,
-        &[],
-        &[("FUSOR_RIG_SIGNIN", "lead-limit")],
-        READY,
-    );
+    let mut again = launch(&[("FUSOR_RIG_SIGNIN", "lead-limit")], READY);
     one_notice(&again, true, false);
     assert!(!again.output.contains("start?") && !again.output.contains("a@example.test"));
     again.quit();
