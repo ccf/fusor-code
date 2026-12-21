@@ -613,6 +613,7 @@ pub mod sup {
     /// How a harness is set up.
     pub struct Opts {
         pub lazy_copy: bool,
+        pub supervisor_clock: Option<Arc<dyn Clock>>,
         pub attribution: fusor_config::Attribution,
         pub attended: bool,
         pub approve_exec_config: bool,
@@ -661,6 +662,7 @@ pub mod sup {
         fn default() -> Opts {
             Opts {
                 lazy_copy: false,
+                supervisor_clock: None,
                 attribution: Default::default(),
                 attended: true,
                 approve_exec_config: false,
@@ -899,7 +901,7 @@ pub mod sup {
             approver: approver.clone(),
             exec: o.exec.clone().unwrap_or_else(|| Arc::new(LocalExec)),
             checkouts: o.checkouts.clone(),
-            clock: clock.clone() as Arc<dyn Clock>,
+            clock: o.supervisor_clock.clone().unwrap_or_else(|| clock.clone()),
             limits: {
                 // The free-space floor reads the real disk, and CI runners can have under
                 // 5 GiB free: a test that leaves it at its default gets a floor of one byte,

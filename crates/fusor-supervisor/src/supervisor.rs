@@ -1819,7 +1819,7 @@ impl Supervisor {
         self: &Arc<Self>,
     ) -> impl FnMut(snapshot::Progress) -> bool + Send + 'static {
         let sup = Arc::downgrade(self);
-        let mut last = std::time::Instant::now();
+        let mut last = self.clock.now();
         move |p| {
             let Some(sup) = sup.upgrade() else {
                 return false;
@@ -1827,10 +1827,11 @@ impl Supervisor {
             if sup.cancel.is_cancelled() {
                 return false;
             }
-            if last.elapsed() < Duration::from_secs(2) {
+            let now = sup.clock.now();
+            if now.saturating_duration_since(last) < Duration::from_secs(2) {
                 return true;
             }
-            last = std::time::Instant::now();
+            last = now;
             sup.journal(&JournalEntry::SnapshotProgress {
                 entries: p.entries,
                 bytes_read: p.bytes_read,

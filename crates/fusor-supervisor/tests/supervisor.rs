@@ -16,6 +16,7 @@ use fusor_agent::{Asker, Pause, TurnOutcome, rebuild_requests};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::task::{Capabilities, TaskId, TaskKind, TaskState};
 use fusor_protocol::{ContentBlock, LogEvent};
+use fusor_provider::retry::{Clock, FakeClock};
 use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_supervisor::{Limits, QUOTES_A_NONCE, SupervisorError, result_cap};
 use fusor_tools::ToolRegistry;
@@ -72,33 +73,54 @@ fn kill(mut c: Child) {
 
 // ---- start ----
 
+/// Advance one progress interval between reads, even on the tiny fixture repo.
+#[derive(Default)]
+struct SlowSnapshotClock(FakeClock);
+
+#[async_trait::async_trait]
+impl Clock for SlowSnapshotClock {
+    fn now(&self) -> std::time::Instant {
+        use futures::FutureExt;
+        self.0.sleep(Duration::from_secs(2)).now_or_never().unwrap();
+        self.0.now()
+    }
+
+    fn utc_now(&self) -> fusor_protocol::Timestamp {
+        self.0.utc_now()
+    }
+
+    async fn sleep(&self, d: Duration) {
+        self.0.sleep(d).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn session_init_and_lead_session_started_share_one_id() {
     let h = H::new(Opts {
         lead: vec![end("nothing to do")],
+        supervisor_clock: Some(Arc::new(SlowSnapshotClock::default())),
         ..Opts::default()
     })
     .await;
+    // Exercise a slow eager snapshot. Its commit supplies SessionInit's base.
     let j = h.journal();
+    let init = j
+        .iter()
+        .position(|e| matches!(e, JournalEntry::SessionInit { .. }))
+        .expect("missing SessionInit");
     assert!(
-        matches!(j.first(), Some(JournalEntry::SessionInit { .. })),
+        j[..init]
+            .iter()
+            .any(|e| matches!(e, JournalEntry::SnapshotProgress { .. })),
         "{j:?}"
     );
-    let out = h.run_lead("hello").await;
-    assert_eq!(
-        out,
-        TurnOutcome::Completed {
-            text: "nothing to do".into()
-        }
-    );
-    let log = h.repo.store.read_log(h.lead.id()).unwrap();
-    assert!(matches!(&log[0].event, LogEvent::SessionStarted { .. }));
+    assert!(!has_init(&j[init + 1..]), "duplicate SessionInit: {j:?}");
     let JournalEntry::SessionInit {
         integration_ref,
         approve_exec_config,
         policy_hashes,
         ..
-    } = &j[0]
+    } = &j[init]
     else {
         unreachable!()
     };
@@ -109,6 +131,16 @@ async fn session_init_and_lead_session_started_share_one_id() {
     assert!(!approve_exec_config);
     assert!(!policy_hashes.is_empty());
     assert_eq!(h.sup.session_id(), h.lead_id());
+
+    let out = h.run_lead("hello").await;
+    assert_eq!(
+        out,
+        TurnOutcome::Completed {
+            text: "nothing to do".into()
+        }
+    );
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    assert!(matches!(&log[0].event, LogEvent::SessionStarted { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
