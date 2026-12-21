@@ -32,6 +32,7 @@ fn answer(
         StopReason::EndTurn
     };
     LogEvent::ModelTurn {
+        draft: None,
         model: req.model.clone(),
         request: s
             .request_meta(req, s.provider.id(), Access::Metered)

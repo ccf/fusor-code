@@ -1,5 +1,7 @@
 //! The local evidence builder has no provider. Even the large fixtures stay local.
 
+#[path = "critic/attempts.rs"]
+mod attempts;
 #[path = "critic/commands.rs"]
 mod commands;
 #[path = "critic/copies.rs"]

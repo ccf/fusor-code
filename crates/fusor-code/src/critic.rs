@@ -21,8 +21,6 @@ use crate::launch::{model_label, safe_line};
 use crate::launch_plan::{Interactive, Prompts};
 use crate::setup::display_name;
 
-pub(crate) const UNAVAILABLE: &str = "Critic review is not available in this build.";
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Selected {
     pub resolved: ResolvedModel,

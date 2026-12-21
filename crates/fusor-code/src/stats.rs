@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::str::FromStr;
 
+use fusor_protocol::critic::{Depth, Outcome};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
 use fusor_protocol::{
-    AgentRole, CacheTier, CompactionDisposition, CompactionReason, ErrorClass, LogEvent, ModelRef,
-    ProviderId, TierFamily, Timestamp, Usage,
+    Access, AgentRole, CacheTier, CompactionDisposition, CompactionReason, ErrorClass, LogEvent,
+    ModelRef, ProviderId, TierFamily, Timestamp, Usage,
 };
 use fusor_provider::cache;
 use fusor_provider::pricing::{
@@ -104,6 +105,40 @@ pub struct PlanTally {
     pub usage: Usage,
 }
 
+impl PlanTally {
+    fn add(&mut self, other: &Self) {
+        self.turns += other.turns;
+        self.failed += other.failed;
+        self.usage.add(&other.usage);
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "turns": self.turns,
+            "failed_attempts": self.failed,
+            "input": self.usage.input,
+            "cache_read": self.usage.cache_read,
+            "output": self.usage.output,
+            "cache_writes": self.usage.cache_writes,
+        })
+    }
+}
+
+/// Like the result's spend, these counts span the session. Keep the last
+/// active choice so even a skipped review can identify its model and depth.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct CriticDetails {
+    model: Option<ModelRef>,
+    depth: Depth,
+    on_plan: bool,
+    rounds: usize,
+    attempts: usize,
+    omissions: Vec<String>,
+    skip_reasons: Vec<String>,
+    failure_reasons: Vec<String>,
+    findings: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Joins {
     joined: u32,
@@ -165,12 +200,16 @@ pub struct Summary {
     pub lead_models: BTreeMap<String, Tally>,
     /// The sidekick sessions' part of `models`.
     pub sidekick_models: BTreeMap<String, Tally>,
+    /// The critic's part of each tally, even when another role used the same model.
+    pub critic_models: BTreeMap<String, Tally>,
+    pub critic_plan_usage: BTreeMap<String, PlanTally>,
+    critic: CriticDetails,
     pub total: Tally,
     /// The priced portion of the total, even when some attempts are unknown.
     pub known_usd: Decimal,
     /// Why the total is incomplete, if a price or session was missing.
     pub cost_issue: Option<String>,
-    /// Model turns that completed.
+    /// Completed lead and sidekick turns. Critic attempts are reported separately.
     pub turns: u32,
     /// Edit calls and failures per model, keyed as `models`.
     pub edits: BTreeMap<String, EditCount>,
@@ -234,6 +273,32 @@ impl Summary {
         for row in fusor_agent::classify_compactions(records) {
             let (record, info) = row?;
             match &record.event {
+                LogEvent::CriticChanged {
+                    model: Some(model),
+                    depth,
+                    payer,
+                    ..
+                } => {
+                    s.critic.model = Some(model.clone());
+                    s.critic.depth = *depth;
+                    s.critic.on_plan = *payer == Some(Access::Plan);
+                }
+                LogEvent::CriticSkipped { reason, .. } => {
+                    s.critic.skip_reasons.push(reason.clone())
+                }
+                LogEvent::CriticRequested { request } => {
+                    s.critic.model = Some(request.model.clone());
+                    s.critic.depth = request.depth;
+                    s.critic.on_plan = request.access == Access::Plan;
+                    s.critic.attempts += 1;
+                    // Retries reuse the same round and evidence.
+                    if request.attempt == 1 {
+                        s.critic.rounds += 1;
+                        s.critic
+                            .omissions
+                            .extend(request.omissions.lines().map(str::to_owned));
+                    }
+                }
                 LogEvent::ToolCall {
                     id, name, decision, ..
                 } if EDIT_TOOLS.contains(&name.as_str())
@@ -405,6 +470,54 @@ impl Summary {
         Ok(s)
     }
 
+    /// Use each receipt's recorded charge. It belongs to the requested model,
+    /// even if a different model or payer is now in use.
+    fn critic_usage(id: &SessionId, log: &[LogRecord], details: &mut CriticDetails) -> Self {
+        let mut s = Self::default();
+        for receipt in fusor_agent::critic_receipts(log) {
+            let LogEvent::CriticFinished {
+                request,
+                usage,
+                cost_usd,
+                billing,
+                outcome,
+                ..
+            } = &receipt.event
+            else {
+                continue;
+            };
+            // A missing link must not hide a known charge or assign it to the lead.
+            let key = match log.get(*request as usize).map(|r| &r.event) {
+                Some(LogEvent::CriticRequested { request }) => request.model.to_string(),
+                _ => "unknown".to_owned(),
+            };
+            let success = match outcome {
+                Outcome::Findings(items) => {
+                    details.findings += items.len();
+                    true
+                }
+                Outcome::Failure(reason) => {
+                    details.failure_reasons.push(reason.clone());
+                    false
+                }
+            };
+            if billing.is_none() && cost_usd.is_none() && usage.is_none() {
+                s.cost_issue
+                    .get_or_insert_with(|| "a metered critic attempt reported no usage".into());
+            }
+            let usage = usage.unwrap_or_default();
+            if billing.is_some() {
+                let tally = s.plan_usage.entry(key).or_default();
+                tally.turns += u32::from(success);
+                tally.failed += u32::from(!success);
+                tally.usage.add(&usage);
+            } else {
+                s.add(id, &key, row_family(&key), &usage, *cost_usd);
+            }
+        }
+        s
+    }
+
     /// The lead session `id` with its sidekick sessions (Ruling 35): each log is summed as
     /// [`Summary::from_log`] sums it, so a failed attempt is priced at its own model
     /// and cache misses are found within each log. A sidekick log that cannot be read,
@@ -417,13 +530,12 @@ impl Summary {
     ) -> Result<Self, StoreError> {
         let lead_log = store.read_log(id)?;
         let mut s = Self::from_log(id, &lead_log, prices)?;
+        let critic = Self::critic_usage(id, &lead_log, &mut s.critic);
+        // Snapshot the lead's own rows before combining the roles by model.
         s.lead_models = s.models.clone();
-        // A critic is billed in the lead log but owns none of the lead's
-        // turns. Use replay's deduplication before reopening the budget.
-        for cost in fusor_agent::critic_costs(&lead_log) {
-            s.total.add(&Usage::default(), Some(cost));
-            s.known_usd = s.known_usd.saturating_add(cost);
-        }
+        s.absorb_usage(&critic);
+        s.critic_models = critic.models;
+        s.critic_plan_usage = critic.plan_usage;
         s.sidekick_usd = Some(Decimal::ZERO);
         let mut spend: Spend = BTreeMap::new();
         let listed = store.children(id);
@@ -480,20 +592,15 @@ impl Summary {
         Ok(s)
     }
 
-    /// Adds a sidekick session's summary: its spend per model, its turns and its misses.
-    fn absorb(&mut self, child: &SessionId, c: &Summary) {
+    fn absorb_usage(&mut self, c: &Summary) {
         for (model, t) in &c.models {
-            for m in [&mut self.models, &mut self.sidekick_models] {
-                m.entry(model.clone())
-                    .or_default()
-                    .add(&t.usage, t.cost_usd);
-            }
+            self.models
+                .entry(model.clone())
+                .or_default()
+                .add(&t.usage, t.cost_usd);
         }
         for (model, t) in &c.plan_usage {
-            let mine = self.plan_usage.entry(model.clone()).or_default();
-            mine.turns += t.turns;
-            mine.failed += t.failed;
-            mine.usage.add(&t.usage);
+            self.plan_usage.entry(model.clone()).or_default().add(t);
         }
         self.total.add(&c.total.usage, c.total.cost_usd);
         self.known_usd = self.known_usd.saturating_add(c.known_usd);
@@ -501,6 +608,20 @@ impl Summary {
             self.cost_issue.clone_from(&c.cost_issue);
         }
         self.turns += c.turns;
+        for (&id, &tier) in &c.unexpected_tiers {
+            self.unexpected_tiers.entry(id).or_insert(tier);
+        }
+    }
+
+    /// Adds a sidekick session's summary: its spend per model, its turns and its misses.
+    fn absorb(&mut self, child: &SessionId, c: &Summary) {
+        self.absorb_usage(c);
+        for (model, t) in &c.models {
+            self.sidekick_models
+                .entry(model.clone())
+                .or_default()
+                .add(&t.usage, t.cost_usd);
+        }
         for (model, e) in &c.edits {
             let mine = self.edits.entry(model.clone()).or_default();
             mine.calls += e.calls;
@@ -513,7 +634,6 @@ impl Summary {
         self.cold_resumes.extend(c.cold_resumes.iter().map(mark));
         self.unexpected_misses
             .extend(c.unexpected_misses.iter().map(mark));
-        self.unexpected_tiers.extend(&c.unexpected_tiers);
     }
 
     /// What is known when the log could not be read: the spend the session counted.
@@ -535,6 +655,51 @@ impl Summary {
 
     pub fn plan_turns(&self) -> u32 {
         self.plan_usage.values().map(|t| t.turns).sum()
+    }
+
+    pub fn critic_plan_lines(&self) -> impl Iterator<Item = String> {
+        self.critic_plan_usage.iter().map(|(model, t)| {
+            let turns = t.turns;
+            let unit = if turns == 1 { "turn" } else { "turns" };
+            format!(
+                "critic {model} on your ChatGPT plan ({turns} {unit}, {} input tokens, {} output tokens)",
+                t.usage.prompt_tokens(), t.usage.output
+            )
+        })
+    }
+
+    pub fn critic_json(&self) -> Option<Value> {
+        let d = &self.critic;
+        let model = d.model.as_ref()?;
+        let mut metered = Tally::default();
+        for tally in self.critic_models.values() {
+            metered.add(&tally.usage, tally.cost_usd);
+        }
+        let mut plan = PlanTally::default();
+        for tally in self.critic_plan_usage.values() {
+            plan.add(tally);
+        }
+        let mut result = json!({
+            "model": model.to_string(),
+            "depth": d.depth,
+            "rounds": d.rounds,
+            "attempts": d.attempts,
+            "omissions": d.omissions,
+            "skip_reasons": d.skip_reasons,
+            "failure_reasons": d.failure_reasons,
+            "findings": d.findings,
+        });
+        if !self.critic_plan_usage.is_empty() {
+            result["plan_usage"] = plan.json();
+        }
+        if self.critic_models.is_empty() && (d.on_plan || !self.critic_plan_usage.is_empty()) {
+            result["billing"] = json!("plan");
+            result["usage"] = json!(plan.usage);
+        } else {
+            result["usage"] = json!(metered.usage);
+            result["cost_usd"] = decimal_json(metered.cost_usd);
+        }
+        Some(result)
     }
 
     /// Old logs used Anthropic's names for every model's short and long tiers.
@@ -603,15 +768,7 @@ impl Summary {
     pub fn plan_json(&self) -> Value {
         let mut rows = json!({});
         for (model, t) in &self.plan_usage {
-            let u = &t.usage;
-            let mut row = json!({
-                "turns": t.turns,
-                "failed_attempts": t.failed,
-                "input": u.input,
-                "cache_read": u.cache_read,
-                "output": u.output,
-                "cache_writes": u.cache_writes,
-            });
+            let mut row = t.json();
             if !self.models.contains_key(model) {
                 let edits = self.edits.get(model).copied().unwrap_or_default();
                 row["edit_calls"] = json!(edits.calls);
@@ -974,6 +1131,13 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         }
         stats["plan_models"] = rows;
     }
+    for (model, tally) in &s.critic_models {
+        stats["critic_models"][model] = tally.json();
+    }
+    for (model, tally) in &s.critic_plan_usage {
+        stats["critic_plan_models"][model] = tally.json();
+        stats["critic_plan_models"][model]["billing"] = json!("plan");
+    }
     stats
 }
 
@@ -1142,6 +1306,15 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         None => format!("unknown{unit}"),
     };
     let _ = writeln!(out, "Sidekick spend: {}", usd(s.sidekick_usd, ""));
+    for (model, t) in &s.critic_models {
+        let amount = t
+            .cost_usd
+            .map_or_else(|| "unknown".into(), |c| format!("${c}{metered}"));
+        let _ = writeln!(out, "critic {model} {amount}");
+    }
+    for line in s.critic_plan_lines() {
+        let _ = writeln!(out, "{line}");
+    }
     if !s.unreadable.is_empty() {
         let ids: Vec<String> = s.unreadable.iter().map(ToString::to_string).collect();
         let _ = writeln!(
@@ -1197,7 +1370,7 @@ fn in_session(m: &Miss) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -1453,6 +1626,7 @@ mod tests {
                 record(
                     3,
                     LogEvent::ModelTurn {
+                        draft: None,
                         model: to.model.clone(),
                         request: RequestMeta {
                             effort: Effort::Medium,
@@ -1545,6 +1719,7 @@ mod tests {
         use fusor_protocol::{BlobRef, Message, RequestMeta, Role, StopReason};
 
         LogEvent::ModelTurn {
+            draft: None,
             model: LUNA.into(),
             request: RequestMeta {
                 effort: Effort::Medium,
@@ -1596,6 +1771,7 @@ mod tests {
             summary,
             prices,
             &crate::output::RunInfo {
+                fallback: None,
                 delegation: "on",
                 profile: "test",
                 approve_exec_config: false,
@@ -1710,6 +1886,173 @@ mod tests {
         let mut u = tokens(n);
         u.cache_writes.add(CacheTier::Auto, 2 * n);
         u
+    }
+
+    pub(crate) fn critic_request(
+        store: &SessionStore,
+        lead: &LiveLock,
+        access: Access,
+    ) -> fusor_protocol::critic::Request {
+        use fusor_protocol::critic::{Limits, Request, RoundKey, Work};
+        let blob = store.put_blob(lead, b"private").unwrap();
+        let work = Work::Request { seq: 2, block: 0 };
+        Request {
+            key: RoundKey {
+                lead_session: lead.id().to_string(),
+                work,
+                round: 1,
+            },
+            attempt: 1,
+            revision: None,
+            depth: Depth::Diff,
+            limits: Limits::default(),
+            context_percent: 75,
+            window: 128_000,
+            effort: Effort::High,
+            model: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6.3-astra".into(),
+            },
+            route: "openai".into(),
+            access,
+            omissions: "One file did not fit.".into(),
+            instructions: blob.clone(),
+            message: blob.clone(),
+            content_sha256: blob.sha256.clone(),
+            evidence_sha256: blob.sha256,
+        }
+    }
+
+    #[test]
+    fn a_metered_critic_without_usage_makes_spend_unknown_but_keeps_known_charges() {
+        let (id, s) = session_with(|store, lead| {
+            store.append(lead, &turn("0.25", tokens(1))).unwrap();
+            let request = critic_request(store, lead, Access::Metered);
+            let seq = store
+                .append(
+                    lead,
+                    &LogEvent::CriticRequested {
+                        request: Box::new(request),
+                    },
+                )
+                .unwrap();
+            store
+                .append(
+                    lead,
+                    &LogEvent::CriticFinished {
+                        request: seq,
+                        usage: None,
+                        cost_usd: None,
+                        billing: None,
+                        duration_ms: 5000,
+                        outcome: Outcome::Failure("timed out".into()),
+                        closed: true,
+                    },
+                )
+                .unwrap();
+        });
+        assert_eq!(s.known_usd, Decimal::new(25, 2));
+        assert_eq!(s.total.cost_usd, None);
+        assert_eq!(
+            s.cost_issue.as_deref(),
+            Some("a metered critic attempt reported no usage")
+        );
+        let result = print_result(&id, &s, &test_prices());
+        assert!(result["total_cost_usd"].is_null());
+        assert!(result["fusor"]["critic"]["cost_usd"].is_null());
+        assert!(
+            crate::output::cost_line(&s, &test_prices())
+                .contains("critic openai:gpt-6.3-astra unknown")
+        );
+    }
+
+    #[test]
+    fn print_reports_critic_attempts_and_plan_usage_without_an_amount() {
+        let (id, s) = session_with(|store, lead| {
+            let mut request = critic_request(store, lead, Access::Plan);
+            for attempt in 1..=2 {
+                request.attempt = attempt;
+                let seq = store
+                    .append(
+                        lead,
+                        &LogEvent::CriticRequested {
+                            request: Box::new(request.clone()),
+                        },
+                    )
+                    .unwrap();
+                let event = LogEvent::CriticFinished {
+                    request: seq,
+                    usage: Some(plan_tokens(u64::from(attempt))),
+                    cost_usd: None,
+                    billing: Some(Billing::Plan),
+                    duration_ms: 10,
+                    outcome: if attempt == 1 {
+                        Outcome::Failure("connection dropped".into())
+                    } else {
+                        Outcome::Findings(vec![])
+                    },
+                    closed: attempt == 2,
+                };
+                store.append(lead, &event).unwrap();
+                store.append(lead, &event).unwrap();
+            }
+        });
+        let result = print_result(&id, &s, &test_prices());
+        let critic = &result["fusor"]["critic"];
+        assert_eq!(critic["model"], "openai:gpt-6.3-astra");
+        assert_eq!(critic["depth"], "diff");
+        assert_eq!(critic["rounds"], 1);
+        assert_eq!(critic["attempts"], 2);
+        assert_eq!(critic["failure_reasons"], json!(["connection dropped"]));
+        assert_eq!(critic["omissions"], json!(["One file did not fit."]));
+        assert_eq!(critic["findings"], 0);
+        assert_eq!(critic["usage"], json!(plan_tokens(3)));
+        assert_eq!(critic["billing"], "plan");
+        assert!(critic.get("cost_usd").is_none());
+        assert_eq!(critic["plan_usage"]["turns"], 1);
+        assert_eq!(critic["plan_usage"]["failed_attempts"], 1);
+        assert_eq!(result["num_turns"], 0);
+    }
+
+    #[test]
+    fn print_reports_a_skipped_critic_with_zero_rounds_and_no_attempts() {
+        use fusor_protocol::critic::{Depth, Work};
+        let (id, s) = session_with(|store, lead| {
+            let model = ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6.3-astra".into(),
+            };
+            store
+                .append(
+                    lead,
+                    &LogEvent::CriticChanged {
+                        choice: "auto".into(),
+                        source: "--critic-model".into(),
+                        model: Some(model),
+                        depth: Depth::Diff,
+                        destination: Some("OpenAI".into()),
+                        payer: Some(Access::Metered),
+                    },
+                )
+                .unwrap();
+            store
+                .append(
+                    lead,
+                    &LogEvent::CriticSkipped {
+                        work: Work::Request { seq: 2, block: 0 },
+                        reason: "No changes.".into(),
+                    },
+                )
+                .unwrap();
+        });
+        let result = print_result(&id, &s, &test_prices());
+        let critic = &result["fusor"]["critic"];
+        assert_eq!(critic["model"], "openai:gpt-6.3-astra");
+        assert_eq!(critic["depth"], "diff");
+        assert_eq!(critic["rounds"], 0);
+        assert_eq!(critic["attempts"], 0);
+        assert_eq!(critic["skip_reasons"], json!(["No changes."]));
+        assert_eq!(critic["cost_usd"], "0");
     }
 
     // The deliberately nonzero cost catches every sum that ignores the mark.
@@ -2566,6 +2909,7 @@ mod tests {
             &summary,
             &prices,
             &RunInfo {
+                fallback: None,
                 delegation: "off: --no-delegate",
                 profile: "test",
                 approve_exec_config: false,

@@ -188,6 +188,7 @@ impl Attempt {
                 self.store.append(
                     &self.lock,
                     &LogEvent::ModelTurn {
+                        draft: None,
                         model: self.req.model.clone(),
                         request: request_meta(
                             &self.store,

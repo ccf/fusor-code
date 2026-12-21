@@ -556,10 +556,10 @@ pub(crate) enum CriticDepth {
 // Only `config` passes these options on to its `report` subcommand.
 #[derive(Default, Args)]
 pub(crate) struct CriticArgs<const GLOBAL: bool = false> {
-    /// Choose a critic by alias, provider:model, auto or none (default). Review is not yet available.
+    /// Choose a critic by alias, provider:model, auto or none (default).
     #[arg(long, global = GLOBAL, value_name = "ID")]
     critic_model: Option<String>,
-    /// Include surrounding code, commands and the draft (context), or only the diff.
+    /// Use diff for a solo review of the goal and redacted diff. The default context depth is not available yet.
     #[arg(long, global = GLOBAL, value_enum)]
     critic_depth: Option<CriticDepth>,
     /// Seconds per round, including any retry.
@@ -673,7 +673,7 @@ pub struct RunArgs {
     /// into the working tree and `hold` (the default) keeps them for `fusor land apply`.
     #[arg(long, value_enum)]
     pub(crate) land: Option<Land>,
-    /// Run the lead alone. It edits the working tree directly and needs no `--land`.
+    /// Run without a sidekick. The lead edits the working tree directly and needs no `--land`.
     #[arg(long)]
     pub(crate) no_delegate: bool,
     /// The sidekick model, an alias or `provider:model` (default: the `sidekick.model`
@@ -1375,7 +1375,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     // Each rate-limit wait of the lead prints one line (Ruling P12). The printer ends when
     // the session, which holds the sender, is dropped.
     let mut deps = deps;
-    if deps.live.is_none() {
+    let printer = deps.live.is_none().then(|| {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         deps.live = Some(tx);
         tokio::spawn(async move {
@@ -1391,8 +1391,8 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
                     _ => {}
                 }
             }
-        });
-    }
+        })
+    });
     let stream = format == OutputFormat::StreamJson;
     // Follow only this run's output. Keep the byte boundary before resume
     // itself writes to the log, excluding any torn tail left by a crash.
@@ -1451,7 +1451,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
 
     // A signal cancels the run, which then kills the commands still running and logs
     // `SessionEnded`; the run is always awaited to its end, never dropped.
-    let outcome = session.run(prompt, cancel.clone()).await;
+    let (outcome, fallback) = session.run_with_fallback(prompt, cancel.clone()).await;
     let ended_at = Timestamp::now();
     // The supervisor ends the run: it parks or cancels what is live, finishes the merge
     // queue and lands or holds the work (Rulings 34, 55 and 64). A signal that came after
@@ -1481,6 +1481,10 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         eprint!("fusor: instruction files skipped during the session:\n{skipped}");
     }
     drop(session);
+    // The final review notice may have been queued just before completion.
+    if let Some(task) = printer {
+        let _ = task.await;
+    }
 
     let summary = summarize(Summary::from_session(&store, &id, &prices), &meter);
     // The merges the run left with no landing record: its final gates failed, its Final was
@@ -1499,6 +1503,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let report = report.as_ref();
     let (outcome, stop) = output::run_outcome(outcome, interrupted, lead_on_plan, report, sign_in);
     let run = RunInfo {
+        fallback: fallback.as_deref(),
         delegation: &delegation,
         profile: &profile,
         approve_exec_config,
@@ -1667,7 +1672,7 @@ fn print_result(
     let (summary, prices) = (result.summary, result.prices);
     match format {
         OutputFormat::Text => {
-            if let TurnOutcome::Completed { text } = outcome {
+            if let Some(text) = run.answer(outcome) {
                 let _ = writeln!(stdout, "{text}");
             }
         }
@@ -1959,6 +1964,7 @@ mod tests {
             let (outcome, stop) =
                 output::run_outcome(lead, interrupted, on_plan, report, SignInFix::Reconsent);
             let run = RunInfo {
+                fallback: None,
                 delegation: report.map_or("off: --no-delegate", |_| "on"),
                 profile: "test",
                 approve_exec_config: false,
@@ -2698,6 +2704,7 @@ mod tests {
         let id: SessionId = "01a1c359-100f-733b-a26c-b7b62539dd4b".parse().unwrap();
         let outcome = TurnOutcome::Completed { text: "hi".into() };
         let run = RunInfo {
+            fallback: None,
             delegation: "off: --no-delegate",
             profile: "generic@2/standard",
             approve_exec_config: false,

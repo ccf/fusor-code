@@ -31,7 +31,8 @@ pub use prompt::{
     system_prompt, tag_escaped,
 };
 pub use rebuild::{
-    billed_attempts, billed_costs, critic_costs, has_plan_records, rebuild_requests,
+    billed_attempts, billed_costs, critic_costs, critic_receipts, has_plan_records,
+    rebuild_requests,
 };
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{

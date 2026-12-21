@@ -17,6 +17,7 @@ use fusor_secrets::Scanner;
 use fusor_store::{LiveLock, LogRecord, SessionStore};
 use fusor_tools::review::RecordedCommand;
 use fusor_tools::{EditRecording, RecordedEdit, ToolCtx};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::critic::Command;
@@ -65,6 +66,7 @@ fn take(
 
 /// Borrowed while the references are pinned. A recorded edit cannot fill a
 /// hole in a successful snapshot comparison, which may have excluded that path.
+#[derive(Clone, Copy)]
 pub enum Revision<'a> {
     /// The task's own checkout policy adds restrictions to the current lead policy.
     Task {
@@ -101,6 +103,7 @@ impl Revision<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Proposal<'a> {
     pub work: Work,
     pub goal: &'a str,
@@ -112,7 +115,29 @@ pub struct Proposal<'a> {
     pub scanner: &'a Scanner,
 }
 
-type Prepare = Box<dyn Fn(Proposal<'_>) + Send + Sync>;
+type Prepare = Arc<dyn Fn(Proposal<'_>) + Send + Sync>;
+
+/// Stop waiting even if a worker is inside a blocking Git operation. Its
+/// next progress check stops the walk and Drop releases any late pins.
+async fn bounded<T>(
+    work: CancellationToken,
+    deadline: Instant,
+    job: impl Future<Output = T>,
+) -> Option<T> {
+    let _guard = work.clone().drop_guard();
+    tokio::select! {
+        biased;
+        _ = work.cancelled() => None,
+        _ = tokio::time::sleep_until(deadline) => None,
+        result = job => (Instant::now() < deadline).then_some(result),
+    }
+}
+
+pub(crate) fn deadline(seconds: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_add(std::time::Duration::from_secs(seconds))
+        .unwrap_or_else(|| now + std::time::Duration::from_secs(u32::MAX.into()))
+}
 
 /// Rebuild the goal from the original typed blocks, even if compaction
 /// removed them from the live conversation.
@@ -223,15 +248,15 @@ impl History {
             .and_then(|s| take(s, cancel));
     }
 
-    fn propose(
+    fn propose<T>(
         &mut self,
-        work: Work,
-        goal: &str,
+        (work, goal): (Work, &str),
         cancel: &CancellationToken,
         recording: EditRecording,
         policy: &Policy,
         resumed: bool,
-    ) -> bool {
+        pack: impl FnOnce(Proposal<'_>) -> T,
+    ) -> Option<(bool, T)> {
         // Even when the first walk failed, a successful second one can
         // identify exclusions that must also apply to recorded writes.
         let after = self
@@ -251,59 +276,61 @@ impl History {
                 .ok()?;
             Some((source.repo()?, before, after, delta))
         })();
-        if !cancel.is_cancelled()
-            && let Some(prepare) = &self.prepare
-        {
-            let edits;
-            let mut omitted;
-            let revision = match &captured {
-                Some((repo, before, after, delta)) => Revision::Snapshots {
-                    repo,
-                    before,
-                    after,
-                    delta,
-                },
-                None => {
-                    edits = recording.recorded_edits();
-                    omitted = recording.omitted_edits();
-                    // Keep omitted originals local for copy detection. Only
-                    // recorded paths can be attributed to this partial review.
-                    for path in edits.keys() {
-                        if self
-                            .before
-                            .iter()
-                            .chain(after.iter())
-                            .any(|s| s.protects(path))
-                        {
-                            omitted.push(path.clone());
-                        }
-                    }
-                    let limit = self
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let edits;
+        let mut omitted;
+        let revision = match &captured {
+            Some((repo, before, after, delta)) => Revision::Snapshots {
+                repo,
+                before,
+                after,
+                delta,
+            },
+            None => {
+                edits = recording.recorded_edits();
+                omitted = recording.omitted_edits();
+                // Keep omitted originals local for copy detection. Only
+                // recorded paths can be attributed to this partial review.
+                for path in edits.keys() {
+                    if self
                         .before
-                        .as_ref()
-                        .err()
-                        .or_else(|| after.as_ref().err())
-                        .copied()
-                        .flatten();
-                    Revision::Recorded {
-                        edits: &edits,
-                        omitted: &omitted,
-                        limit,
-                        resumed,
+                        .iter()
+                        .chain(after.iter())
+                        .any(|s| s.protects(path))
+                    {
+                        omitted.push(path.clone());
                     }
                 }
-            };
-            let commands: Vec<_> = self.commands.iter().map(Command::from).collect();
-            prepare(Proposal {
-                commands: &commands,
-                work,
-                goal,
-                revision,
-                policy,
-                scanner: &self.scanner,
-            });
+                let limit = self
+                    .before
+                    .as_ref()
+                    .err()
+                    .or_else(|| after.as_ref().err())
+                    .copied()
+                    .flatten();
+                Revision::Recorded {
+                    edits: &edits,
+                    omitted: &omitted,
+                    limit,
+                    resumed,
+                }
+            }
+        };
+        let commands: Vec<_> = self.commands.iter().map(Command::from).collect();
+        let proposal = Proposal {
+            commands: &commands,
+            work,
+            goal,
+            revision,
+            policy,
+            scanner: &self.scanner,
+        };
+        if let Some(observe) = &self.prepare {
+            observe(proposal);
         }
-        captured.is_none()
+        (!cancel.is_cancelled()).then(|| (captured.is_none(), pack(proposal)))
     }
 }
 
@@ -392,22 +419,53 @@ impl Tracker {
 
     // SnapshotSource owns exclusion history for the whole session. Move it to
     // a blocking worker for each walk. No landing lock survives a take().
-    async fn blocking(&mut self, run: impl FnOnce(&mut History) -> bool + Send + 'static) -> bool {
-        let Some(mut history) = self.history.take() else {
-            return true;
-        };
-        match tokio::task::spawn_blocking(move || {
-            let failed = run(&mut history);
-            (history, failed)
+    async fn blocking<T: Send + 'static>(
+        &mut self,
+        run: impl FnOnce(&mut History) -> T + Send + 'static,
+    ) -> Option<T> {
+        let mut history = self.history.take()?;
+        let (history, result) = tokio::task::spawn_blocking(move || {
+            let result = run(&mut history);
+            (history, result)
         })
         .await
-        {
-            Ok((history, failed)) => {
-                self.history = Some(history);
-                failed
-            }
-            Err(_) => true,
+        .ok()?;
+        self.history = Some(history);
+        Some(result)
+    }
+
+    async fn capture<T: Send + 'static>(
+        &mut self,
+        turn: &CancellationToken,
+        deadline: Option<Instant>,
+        run: impl FnOnce(&mut History, &CancellationToken) -> T + Send + 'static,
+    ) -> Option<T> {
+        let Some(deadline) = deadline else {
+            // A local observation callback owns its pins until it returns.
+            let token = turn.clone();
+            return self.blocking(move |h| run(h, &token)).await;
+        };
+        let h = self.history.as_ref()?;
+        // If the walk outlives this request, never adopt its snapshot as
+        // the next baseline. Recorded edits still work without a source.
+        let fallback = History {
+            paths: h.paths.clone(),
+            trust: h.trust,
+            session: h.session.clone(),
+            scanner: h.scanner.clone(),
+            prepare: h.prepare.clone(),
+            source: None,
+            before: Err(None),
+            answers: vec![],
+            commands: vec![],
+        };
+        let work = turn.child_token();
+        let cancel = work.clone();
+        let result = bounded(work, deadline, self.blocking(move |h| run(h, &cancel))).await;
+        if self.history.is_none() {
+            self.history = Some(Box::new(fallback));
         }
+        result.flatten()
     }
 
     pub(crate) async fn start(
@@ -415,6 +473,7 @@ impl Tracker {
         ctx: &mut ToolCtx,
         store: &SessionStore,
         lock: &LiveLock,
+        deadline: Option<Instant>,
     ) -> bool {
         self.resumed = self.recovery.is_some();
         if let Some(active) = self.recovery.take() {
@@ -425,7 +484,7 @@ impl Tracker {
                 .checkpoint
                 .and_then(|blob| store.get_blob(lock.id(), &blob, None).ok());
             self.warned = self
-                .blocking(move |h| {
+                .capture(&ctx.cancel, deadline, move |h, _| {
                     h.source = SnapshotSource::new(&h.paths, h.trust, &h.session, &h.scanner).ok();
                     h.before = h
                         .source
@@ -436,44 +495,78 @@ impl Tracker {
                         .ok_or(None);
                     h.before.is_err()
                 })
-                .await;
+                .await
+                .unwrap_or(true);
             return self.warned;
         }
         self.work = None;
         self.goal.clear();
         ctx.record_edits(true);
-        let cancel = ctx.cancel.clone();
         self.warned = self
-            .blocking(move |h| {
-                h.start(&cancel);
+            .capture(&ctx.cancel, deadline, move |h, cancel| {
+                h.start(cancel);
                 h.before.is_err()
             })
-            .await;
+            .await
+            .unwrap_or(true);
         self.warned
     }
 
-    pub(crate) async fn propose(&mut self, ctx: &ToolCtx, policy: Policy) -> bool {
-        let Some(work) = self.work else { return false };
+    /// Pack evidence on the worker while the immutable snapshots are
+    /// pinned. Only a completed walk may return an input to the caller.
+    pub(crate) async fn propose<T: Send + 'static>(
+        &mut self,
+        ctx: &ToolCtx,
+        policy: Policy,
+        deadline: Option<Instant>,
+        pack: impl FnOnce(Proposal<'_>) -> T + Send + 'static,
+    ) -> Option<(bool, T)> {
+        let work = self.work?;
         let goal = self.goal.clone();
-        let cancel = ctx.cancel.clone();
         let recording = ctx.edit_recording().unwrap_or_default();
         let resumed = self.resumed;
-        let failed = self
-            .blocking(move |h| h.propose(work, &goal, &cancel, recording, &policy, resumed))
-            .await;
+        let (failed, input) = self
+            .capture(&ctx.cancel, deadline, move |h, cancel| {
+                h.propose((work, &goal), cancel, recording, &policy, resumed, pack)
+            })
+            .await??;
         let notify = failed && !self.warned;
         self.warned |= failed;
-        notify
+        Some((notify, input))
     }
 
     pub(crate) async fn release(&mut self, ctx: &mut ToolCtx) {
         self.work = None;
         self.goal.clear();
         ctx.record_edits(false);
-        self.blocking(|h| {
-            h.release();
-            false
-        })
-        .await;
+        self.blocking(History::release).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn a_snapshot_or_preparation_stops_waiting_on_expiry_or_interruption() {
+        for interrupt in [false, true] {
+            let turn = CancellationToken::new();
+            if interrupt {
+                turn.cancel();
+            }
+            let deadline = Instant::now() + Duration::from_secs(if interrupt { 300 } else { 0 });
+            let work = turn.child_token();
+            let observer = work.clone();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                bounded(work, deadline, std::future::pending::<()>()),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_none());
+            assert!(observer.is_cancelled());
+            assert_eq!(turn.is_cancelled(), interrupt);
+        }
     }
 }

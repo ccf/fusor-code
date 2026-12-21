@@ -639,9 +639,7 @@ mod tests {
         assert!(summary(&RunReport::default(), &[], "abcd1234", &[], false).is_empty());
     }
 
-    /// `/cost` and `/stats` read the session's log as `-p` and `fusor stats` do.
-    #[test]
-    fn cost_and_stats_text_name_each_provider_model() {
+    fn chat_with_one_turn() -> (tempfile::TempDir, SessionStore, SessionId, PriceTable) {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         let meta = SessionMeta {
@@ -670,6 +668,7 @@ mod tests {
             .append(
                 &lock,
                 &LogEvent::ModelTurn {
+                    draft: None,
                     model: "claude-opus-5-5".into(),
                     request: RequestMeta {
                         effort: Effort::Medium,
@@ -698,6 +697,13 @@ mod tests {
             .unwrap();
         drop(lock);
         let prices = stats::prices(std::path::Path::new("/nonexistent-fusor-home")).unwrap();
+        (dir, store, id, prices)
+    }
+
+    /// `/cost` and `/stats` read the session's log as `-p` and `fusor stats` do.
+    #[test]
+    fn cost_and_stats_text_name_each_provider_model() {
+        let (_dir, store, id, prices) = chat_with_one_turn();
         let cost = cost_text(&store, &id, &prices);
         assert!(cost.starts_with("cost $0.25"), "{cost}");
         assert!(
@@ -707,5 +713,68 @@ mod tests {
         let stats = stats_text(&store, &id, &prices);
         assert!(stats.contains(&format!("Session {id}")), "{stats}");
         assert!(stats.contains("anthropic:claude-opus-5-5"), "{stats}");
+    }
+
+    #[test]
+    fn cost_and_stats_separate_a_critic_later_used_as_lead() {
+        use fusor_protocol::critic::Outcome;
+        let (_dir, store, id, prices) = chat_with_one_turn();
+        let lock = store.lock_session(&id).unwrap().unwrap();
+        let request = stats::tests::critic_request(&store, &lock, fusor_protocol::Access::Metered);
+        let model = request.model.clone();
+        let seq = store
+            .append(
+                &lock,
+                &LogEvent::CriticRequested {
+                    request: Box::new(request),
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &lock,
+                &LogEvent::CriticFinished {
+                    request: seq,
+                    usage: Some(Usage {
+                        input: 20,
+                        ..Usage::default()
+                    }),
+                    cost_usd: Some("0.04".parse().unwrap()),
+                    billing: None,
+                    duration_ms: 10,
+                    outcome: Outcome::Findings(vec![]),
+                    closed: true,
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &lock,
+                &LogEvent::SessionResumed {
+                    model: model.clone(),
+                    fusor_version: "test".into(),
+                },
+            )
+            .unwrap();
+        let mut turn = store.read_log(&id).unwrap()[1].event.clone();
+        if let LogEvent::ModelTurn { model: name, .. } = &mut turn {
+            name.clone_from(&model.model);
+        }
+        store.append(&lock, &turn).unwrap();
+        let cost = cost_text(&store, &id, &prices);
+        assert!(cost.starts_with("cost $0.54"), "{cost}");
+        assert!(cost.contains("lead openai:gpt-6.3-astra $0.25"), "{cost}");
+        let stats = stats_text(&store, &id, &prices);
+        for text in [cost, stats] {
+            assert!(text.contains("critic openai:gpt-6.3-astra $0.04"), "{text}");
+        }
+        let s = Summary::from_session(&store, &id, &prices).unwrap();
+        assert_eq!(s.known_usd.to_string(), "0.54");
+        assert_eq!(s.lead_models[&model.to_string()].usage.input, 100);
+        assert_eq!(s.models_json(true)[model.to_string()]["input"], 120);
+        assert_eq!(s.models_json(false)[model.to_string()]["cost_usd"], "0.29");
+        let reviewed = s.critic_json().unwrap();
+        assert_eq!(reviewed["cost_usd"], "0.04");
+        assert_eq!(reviewed["usage"]["input"], 20);
     }
 }

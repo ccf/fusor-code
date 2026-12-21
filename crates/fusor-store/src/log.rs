@@ -34,7 +34,9 @@ impl Record for LogRecord {
 
     fn write_schema(body: &LogEvent) -> u32 {
         match body {
-            LogEvent::CriticChanged { .. }
+            LogEvent::ReplyReleased { .. }
+            | LogEvent::ModelTurn { draft: Some(_), .. }
+            | LogEvent::CriticChanged { .. }
             | LogEvent::CriticStarted { .. }
             | LogEvent::CriticRequested { .. }
             | LogEvent::CriticFinished { .. }

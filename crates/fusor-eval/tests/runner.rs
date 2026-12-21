@@ -551,6 +551,7 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
     let (id, lock) = store.create_session(&meta).unwrap();
     drop(lock);
     let turn = |cost: Decimal| LogEvent::ModelTurn {
+        draft: None,
         model: "claude-opus-5-5".into(),
         request: RequestMeta {
             effort: Effort::Medium,
@@ -2004,6 +2005,7 @@ fn write_events(dir: &Path, id: &str, meta: &SessionMeta, events: Vec<LogEvent>)
 
 fn model_turn(model: &str, cost: Decimal) -> LogEvent {
     LogEvent::ModelTurn {
+        draft: None,
         model: model.into(),
         request: RequestMeta {
             effort: Effort::Medium,
@@ -2069,6 +2071,42 @@ fn the_eval_sum_leaves_marked_records_out() {
     ];
     write_events(dir.path(), &id.to_string(), &meta, events);
     assert_eq!(logged_spend(dir.path()), Some(cost));
+}
+
+#[test]
+fn logged_spend_includes_each_metered_critic_attempt_once() {
+    use fusor_protocol::critic::Outcome;
+
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::open(dir.path()).unwrap();
+    let meta = meta_of("claude-opus-5-5", None);
+    let (id, _lock) = store.create_session(&meta).unwrap();
+    let receipt = |request, cost_usd: Option<Decimal>, billing| LogEvent::CriticFinished {
+        request,
+        usage: cost_usd.map(|_| Usage::default()),
+        cost_usd,
+        billing,
+        duration_ms: 100,
+        outcome: if request == 2 {
+            Outcome::Failure("connection dropped".into())
+        } else {
+            Outcome::Findings(vec![])
+        },
+        closed: request != 2,
+    };
+    let failed = receipt(2, Some(Decimal::new(1, 2)), None);
+    let mut events = vec![
+        model_turn(&meta.model.model, Decimal::new(25, 2)),
+        failed.clone(),
+        failed,
+        receipt(5, Some(Decimal::new(3, 2)), None),
+        receipt(7, None, Some(fusor_protocol::Billing::Plan)),
+    ];
+    write_events(dir.path(), &id.to_string(), &meta, events.clone());
+    assert_eq!(logged_spend(dir.path()), Some(Decimal::new(29, 2)));
+    events.push(receipt(9, None, None));
+    write_events(dir.path(), &id.to_string(), &meta, events);
+    assert_eq!(logged_spend(dir.path()), None);
 }
 
 #[test]

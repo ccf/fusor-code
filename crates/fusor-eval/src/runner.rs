@@ -560,8 +560,9 @@ pub fn run_agent(
 
 /// What the run in `fusor_home` spent, summed as `fusor stats` sums it (Ruling 35): the
 /// latest lead session and each of its sidekick sessions, each log on its own, with every
-/// metered turn at the `cost_usd` it logged and each billed failed attempt priced at its
-/// own model (the session model for older logs). `None` when there is no readable lead, a log
+/// metered turn and critic attempt at the `cost_usd` it logged. Billed failed lead and
+/// sidekick attempts use their own model's price (the session model for older logs).
+/// `None` when there is no readable lead, a log
 /// cannot be read, a session made after the lead cannot be read (it may be one of its
 /// sidekicks), an attempt has no price, or the sum overflows.
 pub fn logged_spend(fusor_home: &Path) -> Option<Decimal> {
@@ -607,7 +608,21 @@ fn log_spend(
             _ => {}
         }
     }
-    Some(total)
+    // The session meter replays only known charges. A missing charge still
+    // makes the run's total unknown, just as it does in `fusor stats`.
+    if fusor_agent::critic_receipts(records).any(|r| {
+        matches!(
+            r.event,
+            LogEvent::CriticFinished {
+                billing: None,
+                cost_usd: None,
+                ..
+            }
+        )
+    }) {
+        return None;
+    }
+    fusor_agent::critic_costs(records).try_fold(total, Decimal::checked_add)
 }
 
 /// The version and optional commit printed by `fusor --version`.

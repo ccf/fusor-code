@@ -135,6 +135,7 @@ fn a_schema_2_store_migrates_and_its_log_reads_unchanged() {
     let lock = store.lock_session(&id).unwrap().unwrap();
     let prefix = store.put_blob(&lock, b"prefix").unwrap();
     let turn = |max_tokens, billing| LogEvent::ModelTurn {
+        draft: None,
         model: session.model.model.clone(),
         request: RequestMeta {
             effort: session.effort,
@@ -174,7 +175,20 @@ fn a_schema_2_store_migrates_and_its_log_reads_unchanged() {
         event
     };
     let plan = Some(Billing::Plan);
+    let mut draft = turn(Some(1), None);
+    if let LogEvent::ModelTurn { draft: saved, .. } = &mut draft {
+        *saved = Some(prefix.clone());
+    }
     let events = [
+        (7, draft),
+        (
+            7,
+            LogEvent::ReplyReleased {
+                turn: 1,
+                text: "answer".into(),
+                progress: false,
+            },
+        ),
         (2, turn(Some(1), None)),
         (3, turn(Some(1), plan)),
         (3, turn(None, None)),

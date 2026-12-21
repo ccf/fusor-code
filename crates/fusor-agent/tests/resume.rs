@@ -283,6 +283,7 @@ fn a_resumed_session_starts_with_metered_spend_only() {
         .put_blob(&lock, br#"{"tools":[],"system":[]}"#)
         .unwrap();
     let turn = |billing: Option<Billing>, cost_usd, message_count| LogEvent::ModelTurn {
+        draft: None,
         model: cfg.model.model.clone(),
         request: RequestMeta {
             effort: cfg.effort,
@@ -591,6 +592,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
     };
     for ev in [
         LogEvent::ModelTurn {
+            draft: None,
             model: MODEL.into(),
             request: RequestMeta {
                 effort: Effort::Medium,
@@ -2164,4 +2166,100 @@ async fn resume_keeps_the_pinned_baseline_and_steering_or_reports_partial_covera
             lost
         );
     }
+}
+
+#[tokio::test]
+async fn a_crash_during_review_restores_private_history_without_releasing_or_resending() {
+    use fusor_agent::{HeldProvider, critic::Client};
+    use fusor_git::fusorignore::SessionIgnore;
+    let e = env();
+    fs::remove_dir(e.root.join(".git")).unwrap();
+    let critic = Arc::new(HeldProvider::indexed(
+        vec![end(r#"{"findings":[]}"#)],
+        vec![],
+    ));
+    let with_critic = |created: CreatedSession, script| {
+        let model = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-fable-5-2".into(),
+        };
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let created = created.with_critic(Client {
+            model: model.clone(),
+            provider: critic.clone(),
+            ignore: Arc::new(ignore),
+            context_percent: 75,
+            limits: Default::default(),
+        });
+        let (mut d, fake) = deps(&e, script, Some(created));
+        d.policy.mode = PermissionMode::BypassPermissions;
+        d.prices
+            .models
+            .insert(model.to_string(), prices().models[MODEL].clone());
+        (d, fake)
+    };
+    let created = new_review_lead(&e);
+    let id = *created.id();
+    let (d, _) = with_critic(
+        created,
+        vec![
+            turn(
+                vec![tool_use(
+                    "write",
+                    "Write",
+                    json!({"file_path":"b.txt","content":"changed"}),
+                )],
+                StopReason::ToolUse,
+            ),
+            end("private proposal"),
+        ],
+    );
+    let mut first = Session::new(d, cfg()).unwrap();
+    tokio::select! {
+        _ = critic.wait_for(0) => (),
+        outcome = first.run("update".into(),CancellationToken::new()) => panic!("{outcome:?}"),
+    }
+    let paid = first.spend_usd();
+    drop(first);
+    let created = CreatedSession::reopen(&e.store, &id)
+        .unwrap()
+        .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, true);
+    let (d, lead) = with_critic(created, vec![end("finished")]);
+    let mut second = Session::resume(d, cfg()).unwrap();
+    assert_eq!(second.spend_usd(), paid);
+    assert_eq!(second.reviews().interrupted().len(), 1);
+    let answer = second
+        .run("continue".into(), CancellationToken::new())
+        .await;
+    assert_eq!(
+        answer,
+        TurnOutcome::Completed {
+            text: "finished".into()
+        }
+    );
+    assert_eq!(critic.requests().len(), 1);
+    assert!(
+        serde_json::to_string(&lead.requests()[0].messages)
+            .unwrap()
+            .contains("private proposal")
+    );
+    let log = events(&e.store, &id);
+    assert!(
+        !serde_json::to_string(&log)
+            .unwrap()
+            .contains("private proposal")
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|r| matches!(r, LogEvent::ReplyReleased { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|r| matches!(r, LogEvent::CriticStarted { .. }))
+            .count(),
+        1
+    );
+    assert!(log.iter().any(|r| matches!(r,LogEvent::ModelTurn{draft:Some(blob),..} if second.stored().get(&blob.sha256).is_none())));
 }

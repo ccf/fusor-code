@@ -20,13 +20,13 @@ Options:
       --land <LAND>
           Where delegated edits land in `-p` mode. After final checks, `in-place` writes them into the working tree and `hold` (the default) keeps them for `fusor land apply` [possible values: in-place, hold]
       --no-delegate
-          Run the lead alone. It edits the working tree directly and needs no `--land`
+          Run without a sidekick. The lead edits the working tree directly and needs no `--land`
       --sidekick-model <ID>
           The sidekick model, an alias or `provider:model` (default: the `sidekick.model` setting, else the default pairing's sidekick)
       --critic-model <ID>
-          Choose a critic by alias, provider:model, auto or none (default). Review is not yet available
+          Choose a critic by alias, provider:model, auto or none (default)
       --critic-depth <CRITIC_DEPTH>
-          Include surrounding code, commands and the draft (context), or only the diff [possible values: context, diff]
+          Use diff for a solo review of the goal and redacted diff. The default context depth is not available yet [possible values: context, diff]
       --critic-timeout-seconds <CRITIC_TIMEOUT_SECONDS>
           Seconds per round, including any retry
       --critic-context-percent <CRITIC_CONTEXT_PERCENT>

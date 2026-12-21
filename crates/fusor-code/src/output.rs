@@ -487,6 +487,8 @@ fn left_json(r: &RunReport, tag: &str, run: &RunInfo<'_>) -> Value {
 
 /// How the run delegated, for the result.
 pub struct RunInfo<'a> {
+    /// Released only when checking the review stopped without a new answer.
+    pub fallback: Option<&'a str>,
     /// `on`, `off: --no-delegate` or `off: <reason>` (Ruling 77).
     pub delegation: &'a str,
     /// The pairing profile and level, `<name>@<version>/<level>`.
@@ -501,6 +503,15 @@ pub struct RunInfo<'a> {
     pub landings: &'a [LandingInfo],
     /// The merges the run left with no landing record.
     pub pending: &'a [PendingMerge],
+}
+
+impl RunInfo<'_> {
+    pub fn answer<'a>(&'a self, outcome: &'a TurnOutcome) -> Option<&'a str> {
+        match outcome {
+            TurnOutcome::Completed { text } => Some(text),
+            _ => self.fallback,
+        }
+    }
 }
 
 /// The `-p --output-format json` result. Top-level fields use the documented `-p` result
@@ -520,10 +531,7 @@ pub fn result_json(
         TurnOutcome::BudgetReached => "error_max_budget_usd",
         _ => "error_during_execution",
     };
-    let result = match o {
-        TurnOutcome::Completed { text } => text.clone(),
-        other => describe(other),
-    };
+    let result = run.answer(o).map_or_else(|| describe(o), str::to_owned);
     let u = &s.total.usage;
     let cost = s.total.cost_usd;
     // Only completed writes and actual holds. Queued or interrupted work is described
@@ -580,7 +588,7 @@ pub fn result_json(
             "outcome": outcome_json(o, id, run),
             "landed": landed,
             "held": held,
-            // Lead plus sidekicks is `total_cost_usd`; this is the sidekicks' part.
+            // This is the sidekicks' part of the total across all roles.
             "sidekick_usd": s.sidekick_usd.map(|c| c.to_string()),
             "delegation": run.delegation,
             "profile": run.profile,
@@ -590,13 +598,16 @@ pub fn result_json(
     if s.has_plan() {
         value["fusor"]["plan_usage"] = known(s.plan_json());
     }
+    if let Some(critic) = s.critic_json() {
+        value["fusor"]["critic"] = critic;
+    }
     if let Some(stop) = run.plan_stop {
         value["fusor"]["plan_access"] = stop.json();
     }
     value
 }
 
-/// The run's one cost line for stderr: the total, then the lead's and the sidekicks' cost
+/// The run's one cost line for stderr: the total, then each role's cost
 /// per `provider:model`, then the price table's date, labelled when it may be stale.
 pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
     // When the total is unknown, qualify each known role amount instead.
@@ -617,6 +628,8 @@ pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
     };
     role("lead", &s.lead_models);
     role("sidekick", &s.sidekick_models);
+    role("critic", &s.critic_models);
+    parts.extend(s.critic_plan_lines());
     let split = if s.logged && !parts.is_empty() {
         format!(": {}", parts.join(", "))
     } else {
@@ -705,6 +718,7 @@ mod tests {
             &Summary::default(),
             &prices,
             &RunInfo {
+                fallback: None,
                 delegation: "on",
                 profile: "test",
                 approve_exec_config: false,
@@ -1126,6 +1140,7 @@ mod tests {
                 ..RunReport::default()
             };
             let run = RunInfo {
+                fallback: None,
                 delegation: "on",
                 profile: "test",
                 approve_exec_config: false,

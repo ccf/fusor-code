@@ -1,4 +1,4 @@
-//! Exercise client preparation directly. An active critic still stops launch.
+//! Exercise client preparation directly.
 
 use super::*;
 use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};

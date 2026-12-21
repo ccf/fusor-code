@@ -54,6 +54,7 @@ use crate::size;
 use crate::skill_history::SkillHistory;
 
 mod compaction;
+mod review;
 mod skills;
 #[cfg(test)]
 use compaction::Preparation;
@@ -188,6 +189,7 @@ pub struct CreatedSession {
     /// All holders of this lock must claim from the same set of rounds.
     reviews: Arc<Mutex<crate::critic::Book>>,
     critic_choice: Option<Box<LogEvent>>,
+    critic: Option<Arc<crate::critic::Client>>,
     rounds: u8,
     snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState)>,
     skills: Option<fusor_config::skills::SkillCatalog>,
@@ -209,6 +211,7 @@ impl CreatedSession {
             snapshots: None,
             reviews: Arc::default(),
             critic_choice: None,
+            critic: None,
             rounds: 1,
         })
     }
@@ -229,6 +232,7 @@ impl CreatedSession {
             snapshots: None,
             reviews: Arc::default(),
             critic_choice: None,
+            critic: None,
             rounds: 1,
         })
     }
@@ -252,6 +256,7 @@ impl CreatedSession {
             snapshots: None,
             reviews: Arc::default(),
             critic_choice: None,
+            critic: None,
             rounds: 1,
         })
     }
@@ -266,6 +271,14 @@ impl CreatedSession {
         self.snapshots =
             (selected && self.meta.parent.is_none() && self.meta.role == AgentRole::Lead)
                 .then_some((paths, trust));
+        self
+    }
+
+    /// Attach the checked review client to a lead with request snapshots.
+    pub fn with_critic(mut self, client: crate::critic::Client) -> Self {
+        if self.snapshots.is_some() {
+            self.critic = Some(Arc::new(client));
+        }
         self
     }
 
@@ -584,6 +597,10 @@ impl AccessSwitch {
 /// A lead session. It holds the session's live lock until it and every tool context drop.
 pub struct Session {
     reviews: Arc<crate::critic::Rounds>,
+    /// The latest answer awaiting a lead check, independent of compaction.
+    /// Its original turn has already been charged.
+    held_answer: Option<(u64, String)>,
+    critic: Option<Arc<crate::critic::Client>>,
     rounds: u8,
     changes: Option<Tracker>,
     skills: Option<LeadSkills>,
@@ -734,6 +751,7 @@ impl Session {
             skills: catalog,
             snapshots,
             critic_choice,
+            critic,
             rounds,
             reviews,
             ..
@@ -852,6 +870,9 @@ impl Session {
             .system
             .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation));
         let mut specs = deps.tools.specs();
+        if critic.is_some() {
+            specs.push(crate::prompt::review_tool(rounds));
+        }
         if let Some(skills) = &skills {
             skills.append_prefix(&mut system, &mut specs);
         }
@@ -859,6 +880,7 @@ impl Session {
             replay.restore_skill_prefix(&mut system);
         }
         let mut session = Self {
+            held_answer: None,
             reviews: Arc::new(crate::critic::Rounds::new(
                 deps.store.clone(),
                 lock.clone(),
@@ -867,6 +889,7 @@ impl Session {
                 nonces,
                 interrupted,
             )),
+            critic,
             rounds,
             changes: snapshots
                 .filter(|_| cfg.role == AgentRole::Lead)
@@ -1317,10 +1340,24 @@ impl Session {
     /// A session runs once: a second call returns `Failed { class: Invalid }` without
     /// sending a request or logging anything.
     pub async fn run(&mut self, prompt: String, cancel: CancellationToken) -> TurnOutcome {
+        self.run_with_fallback(prompt, cancel).await.0
+    }
+
+    /// Like [`Session::run`], also returning any earlier answer released
+    /// because the lead stopped while checking a review. The outcome and
+    /// the caller's exit status still describe how the lead stopped.
+    pub async fn run_with_fallback(
+        &mut self,
+        prompt: String,
+        cancel: CancellationToken,
+    ) -> (TurnOutcome, Option<String>) {
         if self.ran {
-            return TurnOutcome::Failed {
-                class: ErrorClass::Invalid,
-            };
+            return (
+                TurnOutcome::Failed {
+                    class: ErrorClass::Invalid,
+                },
+                None,
+            );
         }
         self.ran = true;
         // A dropped run must also stop a detached worker. The session itself
@@ -1351,6 +1388,11 @@ impl Session {
                 class: ErrorClass::Invalid,
             };
         }
+        let fallback = if matches!(outcome, TurnOutcome::Completed { .. }) {
+            None
+        } else {
+            self.release_held_answer()
+        };
         if outcome == TurnOutcome::Interrupted {
             self.estimate_context();
         }
@@ -1364,7 +1406,7 @@ impl Session {
         if let Err(e) = self.store.append(&self.lock, &ended) {
             tracing::error!(error = %e, "logging the end of the session failed");
         }
-        outcome
+        (outcome, fallback)
     }
 
     pub fn reviews(&self) -> &crate::critic::Rounds {
@@ -1394,7 +1436,7 @@ impl Session {
     /// answer are pinned. Inactive for sessions without a selected critic.
     pub fn on_proposal(&mut self, prepare: impl Fn(changes::Proposal<'_>) + Send + Sync + 'static) {
         if let Some(changes) = &mut self.changes {
-            changes.prepare(Box::new(prepare));
+            changes.prepare(Arc::new(prepare));
         }
     }
 
@@ -1402,13 +1444,20 @@ impl Session {
         self.show(if notice == changes::FALLBACK {
             LiveEvent::SnapshotUnavailable
         } else {
-            LiveEvent::CriticNotice(notice)
+            LiveEvent::CriticNotice(notice.into())
         });
     }
 
     async fn begin_request(&mut self) -> Option<&'static str> {
         if let Some(changes) = &mut self.changes
-            && changes.start(&mut self.ctx, &self.store, &self.lock).await
+            && changes
+                .start(
+                    &mut self.ctx,
+                    &self.store,
+                    &self.lock,
+                    self.critic.as_ref().map(|c| c.deadline()),
+                )
+                .await
             && !self.turn.is_cancelled()
         {
             let notice = changes.fallback();
@@ -1540,6 +1589,9 @@ impl Session {
             let source = self.source();
             let provider_id = self.provider.id();
             let access = self.provider.access();
+            // A command may have changed files even when no write tool ran.
+            // With a critic, the stop reason determines what is progress.
+            let holding = self.critic.is_some();
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
                     &self.store,
@@ -1640,7 +1692,7 @@ impl Session {
                                 usage: None,
                             });
                         }
-                        stream_turn(provider, req, live).await
+                        stream_turn(provider, req, live.filter(|_| !holding)).await
                     }
                 });
                 // A cancel mid-stream drops the attempt, and with it the usage billed so far:
@@ -1777,10 +1829,26 @@ impl Session {
             self.history.push(message.clone());
             self.origins.push(Some(Destination::of(&self.cfg.model)));
             self.publish_size();
-            self.log(&LogEvent::ModelTurn {
+            let draft = holding && stop == StopReason::EndTurn;
+            let private = if draft {
+                let bytes = serde_json::to_vec(&message)
+                    .map_err(|_| StoreError::Corrupt("could not encode private draft".into()))?;
+                Some(self.store.put_verified_blob(&self.lock, &bytes)?)
+            } else {
+                None
+            };
+            let turn_seq = self.log(&LogEvent::ModelTurn {
+                draft: private,
                 model: req.model,
                 request,
-                message: message.clone(),
+                message: if draft {
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![],
+                    }
+                } else {
+                    message.clone()
+                },
                 usage,
                 cost_usd: cost,
                 stop: stop.clone(),
@@ -1792,6 +1860,9 @@ impl Session {
                 tokens: self.prompt_tokens,
                 estimated: false,
             });
+            if holding && !draft {
+                self.show_message(&message);
+            }
             // Mark the boundary before publishing TurnDone. Chat can still
             // be busy for the entire capture, so its queue alone cannot tell
             // whether a message belongs to this request or the next.
@@ -1810,6 +1881,7 @@ impl Session {
             // final answer. Let the next flush prove there is more work.
             if !resent
                 && (matches!(stop, StopReason::EndTurn)
+                    && !draft
                     && self.inbox.is_some()
                     && !self.policy.unattended
                     || matches!(stop, StopReason::ToolUse | StopReason::MaxTokens)
@@ -1819,9 +1891,16 @@ impl Session {
             }
             let cut_off = match stop {
                 StopReason::EndTurn => {
-                    if let Some(changes) = &mut self.changes {
+                    if draft {
+                        if self.review_answer(turn_seq, &message).await? {
+                            continue;
+                        }
+                    } else if let Some(changes) = &mut self.changes {
                         let policy = self.overlay.apply(&self.policy, self.task);
-                        let warn = changes.propose(&self.ctx, policy).await;
+                        let warn = changes
+                            .propose(&self.ctx, policy, None, |_| ())
+                            .await
+                            .is_some_and(|(warn, ())| warn);
                         if self.turn.is_cancelled() {
                             continue;
                         }
@@ -1917,6 +1996,12 @@ impl Session {
             i.disarm();
         }
         self.show(LiveEvent::Paused(why.clone()));
+        if why == Pause::Interrupted && !self.policy.unattended {
+            // Esc ends the lead's check but keeps chat open. Release now,
+            // before another prompt or quit. Interrupting the critic itself
+            // has already discarded the draft.
+            self.release_held_answer();
+        }
         loop {
             // Do not restart the inbox wait (or consume an event twice)
             // when a private stream finishes while the chat is idle.
@@ -1993,6 +2078,10 @@ impl Session {
     /// Sends the next user message to history, if it has anything, then the pending system
     /// messages. Called only as a request is built, so queued events are delivered.
     fn flush(&mut self) -> Result<(), StoreError> {
+        self.flush_with_review(None)
+    }
+
+    fn flush_with_review(&mut self, review: Option<u64>) -> Result<(), StoreError> {
         self.refresh_if_requested();
         let mut content = std::mem::take(&mut self.outbox);
         // Human messages and runtime events both go as text; a runtime event's text already
@@ -2006,7 +2095,7 @@ impl Session {
             }
             content.push(text(ev.text));
         }
-        self.push_answers(content, &typed)?;
+        self.push_answers_with_review(content, &typed, review)?;
         if !human.is_empty() {
             self.show(LiveEvent::HumanSent(human));
         }
@@ -2054,15 +2143,25 @@ impl Session {
         content: Vec<ContentBlock>,
         typed: &[usize],
     ) -> Result<(), StoreError> {
+        self.push_answers_with_review(content, typed, None)
+    }
+
+    fn push_answers_with_review(
+        &mut self,
+        content: Vec<ContentBlock>,
+        typed: &[usize],
+        review: Option<u64>,
+    ) -> Result<(), StoreError> {
         if !content.is_empty() {
             let instructions = std::mem::take(&mut self.outbox_instructions);
-            self.push_history(
+            self.push_history_with_review(
                 Message {
                     role: Role::User,
                     content,
                 },
                 typed,
                 instructions,
+                review,
             )?;
         }
         // Keep the whole batch together. A second system message would otherwise
@@ -2393,6 +2492,10 @@ impl Session {
             };
             return Ok(Some(self.finish_tool(name, out, false)?));
         }
+        if name == "TaskReview" && self.critic.is_some() {
+            let out = self.review_action(input);
+            return Ok(Some(self.finish_tool(name, out, false)?));
+        }
         let Some(tool) = self.tools.get(name) else {
             return Ok(Some(ToolOutput::error(format!(
                 "there is no tool named {name}"
@@ -2672,7 +2775,7 @@ impl Session {
                     };
                     if let Some(notice) = notice {
                         tracing::warn!("{notice}");
-                        self.show(LiveEvent::CriticNotice(notice));
+                        self.show(LiveEvent::CriticNotice(notice.into()));
                     }
                 }
             }
@@ -2891,7 +2994,7 @@ fn billed(access: Access, price: &ModelPrice, usage: &Usage) -> (Decimal, Option
 
 /// The task list counts tokens even on the plan. A failed plan attempt without
 /// token counts still marks every meter, just as it marks the log.
-fn charge_attempt(
+pub(crate) fn charge_attempt(
     access: Access,
     price: &ModelPrice,
     usage: Option<&Usage>,
@@ -2940,7 +3043,7 @@ enum Halt {
 
 /// Streams one response to its end: its stop reason, usage and whole message. Text deltas
 /// and finished blocks go to `live` as they arrive.
-async fn stream_turn(
+pub(crate) async fn stream_turn(
     provider: &dyn Provider,
     req: &ModelRequest,
     live: Option<&mpsc::UnboundedSender<LiveEvent>>,
