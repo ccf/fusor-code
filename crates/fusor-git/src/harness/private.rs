@@ -97,6 +97,11 @@ impl HarnessRepo {
             .ok_or_else(|| io::Error::other("no pinned private repository"))
     }
 
+    pub(crate) fn private_identity(&self) -> io::Result<(u64, u64)> {
+        let stat = self.private_dir()?.stat()?;
+        Ok((stat.dev, stat.ino))
+    }
+
     /// Private histories have only loose refs and no automatic maintenance.
     /// Git can resolve the absolute name of a ref lock during commit. Keep
     /// both creation and rename relative to the same verified parent instead.

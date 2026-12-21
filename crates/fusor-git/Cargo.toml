@@ -23,10 +23,10 @@ unicode-normalization.workspace = true
 
 [features]
 # Exposes `LandingLock::for_tests`, `capture_with_hook`, `land::apply_with_hooks` with
-# `LandHooks`, `HarnessRepo::open_or_create_with_probe`, `UserRepo::discover_with` and
-# `HarnessRepo::fail_is_ancestor_for_tests`, `TasksRoot::open_with_hook` and
-# `task_fs::remove_tree_with_hook`, `SnapshotSource::new_with_env` and
-# `SnapshotSource::take_with_space` to tests.
+# `LandHooks`, `HarnessRepo::open_or_create_with_probe`, `UserRepo::discover_with`,
+# `HarnessRepo::fail_is_ancestor_for_tests`, `TasksRoot::open_with_hook`,
+# `task_fs::remove_tree_with_hook`, `SnapshotSource::new_with_env`,
+# `SnapshotSource::take_with_space` and `SnapshotSource::set_cache_clock_for_tests` to tests.
 test-util = []
 
 [dev-dependencies]

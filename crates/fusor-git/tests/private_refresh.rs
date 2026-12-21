@@ -4,7 +4,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::Fixture;
 use fusor_config::{ConfigPaths, StdFs, TrustState};
@@ -17,6 +17,14 @@ fn source(fx: &Fixture, root: &Path) -> SnapshotSource {
 }
 
 fn try_source(fx: &Fixture, root: &Path) -> Result<SnapshotSource, fusor_git::CaptureError> {
+    source_with_scanner(fx, root, &Scanner::empty())
+}
+
+fn source_with_scanner(
+    fx: &Fixture,
+    root: &Path,
+    scanner: &Scanner,
+) -> Result<SnapshotSource, fusor_git::CaptureError> {
     let env = BTreeMap::from([
         ("HOME".into(), fx.home.display().to_string()),
         ("FUSOR_HOME".into(), fx.fusor.display().to_string()),
@@ -26,9 +34,17 @@ fn try_source(fx: &Fixture, root: &Path) -> Result<SnapshotSource, fusor_git::Ca
         &paths,
         TrustState::Trusted,
         "refresh",
-        &Scanner::empty(),
+        scanner,
         UserEnv::isolated(&fx.home),
     )
+}
+
+// Finish the current timestamp interval before testing a cache hit. The
+// longest supported interval is two seconds, aligned to the Unix epoch.
+fn wait_for_stable_timestamps() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let next = Duration::from_secs((now.as_secs() / 2 + 1) * 2);
+    std::thread::sleep(next - now);
 }
 
 #[test]
@@ -43,6 +59,7 @@ fn unchanged_folder_timing() {
         fs::write(root.join(format!("note-{i}")), bytes).unwrap();
     }
     let mut s = source(&fx, &root);
+    wait_for_stable_timestamps();
     let first = s.take(Caps::default(), |_| true).unwrap();
     let mut read = 0;
     let now = Instant::now();
@@ -58,6 +75,121 @@ fn unchanged_folder_timing() {
     );
     assert_eq!(first.tree, second.tree);
     assert_eq!(read, 0);
+}
+
+#[test]
+fn recreating_private_history_forgets_old_blobs_but_keeps_exclusions() {
+    let fx = Fixture::new();
+    let root = fx.root.join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), "stored").unwrap();
+    fs::write(root.join("other"), "omitted").unwrap();
+    let rules = fx.fusor.join("fusorignore");
+    fs::write(&rules, "other\n").unwrap();
+    let mut s = source(&fx, &root);
+    // Force a cache-eligible stamp even if both repositories are created
+    // within a single timestamp interval.
+    s.set_cache_clock_for_tests(101, false, Some((99, 99)));
+    let first = s.take(Caps::default(), |_| true).unwrap();
+    fs::remove_file(rules).unwrap();
+    fs::remove_dir_all(fx.fusor.join("folders")).unwrap();
+
+    let mut read = 0;
+    let fresh = s
+        .take(Caps::default(), |p| {
+            read = p.bytes_read;
+            true
+        })
+        .unwrap();
+    assert_eq!(fresh.tree, first.tree);
+    assert_eq!((read, fresh.bytes_streamed), (6, 6));
+    assert!(fresh.protects(Path::new("other")));
+    let h = s.repo().unwrap();
+    let entries = h.ls_tree(&fresh.tree).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(h.read_blob(&entries[0].sha).unwrap(), b"stored");
+    fx.git_dir(h.path(), &["fsck", "--strict"]);
+}
+
+#[test]
+fn one_tick_rewrites_refresh_content_and_both_secret_scan_outcomes() {
+    use fusor_git::snapshot::Omission;
+    let fx = Fixture::new();
+    let root = fx.root.join("project");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("note");
+    let scanner = Scanner::empty();
+    let secret = "secret-value";
+    scanner.learn("fixture", secret);
+    let mut s = source_with_scanner(&fx, &root, &scanner).unwrap();
+
+    // All four writes hit the same inode with the same length and the
+    // same second-resolution mtime and ctime. Only the bytes differ.
+    s.set_cache_clock_for_tests(101, false, Some((101, 101)));
+    fs::write(&file, "clean-first!").unwrap();
+    let first = s.take(Caps::default(), |_| true).unwrap();
+    fs::write(&file, "clean-later!").unwrap();
+    let next = s.take(Caps::default(), |_| true).unwrap();
+    let visible = s.changes(&first, &next).unwrap();
+    assert_eq!(visible.changes.len(), 1);
+    assert_eq!(visible.changes[0].path, Path::new("note"));
+
+    fs::write(&file, secret).unwrap();
+    let hidden = s.take(Caps::default(), |_| true).unwrap();
+    assert_eq!(hidden.omissions[Path::new("note")], Omission::SecretContent);
+    assert!(s.repo().unwrap().ls_tree(&hidden.tree).unwrap().is_empty());
+    fs::write(&file, "clean-again!").unwrap();
+    // Even if the next walk starts much later the last scan was ambiguous.
+    s.set_cache_clock_for_tests(200, false, Some((101, 101)));
+    let last = s.take(Caps::default(), |_| true).unwrap();
+    assert!(last.omissions.is_empty());
+    let h = s.repo().unwrap();
+    let entries = h.ls_tree(&last.tree).unwrap();
+    assert_eq!(h.read_blob(&entries[0].sha).unwrap(), b"clean-again!");
+    assert_eq!(
+        s.changes(&hidden, &last).unwrap().withheld[Path::new("note")].before,
+        Some(Omission::SecretContent)
+    );
+    let mut read = 0;
+    s.take(Caps::default(), |p| {
+        read = p.bytes_read;
+        true
+    })
+    .unwrap();
+    assert_eq!(read, 0);
+}
+
+#[test]
+fn reuse_requires_both_stamps_before_the_previous_walks_tick() {
+    let fx = Fixture::new();
+    let root = fx.root.join("project");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("file");
+    fs::write(&file, "one").unwrap();
+    for (coarse, times, expected) in [
+        (false, (100, 100), 0),
+        (false, (101, 100), 3),
+        (false, (100, 101), 3),
+        (false, (100, 102), 3),
+        (true, (100, 99), 3),
+        (true, (99, 100), 3),
+        (true, (99, 99), 0),
+    ] {
+        let mut s = source(&fx, &root);
+        s.set_cache_clock_for_tests(101, coarse, Some(times));
+        let first = s.take(Caps::default(), |_| true).unwrap();
+        s.set_cache_clock_for_tests(110, coarse, Some(times));
+        let mut read = 0;
+        let second = s
+            .take(Caps::default(), |p| {
+                read = p.bytes_read;
+                true
+            })
+            .unwrap();
+        assert_eq!(read, expected, "two-second={coarse}, times={times:?}");
+        assert_eq!(first.tree, second.tree);
+        assert_eq!(second.bytes_streamed, 0);
+    }
 }
 
 #[test]
@@ -107,10 +239,10 @@ fn cached_scans_require_the_same_ctime_and_exclusions() {
             .unwrap();
         (snap.tree, count)
     };
+    wait_for_stable_timestamps();
     let (first, n) = capture();
     assert_eq!(n, 12);
     assert_eq!(capture(), (first.clone(), 0));
-    std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(&file, "after!").unwrap();
     fs::File::options()
         .write(true)
@@ -122,6 +254,7 @@ fn cached_scans_require_the_same_ctime_and_exclusions() {
     let (second, n) = capture();
     assert_ne!(first, second);
     assert_eq!(n, 6);
+    wait_for_stable_timestamps();
     fs::write(fx.fusor.join("fusorignore"), "other\n").unwrap();
     let (third, n) = capture();
     assert_ne!(second, third);
@@ -291,4 +424,53 @@ fn repository_rules_still_refuse_links_to_regular_files() {
         assert!(e.contains(name), "{e}");
         fs::remove_file(file).unwrap();
     }
+}
+
+#[test]
+fn dangling_personal_rules_fail_closed_and_name_the_link() {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new();
+    let root = fx.root.join("project");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(fx.home.join(".config/git")).unwrap();
+    let mut s = source(&fx, &root);
+    let configured = "[core]\n excludesFile = ~/excludes\n attributesFile = ~/attrs\n";
+    for (path, config, label) in [
+        (fx.fusor.join("fusorignore"), "", "Fusor ignore file"),
+        (fx.home.join(".config/git/ignore"), "", "Git rules file"),
+        (fx.home.join(".config/git/attributes"), "", "Git rules file"),
+        (fx.home.join("excludes"), configured, "Git rules file"),
+        (fx.home.join("attrs"), configured, "Git rules file"),
+    ] {
+        fx.global_config(config);
+        // An absent file has no rules. A present link to a missing file is unsafe.
+        s.take(Caps::default(), |_| true).unwrap();
+        let before = fx.refs(s.repo().unwrap().path());
+        symlink("missing-personal-target", &path).unwrap();
+        let e = s.take(Caps::default(), |_| true).unwrap_err().to_string();
+        assert!(
+            e.contains(label) && e.contains(path.to_str().unwrap()),
+            "{e}"
+        );
+        assert!(!e.contains("missing-personal-target"), "{e}");
+        assert_eq!(fx.refs(s.repo().unwrap().path()), before);
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn dangling_personal_rules_directory_differs_from_a_link_to_an_empty_directory() {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new();
+    let root = fx.root.join("project");
+    fs::create_dir(&root).unwrap();
+    symlink("dotfiles", fx.home.join(".config")).unwrap();
+    let mut s = source(&fx, &root);
+    let e = s.take(Caps::default(), |_| true).unwrap_err().to_string();
+    assert!(
+        e.contains(".config/git/ignore") && !e.contains("dotfiles"),
+        "{e}"
+    );
+    fs::create_dir(fx.home.join("dotfiles")).unwrap();
+    s.take(Caps::default(), |_| true).unwrap();
 }

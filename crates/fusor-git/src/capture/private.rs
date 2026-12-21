@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::io::{self, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fusor_protocol::task::GitSha;
 use fusor_secrets::Scanner;
@@ -53,7 +54,42 @@ impl Generation {
 pub(crate) struct History {
     generations: Vec<Generation>,
     converted: BTreeSet<PathBuf>,
+    cache_repo: Option<(u64, u64)>,
+    cache_before: i64,
     cache: HashMap<PathBuf, CachedFile>,
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) test_clock: Option<TestClock>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Clone, Copy)]
+pub(crate) struct TestClock {
+    pub start: i64,
+    pub coarse: bool,
+    pub file_times: Option<(i64, i64)>,
+}
+
+/// A one-second window covers local filesystems with second or finer
+/// timestamps. Allow two seconds for FAT, network mounts and unknown formats.
+fn one_second_ticks(root: &Dir) -> bool {
+    let Ok(fs) = rustix::fs::fstatfs(root.fd()) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let name = fs.f_fstypename.map(|c| c as u8);
+        name.starts_with(b"apfs\0") || name.starts_with(b"hfs\0")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        [
+            libc::EXT4_SUPER_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::XFS_SUPER_MAGIC,
+            libc::TMPFS_MAGIC,
+        ]
+        .contains(&(fs.f_type as _))
+    }
 }
 
 /// Only a successful import installs a new cache. None records a withheld
@@ -77,6 +113,24 @@ pub(crate) struct Request<'a> {
 }
 
 impl History {
+    fn cutoff(&self, root: &Dir) -> i64 {
+        let start = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(i64::MIN);
+        let coarse = !one_second_ticks(root);
+        #[cfg(any(test, feature = "test-util"))]
+        let (start, coarse) = self
+            .test_clock
+            .map_or((start, coarse), |c| (c.start, c.coarse));
+        if coarse {
+            start - start.rem_euclid(2)
+        } else {
+            start
+        }
+    }
+
     pub(crate) fn excluded(&self, path: &Path) -> bool {
         path.ancestors()
             .take_while(|p| !p.as_os_str().is_empty())
@@ -94,8 +148,16 @@ impl History {
         attrs: &[PathBuf],
         validate: impl FnOnce() -> Result<(), CaptureError>,
     ) -> Result<Capture, CaptureError> {
+        let cutoff = self.cutoff(root);
         let h = request.repo;
         check_capture_ref(request.reference)?;
+        // The same session path can now name a fresh, empty repository.
+        // Invalidate both stat hits and the set of previously stored blobs,
+        // while keeping the session's exclusions.
+        let repo_id = h.private_identity()?;
+        if self.cache_repo != Some(repo_id) {
+            self.cache.clear();
+        }
         let cap = rules_cap(request.caps);
         let mut external_rules = BTreeMap::new();
         let scanner = request.scanner;
@@ -177,6 +239,12 @@ impl History {
             attributes,
             previous,
             cached: &self.cache,
+            // A rewrite in the tick of the last walk is indistinguishable
+            // from its cached stat even if this walk starts much later. Use
+            // the earlier boundary in case the clock moved backwards.
+            reuse_before: self.cache_before.min(cutoff),
+            #[cfg(any(test, feature = "test-util"))]
+            test_times: self.test_clock.and_then(|c| c.file_times),
             cache: &mut cache,
             generation: key.finalize().into(),
             marks: HashMap::new(),
@@ -222,6 +290,8 @@ impl History {
             .resolve(&format!("{commit}^{{tree}}"))?
             .ok_or_else(|| GitError::Refused("missing snapshot tree".into()))?;
         h.pin(request.reference, &commit)?;
+        self.cache_repo = Some(repo_id);
+        self.cache_before = cutoff;
         self.cache = cache;
         Ok(Capture {
             commit,
@@ -240,6 +310,9 @@ struct Walk<'a, 'b> {
     attributes: Option<Attributes>,
     previous: BTreeSet<&'a GitSha>,
     cached: &'a HashMap<PathBuf, CachedFile>,
+    reuse_before: i64,
+    #[cfg(any(test, feature = "test-util"))]
+    test_times: Option<(i64, i64)>,
     cache: &'a mut HashMap<PathBuf, CachedFile>,
     generation: [u8; 32],
     marks: HashMap<GitSha, u64>,
@@ -488,14 +561,25 @@ impl Walk<'_, '_> {
         st: &Stat,
     ) -> Result<Option<Omission>, CaptureError> {
         use std::io::Read;
-        if let Some(old) = self.cached.get(path)
+        // Fake only the cache's timestamps. Keep the actual descriptor and
+        // live entry checks in force while reading the file.
+        let stamp = *st;
+        #[cfg(any(test, feature = "test-util"))]
+        let stamp = self.test_times.map_or(stamp, |(mtime, ctime)| Stat {
+            mtime: (mtime, 0),
+            ctime: (ctime, 0),
+            ..stamp
+        });
+        if stamp.mtime.0 < self.reuse_before
+            && stamp.ctime.0 < self.reuse_before
+            && let Some(old) = self.cached.get(path)
             && old.generation == self.generation
-            && st.unchanged(&old.stat)
+            && stamp.unchanged(&old.stat)
         {
             self.cache.insert(
                 path.to_owned(),
                 CachedFile {
-                    stat: *st,
+                    stat: stamp,
                     generation: self.generation,
                     blob: old.blob.clone(),
                 },
@@ -542,7 +626,7 @@ impl Walk<'_, '_> {
         self.cache.insert(
             path.to_owned(),
             CachedFile {
-                stat: *st,
+                stat: stamp,
                 generation: self.generation,
                 blob: blob.clone(),
             },
@@ -714,7 +798,27 @@ fn external(
         let path = if matches!(source, RuleSource::GitInfo) {
             path
         } else {
-            resolved = path.canonicalize()?;
+            resolved = match path.canonicalize() {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                    // The file may be absent under a valid link (e.g. ~/.config).
+                    // A dangling link at the file or a parent is a broken source.
+                    for prefix in path.ancestors() {
+                        match prefix.symlink_metadata() {
+                            Ok(st)
+                                if st.is_symlink()
+                                    && (prefix == path || !prefix.try_exists()?) =>
+                            {
+                                return Err(io::Error::other("dangling symbolic link").into());
+                            }
+                            Ok(_) => break,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    return Err(missing.into());
+                }
+                result => result?,
+            };
             if is_secret_name(&resolved) || sensitive(scanner, resolved.as_os_str().as_bytes()) {
                 return Err(io::Error::other("the target path is sensitive").into());
             }

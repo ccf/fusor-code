@@ -175,6 +175,13 @@ Keep the real folder protected from worker writes. Reuse capture, gates, review,
 redaction and holds for protected paths and secrets (`supervisor/packet.rs:72-88`,
 `supervisor/queue.rs:167-188`). For a column rename, check headings and unchanged row values.
 
+### Making the copy
+
+Fusor trusts processes running as the same user to leave its owner-only storage
+(`~/.fusor` by default) intact. Pinned directory descriptors guard against accidents and
+stale links, but such a process can still redirect Git's writes into the project by swapping
+an object directory inside the session or temporary rules repository.
+
 - Key the folder by canonical path and check device and inode. Keep storage private. Check
   for overlap between the folder, storage and task directories before and after creation,
   including aliases (`config/paths.rs:60-92`). Preparing history writes nothing in the folder.

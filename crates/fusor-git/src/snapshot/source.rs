@@ -404,6 +404,22 @@ impl SnapshotSource {
         self.repo.as_ref()
     }
 
+    /// Override the private walk's clock and optionally the (mtime, ctime)
+    /// seconds supplied to its cache. Actual file reads use real stat checks.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_cache_clock_for_tests(
+        &mut self,
+        start: i64,
+        coarse: bool,
+        file_times: Option<(i64, i64)>,
+    ) {
+        self.history.test_clock = Some(private::TestClock {
+            start,
+            coarse,
+            file_times,
+        });
+    }
+
     /// Take a new snapshot without advancing any integration branch. Return
     /// false from the callback to cancel. Both walks report counts while
     /// listing and reading. With Git history the callback also runs while
