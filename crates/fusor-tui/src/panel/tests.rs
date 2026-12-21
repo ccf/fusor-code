@@ -1573,6 +1573,7 @@ fn a_delivery_does_not_date_the_next_prompt_queued_during_that_flush() {
         record(
             seq,
             LogEvent::HistoryMessage {
+                skill_catalog: None,
                 message: fusor_protocol::Message {
                     role: Role::User,
                     content: vec![text("one"), text("two")],
@@ -1596,6 +1597,7 @@ fn a_delivery_does_not_date_the_next_prompt_queued_during_that_flush() {
             content: "done".into(),
             pointer: None,
             pointer_source: None,
+            skill_activation: None,
             is_error: false,
             duration_ms: 0,
         },

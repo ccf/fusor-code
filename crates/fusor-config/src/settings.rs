@@ -29,7 +29,9 @@ pub enum TrustState {
 }
 
 /// Where a setting came from, in precedence order from highest to lowest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Scope {
     Managed,
     Flag,
@@ -106,6 +108,8 @@ pub const FUSOR_KEYS: &[&str] = &[
     "pairEffort",
     "modelAliases.*",
     "importedFolders.*",
+    "skills.*",
+    "extensions.skillShell",
     "sidekick.keepRemoteCredentials",
     "profile.level",
     // Fusor's sandbox, honoured only from `~/.fusor/settings.json` (Ruling S38).
@@ -138,6 +142,8 @@ const UNSUPPORTED: &[&str] = &[
 /// switches. Only user, managed and `--settings` files set these. A listed key refuses
 /// everything below it.
 const REPO_REFUSED_KEYS: &[&str] = &[
+    "skills",
+    "extensions",
     "updateCheck",
     "launchBanner",
     "autoCompactBackgroundEnabled",
@@ -1452,7 +1458,7 @@ fn unused_names(value: &Map<String, Value>) -> Vec<String> {
                         .map(|k| format!("permissions.{k}")),
                 );
             }
-        } else {
+        } else if name != "disableSkillShellExecution" {
             names.push(name.clone());
         }
     }
@@ -1554,9 +1560,10 @@ pub(crate) fn sanitise(
     let known = Known::new(scope);
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     if scope.is_claude_layer() {
-        // Keep existing diagnostics for unsupported and refused settings. Only these
-        // four leaves can contribute to a launch or a policy reload.
-        value.retain(|name, _| name == "permissions");
+        // This extension switch stays live alongside permission rules.
+        value.retain(|name, _| {
+            matches!(name.as_str(), "permissions" | "disableSkillShellExecution")
+        });
         if let Some(Value::Object(perms)) = value.get_mut("permissions") {
             perms.retain(|k, _| live_permission(k));
             remove_if_emptied(value, "permissions");

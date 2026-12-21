@@ -10,6 +10,22 @@ use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
 #[test]
+fn instruction_placements_preserve_skill_records_and_legacy_files() {
+    for placement in [
+        json!({"block":0, "paths":["a/CLAUDE.md"]}),
+        json!({"block":0, "paths":[], "skill":{"kind":"changes"}}),
+        json!({"block":1, "paths":[], "skill":{
+            "kind":"invocation", "name":"notes", "id":"call_1",
+            "source":"skills/notes/SKILL.md", "version":"v1",
+            "allowed_tools":["Read"], "disallowed_tools":["Write"]
+        }}),
+    ] {
+        let decoded: InstructionPlacement = serde_json::from_value(placement.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), placement);
+    }
+}
+
+#[test]
 fn families_resolve_the_two_intents_to_their_own_tiers() {
     use fusor_protocol::CacheIntent::{Long, Short};
     use fusor_protocol::CacheTier::{Auto, H1, H12, M5, M30};
@@ -578,6 +594,7 @@ fn log_events_match_golden_lines() {
             },
         },
         LogEvent::HistoryMessage {
+            skill_catalog: None,
             message: Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
@@ -589,6 +606,7 @@ fn log_events_match_golden_lines() {
             typed: None,
         },
         LogEvent::HistoryMessage {
+            skill_catalog: None,
             message: Message {
                 role: Role::System,
                 content: vec![ContentBlock::Text {
@@ -600,6 +618,7 @@ fn log_events_match_golden_lines() {
             instructions: Some(vec![InstructionPlacement {
                 block: 0,
                 paths: vec!["/repo/sub/CLAUDE.md".into()],
+                skill: None,
             }]),
             typed: None,
         },
@@ -657,6 +676,7 @@ fn log_events_match_golden_lines() {
             content: "a\nb".into(),
             pointer: Some(prefix),
             pointer_source: None,
+            skill_activation: None,
             is_error: false,
             duration_ms: 12,
         },
@@ -847,6 +867,7 @@ fn failed_attempt_model_and_pointer_source_round_trip() {
                 len: 42,
             }),
             pointer_source: Some("WebFetch".into()),
+            skill_activation: None,
             is_error: false,
             duration_ms: 1,
         },

@@ -255,12 +255,41 @@ pub enum SessionOutcome {
     Reported,
 }
 
-/// On-demand instruction files placed together in one history message text block.
+/// On-demand instructions placed together in one history message text block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstructionPlacement {
     /// Zero-based index in `Message::content`.
     pub block: usize,
     pub paths: Vec<PathBuf>,
+    /// Skill text appears in the indicated block. Older logs place only files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<SkillPlacement>,
+}
+
+/// Local provenance for a redacted expansion or a change to the launch listing.
+/// The text of a message alone never identifies an invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SkillPlacement {
+    Changes,
+    Invocation {
+        id: String,
+        name: String,
+        source: String,
+        version: String,
+        allowed_tools: Option<Vec<String>>,
+        disallowed_tools: Vec<String>,
+    },
+}
+
+/// Private session data needed if a skill succeeds before its batch is flushed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillActivation {
+    /// The redacted expansion and its typed invocation metadata.
+    pub expansion: BlobRef,
+    /// The latest catalog if discovery changed it earlier in this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<BlobRef>,
 }
 
 /// One line of the session log.
@@ -278,6 +307,9 @@ pub enum LogEvent {
     },
     HistoryMessage {
         message: Message,
+        /// Local discovery snapshot when it changes. Never a readable tool-result pointer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill_catalog: Option<BlobRef>,
         /// Only the session can place instructions. Older logs lack this field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<Vec<InstructionPlacement>>,
@@ -316,6 +348,10 @@ pub enum LogEvent {
         /// Source of an untrusted blob. ReadStored must keep wrapping it after resume.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pointer_source: Option<String>,
+        /// Private recovery copy of a redacted skill expansion and its placement.
+        /// Unlike `pointer`, this never grants access through ReadStored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill_activation: Option<SkillActivation>,
         is_error: bool,
         duration_ms: u64,
     },

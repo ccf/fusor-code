@@ -2,6 +2,7 @@
 
 mod effective;
 mod resolve;
+mod skills;
 pub(crate) use resolve::{Options, Purpose, Resolution};
 
 use std::fmt::Write as _;
@@ -211,6 +212,7 @@ pub fn run(mut flags: Options) -> u8 {
         problem.rule = scanner.redact(&problem.rule).text;
     }
     let mut doc = report_json(&report, &policy.invalid_rules);
+    skills::report(&mut doc, &launch, settings, trust, &policy);
     if let Some(error) = &choices.import_error {
         doc["import_error"] = json!(error);
     }
@@ -318,10 +320,14 @@ pub fn run(mut flags: Options) -> u8 {
             );
         }
         effective::print(&doc);
+        skills::print(&doc);
         let text = scanner
             .redact(&report_text(&report, &policy.invalid_rules))
             .text;
         if text.is_empty()
+            && doc["skill_diagnostics"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
             && choices.skipped.reasons().next().is_none()
             && choices.import_error.is_none()
             && choices.import_diagnostics.lines().next().is_none()

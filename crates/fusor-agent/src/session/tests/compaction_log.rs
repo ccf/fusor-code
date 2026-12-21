@@ -10,6 +10,7 @@ fn put_rule(s: &mut Session, rule: &str) {
         vec![InstructionPlacement {
             block: 0,
             paths: vec![rule.into()],
+            skill: None,
         }],
     )
     .unwrap();
@@ -130,6 +131,7 @@ fn tool_round(s: &Session, ordinary: &ModelRequest) -> (Message, Message) {
         content: "kept".into(),
         pointer: None,
         pointer_source: None,
+        skill_activation: None,
         is_error: false,
         duration_ms: 1,
     })
@@ -488,4 +490,49 @@ fn summary_is_never_an_inbox_wait() {
         assert_eq!((s.turns, s.last_ok, s.prompt_tokens), (2, 3, 60_000));
         assert_eq!(s.history[3..], [call, result]);
     }
+}
+
+#[test]
+fn an_old_unplaced_skill_activation_is_interrupted_but_a_search_keeps_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let (deps, cfg) = fixture(dir.path());
+    let mut s = Session::new(deps, cfg).unwrap();
+    s.push_history(msg(Role::User, "go"), &[0], vec![]).unwrap();
+    let calls = [
+        ("invoke", serde_json::json!({"name":"demo"})),
+        ("search", serde_json::json!({"query":"demo"})),
+    ];
+    let message = Message {
+        role: Role::Assistant,
+        content: calls
+            .iter()
+            .map(|(id, input)| ContentBlock::ToolUse {
+                id: (*id).into(),
+                name: "Skill".into(),
+                input: input.clone(),
+                extra: Map::new(),
+            })
+            .collect(),
+    };
+    s.log(&answer(&s, &s.request(1), message, None)).unwrap();
+    for (id, _) in calls {
+        s.log(&LogEvent::ToolResult {
+            id: id.into(),
+            content: "demo".into(),
+            pointer: None,
+            pointer_source: None,
+            skill_activation: None,
+            is_error: false,
+            duration_ms: 1,
+        })
+        .unwrap();
+    }
+    let (s, _) = resume(s);
+    let answers = &s.history.last().unwrap().content;
+    assert!(
+        matches!(&answers[0], ContentBlock::ToolResult {is_error: true, content, ..} if content.contains("interrupted"))
+    );
+    assert!(
+        matches!(&answers[1], ContentBlock::ToolResult {is_error: false, content, ..} if content == "demo")
+    );
 }

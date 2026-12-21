@@ -72,7 +72,7 @@ pub(crate) fn bytes(scanner: &Scanner, bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Copies a session log (`log.jsonl`) from `src` to `out`, redacting every string in each
+/// Copies a session log (`log.jsonl`) from `src` to `out`, redacting strings and numbers in each
 /// record (as parsed, so a value JSON escapes is still found), so the copy is still one
 /// JSON record per line. A line with nothing to redact is copied as it is; a line that is
 /// not JSON is redacted as text.
@@ -85,15 +85,7 @@ pub(crate) fn transcript(
         let line = line?;
         match serde_json::from_slice::<serde_json::Value>(&line) {
             Ok(mut v) => {
-                let changed = std::cell::Cell::new(false);
-                strings(&mut v, &|s: &mut String| {
-                    let red = scanner.redact(s);
-                    if !red.hits.is_empty() {
-                        *s = red.text;
-                        changed.set(true);
-                    }
-                });
-                if changed.get() {
+                if fusor_agent::scanning::redact_json(scanner, &mut v) {
                     serde_json::to_writer(&mut *out, &v)?;
                 } else {
                     out.write_all(&line)?;
@@ -109,24 +101,6 @@ pub(crate) fn transcript(
     Ok(())
 }
 
-/// Applies `f` to every string in `v`, object keys included.
-fn strings(v: &mut serde_json::Value, f: &dyn Fn(&mut String)) {
-    use serde_json::Value;
-    match v {
-        Value::String(s) => f(s),
-        Value::Array(a) => a.iter_mut().for_each(|x| strings(x, f)),
-        Value::Object(m) => {
-            let old = std::mem::take(m);
-            for (mut k, mut x) in old {
-                f(&mut k);
-                strings(&mut x, f);
-                m.insert(k, x);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use fusor_protocol::journal::{
@@ -137,6 +111,19 @@ mod tests {
         Status, StepId, TaskId, TaskResult,
     };
     use fusor_secrets::Scanner;
+
+    #[test]
+    fn transcript_scrubs_numeric_secrets_in_tool_inputs_and_keeps_other_numbers() {
+        let scanner = Scanner::empty();
+        scanner.learn("PIN", "87654321");
+        let input = br#"{"input":{"ids":[87654321,42]}}"#;
+        let mut out = Vec::new();
+        super::transcript(&scanner, input.as_slice(), &mut out).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({"input":{"ids":["[redacted: PIN]",42]}})
+        );
+    }
 
     /// A made-up GitHub-token-shaped string, split so this file never holds it whole.
     fn token() -> String {

@@ -218,10 +218,15 @@ still counts. An invalid cap stops the launch. If saving fails, Fusor
 reports the error, uses the old value for this run and retries next time.
 
 An [old repository choice](setup.md#upgrading) stays specific to that
-trusted repository. A new checkout gets only permission rules and mode
-from its Claude Code settings. After the import, only `permissions.allow`,
-`permissions.ask`, `permissions.deny` and `permissions.defaultMode` follow
-edits to Claude Code settings files. Fusor never writes to those files.
+trusted repository. After import, changes to `permissions.allow`,
+`permissions.ask`, `permissions.deny`, `permissions.defaultMode` and
+`disableSkillShellExecution` in Claude Code settings still apply, including
+in new checkouts. Fusor never writes to those files.
+
+Unattended runs use the same [lead skills](setup.md#lead-skills) as chat.
+A call that needs a person's approval is refused. Named rules such as
+`Skill(release)` cannot grant access. A bare `Skill` allow applies to all
+eligible skills. File reads still need to pass the ordinary read checks.
 
 ## ChatGPT plan access
 

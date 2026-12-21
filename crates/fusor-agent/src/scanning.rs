@@ -57,7 +57,7 @@ impl Provider for ScanningProvider {
 
 /// Why `req` must not be sent, if it must not: it holds a known value, named by its
 /// variable, anywhere. Every string is scanned as it is held, not as JSON would escape it:
-/// the model, each system block, and every string and key of each message block and tool
+/// the model, each system block, and every string, number and key of each message block and tool
 /// spec. A block that cannot be turned into JSON to be scanned is refused too.
 fn scan_request(scanner: &Scanner, req: &ModelRequest) -> Result<(), String> {
     let hit = |s: &str| scanner.known_hits(s).into_iter().next().map(|h| h.kind);
@@ -81,16 +81,58 @@ fn scan_request(scanner: &Scanner, req: &ModelRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// The first hit among the strings and keys of `v`.
-fn in_value(v: &Value, hit: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+/// The first hit among the strings, numbers and keys of `v`.
+pub(crate) fn in_value(v: &Value, hit: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     match v {
         Value::String(s) => hit(s),
         Value::Array(items) => items.iter().find_map(|i| in_value(i, hit)),
         Value::Object(map) => map
             .iter()
             .find_map(|(k, v)| hit(k).or_else(|| in_value(v, hit))),
-        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+        Value::Number(n) => hit(&n.to_string()),
+        Value::Null | Value::Bool(_) => None,
     }
+}
+
+/// Scrub a display or log copy, including object keys and numeric secrets.
+/// Preserve the JSON type of untouched numbers. Report whether anything changed
+/// so a transcript can copy an unchanged line verbatim.
+pub fn redact_json(scanner: &Scanner, value: &mut Value) -> bool {
+    match value {
+        Value::String(s) => {
+            let redacted = scanner.redact(s);
+            *s = redacted.text;
+            !redacted.hits.is_empty()
+        }
+        Value::Number(n) => {
+            let redacted = scanner.redact(&n.to_string());
+            if redacted.hits.is_empty() {
+                return false;
+            }
+            *value = Value::String(redacted.text);
+            true
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= redact_json(scanner, item);
+            }
+            changed
+        }
+        Value::Object(map) => redact_map(scanner, map),
+        Value::Null | Value::Bool(_) => false,
+    }
+}
+
+fn redact_map(scanner: &Scanner, map: &mut serde_json::Map<String, Value>) -> bool {
+    let mut changed = false;
+    for (key, mut value) in std::mem::take(map) {
+        let key = scanner.redact(&key);
+        changed |= !key.hits.is_empty();
+        changed |= redact_json(scanner, &mut value);
+        map.insert(key.text, value);
+    }
+    changed
 }
 
 /// A scout can quote evidence or put a secret in its command. Scrub the
@@ -103,21 +145,6 @@ pub(crate) fn redact_scout_log(
 ) -> fusor_protocol::LogEvent {
     use fusor_protocol::{ContentBlock, Decision, LogEvent};
 
-    fn scrub(scanner: &Scanner, value: &mut Value) {
-        match value {
-            Value::String(s) => *s = scanner.redact(s).text,
-            Value::Array(a) => a.iter_mut().for_each(|v| scrub(scanner, v)),
-            Value::Object(m) => scrub_map(scanner, m),
-            _ => {}
-        }
-    }
-    fn scrub_map(scanner: &Scanner, m: &mut serde_json::Map<String, Value>) {
-        for (key, mut value) in std::mem::take(m) {
-            scrub(scanner, &mut value);
-            m.insert(scanner.redact(&key).text, value);
-        }
-    }
-
     // Runtime field names, usage, and the request's blob address must survive
     // even if a known value happens to coincide with a schema key.
     let mut logged = event.clone();
@@ -125,7 +152,7 @@ pub(crate) fn redact_scout_log(
         LogEvent::ToolCall {
             input, decision, ..
         } => {
-            scrub(scanner, input);
+            redact_json(scanner, input);
             if let Decision::Deny { reason } | Decision::Ask { reason, .. } = decision {
                 *reason = scanner.redact(reason).text;
             }
@@ -134,8 +161,8 @@ pub(crate) fn redact_scout_log(
             for block in &mut message.content {
                 match block {
                     ContentBlock::ToolUse { input, extra, .. } => {
-                        scrub(scanner, input);
-                        scrub_map(scanner, extra);
+                        redact_json(scanner, input);
+                        redact_map(scanner, extra);
                     }
                     ContentBlock::Text { text, extra }
                     | ContentBlock::Thinking {
@@ -150,9 +177,11 @@ pub(crate) fn redact_scout_log(
                         ..
                     } => {
                         *text = scanner.redact(text).text;
-                        scrub_map(scanner, extra);
+                        redact_map(scanner, extra);
                     }
-                    ContentBlock::Raw(value) => scrub(scanner, value),
+                    ContentBlock::Raw(value) => {
+                        redact_json(scanner, value);
+                    }
                 }
             }
         }

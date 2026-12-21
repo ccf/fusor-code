@@ -9,6 +9,7 @@ mod paths;
 mod report;
 mod rules;
 mod settings;
+pub mod skills;
 mod trust;
 
 pub use accepted::{

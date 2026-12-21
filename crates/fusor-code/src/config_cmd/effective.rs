@@ -305,6 +305,22 @@ fn preferences(out: &mut Value, launch: &Launch, s: &MergedSettings) {
         ),
         ("/providers/openrouter/zdr", json!(s.openrouter_zdr())),
         ("/output/capChars", json!(s.cap_chars())),
+        (
+            "/extensions/skillShell",
+            json!(
+                s.value
+                    .pointer("/extensions/skillShell")
+                    .is_none_or(|v| v == true)
+            ),
+        ),
+        (
+            "/disableSkillShellExecution",
+            json!(
+                s.value
+                    .get("disableSkillShellExecution")
+                    .is_some_and(|v| v != false)
+            ),
+        ),
         ("/sandbox/enabled", json!(sandbox.enabled)),
         (
             "/sandbox/network/allowedHosts",

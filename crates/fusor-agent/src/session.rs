@@ -17,7 +17,7 @@ use fusor_protocol::{
     AgentRole, Billing, CacheIntent, CacheTier, CompactionDisposition, CompactionLink,
     CompactionReason, ContentBlock, Decision, Effort, ErrorClass, InstructionPlacement, LogEvent,
     Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome,
-    StopReason, Timestamp, ToolSpec, UndeliveredEvent, Usage, timestamp,
+    SkillPlacement, StopReason, Timestamp, ToolSpec, UndeliveredEvent, Usage, timestamp,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::cache::family;
@@ -50,11 +50,14 @@ use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
 use crate::rebuild::{Replay, replace_history};
 use crate::scanning::redact_framed;
 use crate::size;
+use crate::skill_history::SkillHistory;
 
 mod compaction;
+mod skills;
 #[cfg(test)]
 use compaction::Preparation;
 use compaction::{Background, Boundary};
+use skills::LeadSkills;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
 const FILE_TOOLS: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep", "apply_patch"];
@@ -181,6 +184,7 @@ impl From<&TurnOutcome> for SessionOutcome {
 /// journal into the lead's session while the lead's `Session` holds it too (Ruling 65).
 #[derive(Clone)]
 pub struct CreatedSession {
+    skills: Option<fusor_config::skills::SkillCatalog>,
     id: SessionId,
     lock: Arc<LiveLock>,
     meta: SessionMeta,
@@ -195,6 +199,7 @@ impl CreatedSession {
             id,
             lock: Arc::new(lock),
             meta,
+            skills: None,
         })
     }
 
@@ -210,6 +215,7 @@ impl CreatedSession {
             id,
             lock: Arc::new(lock),
             meta,
+            skills: None,
         })
     }
 
@@ -228,7 +234,16 @@ impl CreatedSession {
             id: *id,
             lock: Arc::new(lock),
             meta,
+            skills: None,
         })
+    }
+
+    /// Bind only a lead to the catalog selected at launch under the current trust decision.
+    pub fn with_skills(mut self, catalog: fusor_config::skills::SkillCatalog) -> Self {
+        if self.meta.parent.is_none() && self.meta.role == AgentRole::Lead {
+            self.skills = Some(catalog);
+        }
+        self
     }
 
     pub fn id(&self) -> &SessionId {
@@ -523,6 +538,7 @@ impl AccessSwitch {
 
 /// A lead session. It holds the session's live lock until it and every tool context drop.
 pub struct Session {
+    skills: Option<LeadSkills>,
     provider: Arc<dyn Provider>,
     access: AccessSwitch,
     tools: ToolRegistry,
@@ -558,8 +574,8 @@ pub struct Session {
     /// Inbox events for the next user message, after `outbox`. Logged as sent only when a
     /// request carries them; as undelivered if the run ends first.
     events: Vec<LeadEvent>,
-    /// Instruction bodies and their source paths to send after the next user message.
-    pending_system: Vec<(String, Vec<PathBuf>)>,
+    /// File and skill instructions to send after all results of this batch.
+    pending_system: Vec<(String, InstructionPlacement)>,
     approver: Arc<dyn Approver>,
     overlay: Arc<PolicyOverlay>,
     inbox: Option<Arc<dyn Inbox>>,
@@ -598,6 +614,7 @@ pub struct Session {
     /// Each on-demand instruction body and its history index, kept across compactions
     /// since `OnDemand` will not load the files again.
     placed: Vec<(usize, String)>,
+    skill_history: SkillHistory,
 }
 
 impl Session {
@@ -663,8 +680,8 @@ impl Session {
                 "the lead's meter limit must be its budget"
             );
         }
-        let (meta, lock) = match deps.session {
-            Some(created) => (created.meta, created.lock),
+        let (meta, lock, catalog) = match deps.session {
+            Some(created) => (created.meta, created.lock, created.skills),
             None => {
                 let meta = cfg.meta(
                     &deps.cwd,
@@ -675,7 +692,7 @@ impl Session {
                     None,
                 );
                 let (_, lock) = deps.store.create_session(&meta)?;
-                (meta, Arc::new(lock))
+                (meta, Arc::new(lock), None)
             }
         };
         let stored = deps.stored.unwrap_or_default();
@@ -691,9 +708,8 @@ impl Session {
         .with_groups(deps.groups.clone())
         .with_cap_chars(cfg.cap_chars)
         .with_stored(stored.clone());
-        if let Some(n) = deps.nonces {
-            ctx = ctx.with_nonces(n);
-        }
+        let nonces = deps.nonces.unwrap_or_default();
+        ctx = ctx.with_nonces(nonces.clone());
         if let Some(env) = deps.parent_env {
             ctx = ctx.with_parent_env(env);
         }
@@ -729,14 +745,53 @@ impl Session {
             }
             None => LogEvent::SessionStarted { meta },
         };
+        // `vars()` panics on an entry that is not UTF-8; such entries are skipped, as
+        // at launch.
+        let fs = deps.on_demand_fs.unwrap_or_else(|| {
+            Arc::new(StdFs::new(
+                &std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                    .collect(),
+            ))
+        });
+        let skills = if let Some(mut catalog) = catalog.filter(|_| cfg.role == AgentRole::Lead) {
+            let counts =
+                if let Some(snapshot) = resumed.as_ref().and_then(|r| r.skill_catalog.as_ref()) {
+                    let bytes = deps.store.get_blob(lock.id(), snapshot, None)?;
+                    Some(skills::restore(&mut catalog, fs.as_ref(), &bytes)?)
+                } else {
+                    None
+                };
+            Some(LeadSkills::new(
+                catalog,
+                &scanner,
+                price.context_window,
+                &deps.store,
+                nonces,
+                counts,
+            ))
+        } else if resumed.as_ref().is_some_and(|r| r.skill_catalog.is_some()) {
+            return Err(
+                StoreError::Corrupt("resume requires a fresh skill trust decision".into()).into(),
+            );
+        } else {
+            None
+        };
         deps.store.append(&lock, &start)?;
         let (resumed, mut replay) = (resumed.is_some(), resumed.unwrap_or_default());
         let unanswered = replay.unanswered();
-        let system = deps
+        let mut system = deps
             .system
             .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation));
-        let specs = deps.tools.specs();
+        let mut specs = deps.tools.specs();
+        if let Some(skills) = &skills {
+            skills.append_prefix(&mut system, &mut specs);
+        }
+        if resumed {
+            replay.restore_skill_prefix(&mut system);
+        }
         let mut session = Self {
+            skills,
             prefix_len: size::prefix_len(&system, &specs),
             system,
             specs,
@@ -756,15 +811,7 @@ impl Session {
             },
             trial: None,
             on_demand: deps.on_demand,
-            // `vars()` panics on an entry that is not UTF-8; such entries are skipped, as
-            // at launch.
-            fs: deps.on_demand_fs.unwrap_or_else(|| {
-                Arc::new(StdFs::new(
-                    &std::env::vars_os()
-                        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                        .collect(),
-                ))
-            }),
+            fs,
             groups: deps.groups,
             clock: deps.clock,
             cwd: deps.cwd,
@@ -800,14 +847,21 @@ impl Session {
             background: Background::new(replay.attempted),
             overflowed: false,
             placed: replay.placed,
+            skill_history: replay.skill_history,
         };
         if let Some(loader) = &mut session.on_demand {
             for path in replay.loaded_paths {
                 loader.mark_loaded(&path, session.fs.as_ref());
             }
         }
+        if let Some(skills) = &mut session.skills {
+            session.skill_history.charge_changes(&mut skills.index);
+        }
         // A session that stopped mid-tool: every call is answered, none run again.
-        if !unanswered.is_empty() {
+        if !unanswered.is_empty() || !replay.pending_activations.is_empty() {
+            for blob in replay.pending_activations {
+                session.recover_skill_activation(&blob)?;
+            }
             let content = unanswered
                 .into_iter()
                 .map(|id| {
@@ -825,14 +879,9 @@ impl Session {
                     }
                 })
                 .collect();
-            session.push_history(
-                Message {
-                    role: Role::User,
-                    content,
-                },
-                &[],
-                Vec::new(),
-            )?;
+            // A crash can also occur after the results have reached history
+            // but before their separate system message. Flush only what is missing.
+            session.push_answers(content, &[])?;
         }
         session.publish_size();
         if resumed {
@@ -1464,7 +1513,7 @@ impl Session {
                 self.background.destination += 1;
                 self.discard_stale()?;
             }
-            let (stop, usage, message) = match (sent, halted) {
+            let (stop, usage, mut message) = match (sent, halted) {
                 (Ok(t), None) => t,
                 (Ok((_, usage, _)), Some(Halt::Log(e))) => {
                     // Unreachable while a log failure breaks the retries, but a paid
@@ -1575,6 +1624,7 @@ impl Session {
             self.overflowed = false;
             self.trial = None;
             let request = self.request_meta(&req, provider_id, access)?;
+            skills::redact_calls(&mut message, &self.scanner);
             self.history.push(message.clone());
             self.origins.push(Some(Destination::of(&self.cfg.model)));
             self.publish_size();
@@ -1719,6 +1769,12 @@ impl Session {
                 Some(ev) if ev.is_empty() && matches!(why, Pause::EndTurn | Pause::Interrupted) => {
                 }
                 Some(ev) => {
+                    if matches!(why, Pause::EndTurn | Pause::Interrupted)
+                        && ev.iter().any(|event| event.human)
+                        && let Some(skills) = &mut self.skills
+                    {
+                        skills.clear_limits();
+                    }
                     self.queue_events(ev);
                     // Esc while idle at a plan stop cannot cancel the resend.
                     if matches!(why, Pause::PlanStopped(_))
@@ -1753,6 +1809,7 @@ impl Session {
     /// Sends the next user message to history, if it has anything, then the pending system
     /// messages. Called only as a request is built, so queued events are delivered.
     fn flush(&mut self) -> Result<(), StoreError> {
+        self.refresh_if_requested();
         let mut content = std::mem::take(&mut self.outbox);
         // Human messages and runtime events both go as text; a runtime event's text already
         // carries any envelope it needs. Only a human message goes unredacted.
@@ -1795,6 +1852,17 @@ impl Session {
         Ok(())
     }
 
+    fn queue_skill(&mut self, skill: SkillPlacement, body: String) {
+        self.pending_system.push((
+            body,
+            InstructionPlacement {
+                block: self.pending_system.len(),
+                paths: Vec::new(),
+                skill: Some(skill),
+            },
+        ));
+    }
+
     /// Appends `content` as a user message, if it has anything, then the pending system
     /// messages. The blocks at the indices in `typed` are a human's messages.
     fn push_answers(
@@ -1813,13 +1881,22 @@ impl Session {
                 instructions,
             )?;
         }
-        for (body, paths) in std::mem::take(&mut self.pending_system) {
-            let block = self.outbox.len();
-            if let Some(m) = place_system(&self.history, &mut self.outbox, body) {
-                self.push_history(m, &[], vec![InstructionPlacement { block: 0, paths }])?;
+        // Keep the whole batch together. A second system message would otherwise
+        // be deferred until after the next answer.
+        if !self.pending_system.is_empty() {
+            let (blocks, placements): (Vec<_>, Vec<_>) = self
+                .pending_system
+                .drain(..)
+                .map(|(body, placement)| (text(body), placement))
+                .unzip();
+            let offset = self.outbox.len();
+            if let Some(m) = place_system(&self.history, &mut self.outbox, blocks) {
+                self.push_history(m, &[], placements)?;
             } else {
-                self.outbox_instructions
-                    .push(InstructionPlacement { block, paths });
+                for mut placement in placements {
+                    placement.block += offset;
+                    self.outbox_instructions.push(placement);
+                }
             }
         }
         Ok(())
@@ -1877,6 +1954,7 @@ impl Session {
                 continue;
             };
             let started = self.clock.now();
+            let first_pending = self.pending_system.len();
             let out = if interrupted || cancel.is_cancelled() {
                 interrupted = true;
                 ToolOutput::error("interrupted by the user before this call ran")
@@ -1910,7 +1988,11 @@ impl Session {
                                 .iter()
                                 .find_map(|k| input.get(k).and_then(Value::as_str))
                         {
-                            touched.push(guard(&self.ctx.cwd).join(p));
+                            let path = guard(&self.ctx.cwd).join(p);
+                            if !matches!(name.as_str(), "Glob" | "Grep") {
+                                self.discover_skills(&path);
+                            }
+                            touched.push(path);
                         }
                         if !out.is_error
                             && report.is_none()
@@ -1935,9 +2017,11 @@ impl Session {
                 content: self.redact(out.content, true)?,
                 ..out
             };
+            let skill_activation = self.save_skill_activation(first_pending)?;
             self.log(&LogEvent::ToolResult {
                 id: id.clone(),
                 content: out.content.clone(),
+                skill_activation,
                 pointer: out.pointer.clone(),
                 // A plain result can point to bytes already labelled by the supervisor.
                 pointer_source: out
@@ -1976,7 +2060,14 @@ impl Session {
                 .iter()
                 .map(|f| PathBuf::from(self.scanner.redact(&f.path.to_string_lossy()).text))
                 .collect();
-            self.pending_system.push((body.join("\n\n"), paths));
+            self.pending_system.push((
+                body.join("\n\n"),
+                InstructionPlacement {
+                    block: self.pending_system.len(),
+                    paths,
+                    skill: None,
+                },
+            ));
         }
         Ok(match (interrupted, report) {
             (true, _) => Answers::Interrupted,
@@ -2044,15 +2135,32 @@ impl Session {
             };
             strictest(plan.iter().chain([&policy]).map(|p| evaluate(p, &call)))
         };
+        let skill = (name == "Skill" && self.skills.is_some()).then(|| self.resolve_skill(input));
         let decision = match self.tools.get(name).and_then(|t| t.canonical(input)) {
             // Judged as the calls it stands for; the log keeps the call as made (Ruling P7).
-            Some(calls) => strictest(calls.iter().map(|(tool, input)| decide(tool, input))),
+            Some(calls) => self.restrict_skill(
+                name,
+                strictest(
+                    calls
+                        .iter()
+                        .map(|(tool, input)| self.restrict_skill(tool, decide(tool, input))),
+                ),
+            ),
             None if plan.is_some() && self.tools.get(name).is_none() => Decision::Deny {
                 reason: format!("{name} is unavailable to a live scout"),
             },
-            None => decide(name, input),
+            None => self.restrict_skill(name, decide(name, input)),
         };
-        self.log_call(id, name, input, decision.clone())?;
+        let mut decision = match &skill {
+            Some(Ok(call)) => self.skill_decision(call, &policy, &cwd, input, decision),
+            _ => decision,
+        };
+        if skill.is_some()
+            && let Decision::Ask { reason, .. } | Decision::Deny { reason } = &mut decision
+        {
+            *reason = crate::tag_escaped(&self.scanner.redact(reason).text);
+        }
+        let call_seq = self.log_call(id, name, input, decision.clone())?;
         match &decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
@@ -2094,6 +2202,13 @@ impl Session {
                 }
             }
         }
+        if let Some(call) = skill {
+            let out = match call {
+                Ok(call) => self.run_skill(call_seq, call)?,
+                Err(why) => ToolOutput::error(why),
+            };
+            return Ok(Some(self.finish_tool(name, out, false)?));
+        }
         let Some(tool) = self.tools.get(name) else {
             return Ok(Some(ToolOutput::error(format!(
                 "there is no tool named {name}"
@@ -2133,6 +2248,15 @@ impl Session {
             _ = cancel.cancelled() => return Ok(None),
             out = tool.call(input.clone(), &self.ctx) => out,
         };
+        self.finish_tool(name, out, envelopes).map(Some)
+    }
+
+    fn finish_tool(
+        &self,
+        name: &str,
+        out: ToolOutput,
+        envelopes: bool,
+    ) -> Result<ToolOutput, StoreError> {
         // Redacted before anything below stores, logs or sends it, an envelope included: its
         // nonce check has passed, and a marker cannot hold a nonce (Ruling S10). An envelope
         // is redacted piece by piece, so its body cannot erase its closing tag.
@@ -2143,7 +2267,7 @@ impl Session {
         };
         // An enveloped result sized itself under the cap and is never cut (Ruling 69).
         if let Some(source) = out.untrusted.clone() {
-            return Ok(Some(self.backstop(out, &source)));
+            return Ok(self.backstop(out, &source));
         }
         debug_assert!(
             !(envelopes && out.content.contains("<untrusted-data id=")),
@@ -2151,7 +2275,7 @@ impl Session {
              (Ruling 69)"
         );
         if out.pointer.is_some() {
-            return Ok(Some(out));
+            return Ok(out);
         }
         let captured = Captured::in_memory(out.content.into_bytes());
         let capped = cap_output(
@@ -2164,7 +2288,7 @@ impl Session {
         if let Some(r) = &capped.pointer {
             self.ctx.remember_blob(r);
         }
-        Ok(Some(capped))
+        Ok(capped)
     }
 
     /// An enveloped result from `source`, as the model gets it. One within
@@ -2238,8 +2362,8 @@ impl Session {
         name: &str,
         input: &Value,
         decision: Decision,
-    ) -> Result<(), StoreError> {
-        self.log(&LogEvent::ToolCall {
+    ) -> Result<u64, StoreError> {
+        let seq = self.log(&LogEvent::ToolCall {
             id: id.to_owned(),
             name: name.to_owned(),
             input: input.clone(),
@@ -2260,7 +2384,7 @@ impl Session {
             before,
             existing,
         });
-        Ok(())
+        Ok(seq)
     }
 
     /// The text of the file a file-changing call acts on, read before it runs, so a live
@@ -2302,10 +2426,17 @@ impl Session {
         }
         for placement in &instructions {
             if let ContentBlock::Text { text, .. } = &message.content[placement.block] {
-                self.placed.push((self.history.len(), text.clone()));
+                if let Some(skill) = &placement.skill {
+                    self.skill_history
+                        .record(self.history.len(), skill.clone(), text.clone());
+                } else {
+                    self.placed.push((self.history.len(), text.clone()));
+                }
             }
         }
+        let skill_catalog = self.save_skill_catalog()?;
         self.log(&LogEvent::HistoryMessage {
+            skill_catalog,
             message: message.clone(),
             instructions: Some(instructions),
             typed: (message.role == Role::User).then(|| typed.to_vec()),
@@ -2500,21 +2631,20 @@ enum Answers {
     Reported(Value),
 }
 
-/// Where a system message with `body` goes, given `history`: a system message to append, if
-/// the last message is a user message, or else `body` joins `outbox`, the next user message,
-/// as a text block. A system message never follows an assistant turn.
+/// After a user message send a system message. Otherwise the blocks join the
+/// next user message. A system message never follows an assistant turn.
 fn place_system(
     history: &[Message],
     outbox: &mut Vec<ContentBlock>,
-    body: String,
+    content: Vec<ContentBlock>,
 ) -> Option<Message> {
     if history.last().is_some_and(|m| m.role == Role::User) {
         Some(Message {
             role: Role::System,
-            content: vec![text(body)],
+            content,
         })
     } else {
-        outbox.push(text(body));
+        outbox.extend(content);
         None
     }
 }
@@ -2767,6 +2897,8 @@ mod tests {
     }
 
     mod compaction_log;
+    mod skill_history;
+    mod skills;
 
     fn fixture(root: &Path) -> (SessionDeps, LeadConfig) {
         use crate::{DenyAll, FakeProvider};
@@ -3324,20 +3456,20 @@ mod tests {
             msg(Role::Assistant, "a"),
             msg(Role::User, "r"),
         ];
-        let m = place_system(&history, &mut outbox, "files".into());
+        let m = place_system(&history, &mut outbox, vec![text("files".into())]);
         assert_eq!(m, Some(msg(Role::System, "files")));
         assert!(outbox.is_empty());
 
         // After an assistant turn: the text joins the next user message instead.
         let history = vec![msg(Role::User, "go"), msg(Role::Assistant, "a")];
         outbox.push(text("event".into()));
-        let m = place_system(&history, &mut outbox, "files".into());
+        let m = place_system(&history, &mut outbox, vec![text("files".into())]);
         assert_eq!(m, None);
         assert_eq!(outbox, vec![text("event".into()), text("files".into())]);
 
         // With nothing in history, never a system message either.
         let mut outbox = Vec::new();
-        assert_eq!(place_system(&[], &mut outbox, "f".into()), None);
+        assert_eq!(place_system(&[], &mut outbox, vec![text("f".into())]), None);
         assert_eq!(outbox, vec![text("f".into())]);
     }
 }

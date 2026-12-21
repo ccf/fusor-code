@@ -10,12 +10,14 @@ use fusor_protocol::{
 };
 use fusor_provider::prefix::parse_prefix;
 use fusor_provider::pricing::{PriceTable, turn_cost};
-use fusor_provider::{Destination, ModelRequest};
+use fusor_provider::{Destination, ModelRequest, SystemBlock};
 use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
 use fusor_tools::StoredBlobs;
 use rust_decimal::Decimal;
 
 use crate::compact::instruction;
+use crate::skill_history::SkillHistory;
+use crate::skill_index::{LAUNCH_TAG, insert_listing};
 use crate::{CompactionInfo, classify_compactions};
 
 /// Whether the log contains a turn or failed attempt covered by the plan.
@@ -137,6 +139,7 @@ pub(crate) struct Turn {
 /// turns and spend, and the prompt size of its last ordinary turn.
 #[derive(Default)]
 pub(crate) struct Replay {
+    pub(crate) skill_catalog: Option<BlobRef>,
     pub(crate) history: Vec<Message>,
     pub(crate) origins: Vec<Option<Destination>>,
     lead: Option<ModelRef>,
@@ -144,6 +147,10 @@ pub(crate) struct Replay {
     pub(crate) placed: Vec<(usize, String)>,
     /// All files placed in those bodies, including before compaction.
     pub(crate) loaded_paths: Vec<PathBuf>,
+    pub(crate) skill_history: SkillHistory,
+    /// Successful activations awaiting their batch's single instruction message.
+    pub(crate) pending_activations: Vec<BlobRef>,
+    launch_listing: Option<SystemBlock>,
     /// Each tool result logged since the last ordinary `ModelTurn`, by call id.
     pub(crate) results: HashMap<String, (String, bool)>,
     /// Ordinary model turns, the summaries' not counted.
@@ -224,7 +231,40 @@ impl Replay {
                 _ => {}
             }
         }
+        // Reuse the first successful request's exact listing, including its
+        // omissions. Compaction requests use the same prefix as ordinary turns.
+        // Older sessions can resume from the log alone, even without a prefix blob.
+        if (replay.skill_catalog.is_some() || !replay.skill_history.is_empty())
+            && let Some(prefix) = log.iter().find_map(|record| match &record.event {
+                LogEvent::ModelTurn { request, .. } if request.message_count > 0 => {
+                    Some(&request.prefix)
+                }
+                _ => None,
+            })
+        {
+            let bytes = store.get_blob(id, prefix, None)?;
+            let (system, _) = parse_prefix(&bytes)
+                .map_err(|e| StoreError::Corrupt(format!("prefix {prefix}: {e}")))?;
+            replay.launch_listing = system.into_iter().find(is_listing);
+        }
         Ok(replay)
+    }
+
+    /// Only the skill listing is frozen. Other prompt blocks still reflect the
+    /// current trust checks, instruction files, attribution and delegation mode.
+    pub(crate) fn restore_skill_prefix(&self, system: &mut Vec<SystemBlock>) {
+        if self.turns == 0 && self.launch_listing.is_none() {
+            return;
+        }
+        if let Some(i) = system.iter().position(is_listing) {
+            system.remove(i);
+            if let Some(previous) = system[..i].last_mut() {
+                previous.cache = true;
+            }
+        }
+        if let Some(listing) = &self.launch_listing {
+            insert_listing(system, listing.clone());
+        }
     }
 
     /// Takes in one record; for a `ModelTurn`, the request it rebuilds.
@@ -244,8 +284,12 @@ impl Replay {
             LogEvent::HistoryMessage {
                 message,
                 instructions,
+                skill_catalog,
                 ..
             } => {
+                if let Some(snapshot) = skill_catalog {
+                    self.skill_catalog = Some(snapshot.clone());
+                }
                 for placement in instructions
                     .clone()
                     .unwrap_or_else(|| legacy_instructions(message))
@@ -258,8 +302,16 @@ impl Replay {
                             record.seq, placement.block
                         )));
                     };
-                    self.placed.push((self.history.len(), text.clone()));
-                    self.loaded_paths.extend(placement.paths);
+                    if let Some(skill) = placement.skill {
+                        if matches!(skill, fusor_protocol::SkillPlacement::Invocation { .. }) {
+                            self.pending_activations.clear();
+                        }
+                        self.skill_history
+                            .record(self.history.len(), skill, text.clone());
+                    } else {
+                        self.placed.push((self.history.len(), text.clone()));
+                        self.loaded_paths.extend(placement.paths);
+                    }
                 }
                 self.history.push(message.clone());
                 self.origins.push(None);
@@ -283,6 +335,7 @@ impl Replay {
                     n,
                     message.clone(),
                 );
+                self.skill_history.replace(n);
                 self.prompt_tokens = 0;
                 self.last_ok = 0;
                 self.attempted = false;
@@ -291,8 +344,15 @@ impl Replay {
                 id,
                 content,
                 is_error,
+                skill_activation,
                 ..
             } => {
+                if !is_error && let Some(activation) = skill_activation {
+                    if let Some(snapshot) = &activation.catalog {
+                        self.skill_catalog = Some(snapshot.clone());
+                    }
+                    self.pending_activations.push(activation.expansion.clone());
+                }
                 self.results
                     .insert(id.clone(), (content.clone(), *is_error));
             }
@@ -328,6 +388,7 @@ impl Replay {
                     self.history.push(message.clone());
                     self.origins.push(origin);
                     self.results.clear();
+                    self.pending_activations.clear();
                     self.turns += 1;
                     self.prompt_tokens = usage.prompt_tokens();
                     self.last_ok = count;
@@ -346,7 +407,7 @@ impl Replay {
 
     /// Repair the whole trailing exchange. A paused reply can carry a call
     /// even when its continuation has none.
-    pub(crate) fn unanswered(&self) -> Vec<String> {
+    pub(crate) fn unanswered(&mut self) -> Vec<String> {
         let start = self
             .history
             .iter()
@@ -356,11 +417,30 @@ impl Replay {
             .iter()
             .flat_map(|m| &m.content)
             .filter_map(|b| match b {
-                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
+                    // An older log can have a successful invocation but no
+                    // saved expansion. Repair it as interrupted, preserving
+                    // refusals and the results of search, support and recall.
+                    if name == "Skill"
+                        && input.get("name").is_some()
+                        && input.get("file").is_none()
+                        && self.pending_activations.is_empty()
+                        && matches!(self.results.get(id), Some((_, false)))
+                    {
+                        self.results.remove(id);
+                    }
+                    Some(id.clone())
+                }
                 _ => None,
             })
             .collect()
     }
+}
+
+fn is_listing(block: &SystemBlock) -> bool {
+    block.cache && block.text.starts_with(LAUNCH_TAG)
 }
 
 /// Before placements were logged, only a system message reliably identified an
@@ -383,7 +463,11 @@ fn legacy_instructions(message: &Message) -> Vec<InstructionPlacement> {
                     Some(PathBuf::from(path))
                 })
                 .collect();
-            placements.push(InstructionPlacement { block, paths });
+            placements.push(InstructionPlacement {
+                block,
+                paths,
+                skill: None,
+            });
         }
     }
     placements

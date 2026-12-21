@@ -1813,6 +1813,7 @@ mod tests {
 
     fn prompt() -> LogEvent {
         LogEvent::HistoryMessage {
+            skill_catalog: None,
             message: Message {
                 role: Role::User,
                 content: vec![fusor_protocol::ContentBlock::Text {
@@ -2246,6 +2247,7 @@ mod tests {
                 content: "result".into(),
                 pointer: None,
                 pointer_source: None,
+                skill_activation: None,
                 is_error,
                 duration_ms: 1,
             });

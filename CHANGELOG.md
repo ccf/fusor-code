@@ -5,6 +5,13 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Added
+
+- The lead can search and load local skills in chat and `-p`. A short index
+  keeps unused instructions out of requests. Run `fusor config` to see which
+  skills are available and where they came from. Shell substitutions and
+  direct slash commands are still unavailable.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

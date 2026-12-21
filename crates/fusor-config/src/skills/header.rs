@@ -1,0 +1,239 @@
+//! Read only through the closing delimiter or the fallback description.
+//! Never include YAML values or parser excerpts in diagnostics.
+
+use std::fmt::Write;
+use std::io::BufRead;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
+
+use crate::rules::{MAX_FRONTMATTER_BYTES, check_events, paths_in};
+
+pub(super) struct Header {
+    pub description: String,
+    pub version: String,
+    pub allowed_tools: Option<Vec<String>>,
+    pub disallowed_tools: Vec<String>,
+    pub arguments: Vec<String>,
+    pub argument_hint: Option<String>,
+    pub user_invocable: bool,
+    pub model_invocable: bool,
+    pub license: Option<String>,
+    pub compatibility: Option<String>,
+    pub metadata: Option<String>,
+    pub paths: Option<Vec<String>>,
+    pub notices: Vec<&'static str>,
+}
+
+fn text(doc: &Yaml, key: &str) -> Result<Option<String>, String> {
+    match &doc[key] {
+        Yaml::BadValue => Ok(None),
+        Yaml::String(s) => Ok(Some(s.trim().to_owned())),
+        _ => Err(format!("expected a string for {key}")),
+    }
+}
+
+// Unquoted hints such as [issue-number] are YAML sequences. Hints are only
+// for display, so a shape we cannot show must not invalidate the skill.
+fn argument_hint(value: &Yaml, notices: &mut Vec<&'static str>) -> Option<String> {
+    let hint = match value {
+        Yaml::BadValue => return None,
+        Yaml::String(s) => Some(s.trim().to_owned()),
+        Yaml::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Yaml::String(s) | Yaml::Real(s) => Some(s.trim().to_owned()),
+                Yaml::Integer(i) => Some(i.to_string()),
+                Yaml::Boolean(b) => Some(b.to_string()),
+                Yaml::Null => Some("null".into()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join(" ")),
+        _ => None,
+    };
+    if hint.is_none() {
+        notices.push("ignored argument-hint, expected a string or list of scalars");
+    }
+    hint
+}
+
+fn flag(doc: &Yaml, key: &str, default: bool) -> Result<bool, String> {
+    match &doc[key] {
+        Yaml::BadValue => Ok(default),
+        Yaml::Boolean(value) => Ok(*value),
+        _ => Err(format!("expected a boolean for {key}")),
+    }
+}
+
+// A parameterised restriction cannot safely be treated as a bare tool name.
+fn names(doc: &Yaml, key: &str) -> Result<Option<Vec<String>>, String> {
+    let invalid = || format!("expected a list of plain names for {key}");
+    let names: Vec<&str> = match &doc[key] {
+        Yaml::BadValue => return Ok(None),
+        Yaml::String(s) => s
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Yaml::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(str::trim).ok_or_else(invalid))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(invalid()),
+    };
+    if names.iter().any(|name| {
+        name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }) {
+        return Err(invalid());
+    }
+    Ok(Some(names.into_iter().map(str::to_owned).collect()))
+}
+
+fn mapping(raw: &str) -> Result<Yaml, String> {
+    check_events(raw).map_err(|_| "invalid or unsupported YAML frontmatter")?;
+    let docs = YamlLoader::load_from_str(raw).map_err(|_| "malformed YAML frontmatter")?;
+    let mut docs = docs.into_iter();
+    match (docs.next(), docs.next()) {
+        (None, None) => Ok(Yaml::Hash(Default::default())),
+        (Some(Yaml::Hash(map)), None)
+            if map.keys().all(|k| k.as_str().is_some_and(|s| s != "<<")) =>
+        {
+            Ok(Yaml::Hash(map))
+        }
+        _ => Err("expected a single YAML mapping with string keys".into()),
+    }
+}
+
+impl Header {
+    pub(super) fn read(
+        reader: impl BufRead,
+        directory: &Path,
+        resolved: &Path,
+    ) -> Result<Self, String> {
+        // Bound blank lines and a fallback description as well as the YAML.
+        let mut reader = reader.take((MAX_FRONTMATTER_BYTES + 1) as u64);
+        let mut line = String::new();
+        let mut next = |line: &mut String| -> Result<bool, String> {
+            line.clear();
+            let n = reader
+                .read_line(line)
+                .map_err(|_| "cannot read skill header as UTF-8")?;
+            if reader.limit() == 0 {
+                return Err("skill header or fallback description exceeds 64 KiB".into());
+            }
+            Ok(n != 0)
+        };
+        next(&mut line)?;
+        if line.starts_with('\u{feff}') {
+            line.remove(0);
+        }
+        let mut raw = String::new();
+        let with_header = line.trim() == "---";
+        if with_header {
+            if line.trim_end() != "---" {
+                return Err("indented opening delimiter in skill header".into());
+            }
+            loop {
+                if !next(&mut line)? {
+                    return Err("missing closing delimiter in skill header".into());
+                }
+                if line.trim_end() == "---" {
+                    line.clear();
+                    break;
+                }
+                raw.push_str(&line);
+            }
+        }
+        let doc = mapping(&raw)?;
+        if text(&doc, "name")?.is_some_and(|n| directory.file_name() != Some(n.as_ref())) {
+            return Err("skill name differs from its directory".into());
+        }
+        let mut description = text(&doc, "description")?.unwrap_or_default();
+        if description.is_empty() {
+            while line.trim().is_empty() && next(&mut line)? {}
+            if !with_header && line.trim_start().starts_with("---") {
+                return Err("malformed opening delimiter in skill header".into());
+            }
+            description = line.trim().to_owned();
+            if description.is_empty() {
+                return Err("missing description and first nonblank line".into());
+            }
+        }
+        if let Some(when) = text(&doc, "when_to_use")?.filter(|s| !s.is_empty()) {
+            description.push(' ');
+            description.push_str(&when);
+        }
+        let model_invocable = !flag(&doc, "disable-model-invocation", false)?;
+        let user_invocable = flag(&doc, "user-invocable", true)?;
+        if !model_invocable && !user_invocable {
+            return Err("both invocation routes are disabled".into());
+        }
+        if doc["hooks"] != Yaml::BadValue {
+            return Err("skill hooks are not supported yet".into());
+        }
+        if text(&doc, "shell")?.is_some_and(|shell| shell != "bash") {
+            return Err("unsupported skill shell".into());
+        }
+        if text(&doc, "context")?.is_some_and(|context| context != "inline")
+            || flag(&doc, "background", false)?
+        {
+            return Err("forked and background skills are not supported yet".into());
+        }
+        let mut notices = Vec::new();
+        if doc["agent"] != Yaml::BadValue {
+            notices.push("unused agent choice for an inline skill");
+        }
+        if doc["model"] != Yaml::BadValue || doc["effort"] != Yaml::BadValue {
+            notices.push("inline skill keeps the caller's model and effort");
+        }
+        let metadata = match &doc["metadata"] {
+            Yaml::BadValue => None,
+            map @ Yaml::Hash(_) => {
+                let mut info = String::new();
+                YamlEmitter::new(&mut info)
+                    .dump(map)
+                    .map_err(|_| "invalid metadata")?;
+                Some(info)
+            }
+            _ => return Err("expected a mapping for metadata".into()),
+        };
+        if doc["paths"] == Yaml::Null {
+            return Err("paths must be a glob or a list".into());
+        }
+        let paths = paths_in(&doc).map_err(|_| "invalid skill paths")?;
+        // The saved source already identifies an unlinked directory. Bind
+        // aliases to their target too, without logging the resolved path.
+        let mut digest = Sha256::new();
+        if directory != resolved {
+            digest.update(resolved.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+        }
+        let digest = digest
+            .chain_update(&raw)
+            .chain_update([0])
+            .chain_update(&description);
+        let mut version = String::with_capacity(64);
+        for b in digest.finalize() {
+            let _ = write!(version, "{b:02x}");
+        }
+        Ok(Self {
+            description,
+            version,
+            paths,
+            argument_hint: argument_hint(&doc["argument-hint"], &mut notices),
+            notices,
+            user_invocable,
+            model_invocable,
+            allowed_tools: names(&doc, "allowed-tools")?,
+            disallowed_tools: names(&doc, "disallowed-tools")?.unwrap_or_default(),
+            arguments: names(&doc, "arguments")?.unwrap_or_default(),
+            license: text(&doc, "license")?,
+            compatibility: text(&doc, "compatibility")?,
+            metadata,
+        })
+    }
+}

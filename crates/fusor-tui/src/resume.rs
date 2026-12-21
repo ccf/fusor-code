@@ -136,16 +136,10 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
             } => {
                 let asked = matches!(decision, fusor_protocol::Decision::Ask { .. });
                 t.tool_started(name, asked);
-                // Labels and diffs use the input's string fields. Scan the display
-                // copy before they split lines, shorten paths or highlight code.
+                // Scan the display copy before labels and diffs split lines,
+                // shorten paths or highlight code.
                 let mut input = input.clone();
-                if let Some(fields) = input.as_object_mut() {
-                    for field in fields.values_mut() {
-                        if let serde_json::Value::String(text) = field {
-                            *text = scanner.redact(text).text;
-                        }
-                    }
-                }
+                fusor_agent::scanning::redact_json(scanner, &mut input);
                 tools.call(
                     id,
                     &scanner.redact(name).text,
@@ -302,6 +296,7 @@ fn legacy_first_user(log: &[LogRecord]) -> Option<u64> {
             message,
             instructions,
             typed,
+            ..
         } = &record.event
         {
             // Before `typed`, an empty placements list said nothing about the environment.
@@ -343,6 +338,7 @@ fn user_text(record: &LogRecord, legacy_first: Option<u64>) -> impl Iterator<Ite
             message,
             instructions,
             typed,
+            ..
         } if message.role == Role::User => (
             message.content.as_slice(),
             instructions.as_deref().unwrap_or_default(),

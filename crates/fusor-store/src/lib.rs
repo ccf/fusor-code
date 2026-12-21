@@ -4,6 +4,8 @@
 //!
 //! ```text
 //! store.json                       {"schema": N}
+//! skill-usage/<project hash>.json  recent skill names for listing priority
+//! skill-usage/<project hash>.lock  serializes updates from concurrent leads
 //! sessions/<id>/meta.json          SessionMeta
 //! sessions/<id>/live.lock          advisory lock held while the session runs
 //! sessions/<id>/log.jsonl          one LogRecord per line
@@ -21,6 +23,7 @@ mod journal;
 mod jsonl;
 mod log;
 mod schema;
+mod skill_usage;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -692,6 +695,49 @@ mod tests {
 
     const OLD: &str = "2026-01-01T00:00:00Z";
     const MONTH: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+    #[test]
+    fn skill_usage_keeps_only_recent_lead_invocations_and_cannot_break_append() {
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let root = Path::new("/work");
+        let (id, lead) = store.create_session(&test_meta(OLD, None)).unwrap();
+        let (_, child) = store
+            .create_child_session(&lead, &test_meta(OLD, Some(&id)))
+            .unwrap();
+        let usage = tmp.path().join("skill-usage");
+        let place = |lock: &LiveLock, name: &str, count| {
+            let placements: Vec<_> = (0..count)
+                .map(|i| {
+                    json!({
+                        "block":i, "paths":[], "skill":{
+                            "kind":"invocation", "name":name, "id":format!("skill-{i}"),
+                            "source":"local", "version":"v1", "disallowed_tools":[]
+                        }
+                    })
+                })
+                .collect();
+            let event = serde_json::from_value(json!({
+                "type":"history_message", "instructions":placements,
+                "message":{"role":"system", "content":vec![json!({"type":"text", "text":"body"}); count]}
+            })).unwrap();
+            store.append(lock, &event).unwrap();
+        };
+        place(&child, "other", 1);
+        assert!(!usage.exists());
+        fs::write(&usage, "unavailable").unwrap();
+        place(&lead, "unrecorded", 1);
+        assert_eq!(store.read_log(&id).unwrap().len(), 1);
+        fs::remove_file(&usage).unwrap();
+        place(&lead, "older", 256);
+        place(&lead, "new", 1);
+        let counts = store.skill_usage(root);
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts["older"], 255);
+        assert_eq!(counts["new"], 1);
+    }
 
     fn later() -> Timestamp {
         Timestamp::now() + time::SignedDuration::days(365)

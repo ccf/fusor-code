@@ -97,7 +97,8 @@ personal lead can stay Opus while Sonnet leads in just one repository.
 Only `lead.model`, `effortLevel`,
 `autoCompactEnabled` and `autoCompactWindow` can go there. Both repository
 Fusor files still take precedence. Fusor writes nothing to the checkout.
-In a new checkout, only permissions come from Claude Code settings.
+In a new checkout, permission rules, the permission mode and
+`disableSkillShellExecution` still come from Claude Code settings.
 
 From then on, change these settings in Fusor. Deleting an imported value
 leaves it unset. If another process holds the settings lock, Fusor waits up
@@ -105,6 +106,40 @@ to five seconds. On timeout, the launch continues with the settings it read,
 including your dollar cap. If a save fails, Fusor reports the error, uses the
 old value for that run and retries the next time it needs the setting.
 An invalid dollar cap still stops the launch.
+
+## Lead skills
+
+Put a skill in `~/.claude/skills/release/SKILL.md` or
+`~/.fusor/skills/release/SKILL.md`. For a shared skill use the same layout
+under `.claude/` or `.fusor/` in a trusted project. For example, save this
+file and ask the lead to use the release skill for Friday.
+
+```markdown
+---
+name: release
+description: Draft release notes for a given day.
+---
+Draft notes for $0. Group changes by who will notice them.
+```
+
+The directory supplies a missing name and the first nonblank line supplies
+a missing description. Managed skills take priority, followed by personal
+skills, then project skills. Within a project the nearest applicable
+directory wins. At the same level, Fusor's directory wins. Use
+`fusor config` to see sources and reasons for skipped definitions.
+Set `"skills": {"release": {"enabled": false}}` in your personal
+`~/.fusor/settings.json` to disable a name.
+
+The lead sees a short listing at launch. It can search for omitted names,
+load a skill and read supporting files inside the skill directory. Fusor
+discovers nested skills when the lead reads or edits files there. Start a
+new session to pick up a new installation in an already scanned directory.
+
+Extension instructions guide the model like `CLAUDE.md`. Your request and
+permission rules still apply. Each `Skill` call needs permission. File
+reads also follow `Read` rules. An active skill can further restrict tools
+for the rest of the request. Shell substitutions, hooks and direct slash
+commands in chat are unavailable in this release.
 
 ## Signing in with ChatGPT
 

@@ -751,9 +751,9 @@ fn review_question(
     if shown.is_empty() && changes.is_none() {
         text.extend([
             "Fusor will load this folder's instruction files, including ones added or".into(),
-            "changed later, and the model reads them as your own instructions. Its".into(),
-            "settings approve no command and set no permission mode today. If that".into(),
-            "changes, Fusor asks before using them.".into(),
+            "changed later, and skills that guide the model like CLAUDE.md.".into(),
+            "Your request and permissions still apply. This folder's settings approve no".into(),
+            "command and set no permission mode today. Fusor asks first if that changes.".into(),
         ]);
     } else {
         if changes.is_none() {
@@ -823,9 +823,9 @@ fn review_question(
     } else if !shown.is_empty() {
         // Leave room for the fourth row on an 80 by 24 terminal.
         text.extend([
-            "A command an allow rule approves runs with no question, and can run code".into(),
-            "from this folder. Fusor also loads the folder's instruction files, now and".into(),
-            "later, and the model reads them as your own. Trust only code you know.".into(),
+            "Approved commands can run code from this folder without asking. Extension".into(),
+            "instructions guide the model like CLAUDE.md, including future changes.".into(),
+            "Your request and permission rules still apply. Trust only code you know.".into(),
         ]);
     }
     // Enter alone trusts only a folder whose settings files were read and carry nothing.
@@ -1295,9 +1295,9 @@ pub(crate) mod tests {
   /Users/you/src/app
 
 Fusor will load this folder's instruction files, including ones added or
-changed later, and the model reads them as your own instructions. Its
-settings approve no command and set no permission mode today. If that
-changes, Fusor asks before using them.
+changed later, and skills that guide the model like CLAUDE.md.
+Your request and permissions still apply. This folder's settings approve no
+command and set no permission mode today. Fusor asks first if that changes.
 
 ❯ 1. Yes, trust this folder (remembered)
   2. Yes, for this session only
@@ -1318,6 +1318,30 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move."
         assert_eq!(asking.height(80), 16);
         assert!(asking.fits(80, 24));
         assert!(!asking.fits(80, 12));
+    }
+
+    #[test]
+    fn the_trust_question_fits_40_columns_and_24_rows() {
+        // The terminal rig's project path can take three indented lines on macOS.
+        let root = Path::new(
+            "/private/var/folders/xx/0123456789abcdefghijklmnopqrstuv/T/.tmp123456/project",
+        );
+        let asking = Asking::new(trust_question(root, root, &rules_in("{}")), Instant::now());
+        assert!(asking.fits(100, 24));
+        assert!(asking.fits(40, 24), "needs {} rows", asking.height(40));
+        let lines: Vec<String> = asking.lines(true).iter().map(ToString::to_string).collect();
+        let screen = lines.join("\n");
+        assert!(screen.starts_with("Do you trust the files in this folder?\n"));
+        assert!(screen.ends_with(
+            "❯ 1. Yes, trust this folder (remembered)
+  2. Yes, for this session only
+  3. No, start without this folder's
+     files
+  4. Quit
+
+Enter chooses the marked row. ↑ ↓ or 1
+to 4 move."
+        ));
     }
 
     #[test]
@@ -1549,9 +1573,9 @@ This folder's settings would let Fusor act without asking you:
   allow rule        Bash(pwd)                    .claude/settings.json
   allow rule        Bash(date)                   .claude/settings.json
   and 2 more exact commands, in .claude/settings.json. Read it first.
-A command an allow rule approves runs with no question, and can run code
-from this folder. Fusor also loads the folder's instruction files, now and
-later, and the model reads them as your own. Trust only code you know.
+Approved commands can run code from this folder without asking. Extension
+instructions guide the model like CLAUDE.md, including future changes.
+Your request and permission rules still apply. Trust only code you know.
 
   1. Yes, trust this folder (remembered)
   2. Yes, for this session only
@@ -2067,9 +2091,9 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
   {}
 
 Fusor will load this folder's instruction files, including ones added or
-changed later, and the model reads them as your own instructions. Its
-settings approve no command and set no permission mode today. If that
-changes, Fusor asks before using them.
+changed later, and skills that guide the model like CLAUDE.md.
+Your request and permissions still apply. This folder's settings approve no
+command and set no permission mode today. Fusor asks first if that changes.
 
 ❯ 1. Yes, trust this folder (remembered)
   2. Yes, for this session only

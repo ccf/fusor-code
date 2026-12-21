@@ -368,6 +368,9 @@ The trust question can still inspect permission changes. Apply this to `-p`, res
 `fusor config` too. Keep the checks for changed rules, excluded paths, secret files
 and stored logins (`config/accepted.rs:41–74`, `config/fs.rs:1–15`, `code/config_cmd.rs:26–80`,
 `policy/evaluate.rs:4090–4177`). Bound reads to regular files under the declared roots.
+Supporting-file reads check that the resolved file is inside the skill's directory but
+do not try to stay consistent if another process running as the same user replaces
+files with links during the read.
 
 Tell the person at trust time and in `/extensions` that **extension instructions guide
 the model just as `CLAUDE.md` does**. They cannot override the person's request or the
