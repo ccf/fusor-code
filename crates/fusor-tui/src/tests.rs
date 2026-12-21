@@ -166,6 +166,7 @@ pub(crate) fn launch(
         sup: None,
         cancel: CancellationToken::new(),
         sidekick: None,
+        critic: crate::CriticChoice::Off("built-in default".into()),
         profile: "generic@2/standard".into(),
         text: test_text(),
         cache_note: None,
@@ -218,7 +219,7 @@ pub(crate) fn test_text() -> TuiText {
         },
         stats: |_, id, _| format!("stats for {id}\nmodel  input  output"),
         cost: |_, _, _| "cost $0.01: lead anthropic:claude-opus-5-5 $0.01".into(),
-        destinations: |lead, _, _| format!("{} (lead {})", lead.provider, lead.model),
+        destinations: |lead, _, _, _| format!("{} (lead {})", lead.provider, lead.model),
         reconcile_notes: |_| Vec::new(),
     }
 }
@@ -515,9 +516,11 @@ async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
     l.deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &id).unwrap());
     l.resume = Some(Resumed::default());
     l.banner = Some(Banner::Animated);
-    l.first_run
-        .notes
-        .push("Lead Opus 5.5 --model\nSidekick None --no-delegate".into());
+    l.first_run.notes.push(
+        "Lead Opus 5.5 --model\nSidekick None --no-delegate\nCritic None built-in default\n\
+         sending code to anthropic (lead claude-opus-5-5)"
+            .into(),
+    );
     l.first_run.notes.push("permission mode default".into());
     let mut c = chat_sized(l, 100, 24);
     c.draw().unwrap();
@@ -532,6 +535,8 @@ async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
         "earlier reply",
         "Lead Opus",
         "Sidekick None",
+        "Critic None built-in default",
+        "sending code to anthropic",
         "resumed session",
     ] {
         assert_eq!(

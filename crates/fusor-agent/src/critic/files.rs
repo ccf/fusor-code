@@ -281,6 +281,7 @@ pub(super) fn collect(
             edits,
             omitted,
             limit: reason,
+            ..
         } => {
             limit = reason;
             excluded.paths.extend(omitted.iter().cloned());

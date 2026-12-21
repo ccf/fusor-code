@@ -5,8 +5,8 @@
 //! here cell by cell: no second copy of the banner sits in the picture to drift from
 //! what is drawn. Shared by the banner's unit test and the terminal rig.
 
-pub const WIDTH: u16 = 76;
-const HEIGHT: usize = 26;
+pub const WIDTH: u16 = 80;
+const HEIGHT: usize = 28;
 
 /// The generator writes at most two decimal places. Work in hundredths of an
 /// SVG unit so clipping a run at a cell boundary leaves no rounding slivers.

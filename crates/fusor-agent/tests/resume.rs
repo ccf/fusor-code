@@ -1062,6 +1062,7 @@ async fn compaction_after_resume_keeps_loaded_instructions() {
     assert!(matches!(original, ContentBlock::Text { text, .. }
         if text.contains("Outer rule") && text.contains("Inner rule")));
     assert!(events(&e.store, &id).contains(&LogEvent::HistoryMessage {
+        review: None,
         skill_catalog: None,
         message: Message {
             role: Role::System,
@@ -1137,6 +1138,7 @@ async fn assert_resumed_compaction_keeps(events: &[LogEvent], body: ContentBlock
 #[tokio::test]
 async fn only_system_instructions_survive_compaction_from_an_old_log() {
     let old = |role, body| LogEvent::HistoryMessage {
+        review: None,
         skill_catalog: None,
         message: Message {
             role,
@@ -1156,6 +1158,7 @@ async fn instructions_placed_in_a_user_message_survive_a_resumed_compaction() {
     // After an assistant turn, place_system queues the body alongside other user text.
     let body = text("<instructions path=\"/p/sub/AGENTS.md\">\nUse tabs\n</instructions>");
     let event = LogEvent::HistoryMessage {
+        review: None,
         skill_catalog: None,
         message: Message {
             role: Role::User,
@@ -1395,5 +1398,770 @@ async fn a_resumed_session_rebuilds_each_turns_destination() {
             assert_eq!(result["tool_call_id"], call["tool_calls"][0]["id"]);
         }
         assert_eq!(rebuild_requests(&e.store, &id).unwrap(), sent);
+    }
+}
+
+mod reviews {
+    use super::*;
+    use fusor_agent::changes::Revision;
+    use fusor_agent::critic::{Context, Prepared, Review};
+    use fusor_git::fusorignore::SessionIgnore;
+    use fusor_protocol::Access;
+    use fusor_protocol::critic::{Depth, Limits, Work};
+    use fusor_protocol::task::TaskId;
+    use fusor_secrets::Scanner;
+    use fusor_tools::envelope::Nonces;
+
+    const WORK: Work = Work::Task(TaskId(1));
+    const REPORT: &str = r#"{"findings":[{"path":"/draft","line":1,"severity":"major","problem":"Check the assertion."}]}"#;
+
+    fn prepared(e: &Env, goal: &str, draft: &str) -> Prepared {
+        prepared_with(e, goal, draft, &Scanner::empty())
+    }
+
+    fn prepared_with(e: &Env, goal: &str, draft: &str, scanner: &Scanner) -> Prepared {
+        let model = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6.3-astra".into(),
+        };
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let policy = Policy::new(
+            PermissionMode::Default,
+            true,
+            &e.root,
+            &e.base.join("home"),
+            &e.base.join("fusor"),
+        );
+        scanner.learn("TEST_LONG_MARKER", "not-a-real-key");
+        Review {
+            model: &model,
+            prices: &load_price_table(BUILTIN_PRICES, None).unwrap(),
+            instructions: &[SystemBlock {
+                text: "Review this.".into(),
+                cache: false,
+            }],
+            context_percent: 75,
+            depth: Depth::default(),
+            policy: &policy,
+            ignore: &ignore,
+            scanner,
+            nonces: &Nonces::default(),
+        }
+        .prepare(
+            goal,
+            Revision::Recorded {
+                resumed: false,
+                edits: &BTreeMap::new(),
+                omitted: &[],
+                limit: None,
+            },
+            Context {
+                draft,
+                commands: &[],
+            },
+        )
+        .unwrap()
+    }
+
+    fn open(e: &Env) -> Session {
+        Session::new(deps(e, vec![], None).0, cfg()).unwrap()
+    }
+
+    fn resume(e: &Env, s: Session) -> Session {
+        let id = *s.id();
+        drop(s);
+        let created = CreatedSession::reopen(&e.store, &id).unwrap();
+        let (deps, fake) = deps(e, vec![], Some(created));
+        let s = Session::resume(deps, cfg()).unwrap();
+        assert_eq!(s.id(), &id);
+        assert!(fake.requests().is_empty());
+        s
+    }
+
+    fn claim(s: &Session, p: &Prepared) -> Option<u64> {
+        s.reviews()
+            .claim(
+                WORK,
+                None,
+                p,
+                Access::Metered,
+                Effort::High,
+                Limits::default(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn resume_never_resends_an_interrupted_attempt_even_between_attempts() {
+        for stop in 1..=3 {
+            let e = env();
+            let p = prepared(&e, "goal", "private draft");
+            let s = open(&e);
+            s.reviews().start(WORK, None, None, 2).unwrap();
+            let s = resume(&e, s);
+            let first = claim(&s, &p).unwrap();
+            if stop > 1 {
+                s.reviews()
+                    .fail(first, "dropped", Some(usage()), Decimal::ONE, 12, true)
+                    .unwrap();
+            }
+            if stop == 3 {
+                s.reviews().retry(first).unwrap().unwrap();
+            }
+            let s = resume(&e, s);
+            assert_eq!(s.reviews().interrupted().len(), 1);
+            assert!(s.reviews().retry(first).unwrap().is_none());
+            assert!(claim(&s, &p).is_none());
+            let log = e.store.read_log(s.id()).unwrap();
+            assert_eq!(
+                log.iter()
+                    .filter(|r| matches!(r.event, LogEvent::CriticRequested { .. }))
+                    .count(),
+                if stop == 3 { 2 } else { 1 }
+            );
+            assert!(
+                !serde_json::to_string(&log)
+                    .unwrap()
+                    .contains("private draft")
+            );
+            assert!(rebuild_requests(&e.store, s.id()).unwrap().is_empty());
+            let s = resume(&e, s);
+            assert!(s.reviews().interrupted().is_empty());
+            assert!(claim(&s, &p).is_none());
+        }
+    }
+
+    #[test]
+    fn resume_matches_unframed_inputs_and_requires_delivery_fix_and_changed_evidence() {
+        let e = env();
+        let p = prepared(&e, "goal", "draft");
+        let same = prepared(&e, "goal", "draft");
+        assert_ne!(p.message, same.message);
+        let fixed = prepared(&e, "goal", "fixed");
+        let s = open(&e);
+        s.reviews().start(WORK, None, None, 2).unwrap();
+        let first = claim(&s, &p).unwrap();
+        s.reviews()
+            .fail(first, "dropped", Some(usage()), Decimal::ONE, 10, true)
+            .unwrap();
+        let retry = s.reviews().retry(first).unwrap().unwrap();
+        assert!(s.reviews().retry(first).unwrap().is_none());
+        s.reviews()
+            .finish(retry, &p, REPORT, Some(usage()), Decimal::TWO, 100)
+            .unwrap();
+        assert!(
+            s.reviews()
+                .finish(retry, &p, REPORT, None, Decimal::ONE, 100)
+                .is_err()
+        );
+        let mut s = resume(&e, s);
+        assert_eq!(s.spend_usd(), Decimal::from(3));
+        let log = e.store.read_log(s.id()).unwrap();
+        let LogEvent::CriticRequested { request } = &log[retry as usize].event else {
+            panic!()
+        };
+        assert!(
+            log.iter()
+                .filter(|r| matches!(
+                    r.event,
+                    LogEvent::CriticStarted { .. }
+                        | LogEvent::CriticRequested { .. }
+                        | LogEvent::CriticFinished { .. }
+                ))
+                .all(|r| r.schema == 7)
+        );
+        let LogEvent::CriticRequested { request: initial } = &log[first as usize].event else {
+            panic!()
+        };
+        let mut expected = initial.clone();
+        expected.attempt = 2;
+        assert_eq!(request, &expected);
+        assert_eq!((request.key.round, request.attempt), (1, 2));
+        // Only the exact message and instructions need private copies.
+        let blobs = e.store.log_path(s.id()).with_file_name("blobs");
+        assert_eq!(fs::read_dir(blobs).unwrap().count(), 2);
+        assert_eq!(request.key.lead_session, s.id().to_string());
+        assert_eq!(request.depth, Depth::Context);
+        assert_eq!(
+            e.store.get_blob(s.id(), &request.message, None).unwrap(),
+            serde_json::to_vec(p.message.as_ref().unwrap()).unwrap()
+        );
+        assert!(s.stored().get(&request.message.sha256).is_none());
+        assert!(!s.deliver_review(Work::Task(TaskId(2)), &same).unwrap());
+        assert!(
+            !s.deliver_review(WORK, &prepared(&e, "changed", "draft"))
+                .unwrap()
+        );
+        assert!(!s.deliver_review(WORK, &fixed).unwrap());
+        assert!(!s.reviews().fixed(retry, &[1]).unwrap());
+        assert!(claim(&s, &fixed).is_none());
+        assert!(s.deliver_review(WORK, &same).unwrap());
+        assert!(!s.deliver_review(WORK, &same).unwrap());
+        let delivered = e.store.read_log(s.id()).unwrap();
+        let LogEvent::HistoryMessage {
+            review: Some(id),
+            message,
+            ..
+        } = &delivered.last().unwrap().event
+        else {
+            panic!()
+        };
+        assert_eq!(*id, retry);
+        assert!(
+            user_text(message)
+                .unwrap()
+                .contains("source=\"critic-feedback\"")
+        );
+        e.store
+            .append(
+                s.lock(),
+                &LogEvent::HistoryReplaced {
+                    messages: 1,
+                    message: Message {
+                        role: Role::User,
+                        content: vec![text("summary")],
+                    },
+                    id: None,
+                    join_reason: None,
+                    waited_ms: None,
+                },
+            )
+            .unwrap();
+        let mut s = resume(&e, s);
+        assert!(!s.deliver_review(WORK, &p).unwrap());
+        assert!(claim(&s, &fixed).is_none());
+        assert!(!s.reviews().fixed(retry, &[2]).unwrap());
+        assert!(s.reviews().fixed(retry, &[1]).unwrap());
+        let s = resume(&e, s);
+        assert!(claim(&s, &same).is_none());
+        assert!(claim(&s, &prepared(&e, "changed", "draft")).is_none());
+        let second = claim(&s, &fixed).unwrap();
+        s.reviews()
+            .finish(second, &fixed, REPORT, Some(usage()), Decimal::ONE, 110)
+            .unwrap();
+        let mut s = resume(&e, s);
+        assert!(s.deliver_review(WORK, &fixed).unwrap());
+        assert!(!s.reviews().fixed(second, &[1]).unwrap());
+        assert!(claim(&s, &p).is_none());
+        assert_eq!(s.spend_usd(), Decimal::from(4));
+    }
+
+    #[test]
+    fn skip_empty_failure_dismissal_and_one_round_remain_closed_across_switches() {
+        for end in ["skip", "empty", "failure", "dismiss", "one"] {
+            let e = env();
+            let p = prepared(&e, "goal", "draft");
+            let mut s = open(&e);
+            s.reviews()
+                .start(WORK, None, None, if end == "one" { 1 } else { 2 })
+                .unwrap();
+            if end == "skip" {
+                s.reviews().skip(WORK, "empty diff").unwrap();
+            } else {
+                let id = claim(&s, &p).unwrap();
+                match end {
+                    "empty" => s
+                        .reviews()
+                        .finish(id, &p, r#"{"findings":[]}"#, None, Decimal::ZERO, 5)
+                        .unwrap(),
+                    "failure" => s
+                        .reviews()
+                        .fail(id, "timeout", None, Decimal::ZERO, 5, false)
+                        .unwrap(),
+                    _ => {
+                        s.reviews()
+                            .finish(id, &p, REPORT, None, Decimal::ZERO, 5)
+                            .unwrap();
+                        assert!(s.deliver_review(WORK, &p).unwrap());
+                        if end == "dismiss" {
+                            s.reviews().skip(WORK, "dismissed").unwrap();
+                        }
+                        assert!(!s.reviews().fixed(id, &[1]).unwrap());
+                    }
+                }
+            }
+            e.store
+                .append(
+                    s.lock(),
+                    &LogEvent::CriticChanged {
+                        choice: "none".into(),
+                        source: "session".into(),
+                        model: None,
+                        depth: Depth::Diff,
+                        destination: None,
+                        payer: None,
+                    },
+                )
+                .unwrap();
+            let s = resume(&e, s);
+            assert!(!s.reviews().start(WORK, None, None, 2).unwrap());
+            assert!(claim(&s, &prepared(&e, "goal", "new")).is_none(), "{end}");
+        }
+    }
+
+    #[test]
+    fn clones_of_the_same_locked_session_share_claims_and_delivery() {
+        let e = env();
+        let p = prepared(&e, "goal", "draft");
+        let s = open(&e);
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let id = *s.id();
+        drop(s);
+        let created = CreatedSession::reopen(&e.store, &id).unwrap();
+        let open = || Session::resume(deps(&e, vec![], Some(created.clone())).0, cfg()).unwrap();
+        let (mut a, mut b) = (open(), open());
+        let request = claim(&a, &p).unwrap();
+        assert_eq!(claim(&b, &p), None);
+        a.reviews()
+            .finish(request, &p, REPORT, None, Decimal::ZERO, 1)
+            .unwrap();
+        assert!(b.deliver_review(WORK, &p).unwrap());
+        assert!(!a.deliver_review(WORK, &p).unwrap());
+    }
+
+    #[test]
+    fn repeated_resume_under_the_same_lock_also_closes_a_pending_retry() {
+        let e = env();
+        let s = open(&e);
+        let id = *s.id();
+        drop(s);
+        let created = CreatedSession::reopen(&e.store, &id).unwrap();
+        let open = || Session::resume(deps(&e, vec![], Some(created.clone())).0, cfg()).unwrap();
+        let a = open();
+        a.reviews().start(WORK, None, None, 1).unwrap();
+        let request = claim(&a, &prepared(&e, "goal", "draft")).unwrap();
+        a.reviews()
+            .fail(request, "dropped", None, Decimal::ZERO, 10, true)
+            .unwrap();
+        let b = open();
+        assert_eq!(b.reviews().interrupted().len(), 1);
+        assert!(b.reviews().retry(request).unwrap().is_none());
+        assert!(a.reviews().retry(request).unwrap().is_none());
+    }
+
+    #[test]
+    fn feedback_that_fails_the_fresh_scan_is_withheld_without_failing_recovery() {
+        let e = env();
+        let scanner = Scanner::empty();
+        let p = prepared_with(&e, "goal", "draft", &scanner);
+        let s = open(&e);
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let id = claim(&s, &p).unwrap();
+        s.reviews()
+            .finish(id, &p, REPORT, None, Decimal::ZERO, 1)
+            .unwrap();
+        let mut s = resume(&e, s);
+        // The envelope body now matches a newly learned sensitive value.
+        scanner.learn("TEST_FEEDBACK", "findings");
+        assert!(
+            p.feedback(REPORT, Limits::default().reply, &Nonces::default())
+                .is_err()
+        );
+        assert!(!s.deliver_review(WORK, &p).unwrap());
+        assert!(matches!(
+            events(&e.store, s.id()).last(),
+            Some(LogEvent::CriticSkipped { work: WORK, .. })
+        ));
+    }
+
+    #[test]
+    fn a_damaged_private_message_cannot_release_old_advice() {
+        let e = env();
+        let s = open(&e);
+        let p = prepared(&e, "goal", "draft");
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let id = claim(&s, &p).unwrap();
+        s.reviews()
+            .finish(id, &p, REPORT, None, Decimal::ZERO, 1)
+            .unwrap();
+        let log = e.store.read_log(s.id()).unwrap();
+        let LogEvent::CriticRequested { request } = &log[id as usize].event else {
+            panic!()
+        };
+        let path = e
+            .store
+            .log_path(s.id())
+            .with_file_name("blobs")
+            .join(&request.message.sha256);
+        fs::write(path, vec![b'x'; request.message.len as usize]).unwrap();
+        let mut s = resume(&e, s);
+        assert!(!s.deliver_review(WORK, &p).unwrap());
+        assert_eq!(claim(&s, &p), None);
+        assert!(events(&e.store, s.id()).iter().all(|e| !matches!(
+            e,
+            LogEvent::HistoryMessage {
+                review: Some(_),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_redaction_marker_longer_than_the_reply_limit_survives_recovery() {
+        let e = env();
+        let s = open(&e);
+        let p = prepared(&e, "goal", "draft");
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let mut limits = Limits::default();
+        limits.reply.max_problem_chars = "not-a-real-key".len();
+        let id = s
+            .reviews()
+            .claim(WORK, None, &p, Access::Metered, Effort::High, limits)
+            .unwrap()
+            .unwrap();
+        let report = REPORT.replace("Check the assertion.", "not-a-real-key");
+        s.reviews()
+            .finish(id, &p, &report, None, Decimal::ZERO, 1)
+            .unwrap();
+        let mut s = resume(&e, s);
+        assert!(s.deliver_review(WORK, &p).unwrap());
+        let log = fs::read_to_string(e.store.log_path(s.id())).unwrap();
+        assert!(!log.contains("not-a-real-key"));
+        assert!(log.contains("[redacted: TEST_LONG_MARKER]"));
+    }
+
+    #[test]
+    fn claiming_an_empty_preparation_records_a_terminal_skip() {
+        let e = env();
+        let s = open(&e);
+        s.reviews().start(WORK, None, None, 2).unwrap();
+        assert_eq!(claim(&s, &prepared(&e, "goal", "")), None);
+        assert!(matches!(
+            events(&e.store, s.id()).last(),
+            Some(LogEvent::CriticSkipped { work: WORK, .. })
+        ));
+        let s = resume(&e, s);
+        assert_eq!(claim(&s, &prepared(&e, "goal", "draft")), None);
+    }
+
+    #[test]
+    fn concurrent_claims_have_one_winner_and_recording_errors_dont_grant_a_send() {
+        let e = env();
+        let p = prepared(&e, "goal", "draft");
+        let s = open(&e);
+        let rounds = s.reviews();
+        rounds.start(WORK, None, None, 1).unwrap();
+        let blobs = e.store.log_path(s.id()).with_file_name("blobs");
+        fs::remove_dir(&blobs).unwrap();
+        assert!(
+            rounds
+                .claim(
+                    WORK,
+                    None,
+                    &p,
+                    Access::Plan,
+                    Effort::High,
+                    Limits::default()
+                )
+                .is_err()
+        );
+        fs::create_dir(&blobs).unwrap();
+        let ids = std::thread::scope(|scope| {
+            let workers = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        rounds
+                            .claim(
+                                WORK,
+                                None,
+                                &p,
+                                Access::Plan,
+                                Effort::High,
+                                Limits::default(),
+                            )
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .filter_map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(ids.len(), 1);
+        rounds
+            .finish(ids[0], &p, REPORT, Some(usage()), Decimal::ZERO, 5)
+            .unwrap();
+        let s = resume(&e, s);
+        assert_eq!(s.spend_usd(), Decimal::ZERO);
+        assert!(events(&e.store, s.id()).iter().any(|event| matches!(
+            event,
+            LogEvent::CriticFinished {
+                billing: Some(_),
+                cost_usd: None,
+                ..
+            }
+        )));
+    }
+}
+
+fn review_paths(e: &Env) -> ConfigPaths {
+    ConfigPaths {
+        home: e.base.join("home"),
+        claude_dir: e.base.join("home/.claude"),
+        fusor_dir: e.base.join("fusor"),
+        managed_dir: None,
+        cwd: e.root.clone(),
+        project_root: e.root.clone(),
+        tasks_dir: e.base.join("tasks"),
+    }
+}
+
+fn new_review_lead(e: &Env) -> CreatedSession {
+    let meta = cfg().meta(
+        &e.root,
+        &e.root,
+        true,
+        fusor_protocol::Timestamp::now(),
+        AgentRole::Lead,
+        None,
+    );
+    CreatedSession::lead(&e.store, meta)
+        .unwrap()
+        .with_snapshots(review_paths(e), fusor_config::TrustState::Trusted, true)
+}
+
+#[tokio::test]
+async fn a_crash_after_an_answer_does_not_fold_the_next_request_into_it() {
+    use fusor_agent::changes::Revision;
+    use fusor_protocol::critic::Work;
+    let e = env();
+    fs::remove_dir(e.root.join(".git")).unwrap();
+    let created = new_review_lead(&e);
+    let id = *created.id();
+    let (d, _) = deps(&e, vec![end("answer A")], Some(created));
+    let mut first = Session::new(d, cfg()).unwrap();
+    first.run("goal A".into(), CancellationToken::new()).await;
+    drop(first);
+    // Simulate a crash with the complete answer on disk but no session end.
+    let path = e.store.log_path(&id);
+    let log = fs::read_to_string(&path).unwrap();
+    let mut lines = log.lines().collect::<Vec<_>>();
+    assert!(lines.pop().unwrap().contains("session_ended"));
+    assert!(lines.last().unwrap().contains("answer A"));
+    fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    fs::write(e.root.join("a.txt"), "between requests").unwrap();
+
+    let created = CreatedSession::reopen(&e.store, &id)
+        .unwrap()
+        .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, true);
+    let (d, _) = deps(&e, vec![end("answer B")], Some(created));
+    let mut second = Session::resume(d, cfg()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    second.on_proposal(move |p| {
+        let snapshot = match p.revision {
+            Revision::Snapshots { before, delta, .. } => {
+                Some((before.commit.clone(), delta.changes.len()))
+            }
+            _ => None,
+        };
+        tx.send((p.work, p.goal.to_owned(), snapshot)).unwrap();
+    });
+    second.run("goal B".into(), CancellationToken::new()).await;
+    let (work, goal, snapshot) = rx.try_recv().unwrap();
+    assert_eq!(goal, "goal B");
+    let log = e.store.read_log(&id).unwrap();
+    let starts = log
+        .iter()
+        .filter_map(|r| match &r.event {
+            LogEvent::CriticStarted {
+                work,
+                baseline: Some(sha),
+                ..
+            } => Some((*work, sha.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0].0, work);
+    assert_ne!(starts[0].1, starts[1].1);
+    assert_eq!(starts[1].0, work);
+    assert_eq!(snapshot, Some((starts[1].1.clone(), 0)));
+    let Work::Request { seq, block } = work else {
+        panic!()
+    };
+    assert!(
+        matches!(&log[seq as usize].event,LogEvent::HistoryMessage {message,..} if message.content[block] == text("goal B"))
+    );
+}
+
+#[tokio::test]
+async fn missing_checkpoint_storage_does_not_lose_the_logged_prompt() {
+    let e = env();
+    fs::remove_dir(e.root.join(".git")).unwrap();
+    let created = new_review_lead(&e);
+    let id = *created.id();
+    let (mut d, _) = deps(&e, vec![], Some(created));
+    let held = Arc::new(fusor_agent::HeldProvider::new(vec![end("done")]));
+    d.provider = held.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let blobs = e.store.log_path(&id).with_file_name("blobs");
+    fs::remove_dir(&blobs).unwrap();
+    let run = s.run("original".into(), CancellationToken::new());
+    tokio::pin!(run);
+    tokio::select! {
+        outcome = &mut run => panic!("lead stopped before requesting its turn: {outcome:?}"),
+        _ = held.wait_for(0) => {}
+    }
+    fs::create_dir(&blobs).unwrap();
+    held.release();
+    assert!(matches!(run.await, TurnOutcome::Completed { .. }));
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), held.requests());
+    assert!(events(&e.store, &id).iter().any(|ev| matches!(
+        ev,
+        LogEvent::CriticStarted {
+            checkpoint: None,
+            ..
+        }
+    )));
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(
+        |ev| matches!(ev, fusor_agent::LiveEvent::CriticNotice(msg) if msg.contains("checkpoint"))
+    ));
+}
+
+#[tokio::test]
+async fn a_rejected_critic_start_does_not_abort_the_lead_or_change_history() {
+    let e = env();
+    fs::remove_dir(e.root.join(".git")).unwrap();
+    // Deliberately violate the round invariant so the log refuses this start.
+    let created = new_review_lead(&e).with_critic_rounds(0);
+    let id = *created.id();
+    let (mut d, fake) = deps(&e, vec![end("done")], Some(created));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let out = s.run("still answer".into(), CancellationToken::new()).await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), fake.requests());
+    assert_eq!(fake.requests().len(), 1);
+    assert!(
+        !events(&e.store, &id)
+            .iter()
+            .any(|ev| matches!(ev, LogEvent::CriticRequested { .. }))
+    );
+    assert!(std::iter::from_fn(||rx.try_recv().ok()).any(|ev| matches!(ev, fusor_agent::LiveEvent::CriticNotice(msg) if msg.contains("review skipped"))));
+}
+
+#[tokio::test]
+async fn resume_keeps_the_pinned_baseline_and_steering_or_reports_partial_coverage() {
+    use fusor_agent::changes::{FALLBACK, Revision};
+    use fusor_config::TrustState;
+    use fusor_git::snapshot::SnapshotSource;
+    use fusor_protocol::critic::Work;
+    use fusor_secrets::Scanner;
+    for lost in [false, true] {
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        let paths = review_paths(&e);
+        let s = Session::new(deps(&e, vec![], None).0, cfg()).unwrap();
+        let id = *s.id();
+        let mut source = SnapshotSource::new(
+            &paths,
+            TrustState::Trusted,
+            &id.to_string(),
+            &Scanner::empty(),
+        )
+        .unwrap();
+        let before = source.take(Default::default(), |_| true).unwrap();
+        let blob = e
+            .store
+            .put_blob(s.lock(), &source.checkpoint(&before).unwrap())
+            .unwrap();
+        let typed = |body| {
+            e.store
+                .append(
+                    s.lock(),
+                    &LogEvent::HistoryMessage {
+                        message: Message {
+                            role: Role::User,
+                            content: vec![text("runtime"), text(body)],
+                        },
+                        instructions: None,
+                        skill_catalog: None,
+                        typed: Some(vec![1]),
+                        review: None,
+                    },
+                )
+                .unwrap()
+        };
+        let work = Work::Request {
+            seq: typed("goal"),
+            block: 1,
+        };
+        s.reviews()
+            .start(work, Some(before.commit), Some(blob.clone()), 2)
+            .unwrap();
+        typed("steering");
+        e.store
+            .append(
+                s.lock(),
+                &LogEvent::HistoryReplaced {
+                    messages: 2,
+                    message: Message {
+                        role: Role::User,
+                        content: vec![text("summary")],
+                    },
+                    id: None,
+                    join_reason: None,
+                    waited_ms: None,
+                },
+            )
+            .unwrap();
+        if lost {
+            source.repo().unwrap().unpin(&before.reference).unwrap();
+        }
+        drop(s);
+        fs::write(e.root.join("a.txt"), "fixed\n").unwrap();
+        let created = CreatedSession::reopen(&e.store, &id)
+            .unwrap()
+            .with_snapshots(paths, TrustState::Trusted, true);
+        let (mut d, fake) = deps(&e, vec![end("done")], Some(created));
+        let (live, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        d.live = Some(live);
+        let mut s = Session::resume(d, cfg()).unwrap();
+        assert!(s.stored().get(&blob.sha256).is_none());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        s.on_proposal(move |p| {
+            assert_eq!(
+                p.revision
+                    .label()
+                    .contains("Edits made before this resume are not covered."),
+                lost
+            );
+            let count = match p.revision {
+                Revision::Snapshots { delta, .. } => Some(delta.changes.len()),
+                _ => None,
+            };
+            tx.send((p.work, p.goal.to_owned(), count)).unwrap();
+        });
+        s.run("continue".into(), CancellationToken::new()).await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (
+                work,
+                "goal\nsteering\ncontinue".into(),
+                (!lost).then_some(1)
+            )
+        );
+        assert_eq!(
+            events(&e.store, &id)
+                .iter()
+                .filter(|e| matches!(e, LogEvent::CriticStarted { .. }))
+                .count(),
+            1
+        );
+        let req = &fake.requests()[0];
+        let messages = serde_json::to_string(&req.messages).unwrap();
+        assert_eq!(messages.contains(FALLBACK), lost);
+        let prior = "Edits made before this resume are not covered.";
+        assert_eq!(messages.contains(prior), lost);
+        assert_eq!(
+            std::iter::from_fn(|| notices.try_recv().ok()).any(
+                |ev| matches!(ev, fusor_agent::LiveEvent::CriticNotice(msg) if msg.contains(prior))
+            ),
+            lost
+        );
     }
 }

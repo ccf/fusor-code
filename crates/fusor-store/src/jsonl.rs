@@ -280,6 +280,62 @@ mod tests {
     use fusor_protocol::{LogEvent, SessionOutcome};
 
     #[test]
+    fn version_six_refuses_critic_events_and_delivery_even_with_a_torn_tail() {
+        use fusor_protocol::critic::Work;
+        use fusor_protocol::task::TaskId;
+        use fusor_protocol::{Message, Role};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::SessionStore::open(root).unwrap();
+        let refused = |err| {
+            assert!(matches!(
+                err,
+                StoreError::NewerSchema {
+                    found: 7,
+                    supported: 6
+                }
+            ));
+        };
+        refused(crate::schema::check(root, 6).unwrap_err());
+        let path = root.join("log.jsonl");
+        for event in [
+            LogEvent::CriticSkipped {
+                work: Work::Task(TaskId(1)),
+                reason: "dismissed".into(),
+            },
+            LogEvent::HistoryMessage {
+                message: Message {
+                    role: Role::User,
+                    content: vec![],
+                },
+                skill_catalog: None,
+                instructions: None,
+                typed: None,
+                review: Some(1),
+            },
+        ] {
+            let record = LogRecord {
+                seq: 0,
+                ts: Timestamp::now(),
+                schema: LogRecord::write_schema(&event),
+                event,
+            };
+            let bytes = format!("{}\n{{", serde_json::to_string(&record).unwrap());
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(read_all::<LogRecord>(&path, root).unwrap(), [record]);
+            refused(
+                scan::<LogRecord>(&File::open(&path).unwrap(), &path, true, 0, 6)
+                    .err()
+                    .unwrap(),
+            );
+            refused(Writer::<LogRecord>::recover(&path, 6).unwrap_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
+    }
+
+    #[test]
     fn version_three_refuses_linked_compaction() {
         use std::fs;
 
@@ -304,7 +360,7 @@ mod tests {
                 supported: 3
             })
         ));
-        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":6}"#);
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":7}"#);
 
         // Copy a committed line and a torn tail. Test both paths in the
         // scanner: a readable event with new fields and an unknown variant.

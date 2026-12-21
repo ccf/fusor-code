@@ -3,9 +3,10 @@
 
 --- stderr ---
 fusor: trusting <<REPO>> and everything below it for this run only
-fusor: sending code to anthropic (lead claude-opus-5-5), openai (sidekick gpt-6-luna)
 fusor: Lead      Opus 5.5    --model           Anthropic API key
 fusor: Sidekick  GPT-6 Luna  --sidekick-model  OpenAI API key
+fusor: Critic    None        built-in default
+fusor: sending code to anthropic (lead claude-opus-5-5), openai (sidekick gpt-6-luna)
 fusor: Your sidekick scouts in this folder. Edits use a private copy.
 fusor: Private query · t1 · <<BASE>> · What is the greeting?
 fusor: cost $0.0005716: lead anthropic:claude-opus-5-5 $0.00056, sidekick openai:gpt-6-luna $0.0000116; prices as of 2026-11-11

@@ -8,6 +8,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::critic::{self, Work};
 use crate::message::Message;
 use crate::task::TaskId;
 use crate::usage::{Effort, ModelRef, StopReason, Usage};
@@ -305,8 +306,57 @@ pub enum LogEvent {
     SessionStarted {
         meta: SessionMeta,
     },
+    CriticChanged {
+        choice: String,
+        source: String,
+        #[serde(default)]
+        model: Option<ModelRef>,
+        #[serde(default)]
+        depth: critic::Depth,
+        #[serde(default)]
+        destination: Option<String>,
+        #[serde(default)]
+        payer: Option<Access>,
+    },
+    CriticStarted {
+        work: Work,
+        #[serde(default)]
+        baseline: Option<crate::task::GitSha>,
+        /// The pin and omission metadata stay in a private blob.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<BlobRef>,
+        rounds: u8,
+    },
+    CriticRequested {
+        #[serde(flatten)]
+        request: Box<critic::Request>,
+    },
+    CriticFinished {
+        request: u64,
+        #[serde(default)]
+        usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<Decimal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        billing: Option<Billing>,
+        duration_ms: u64,
+        outcome: critic::Outcome,
+        closed: bool,
+    },
+    CriticSkipped {
+        work: Work,
+        reason: String,
+    },
+    /// One-based numbers in the delivered report addressed by the lead.
+    CriticFixed {
+        request: u64,
+        findings: Vec<usize>,
+    },
     HistoryMessage {
         message: Message,
+        /// Sequence of the critic request whose feedback this message delivers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<u64>,
         /// Local discovery snapshot when it changes. Never a readable tool-result pointer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skill_catalog: Option<BlobRef>,

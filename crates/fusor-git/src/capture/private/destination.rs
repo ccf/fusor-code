@@ -79,6 +79,7 @@ impl<'a> Destinations<'a> {
                 digests: BTreeMap::new(),
                 ignore,
                 local: BTreeMap::new(),
+                saved: Default::default(),
             },
             checks: BTreeMap::new(),
             remaining: Caps::default().entries as usize,

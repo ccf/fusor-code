@@ -378,6 +378,7 @@ async fn chat(
         sup: launch.sup,
         cancel: launch.cancel,
         sidekick: launch.sidekick,
+        critic: launch.critic,
         profile: launch.profile,
         text: TuiText {
             describe: output::describe,

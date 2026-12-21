@@ -81,6 +81,31 @@ pub enum OpenAiLabel {
     Key,
 }
 
+/// Even a disabled critic has a source, such as a local override or a flag.
+#[derive(Clone, Debug)]
+pub enum CriticChoice {
+    Off(String),
+    Active(CriticRole),
+}
+
+impl CriticChoice {
+    pub fn active(&self) -> Option<&CriticRole> {
+        match self {
+            Self::Off(_) => None,
+            Self::Active(role) => Some(role),
+        }
+    }
+}
+
+/// The critic selected at launch. This description carries no provider client.
+#[derive(Clone, Debug)]
+pub struct CriticRole {
+    pub model: ModelRef,
+    pub source: String,
+    pub access: fusor_protocol::Access,
+    pub depth: fusor_protocol::critic::Depth,
+}
+
 /// Text `fusor-code` formats, passed in so this crate need not depend on it.
 #[derive(Clone, Copy)]
 pub struct TuiText {
@@ -95,8 +120,8 @@ pub struct TuiText {
     pub stats: fn(&SessionStore, &SessionId, &PriceTable) -> String,
     /// `/cost`: the session's cost per `provider:model`, as `-p`'s cost line has it.
     pub cost: fn(&SessionStore, &SessionId, &PriceTable) -> String,
-    /// Where code goes, per provider, for the lead's model and the sidekicks', as `-p` says it.
-    pub destinations: fn(&ModelRef, Option<&ModelRef>, OpenAiLabel) -> String,
+    /// Where code goes for each active role, grouped by provider as in `-p`.
+    pub destinations: fn(&ModelRef, Option<&ModelRef>, OpenAiLabel, Option<&CriticRole>) -> String,
     /// What reconcile did, one line per session (Ruling T16).
     pub reconcile_notes: fn(&ReconcileReport) -> Vec<String>,
 }
@@ -189,6 +214,8 @@ pub struct TuiLaunch {
     pub cancel: CancellationToken,
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
+    /// Independent of the sidekick, including in a solo chat.
+    pub critic: CriticChoice,
     /// The pairing profile and level, as in the headless JSON result.
     pub profile: String,
     pub text: TuiText,
@@ -694,6 +721,7 @@ impl<B: Backend + Clone> Chat<B> {
             sup,
             cancel,
             sidekick,
+            critic,
             profile,
             text,
             cache_intent,
@@ -844,6 +872,9 @@ impl<B: Backend + Clone> Chat<B> {
             };
             (code, e.to_string())
         })?;
+        for notice in session.reviews().interruption_notices() {
+            app.transcript.note(&notice);
+        }
         // The resumed session has rebuilt its prefix and repaired unanswered calls.
         app.status.context = session.context();
         app.has_answered = session.has_answered();
@@ -870,6 +901,7 @@ impl<B: Backend + Clone> Chat<B> {
             store,
             lock: session.lock().clone(),
             sidekick,
+            critic,
             delegation_off,
             profile,
             text,

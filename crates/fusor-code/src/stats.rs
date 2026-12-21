@@ -418,6 +418,12 @@ impl Summary {
         let lead_log = store.read_log(id)?;
         let mut s = Self::from_log(id, &lead_log, prices)?;
         s.lead_models = s.models.clone();
+        // A critic is billed in the lead log but owns none of the lead's
+        // turns. Use replay's deduplication before reopening the budget.
+        for cost in fusor_agent::critic_costs(&lead_log) {
+            s.total.add(&Usage::default(), Some(cost));
+            s.known_usd = s.known_usd.saturating_add(cost);
+        }
         s.sidekick_usd = Some(Decimal::ZERO);
         let mut spend: Spend = BTreeMap::new();
         let listed = store.children(id);
@@ -1813,6 +1819,7 @@ mod tests {
 
     fn prompt() -> LogEvent {
         LogEvent::HistoryMessage {
+            review: None,
             skill_catalog: None,
             message: Message {
                 role: Role::User,
@@ -2003,7 +2010,7 @@ mod tests {
                 .is_none()
         );
         let meter = fusor_agent::SpendMeter::new(None, None);
-        let _lead = crate::launch::reopen(&store, &id, &prices, &meter).unwrap();
+        let _lead = crate::launch::reopen(&store, &id, &prices, &meter, None).unwrap();
         assert_eq!(meter.spent(), Decimal::ZERO);
         assert!(meter.has_plan());
     }
@@ -2111,7 +2118,7 @@ mod tests {
         assert_eq!(s.known_usd, Decimal::new(870106, 6));
         assert!(stats_json(&id, &s, &prices)["compaction_usd"].is_null());
         let meter = fusor_agent::SpendMeter::new(None, None);
-        let _reopened = crate::launch::reopen(store, &id, &prices, &meter).unwrap();
+        let _reopened = crate::launch::reopen(store, &id, &prices, &meter, None).unwrap();
         assert_eq!(meter.spent(), s.known_usd);
         assert!(meter.has_plan());
     }

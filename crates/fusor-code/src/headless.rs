@@ -245,9 +245,10 @@ impl ModelChoices<'_> {
         };
         // A bare Claude alias can have requested [1m] before the settings
         // reader inferred OpenRouter. The saved reference already has its route.
-        let routed = (source.file().is_some() && name.starts_with("openrouter:anthropic/"))
-            .then(|| name.strip_suffix("[1m]"))
-            .flatten();
+        let routed = ((source.file().is_some() || matches!(source, ModelSource::Session))
+            && name.starts_with("openrouter:anthropic/"))
+        .then(|| name.strip_suffix("[1m]"))
+        .flatten();
         let Chosen::Model { mut model, one_m } = choose_ref(routed.unwrap_or(name), &lookup)?
         else {
             return Err(ModelRefError::Bare { name: name.into() });
@@ -505,21 +506,38 @@ pub(crate) fn destinations(
     lead: &ModelRef,
     sidekick: Option<&ModelRef>,
     label: fusor_tui::OpenAiLabel,
+    critic: Option<&fusor_tui::CriticRole>,
 ) -> String {
     let mut by: Vec<(ProviderId, Vec<String>)> = Vec::new();
-    for (role, m) in std::iter::once(("lead", lead)).chain(sidekick.map(|m| ("sidekick", m))) {
-        let entry = format!("{role} {}", m.model);
-        match by.iter_mut().find(|(p, _)| *p == m.provider) {
-            Some((_, roles)) => roles.push(entry),
-            None => by.push((m.provider, vec![entry])),
-        }
+    let mut add = |m: &ModelRef, entry: String| match by.iter_mut().find(|(p, _)| *p == m.provider)
+    {
+        Some((_, roles)) => roles.push(entry),
+        None => by.push((m.provider, vec![entry])),
+    };
+    add(lead, format!("lead {}", lead.model));
+    if let Some(m) = sidekick {
+        add(m, format!("sidekick {}", m.model));
     }
-    if let Some((_, roles)) = by.iter_mut().find(|(id, _)| *id == ProviderId::OpenAi) {
-        match label {
-            fusor_tui::OpenAiLabel::Plain => (),
-            fusor_tui::OpenAiLabel::Plan => roles.push("ChatGPT plan".into()),
-            fusor_tui::OpenAiLabel::Key => roles.push("API key".into()),
+    let openai_payer = match label {
+        fusor_tui::OpenAiLabel::Plain => None,
+        fusor_tui::OpenAiLabel::Plan => Some("ChatGPT plan"),
+        fusor_tui::OpenAiLabel::Key => Some("API key"),
+    };
+    if let Some(c) = critic {
+        let mut entry = format!("critic {} from {}", c.model.model, c.source);
+        if c.model.provider != ProviderId::OpenAi || openai_payer.is_none() {
+            entry.push_str(match c.access {
+                Access::Metered => ", API key",
+                Access::Plan => ", ChatGPT plan",
+            });
         }
+        add(&c.model, entry);
+    }
+    // The live choice applies to the entire direct OpenAI group.
+    if let Some(payer) = openai_payer
+        && let Some((_, roles)) = by.iter_mut().find(|(id, _)| *id == ProviderId::OpenAi)
+    {
+        roles.push(payer.into());
     }
     by.iter()
         .map(|(p, roles)| format!("{p} ({})", roles.join(", ")))
@@ -712,7 +730,7 @@ pub struct RunArgs {
     /// Continue the most recent session started in this folder.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub(crate) continue_session: bool,
-    /// Resume a session: the one with this id, or one chosen from this folder's sessions.
+    /// Resume a session by ID, or choose one interactively. In -p the ID is required.
     #[arg(short = 'r', long, value_name = "ID", num_args = 0..=1)]
     pub(crate) resume: Option<Option<String>>,
 }
@@ -949,6 +967,8 @@ pub(crate) struct DelegationIn {
     pub(crate) fusorignore: Arc<SessionIgnore>,
     /// The lead session to reopen and continue, in place of a new one.
     pub(crate) resume: Option<SessionId>,
+    /// The session choice whose access launch checked before recovery.
+    pub(crate) recorded_critic: Option<String>,
     /// The rules the launch holds the folder to, for the guard's line and to mark the
     /// session started. `None` where `LoadOptions.accepted` is.
     pub(crate) accepted: Option<Arc<first_run::Accepted>>,
@@ -1088,7 +1108,13 @@ pub(crate) async fn start_delegation(
         // Read the settled journal under the lead's lock. Reconcile may just have
         // parked orphaned tasks or recorded a held landing (Ruling T16).
         Some(id) => {
-            let lead = launch::reopen(&d.store, &id, &d.prices, &d.meter)?;
+            let lead = launch::reopen(
+                &d.store,
+                &id,
+                &d.prices,
+                &d.meter,
+                d.recorded_critic.as_deref(),
+            )?;
             if let Some(error) = reconciled.session_error(&id.to_string()) {
                 return Ok(Delegation {
                     reconciled: Some(reconciled),
@@ -1335,10 +1361,11 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         compact_at: _,
         auto_compact: _,
         cache_note: _,
-        resumed: _,
+        resumed,
         reconciled: _,
         first_run: _,
         role_lines: _,
+        critic: _,
     } = launch;
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();
@@ -1357,6 +1384,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
                     LiveEvent::RateLimitWait { provider, until } => {
                         eprintln!("fusor: {}", output::wait_line(provider, until))
                     }
+                    LiveEvent::CriticNotice(notice) => eprintln!("fusor: {notice}"),
                     LiveEvent::SnapshotUnavailable => {
                         eprintln!("fusor: {}", fusor_agent::changes::FALLBACK)
                     }
@@ -1365,7 +1393,36 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
             }
         });
     }
-    let mut session = match Session::new(deps, cfg) {
+    let stream = format == OutputFormat::StreamJson;
+    // Follow only this run's output. Keep the byte boundary before resume
+    // itself writes to the log, excluding any torn tail left by a crash.
+    let offsets = if resumed && let Some(created) = &deps.session {
+        let offsets = || -> Result<_, StoreError> {
+            let id = created.id();
+            let log = if stream { store.log_end(id)? } else { 0 };
+            let journal = if sup.is_some() {
+                store.read_journal_from(id, 0)?.1
+            } else {
+                0
+            };
+            Ok((log, journal))
+        };
+        match offsets() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("fusor: {e}");
+                return exit::FAILED;
+            }
+        }
+    } else {
+        (0, 0)
+    };
+    let open = if resumed {
+        Session::resume
+    } else {
+        Session::new
+    };
+    let mut session = match open(deps, cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("fusor: {e}");
@@ -1375,8 +1432,10 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
             };
         }
     };
+    for notice in session.reviews().interruption_notices() {
+        eprintln!("fusor: {notice}");
+    }
     let id = *session.id();
-    let stream = format == OutputFormat::StreamJson;
     let tail = (stream || sup.is_some()).then(|| {
         let stop = CancellationToken::new();
         let task = tokio::spawn(tail_log(
@@ -1384,6 +1443,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
             id,
             stream,
             sup.is_some(),
+            offsets,
             stop.clone(),
         ));
         (task, stop)
@@ -1706,10 +1766,9 @@ async fn tail_log(
     id: SessionId,
     stream: bool,
     scouts: bool,
+    (mut offset, mut journal): (u64, u64),
     stop: CancellationToken,
 ) {
-    let mut offset = 0;
-    let mut journal = 0;
     let mut progress = fusor_tui::QueryProgress::default();
     loop {
         let last = stop.is_cancelled();
@@ -2824,6 +2883,7 @@ mod tests {
                     SessionIgnore::load(&self.repo, &self.paths.fusor_dir, None, None).unwrap(),
                 ),
                 resume: None,
+                recorded_critic: None,
                 accepted: None,
             }
         }
@@ -3116,7 +3176,7 @@ mod tests {
             model: "openai/gpt-6-luna".into(),
         };
         for (label, suffix) in [(Plain, ""), (Plan, ", ChatGPT plan"), (Key, ", API key")] {
-            let show = |lead, sidekick| destinations(lead, sidekick, label);
+            let show = |lead, sidekick| destinations(lead, sidekick, label, None);
             assert_eq!(
                 show(&direct, None),
                 format!("openai (lead gpt-6-luna{suffix})")
@@ -3135,6 +3195,44 @@ mod tests {
                 show(&direct, Some(&routed)),
                 format!(
                     "openai (lead gpt-6-luna{suffix}), openrouter (sidekick openai/gpt-6-luna)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_critic_preserves_a_shared_openai_groups_live_payer() {
+        use fusor_tui::OpenAiLabel::{Key, Plan};
+        let direct = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        let opus = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        };
+        for (label, payer, stale) in [
+            (Plan, "ChatGPT plan", Access::Metered),
+            (Key, "API key", Access::Plan),
+        ] {
+            let critic = fusor_tui::CriticRole {
+                model: ModelRef {
+                    provider: ProviderId::OpenAi,
+                    model: "gpt-6.3-astra".into(),
+                },
+                source: "session".into(),
+                access: stale,
+                depth: fusor_protocol::critic::Depth::Context,
+            };
+            let show = |lead, side| destinations(lead, side, label, Some(&critic));
+            assert_eq!(
+                show(&direct, None),
+                format!("openai (lead gpt-6-luna, critic gpt-6.3-astra from session, {payer})")
+            );
+            assert_eq!(
+                show(&opus, Some(&direct)),
+                format!(
+                    "anthropic (lead claude-opus-5-5), openai (sidekick gpt-6-luna, critic gpt-6.3-astra from session, {payer})"
                 )
             );
         }

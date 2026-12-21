@@ -120,6 +120,12 @@ fn only_the_chat_status_signals_readiness() {
 const TAGLINE: &str = "a lead plans  ·  sidekicks do the legwork";
 const LAST_LINE: &str = "╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝";
 const TAG_COLOUR: vt100::Color = vt100::Color::Rgb(140, 140, 148);
+const SOLO_LAUNCH: [&str; 4] = [
+    "Lead      Opus 5.5  --model           Anthropic API key",
+    "Sidekick  None      --no-delegate",
+    "Critic    None      built-in default",
+    "sending code to anthropic (lead claude-opus-5-5)",
+];
 
 fn banner_home(setting: &str) -> Arc<TempDir> {
     let home = Rig::home(false, vec![reply("earlier reply")]);
@@ -172,8 +178,10 @@ fn the_banner_shows_the_version_and_the_working_directory() {
     let project = rig.project.strip_prefix(rig.home.path()).unwrap();
     let screen = rig.screen();
     let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
+    // At 24 rows the separator, four launch lines and live region
+    // leave nine rows of the eleven-row banner on screen.
     assert_eq!(
-        &rows[7..11],
+        &rows[5..9],
         [
             format!("  {TAGLINE}"),
             String::new(),
@@ -182,22 +190,25 @@ fn the_banner_shows_the_version_and_the_working_directory() {
         ],
         "{screen}"
     );
+    assert_eq!(rows[9], "");
+    assert_eq!(&rows[10..14], SOLO_LAUNCH.map(|line| format!("  {line}")));
     let screen = rig.parser.screen();
-    let name = screen.cell(9, 2).unwrap();
+    let name = screen.cell(7, 2).unwrap();
     assert_eq!(name.fgcolor(), vt100::Color::Idx(15));
     assert!(name.bold());
-    let number = screen.cell(9, 13).unwrap();
+    let number = screen.cell(7, 13).unwrap();
     assert_eq!(number.fgcolor(), vt100::Color::Default);
     assert!(!number.bold() && !number.dim());
-    assert!(screen.cell(10, 2).unwrap().dim());
+    assert!(screen.cell(8, 2).unwrap().dim());
     rig.quit();
 }
 
 #[test]
 fn the_chat_starts_on_a_clear_screen_at_the_top() {
-    // What the shell showed moves into scrollback; the banner is the first thing on screen.
+    // Leave room for the whole banner, live region and both sets of
+    // launch lines so the last logo row stays visible after /clear.
     let mut rig = Rig::launch(
-        open(100),
+        open_size(100, 30),
         false,
         banner_home("static"),
         &[],
@@ -852,8 +863,11 @@ fn no_color_shows_a_plain_banner() {
         for text in [LAST_LINE, "✦", TAGLINE, "Fusor Code v", "~/project"] {
             assert_eq!(rig.foreground(text), Some(vt100::Color::Default), "{text}");
         }
-        for (y, x) in [(9, 2), (9, 13), (10, 2)] {
+        // Check the actual glyphs, so a shifted banner cannot pass this
+        // assertion by leaving unstyled space at the old coordinates.
+        for (y, x, ch) in [(7, 2, "F"), (7, 13, "v"), (8, 2, "~")] {
             let cell = rig.parser.screen().cell(y, x).unwrap();
+            assert_eq!(cell.contents(), ch);
             assert!(!cell.bold() && !cell.dim());
         }
         rig.quit();
@@ -905,9 +919,16 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
             }
         } else {
             assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
-            for text in [LAST_LINE, "Fusor Code v", "~/project"] {
+            for text in ["Fusor Code v", "~/project"] {
                 assert_eq!(screen.matches(text).count(), 1, "{screen}");
             }
+            // At 20 rows the wordmark has just left the screen.
+            assert_eq!(
+                screen.matches(LAST_LINE).count(),
+                usize::from(rows > 20),
+                "{screen}"
+            );
+            assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
         }
         rig.quit();
     }
@@ -915,30 +936,42 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
 
 #[test]
 fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
-    // Leave seven or four banner rows above the separator, the two model
-    // rows and the ten-row live region.
-    for (height, tag_row) in [(20, 3), (17, 0)] {
+    // The separator, four launch lines and live region take 15 rows.
+    // Exercise the last logo line, tagline at the top, and tagline scrolled off.
+    for height in [22, 20, 19, 17] {
         let mut rig = animating_banner();
         // Shrink after the sides meet so a second copy is detectable in scrollback.
         rig.see(LAST_LINE);
         assert!(!rig.screen().contains(TAGLINE));
         rig.resize(100, height);
-        rig.wait_for_resting_banner();
+        rig.see(SOLO_LAUNCH[3]);
+        rig.see("~/project");
+        assert_eq!(rig.foreground_with_history(TAGLINE), Some(TAG_COLOUR));
         let history = rig.screen_with_history();
         for text in [LAST_LINE, TAGLINE, "Fusor Code v", "~/project"] {
             assert_eq!(history.matches(text).count(), 1, "{history}");
         }
         let screen = rig.screen();
         let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
-        if height == 20 {
+        if height == 22 {
             assert_eq!(rows[1].trim(), LAST_LINE);
         } else {
             assert!(!screen.contains(LAST_LINE));
         }
-        assert_eq!(rows[tag_row].trim(), TAGLINE);
-        assert_eq!(rows[tag_row + 1], "");
-        assert!(rows[tag_row + 2].starts_with("  Fusor Code v"));
-        assert_eq!(rows[tag_row + 3], "  ~/project");
+        let directory = usize::from(height) - 16;
+        if height >= 19 {
+            assert_eq!(rows[directory - 3].trim(), TAGLINE);
+            assert_eq!(rows[directory - 2], "");
+        } else {
+            assert!(!screen.contains(TAGLINE));
+        }
+        assert!(rows[directory - 1].starts_with("  Fusor Code v"));
+        assert_eq!(rows[directory], "  ~/project");
+        assert_eq!(rows[directory + 1], "");
+        assert_eq!(
+            &rows[directory + 2..directory + 6],
+            SOLO_LAUNCH.map(|line| format!("  {line}"))
+        );
         rig.quit();
     }
 }
@@ -1079,10 +1112,11 @@ fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
         "~/project",
         "earlier prompt",
         "earlier reply",
-        "Lead      Opus 5.5  --model        Anthropic API key",
-        "Sidekick  None      --no-delegate",
-        "resumed session",
-    ] {
+    ]
+    .into_iter()
+    .chain(SOLO_LAUNCH)
+    .chain(["resumed session"])
+    {
         assert_eq!(history.matches(text).count(), 1, "{history}");
         assert!(rows.any(|row| row.contains(text)), "{history}");
     }
@@ -2702,7 +2736,7 @@ impl Rig {
             .join("\n")
     }
 
-    /// Column widths depend on both models and their sources. Check each
+    /// Column widths depend on all three roles and their sources. Check each
     /// choice on its own row of the opening chat, after the terminal clear.
     fn assert_launch_row(&self, expected: &str) {
         let screen = self.screen();

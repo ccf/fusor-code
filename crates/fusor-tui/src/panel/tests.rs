@@ -1358,6 +1358,7 @@ pub(crate) async fn delegating_with(
         sup: Some(sup.clone()),
         cancel,
         sidekick: None,
+        critic: crate::CriticChoice::Off("built-in default".into()),
         profile: "generic@2/standard".into(),
         text: crate::tests::test_text(),
         cache_note: None,
@@ -1573,6 +1574,7 @@ fn a_delivery_does_not_date_the_next_prompt_queued_during_that_flush() {
         record(
             seq,
             LogEvent::HistoryMessage {
+                review: None,
                 skill_catalog: None,
                 message: fusor_protocol::Message {
                     role: Role::User,

@@ -3,16 +3,21 @@
 use fusor_agent::CreatedSession;
 use fusor_config::{ConfigPaths, TrustState};
 
-use super::Selected;
+use super::Choice;
 
 /// Bind the folder at launch. Opening it waits for a request with review enabled.
 pub(crate) fn bind(
     lead: CreatedSession,
     paths: &ConfigPaths,
     trust: TrustState,
-    critic: Option<&Selected>,
+    critic: &Choice,
 ) -> CreatedSession {
-    lead.with_snapshots(paths.clone(), trust, critic.is_some())
+    if critic.selected.is_some() {
+        lead.with_snapshots(paths.clone(), trust, true)
+            .with_critic_rounds(critic.controls.rounds)
+    } else {
+        lead.with_snapshots(paths.clone(), trust, false)
+    }
 }
 
 #[cfg(test)]
@@ -26,7 +31,7 @@ mod tests {
     use fusor_protocol::{Access, ModelRef, ProviderId};
 
     use crate::access::{Snapshot, tests::scripted};
-    use crate::critic::{Selected, resolved};
+    use crate::critic::{Choice, Selected, resolved};
     use crate::headless::ModelSource;
     use crate::launch::{
         Launch, LaunchMode, prepare_access,
@@ -39,7 +44,15 @@ mod tests {
         let paths = process.paths.clone();
         let trust = TrustState::Trusted;
         let (settings, _) = load_settings(&paths, &process.fs, trust, None);
-        let mut flags = vec!["fusor", "--trust", "--no-delegate", "--model", "opus"];
+        let mut flags = vec![
+            "fusor",
+            "--trust",
+            "--no-delegate",
+            "--model",
+            "opus",
+            "--critic-rounds",
+            "2",
+        ];
         if mode == LaunchMode::Print {
             flags.extend(["-p", "hello"]);
         }
@@ -58,18 +71,20 @@ mod tests {
         assert!(run.sup.is_none());
         // Active choices still stop at launch until review is available.
         // Exercise the handoff directly with a scripted lead.
-        let critic = Selected {
-            resolved: resolved(ModelRef {
-                provider: ProviderId::Anthropic,
-                model: "claude-fable-5-2".into(),
+        let critic = Choice {
+            selected: Some(Selected {
+                resolved: resolved(ModelRef {
+                    provider: ProviderId::Anthropic,
+                    model: "claude-fable-5-2".into(),
+                }),
+                access: Access::Metered,
             }),
             source: ModelSource::Flag("--critic-model"),
             automatic: false,
-            access: Access::Metered,
             controls: args.critic.controls(&settings),
         };
         let lead = run.deps.session.take().unwrap();
-        run.deps.session = Some(super::bind(lead, &paths, trust, Some(&critic)));
+        run.deps.session = Some(super::bind(lead, &paths, trust, &critic));
         assert!(!paths.fusor_dir.join("repos").exists());
         let fake = fake_lead(1);
         run.deps.provider = fake.clone();
@@ -96,6 +111,11 @@ mod tests {
             ));
             assert_eq!(fake.requests().len(), 1);
             assert_eq!(rx.try_recv().unwrap(), 0);
+            let log = run.store.read_log(session.id()).unwrap();
+            assert!(log.iter().any(|r| matches!(
+                r.event,
+                fusor_protocol::LogEvent::CriticStarted { rounds: 2, .. }
+            )));
         }
     }
 

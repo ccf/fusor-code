@@ -107,9 +107,10 @@ fn skipped_line(
 }
 
 /// One block in the opening chat and the same rows on stderr in print mode.
-/// Source widths depend on the two choices, including custom home directories.
+/// Size both columns to the longest of the three choices.
 fn role_lines(
     models: &crate::headless::Models,
+    critic: &critic::Choice,
     paths: &fusor_config::ConfigPaths,
     selection: &Selection,
     scanner: &Scanner,
@@ -138,10 +139,19 @@ fn role_lines(
         models.sidekick.as_ref(),
         &models.sidekick_source,
     );
-    let width = lead.1.chars().count().max(side.1.chars().count());
-    let files = lead.2.chars().count().max(side.2.chars().count());
+    let rows = [lead, side, row("Critic", critic.model(), &critic.source)];
+    let width = rows
+        .iter()
+        .map(|r| r.1.chars().count())
+        .max()
+        .unwrap_or_default();
+    let files = rows
+        .iter()
+        .map(|r| r.2.chars().count())
+        .max()
+        .unwrap_or_default();
     let mut lines = Vec::new();
-    for (role, name, file, access) in [lead, side] {
+    for (role, name, file, access) in rows {
         let mut line = format!("{role:<8}  {name:<width$}  {file:<files$}");
         if let Some(access) = access {
             line.push_str("  ");
@@ -149,7 +159,33 @@ fn role_lines(
         }
         lines.push(line.trim_end().to_owned());
     }
+    let routes = destinations(
+        &models.lead.model,
+        models.sidekick.as_ref(),
+        selection.label(),
+        critic.role(paths, scanner).active(),
+    );
+    lines.push(safe_line(&format!("sending code to {routes}"), scanner));
     lines.join("\n")
+}
+
+fn show_roles(lines: &str, print: bool) {
+    let prefix = if print { "fusor: " } else { "" };
+    for line in lines.lines() {
+        eprintln!("{prefix}{line}");
+    }
+}
+
+fn print_needs_list(
+    selection: &Selection,
+    lead: &ModelRef,
+    sidekick: Option<&ModelRef>,
+    critic: Option<&ModelRef>,
+) -> bool {
+    std::iter::once(lead)
+        .chain(sidekick)
+        .chain(critic)
+        .any(|m| selection.uses_plan(m.provider))
 }
 
 const NO_HISTORY: &str =
@@ -469,6 +505,7 @@ pub(crate) struct Launch {
     pub profile: String,
     /// The opening chat's model and access rows, also written to stderr in print mode.
     pub role_lines: String,
+    pub critic: fusor_tui::CriticChoice,
     /// The sidekicks' model, when the run delegates.
     pub sidekick: Option<ModelRef>,
     /// Personal and higher-priority alias overrides for typed /model choices.
@@ -498,6 +535,15 @@ pub(crate) async fn prepare(
     kind: LaunchMode,
     asker: Option<Asker<'_>>,
 ) -> Result<Launch, u8> {
+    if kind == LaunchMode::Print
+        && let Some(Some(name)) = &args.resume
+    {
+        let id = name.parse().map_err(|_| {
+            eprintln!("fusor: {name:?} is not a session id");
+            exit::USAGE
+        })?;
+        return prepare_resuming(Process::here()?, args, kind, Some(id), asker).await;
+    }
     prepare_in(Process::here()?, args, kind, asker).await
 }
 
@@ -593,13 +639,16 @@ fn checked_providers(
     selection: &Selection,
     lead: &ModelRef,
     sidekick: Option<&ModelRef>,
+    critic: Option<&ModelRef>,
 ) -> Result<Vec<ProviderId>, String> {
     selection.check_role("lead", lead)?;
     let mut used = vec![lead.provider];
-    if let Some(m) = sidekick {
-        selection.check_role("sidekick", m)?;
-        if m.provider != lead.provider {
-            used.push(m.provider);
+    for (role, model) in [("sidekick", sidekick), ("critic", critic)] {
+        let Some(model) = model else { continue };
+        // Sharing a client never grants access to a different model.
+        selection.check_role(role, model)?;
+        if !used.contains(&model.provider) {
+            used.push(model.provider);
         }
     }
     Ok(used)
@@ -915,6 +964,10 @@ async fn assemble(
         None
     };
     let recorded = resumed.as_ref().map(|(_, _, meta)| meta.model.to_string());
+    let recorded_critic = match &resumed {
+        Some((store, id, _)) => critic::recorded(store, id)?,
+        None => None,
+    };
     // Folder trust gates every sidekick. Git only gates work in a copy.
     let candidate = loaded && !args.no_delegate;
     // The supervisor hashes the folder's settings files with a plain read, which a pipe or
@@ -1060,39 +1113,47 @@ async fn assemble(
             Err(crate::headless::ModelError::NoPairing(_)) => return Ok(true),
             Err(_) => return Ok(!print),
         };
-        let lead = &models.lead.model;
-        // Until a critic client exists, stop before the first request even
-        // when only plan membership remains to be checked. Never advertise
-        // an unchecked plan candidate as an available auto pick.
         let mut critic_skips = Vec::new();
-        if check(lead).is_ok()
-            && let Ok((choice, automatic)) = choices.choose_critic(
-                lead,
-                &args.critic,
+        let preview = choices
+            .choose_critic(
+                &models.lead.model,
+                args.critic
+                    .choices(choices.settings, recorded_critic.as_deref()),
                 check,
                 |name| proposal.refused_alias(name),
                 &mut critic_skips,
             )
-            && let Some(candidate) = choice.model
+            .ok();
+        if may_delegate {
+            let _ = choices.add_sidekick(&mut models, Some(&check), &mut skipped);
+        }
+        let lead = &models.lead.model;
+        let candidate = preview
+            .as_ref()
+            .and_then(|(choice, _)| choice.model.as_ref());
+        let needs_list = !print
+            || print_needs_list(
+                &selection,
+                lead,
+                models.sidekick.as_ref(),
+                candidate.map(|m| &m.model),
+            );
+        // Until part 9, even a critic-only plan check must wait. An unchecked
+        // candidate is never advertised as a usable plan model.
+        if check(lead).is_ok()
+            && let Some(candidate) = candidate
         {
             for reason in skipped.lead.iter().chain(&critic_skips) {
                 eprintln!("fusor: {}", safe_line(reason, &access.1));
             }
-            if automatic && !selection.uses_plan(candidate.model.provider) {
+            if matches!(preview, Some((_, true))) && !selection.uses_plan(candidate.model.provider)
+            {
                 let note = critic::explain(lead, Some(&candidate.model));
                 eprintln!("fusor: {}", safe_line(&note, &access.1));
             }
             return Err(stop(critic::UNAVAILABLE.into()));
         }
-        Ok(!print
-            || selection.uses_plan(lead.provider)
-            || (may_delegate
-                && choices
-                    .add_sidekick(&mut models, Some(&check), &mut skipped)
-                    .is_ok()
-                && models
-                    .sidekick
-                    .is_some_and(|m| selection.uses_plan(m.provider))))
+        Ok(needs_list)
     };
     if selection.plan_unchecked()
         && needs_list()?
@@ -1301,7 +1362,7 @@ async fn assemble(
     let critic = ctx
         .critic(
             &model,
-            &args.critic,
+            (&args.critic, recorded_critic.as_deref()),
             (&keys, &scanner),
             |name| proposal.refused_alias(name),
             asker.as_mut(),
@@ -1313,7 +1374,12 @@ async fn assemble(
     }
     left_out.extend(critic_notes);
     let critic = critic.map_err(stop)?;
-    if critic.is_some() {
+    if critic.selected.is_some() {
+        // Until part 9 even a fully checked choice stops before building clients.
+        show_roles(
+            &role_lines(&models, &critic, paths, &selection, &scanner),
+            print,
+        );
         return Err(stop(critic::UNAVAILABLE.into()));
     }
     // Resolve the two effort requests separately. Provider builders apply each model's clamp.
@@ -1430,15 +1496,16 @@ async fn assemble(
         .get("FUSOR_FAKE_PROVIDER")
         .filter(|_| (!print || args.no_delegate) && !selection.uses_plan(ProviderId::OpenAi));
     // Recheck final choices after a key prompt, defaults pick or restored
-    // answer. A failed pair can fall back only if the lead passes on its own.
+    // answer. Dropping an optional sidekick leaves the other roles intact.
     let clients = |sidekick: Option<&ModelRef>| -> Result<Providers, String> {
-        if let Some(m) = sidekick {
+        for (role, candidate) in [("sidekick", sidekick), ("critic", critic.model())] {
+            let Some(m) = candidate else { continue };
             built(m).map_err(|e| e.to_string())?;
             prices
                 .require_ref(m)
-                .map_err(|e| format!("the sidekick model: {e}"))?;
+                .map_err(|e| format!("the {role} model: {e}"))?;
         }
-        let used = checked_providers(&selection, &model, sidekick)?;
+        let used = checked_providers(&selection, &model, sidekick, critic.model())?;
         let mut providers = Providers::new();
         if let Some(opened) = opened {
             providers = providers.with(opened.provider.clone());
@@ -1448,14 +1515,7 @@ async fn assemble(
             // Scripted runs never construct a network client.
             return Ok(providers.with(scripted_provider(path, model.provider, &scanner)));
         }
-        // Never send a plan role to a key builder, even on a cache miss.
-        if used
-            .iter()
-            .any(|p| selection.uses_plan(*p) && providers.get(*p).is_err())
-        {
-            return Err(UNAVAILABLE.into());
-        }
-        prepare_clients(providers, used, &keys, &settings, &scanner)
+        prepare_clients(&selection, providers, used, &keys, &settings, &scanner)
     };
     let providers = match clients(models.sidekick.as_ref()) {
         Err(reason) if optional_sidekick && models.sidekick.is_some() => {
@@ -1607,6 +1667,16 @@ async fn assemble(
         LaunchMode::Interactive => Some(requests),
     };
 
+    // A resumed supervisor can start a waiting sidekick immediately. Disclose
+    // its destination before handing it the session, then keep the final rows
+    // in the opening chat even if recovery leaves the lead working alone.
+    let disclose_before_restart = resume.is_some() && models.sidekick.is_some();
+    if disclose_before_restart {
+        show_roles(
+            &role_lines(&models, &critic, paths, &selection, &scanner),
+            print,
+        );
+    }
     let attribution = settings.attribution();
     let mut delegation = match sidekick {
         _ if !loaded => Delegation::off("this folder's files are not loaded", None),
@@ -1641,6 +1711,7 @@ async fn assemble(
                 scanner: scanner.clone(),
                 fusorignore,
                 resume,
+                recorded_critic: recorded_critic.clone(),
                 accepted: accepted.clone(),
             };
             let mut limits = level.apply(run_limits(&launch.env));
@@ -1664,7 +1735,16 @@ async fn assemble(
     if delegation.on.is_none() && models.sidekick.take().is_some() {
         models.sidekick_source = ModelSource::Unavailable;
     }
-    let mut role_lines = role_lines(&models, paths, &selection, &scanner);
+    let mut role_lines = role_lines(&models, &critic, paths, &selection, &scanner);
+    if print {
+        if !disclose_before_restart {
+            show_roles(&role_lines, true);
+        }
+        if let (Some(label), Some(m)) = (models.label, &models.sidekick) {
+            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
+        }
+    }
+    let block_len = role_lines.len();
     let mut copy_note = discovered.and_then(Result::err);
     if let Some(on) = &delegation.on {
         if on.sup.private_unavailable() && copy_note.is_none() {
@@ -1695,16 +1775,7 @@ async fn assemble(
     let catalog = discover_skills(&launch, &settings, state, &policy, overlay.clone());
     skills::report(&catalog, &policy, &scanner, &mut role_lines);
     if print {
-        eprintln!(
-            "fusor: sending code to {}",
-            destinations(&cfg.model, models.sidekick.as_ref(), selection.label())
-        );
-        if let (Some(label), Some(m)) = (models.label, &models.sidekick) {
-            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
-        }
-        for line in role_lines.lines() {
-            eprintln!("fusor: {line}");
-        }
+        show_roles(role_lines[block_len..].trim_start_matches('\n'), true);
     }
     // The opening chat clears pre-launch stderr, so keep the explanations
     // with the role rows for the transcript without printing them twice.
@@ -1757,7 +1828,7 @@ async fn assemble(
             {
                 reconciled = Some(reconcile::run(&store, paths, user, None).await);
             }
-            reopen(&store, &id, &prices, &meter)?
+            reopen(&store, &id, &prices, &meter, recorded_critic.as_deref())?
         }
     };
     // A solo launch has no supervisor to close live queries. The reopened
@@ -1820,7 +1891,11 @@ async fn assemble(
             .then(|| OnDemand::for_trust(paths, &instructions, &launch.fs, trusted.tree)),
         first_run::Folder::Without => None,
     };
-    let lead_session = critic::snapshots::bind(lead_session, paths, state, critic.as_ref());
+    let lead_session = critic::snapshots::bind(lead_session, paths, state, &critic);
+    let lead_session = match critic.event(paths, &scanner) {
+        Some(event) => lead_session.with_critic_choice(event),
+        None => lead_session,
+    };
     let mut deps = SessionDeps {
         provider,
         tools,
@@ -1936,6 +2011,7 @@ async fn assemble(
     let clients = Mutex::new(providers);
     let blocked = selection.blocked_reason();
     Ok(Launch {
+        critic: critic.role(paths, &scanner),
         deps,
         cfg,
         plan: source,
@@ -2050,11 +2126,18 @@ pub(crate) fn reopen(
     id: &SessionId,
     prices: &PriceTable,
     meter: &SpendMeter,
+    recorded_critic: Option<&str>,
 ) -> Result<CreatedSession, u8> {
     let lead = CreatedSession::reopen(store, id).map_err(|e| {
         eprintln!("fusor: {e}");
         exit::FAILED
     })?;
+    // Planning checks access before recovery. Another process could have
+    // changed this session while a launch question was on screen.
+    if critic::recorded(store, id)?.as_deref() != recorded_critic {
+        eprintln!("fusor: the session's critic changed during launch. Resume again.");
+        return Err(exit::USAGE);
+    }
     let summary = stats::Summary::from_session(store, id, prices).map_err(|e| {
         eprintln!("fusor: cannot read the log of session {id}: {e}");
         exit::FAILED
@@ -2200,6 +2283,7 @@ pub(crate) const PLAN_NOTICE: &str = "Fusor uses your plan's allowance, and your
 const PLAN_BUDGET: &str = "Your dollar budget does not count ChatGPT plan turns.";
 
 fn prepare_clients(
+    selection: &Selection,
     mut providers: Providers,
     used: Vec<ProviderId>,
     keys: &ProviderKeys,
@@ -2207,8 +2291,13 @@ fn prepare_clients(
     scanner: &Arc<Scanner>,
 ) -> Result<Providers, String> {
     for id in used {
-        if providers.get(id).is_err() {
-            providers = providers.with(configured_provider(id, keys, settings, scanner)?);
+        match providers.get(id) {
+            Ok(client) if client.access() == selection.payer(id) => {}
+            Err(_) if !selection.uses_plan(id) => {
+                providers = providers.with(configured_provider(id, keys, settings, scanner)?);
+            }
+            // Only the already checked client may supply plan access.
+            _ => return Err(UNAVAILABLE.into()),
         }
     }
     Ok(providers)
@@ -2297,6 +2386,7 @@ fn print_prompt(given: Option<String>) -> Result<String, u8> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod critic_clients;
     mod skills;
     use std::collections::BTreeMap;
     use std::fs;
@@ -3260,11 +3350,11 @@ pub(crate) mod tests {
         };
         let (valid, bad) = (model("listed"), model("other"));
         for (lead, sidekick, role) in [(&bad, &valid, "lead"), (&valid, &bad, "sidekick")] {
-            let result = checked_providers(&s, lead, Some(sidekick));
+            let result = checked_providers(&s, lead, Some(sidekick), None);
             assert_eq!(result.unwrap_err(), s.check_role(role, &bad).unwrap_err());
         }
         assert_eq!(
-            checked_providers(&s, &valid, Some(&valid)),
+            checked_providers(&s, &valid, Some(&valid), None),
             Ok(vec![ProviderId::OpenAi])
         );
     }
@@ -3372,7 +3462,8 @@ pub(crate) mod tests {
             );
             let empty = Providers::new();
             assert_eq!(
-                prepare_clients(empty, vec![OpenAi], &keys, &settings, &scanner).is_ok(),
+                prepare_clients(&selection, empty, vec![OpenAi], &keys, &settings, &scanner)
+                    .is_ok(),
                 direct
             );
         }
@@ -3385,7 +3476,7 @@ pub(crate) mod tests {
 
         use crate::Command::{Login, Logout};
         assert!(access::installed().is_some());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 6);
+        assert_eq!(fusor_store::SCHEMA_VERSION, 7);
         let parse = |argv: &[&str]| {
             crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };
@@ -4176,6 +4267,242 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn trusted_astra_chat_discloses_the_route_on_start_and_resume_before_refusing() {
+        const CHILD: &str = "FUSOR_TEST_CRITIC_CHAT";
+        if std::env::var_os(CHILD).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{err}");
+            assert_eq!(err.matches("Lead      Opus 5.5       --model               Anthropic API key\nSidekick  None           --no-delegate\nCritic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key\nsending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)").count(),2,"{err}");
+            assert_eq!(err.matches(critic::UNAVAILABLE).count(), 2, "{err}");
+            return;
+        }
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        let log = store.read_log(&id).unwrap();
+        let folder = f.repo_path().join(".fusor");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("settings.json"),
+            r#"{"critic":{"model":"astra"}}"#,
+        )
+        .unwrap();
+        let flags = args(&["--model", "opus", "--no-delegate", "--trust"]);
+        for resume in [None, Some(id)] {
+            let mut p = f.process();
+            p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            assert_eq!(
+                prepare_resuming(p, &flags, LaunchMode::Interactive, resume)
+                    .await
+                    .err(),
+                Some(exit::USAGE)
+            );
+            assert_eq!(store.read_log(&id).unwrap(), log);
+        }
+    }
+
+    #[tokio::test]
+    async fn critic_off_and_destinations_are_in_the_opening_chat_even_on_resume() {
+        let f = Fixture::new();
+        let (id, _) = started(&f, "--trust").await;
+        for resume in [None, Some(id)] {
+            let flags = args(&["--trust", "--no-delegate"]);
+            let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, resume)
+                .await
+                .unwrap();
+            assert!(run.role_lines.contains("Critic    None      built-in default\nsending code to anthropic (lead claude-opus-5-5)"),"{}",run.role_lines);
+            run.cancel.cancel();
+        }
+    }
+
+    #[test]
+    fn a_critic_alone_can_require_the_plan_list() {
+        let plan = scripted(signed_in(), true, &["gpt-6.3-astra"]);
+        let lead = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        };
+        let astra = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6.3-astra".into(),
+        };
+        assert!(!print_needs_list(&plan, &lead, None, None));
+        assert!(print_needs_list(&plan, &lead, None, Some(&astra)));
+        assert_eq!(
+            destinations(
+                &lead,
+                None,
+                plan.label(),
+                Some(&fusor_tui::CriticRole {
+                    model: astra,
+                    source: "--critic-model".into(),
+                    access: fusor_protocol::Access::Plan,
+                    depth: fusor_protocol::critic::Depth::Context,
+                })
+            ),
+            "anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from --critic-model, ChatGPT plan)"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_does_not_mask_a_new_folder_critic_on_resume() {
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        let folder = f.repo_path().join(".fusor");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("settings.json"),
+            r#"{"critic":{"model":"fable"}}"#,
+        )
+        .unwrap();
+        let before = store.read_log(&id).unwrap();
+        assert!(
+            before
+                .iter()
+                .all(|r| !matches!(r.event, fusor_protocol::LogEvent::CriticChanged { .. }))
+        );
+        let flags = args(&["--trust", "--no-delegate"]);
+        assert_eq!(
+            prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+                .await
+                .err(),
+            Some(exit::USAGE)
+        );
+        assert_eq!(store.read_log(&id).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_an_explicit_critic_none_and_resolves_controls_again() {
+        use fusor_protocol::{LogEvent, critic::Depth};
+        let f = Fixture::new();
+        let mode = LaunchMode::Interactive;
+        let flags = args(&[
+            "--trust",
+            "--no-delegate",
+            "--critic-model",
+            "none",
+            "--critic-depth",
+            "diff",
+        ]);
+        let run = prepare_in(f.process(), &flags, mode).await.unwrap();
+        let store = run.store;
+        let session = Session::new(run.deps, run.cfg).unwrap();
+        let id = *session.id();
+        drop(session);
+        let log = store.read_log(&id).unwrap();
+        assert!(matches!(log[0].event, LogEvent::SessionStarted { .. }));
+        assert!(matches!(&log[1].event, LogEvent::CriticChanged {
+            choice, source, depth: Depth::Diff, model: None, destination: None, payer: None,
+        } if choice == "none" && source == "--critic-model"));
+        let folder = f.repo_path().join(".fusor");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("settings.json"),
+            r#"{"critic":{"model":"fable"}}"#,
+        )
+        .unwrap();
+        let flags = args(&["--trust", "--no-delegate"]);
+        let run = prepare_resuming(f.process(), &flags, mode, Some(id))
+            .await
+            .unwrap();
+        let resumed = Session::resume(run.deps, run.cfg).unwrap();
+        assert_eq!(*resumed.id(), id);
+        drop(resumed);
+        let log = store.read_log(&id).unwrap();
+        assert!(
+            matches!(&log.last().unwrap().event, LogEvent::CriticChanged {
+            choice, source, depth: Depth::Context, ..
+        } if choice == "none" && source == "session")
+        );
+        let flags = args(&[
+            "--trust",
+            "--no-delegate",
+            "--settings",
+            ".fusor/settings.json",
+        ]);
+        assert_eq!(
+            prepare_resuming(f.process(), &flags, mode, Some(id))
+                .await
+                .err(),
+            Some(exit::USAGE)
+        );
+        assert_eq!(store.read_log(&id).unwrap(), log);
+        assert_eq!(store.sessions().unwrap().sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resume_checks_the_last_critic_before_restarting_tasks() {
+        use fusor_protocol::{Access, LogEvent, critic::Depth};
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let store = SessionStore::open(&f.process().paths.fusor_dir).unwrap();
+        let lock = store.lock_session(&id).unwrap().unwrap();
+        store.journal_append(&lock, &scout_claim()).unwrap();
+        let before = store.read_journal(&id).unwrap();
+        for choice in ["none", "openai:gpt-6.3-astra"] {
+            let active = choice != "none";
+            store
+                .append(
+                    &lock,
+                    &LogEvent::CriticChanged {
+                        choice: choice.into(),
+                        source: "session".into(),
+                        model: active.then(|| ModelRef {
+                            provider: ProviderId::OpenAi,
+                            model: "gpt-6.3-astra".into(),
+                        }),
+                        depth: Depth::Context,
+                        destination: active.then(|| "OpenAI".into()),
+                        payer: active.then_some(Access::Plan),
+                    },
+                )
+                .unwrap();
+        }
+        drop(lock);
+        let log = store.read_log(&id).unwrap();
+        // A session changed while a launch question was up. Reopening under
+        // the lead lock must refuse the stale choice before a task can run.
+        let prices = stats::prices(&f.process().paths.fusor_dir).unwrap();
+        let meter = SpendMeter::new(None, None);
+        assert_eq!(
+            reopen(&store, &id, &prices, &meter, Some("none")).err(),
+            Some(exit::USAGE)
+        );
+        for listed in [&["gpt-6.2-sol"][..], &["gpt-6.3-astra"]] {
+            let mut p = f.process();
+            p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let flags = args(&["--trust", "--sidekick-model", "haiku"]);
+            let result = prepare_with(
+                p,
+                &flags,
+                LaunchMode::Interactive,
+                Some(id),
+                None,
+                |_, _, _, _| Ok(scripted(signed_in(), true, listed)),
+            )
+            .await;
+            assert_eq!(result.err(), Some(exit::USAGE));
+            assert_eq!(store.read_journal(&id).unwrap(), before);
+            assert_eq!(store.read_log(&id).unwrap(), log);
+        }
+        let flags = args(&["--trust", "--no-delegate", "--critic-model", "none"]);
+        let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        let resumed = Session::resume(run.deps, run.cfg).unwrap();
+        assert_eq!(*resumed.id(), id);
+        assert_eq!(store.sessions().unwrap().sessions.len(), 1);
+    }
+
+    #[tokio::test]
     async fn resume_without_a_model_flag_uses_the_sessions_own_model() {
         let f = Fixture::new();
         let (id, store) = openai_session(&f).await;
@@ -4492,6 +4819,60 @@ pub(crate) mod tests {
             // Plan history does not give this key-only resume plan access.
             assert!(launch.first_run.notes.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn resumed_budget_includes_each_metered_critic_attempt_once() {
+        use fusor_agent::TurnOutcome;
+        use fusor_protocol::{Billing, LogEvent, Usage, critic::Outcome};
+        use rust_decimal::Decimal;
+
+        let f = Fixture::new();
+        let (store, id, _) = billed_session(&f).await;
+        let lock = store.lock_session(&id).unwrap().unwrap();
+        // The lead and sidekick already spent $1. Add a failed attempt, its
+        // repeated receipt, a successful retry, and an unmetered plan result.
+        for (request, cents) in [(3, Some(1)), (3, Some(1)), (5, Some(3)), (7, None)] {
+            let result = LogEvent::CriticFinished {
+                request,
+                usage: Some(Usage::default()),
+                cost_usd: cents.map(|n| Decimal::new(n, 2)),
+                billing: cents.is_none().then_some(Billing::Plan),
+                duration_ms: 10,
+                outcome: if request == 3 {
+                    Outcome::Failure("dropped".into())
+                } else {
+                    Outcome::Findings(vec![])
+                },
+                closed: request != 3,
+            };
+            store.append(&lock, &result).unwrap();
+        }
+        drop(lock);
+        let flags = args(&["--trust", "--no-delegate", "--max-budget-usd", "1.04"]);
+        let mut launch = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        let cap = Decimal::new(104, 2);
+        assert_eq!(launch.meter.spent(), cap);
+        assert!(launch.meter.exhausted());
+        let summary = stats::Summary::from_session(&store, &id, &launch.prices).unwrap();
+        assert_eq!(summary.total.cost_usd, Some(cap));
+        assert_eq!(summary.sidekick_usd, Some(Decimal::new(50, 2)));
+        assert_eq!(
+            summary.lead_models.values().next().unwrap().cost_usd,
+            Some(Decimal::new(50, 2))
+        );
+        let fake = Arc::new(FakeProvider::default());
+        launch.deps.provider = fake.clone();
+        let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
+        assert_eq!(session.spend_usd(), Decimal::new(54, 2));
+        assert_eq!(
+            session.run("go on".into(), launch.cancel).await,
+            TurnOutcome::BudgetReached
+        );
+        assert!(fake.requests().is_empty());
+        assert_eq!(launch.meter.spent(), cap);
     }
 
     #[tokio::test]

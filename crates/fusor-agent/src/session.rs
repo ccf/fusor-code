@@ -185,6 +185,10 @@ impl From<&TurnOutcome> for SessionOutcome {
 /// journal into the lead's session while the lead's `Session` holds it too (Ruling 65).
 #[derive(Clone)]
 pub struct CreatedSession {
+    /// All holders of this lock must claim from the same set of rounds.
+    reviews: Arc<Mutex<crate::critic::Book>>,
+    critic_choice: Option<Box<LogEvent>>,
+    rounds: u8,
     snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState)>,
     skills: Option<fusor_config::skills::SkillCatalog>,
     id: SessionId,
@@ -203,6 +207,9 @@ impl CreatedSession {
             meta,
             skills: None,
             snapshots: None,
+            reviews: Arc::default(),
+            critic_choice: None,
+            rounds: 1,
         })
     }
 
@@ -220,6 +227,9 @@ impl CreatedSession {
             meta,
             skills: None,
             snapshots: None,
+            reviews: Arc::default(),
+            critic_choice: None,
+            rounds: 1,
         })
     }
 
@@ -240,6 +250,9 @@ impl CreatedSession {
             meta,
             skills: None,
             snapshots: None,
+            reviews: Arc::default(),
+            critic_choice: None,
+            rounds: 1,
         })
     }
 
@@ -253,6 +266,20 @@ impl CreatedSession {
         self.snapshots =
             (selected && self.meta.parent.is_none() && self.meta.role == AgentRole::Lead)
                 .then_some((paths, trust));
+        self
+    }
+
+    /// Log the resolved choice immediately after opening the lead log.
+    pub fn with_critic_choice(mut self, event: LogEvent) -> Self {
+        if self.meta.role == AgentRole::Lead && matches!(event, LogEvent::CriticChanged { .. }) {
+            self.critic_choice = Some(Box::new(event));
+        }
+        self
+    }
+
+    /// Applies to new work only. Existing work keeps its original allowance.
+    pub fn with_critic_rounds(mut self, rounds: u8) -> Self {
+        self.rounds = rounds;
         self
     }
 
@@ -556,6 +583,8 @@ impl AccessSwitch {
 
 /// A lead session. It holds the session's live lock until it and every tool context drop.
 pub struct Session {
+    reviews: Arc<crate::critic::Rounds>,
+    rounds: u8,
     changes: Option<Tracker>,
     skills: Option<LeadSkills>,
     provider: Arc<dyn Provider>,
@@ -699,25 +728,28 @@ impl Session {
                 "the lead's meter limit must be its budget"
             );
         }
-        let (meta, lock, catalog, snapshots) = match deps.session {
-            Some(created) => (
-                created.meta,
-                created.lock,
-                created.skills,
-                created.snapshots,
-            ),
-            None => {
-                let meta = cfg.meta(
+        let CreatedSession {
+            meta,
+            lock,
+            skills: catalog,
+            snapshots,
+            critic_choice,
+            rounds,
+            reviews,
+            ..
+        } = match deps.session {
+            Some(created) => created,
+            None => CreatedSession::lead(
+                &deps.store,
+                cfg.meta(
                     &deps.cwd,
                     &deps.project_root,
                     deps.policy.unattended,
                     deps.clock.utc_now(),
                     cfg.role,
                     None,
-                );
-                let (_, lock) = deps.store.create_session(&meta)?;
-                (meta, Arc::new(lock), None, None)
-            }
+                ),
+            )?,
         };
         let stored = deps.stored.unwrap_or_default();
         let mut ctx = ToolCtx::new(
@@ -791,7 +823,7 @@ impl Session {
                 &scanner,
                 price.context_window,
                 &deps.store,
-                nonces,
+                nonces.clone(),
                 counts,
             ))
         } else if resumed.as_ref().is_some_and(|r| r.skill_catalog.is_some()) {
@@ -801,8 +833,20 @@ impl Session {
         } else {
             None
         };
-        deps.store.append(&lock, &start)?;
         let (resumed, mut replay) = (resumed.is_some(), resumed.unwrap_or_default());
+        let interrupted = {
+            let mut book = guard(&reviews);
+            deps.store.append(&lock, &start)?;
+            let interrupted = if resumed {
+                book.resume(std::mem::take(&mut replay.reviews))
+            } else {
+                Vec::new()
+            };
+            if let Some(event) = critic_choice {
+                deps.store.append(&lock, &event)?;
+            }
+            interrupted
+        };
         let unanswered = replay.unanswered();
         let mut system = deps
             .system
@@ -815,10 +859,25 @@ impl Session {
             replay.restore_skill_prefix(&mut system);
         }
         let mut session = Self {
+            reviews: Arc::new(crate::critic::Rounds::new(
+                deps.store.clone(),
+                lock.clone(),
+                reviews,
+                cfg.role,
+                nonces,
+                interrupted,
+            )),
+            rounds,
             changes: snapshots
                 .filter(|_| cfg.role == AgentRole::Lead)
                 .map(|(paths, trust)| {
-                    Tracker::new(paths, trust, lock.id().to_string(), scanner.clone())
+                    Tracker::new(
+                        paths,
+                        trust,
+                        lock.id().to_string(),
+                        scanner.clone(),
+                        replay.active,
+                    )
                 }),
             skills,
             prefix_len: size::prefix_len(&system, &specs),
@@ -1308,6 +1367,29 @@ impl Session {
         outcome
     }
 
+    pub fn reviews(&self) -> &crate::critic::Rounds {
+        &self.reviews
+    }
+
+    /// Only call with the current, freshly permission-checked review input.
+    pub fn deliver_review(
+        &mut self,
+        work: fusor_protocol::critic::Work,
+        prepared: &crate::critic::Prepared,
+    ) -> Result<bool, StoreError> {
+        self.reviews.clone().deliver(work, prepared, |id, body| {
+            self.push_history_with_review(
+                Message {
+                    role: Role::User,
+                    content: vec![text(body)],
+                },
+                &[],
+                vec![],
+                Some(id),
+            )
+        })
+    }
+
     /// Prepare local evidence on a blocking thread while the request and
     /// answer are pinned. Inactive for sessions without a selected critic.
     pub fn on_proposal(&mut self, prepare: impl Fn(changes::Proposal<'_>) + Send + Sync + 'static) {
@@ -1316,15 +1398,24 @@ impl Session {
         }
     }
 
-    async fn begin_request(&mut self) -> bool {
+    fn show_fallback(&self, notice: &'static str) {
+        self.show(if notice == changes::FALLBACK {
+            LiveEvent::SnapshotUnavailable
+        } else {
+            LiveEvent::CriticNotice(notice)
+        });
+    }
+
+    async fn begin_request(&mut self) -> Option<&'static str> {
         if let Some(changes) = &mut self.changes
-            && changes.start(&mut self.ctx).await
+            && changes.start(&mut self.ctx, &self.store, &self.lock).await
             && !self.turn.is_cancelled()
         {
-            self.show(LiveEvent::SnapshotUnavailable);
-            return true;
+            let notice = changes.fallback();
+            self.show_fallback(notice);
+            return Some(notice);
         }
-        false
+        None
     }
 
     async fn release_request(&mut self) {
@@ -1345,8 +1436,8 @@ impl Session {
         content.push(text(prompt));
         // The prompt is the user's (or, for a sidekick, the lead's brief) and goes as given.
         let typed = [content.len() - 1];
-        if self.begin_request().await {
-            content.push(text(changes::FALLBACK.to_owned()));
+        if let Some(notice) = self.begin_request().await {
+            content.push(text(notice.to_owned()));
         }
         self.push_history(
             Message {
@@ -1735,8 +1826,9 @@ impl Session {
                             continue;
                         }
                         if warn {
-                            self.show(LiveEvent::SnapshotUnavailable);
-                            self.queue_events(vec![LeadEvent::runtime(changes::FALLBACK)]);
+                            let notice = changes.fallback();
+                            self.show_fallback(notice);
+                            self.queue_events(vec![LeadEvent::runtime(notice)]);
                         }
                     }
                     let done = TurnOutcome::Completed {
@@ -1868,8 +1960,8 @@ impl Session {
                     }
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
-                    if new_request && self.begin_request().await {
-                        self.queue_events(vec![LeadEvent::runtime(changes::FALLBACK)]);
+                    if new_request && let Some(notice) = self.begin_request().await {
+                        self.queue_events(vec![LeadEvent::runtime(notice)]);
                     }
                     self.show(LiveEvent::Resumed);
                     return None;
@@ -2513,9 +2605,19 @@ impl Session {
     /// person typed and go as given (Ruling S10).
     fn push_history(
         &mut self,
+        message: Message,
+        typed: &[usize],
+        instructions: Vec<InstructionPlacement>,
+    ) -> Result<(), StoreError> {
+        self.push_history_with_review(message, typed, instructions, None)
+    }
+
+    fn push_history_with_review(
+        &mut self,
         mut message: Message,
         typed: &[usize],
         instructions: Vec<InstructionPlacement>,
+        review: Option<u64>,
     ) -> Result<(), StoreError> {
         for (i, block) in message.content.iter_mut().enumerate() {
             if typed.contains(&i) {
@@ -2539,6 +2641,7 @@ impl Session {
         }
         let skill_catalog = self.save_skill_catalog()?;
         let seq = self.log(&LogEvent::HistoryMessage {
+            review,
             skill_catalog,
             message: message.clone(),
             instructions: Some(instructions),
@@ -2547,9 +2650,29 @@ impl Session {
         if message.role == Role::User {
             self.spoke = !typed.is_empty();
             if let Some(changes) = &mut self.changes {
+                let starting = changes.work().is_none();
                 for &index in typed {
                     if let ContentBlock::Text { text, .. } = &message.content[index] {
                         changes.typed(seq, index, text);
+                    }
+                }
+                if starting && let Some(work) = changes.work() {
+                    // HistoryMessage is already durable. A review-only failure
+                    // cannot undo it or keep this message out of live history.
+                    let (baseline, checkpoint) = changes.baseline(&self.store, &self.lock);
+                    let unpinned = baseline.is_some() && checkpoint.is_none();
+                    let notice = match self.reviews.start(work, baseline, checkpoint, self.rounds) {
+                        Err(_) => Some(
+                            "Critic review skipped. Could not record the start of this request.",
+                        ),
+                        Ok(_) if unpinned => Some(
+                            "Could not save the review checkpoint. A resumed review will miss earlier edits.",
+                        ),
+                        Ok(_) => None,
+                    };
+                    if let Some(notice) = notice {
+                        tracing::warn!("{notice}");
+                        self.show(LiveEvent::CriticNotice(notice));
                     }
                 }
             }
@@ -2968,7 +3091,7 @@ fn at_turn_start(history: &[Message], spoke: bool) -> bool {
     complete_rounds(history, false) && (spoke || !results)
 }
 
-fn has_tool_use(m: &Message) -> bool {
+pub(crate) fn has_tool_use(m: &Message) -> bool {
     m.content
         .iter()
         .any(|b| matches!(b, ContentBlock::ToolUse { .. }))

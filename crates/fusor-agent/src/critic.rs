@@ -5,6 +5,10 @@ mod access;
 mod files;
 mod input;
 mod reader;
+mod rounds;
+
+pub(crate) use rounds::Book;
+pub use rounds::Rounds;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use fusor_git::fusorignore::SessionIgnore;
@@ -18,12 +22,7 @@ use fusor_tools::envelope::{Nonces, untrusted};
 
 use crate::changes::Revision;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Depth {
-    #[default]
-    Context,
-    Diff,
-}
+pub use fusor_protocol::critic::Depth;
 
 pub use fusor_tools::review::{BashInvocation, CommandStatus};
 
@@ -105,6 +104,12 @@ pub struct Prepared {
     pub notes: String,
     pub tokens: u64,
     pub window: u64,
+    model: ModelRef,
+    depth: Depth,
+    context_percent: u8,
+    instructions: Vec<u8>,
+    content_sha256: String,
+    evidence_sha256: String,
     sent: SentLines,
     hidden: Hidden,
     scanner: Scanner,

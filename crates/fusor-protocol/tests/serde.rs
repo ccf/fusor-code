@@ -562,10 +562,21 @@ fn golden_session_start_and_metadata() {
 
 #[test]
 fn log_events_match_golden_lines() {
+    use fusor_protocol::Access;
+    use fusor_protocol::critic::{
+        Depth, Finding, Limits, Outcome, Request, RoundKey, Severity, Work,
+    };
+    use fusor_protocol::task::GitSha;
+
     let model = ModelRef {
         provider: ProviderId::Anthropic,
         model: "claude-opus-5-5".into(),
     };
+    let critic = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6.3-astra".into(),
+    };
+    let work = Work::Request { seq: 1, block: 0 };
     let prefix = BlobRef {
         sha256: "00ff".into(),
         len: 42,
@@ -594,6 +605,7 @@ fn log_events_match_golden_lines() {
             },
         },
         LogEvent::HistoryMessage {
+            review: None,
             skill_catalog: None,
             message: Message {
                 role: Role::User,
@@ -606,6 +618,7 @@ fn log_events_match_golden_lines() {
             typed: None,
         },
         LogEvent::HistoryMessage {
+            review: None,
             skill_catalog: None,
             message: Message {
                 role: Role::System,
@@ -748,13 +761,102 @@ fn log_events_match_golden_lines() {
             estimate_usd: Some(Decimal::new(42, 2)),
             confirmed: true,
         },
+        LogEvent::CriticChanged {
+            choice: "auto".into(),
+            source: "--critic-model".into(),
+            model: Some(critic.clone()),
+            depth: Depth::Diff,
+            destination: Some("OpenAI".into()),
+            payer: Some(Access::Metered),
+        },
+        LogEvent::CriticStarted {
+            work,
+            baseline: Some(GitSha::parse(&"a".repeat(40)).unwrap()),
+            checkpoint: Some(BlobRef {
+                sha256: "11aa".into(),
+                len: 100,
+            }),
+            rounds: 2,
+        },
+        LogEvent::CriticRequested {
+            request: Box::new(Request {
+                key: RoundKey {
+                    lead_session: "0190c3a2-7b1e-7c00-9f3c-9f3c2a71d0e4".into(),
+                    work,
+                    round: 1,
+                },
+                attempt: 1,
+                revision: Some(GitSha::parse(&"b".repeat(40)).unwrap()),
+                depth: Depth::Diff,
+                limits: Limits {
+                    max_tokens: Some(1024),
+                    ..Limits::default()
+                },
+                context_percent: 75,
+                window: 128_000,
+                effort: Effort::High,
+                model: critic,
+                route: "openai".into(),
+                access: Access::Metered,
+                omissions: "1 file withheld.".into(),
+                instructions: BlobRef {
+                    sha256: "22bb".into(),
+                    len: 30,
+                },
+                message: BlobRef {
+                    sha256: "33cc".into(),
+                    len: 400,
+                },
+                content_sha256: "44dd".into(),
+                evidence_sha256: "55ee".into(),
+            }),
+        },
+        LogEvent::CriticFinished {
+            request: 15,
+            usage: Some(Usage {
+                input: 100,
+                output: 20,
+                ..Usage::default()
+            }),
+            cost_usd: Some(Decimal::new(4, 2)),
+            billing: None,
+            duration_ms: 123,
+            outcome: Outcome::Findings(vec![Finding {
+                path: "a.rs".into(),
+                line: 7,
+                severity: Severity::Major,
+                problem: "Missing bounds check.".into(),
+            }]),
+            closed: true,
+        },
+        LogEvent::HistoryMessage {
+            message: Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Review".into(),
+                    extra: Map::new(),
+                }],
+            },
+            review: Some(15),
+            skill_catalog: None,
+            instructions: None,
+            typed: Some(vec![]),
+        },
+        LogEvent::CriticFixed {
+            request: 15,
+            findings: vec![1],
+        },
+        LogEvent::CriticSkipped {
+            work: Work::Task(TaskId(2)),
+            reason: "empty diff".into(),
+        },
     ];
     let lines: Vec<&str> = include_str!("fixtures/log_events.jsonl").lines().collect();
     assert_eq!(lines.len(), expected.len());
     for (line, want) in lines.into_iter().zip(expected) {
         let got: LogEvent = serde_json::from_str(line).unwrap();
         assert_eq!(got, want, "{line}");
-        // The golden lines predate named tiers. Only cache fields change on output.
+        // The older golden lines predate named tiers. Only cache fields change on output.
         let current = line
             .replace(
                 r#""cache_ttl":"5m""#,
@@ -774,6 +876,57 @@ fn log_events_match_golden_lines() {
             );
         assert_eq!(serde_json::to_string(&got).unwrap(), current);
     }
+}
+
+#[test]
+fn critic_events_read_without_optional_fields() {
+    use fusor_protocol::critic::Depth;
+
+    let without = |kind: &str, keys: &[&str]| {
+        let mut row = include_str!("fixtures/log_events.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["type"] == kind)
+            .unwrap();
+        for key in keys {
+            row.as_object_mut().unwrap().remove(*key);
+        }
+        serde_json::from_value::<LogEvent>(row).unwrap()
+    };
+    assert!(matches!(
+        without(
+            "critic_changed",
+            &["model", "depth", "destination", "payer"]
+        ),
+        LogEvent::CriticChanged {
+            model: None,
+            depth: Depth::Context,
+            destination: None,
+            payer: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        without("critic_started", &["baseline", "checkpoint"]),
+        LogEvent::CriticStarted {
+            baseline: None,
+            checkpoint: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        without("critic_requested", &["revision"]),
+        LogEvent::CriticRequested {request} if request.revision.is_none()
+    ));
+    assert!(matches!(
+        without("critic_finished", &["usage", "cost_usd", "billing"]),
+        LogEvent::CriticFinished {
+            usage: None,
+            cost_usd: None,
+            billing: None,
+            ..
+        }
+    ));
 }
 
 #[test]

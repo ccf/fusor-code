@@ -12,12 +12,17 @@ use sha2::{Digest, Sha256};
 use crate::{LiveLock, SessionId, SessionStore, StoreError, create_temp_file, fsync_dir};
 
 impl SessionStore {
+    /// Compare content before adding nonces without storing an extra copy.
+    pub fn content_digest(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
     /// Stores `bytes` in the locked session under their SHA-256. Storing the same bytes again
     /// is a no-op.
     pub fn put_blob(&self, lock: &LiveLock, bytes: &[u8]) -> Result<BlobRef, StoreError> {
         self.check_lock(lock)?;
         let r = BlobRef {
-            sha256: hex(&Sha256::digest(bytes)),
+            sha256: Self::content_digest(bytes),
             len: bytes.len() as u64,
         };
         let dir = self.blobs_dir(lock.id());
@@ -27,6 +32,14 @@ impl SessionStore {
         let (mut file, tmp) = create_temp_file(&dir, ".tmp-")?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         self.commit_blob(&dir, &tmp, written, &r)?;
+        Ok(r)
+    }
+
+    /// A request can only be sent once every referenced input is durable.
+    /// An existing same-length file alone does not establish this.
+    pub fn put_verified_blob(&self, lock: &LiveLock, bytes: &[u8]) -> Result<BlobRef, StoreError> {
+        let r = self.put_blob(lock, bytes)?;
+        self.get_blob(lock.id(), &r, None)?;
         Ok(r)
     }
 

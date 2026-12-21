@@ -12,7 +12,9 @@ use fusor_git::{Caps, CaptureError, HarnessRepo};
 use fusor_policy::Policy;
 use fusor_protocol::critic::Work;
 use fusor_protocol::task::{Flag, GitSha};
+use fusor_protocol::{BlobRef, ContentBlock, LogEvent};
 use fusor_secrets::Scanner;
+use fusor_store::{LiveLock, LogRecord, SessionStore};
 use fusor_tools::review::RecordedCommand;
 use fusor_tools::{EditRecording, RecordedEdit, ToolCtx};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +24,11 @@ use crate::critic::Command;
 pub const REQUEST_LABEL: &str = "These files changed during the request. Some changes may be the user’s. Check the goal before attributing a change to the lead.";
 pub const FALLBACK: &str =
     "Snapshot unavailable. Review covers recorded file edits only. Command changes may be missing.";
+pub const RESUMED_FALLBACK: &str = "Snapshot unavailable. Review covers recorded file edits only. Command changes may be missing. Edits made before this resume are not covered.";
+
+fn fallback(resumed: bool) -> &'static str {
+    if resumed { RESUMED_FALLBACK } else { FALLBACK }
+}
 
 /// A failed walk provides no reliable count of changed files. Preserve the
 /// cause without retaining paths or error text from Git.
@@ -79,6 +86,8 @@ pub enum Revision<'a> {
         edits: &'a BTreeMap<PathBuf, RecordedEdit>,
         omitted: &'a [PathBuf],
         limit: Option<CaptureLimit>,
+        /// The in-memory recording starts over on resume.
+        resumed: bool,
     },
 }
 
@@ -87,7 +96,7 @@ impl Revision<'_> {
         match self {
             Self::Snapshots { .. } => REQUEST_LABEL,
             Self::Task { .. } => "Changes from the task base to the captured head.",
-            Self::Recorded { .. } => FALLBACK,
+            Self::Recorded { resumed, .. } => fallback(*resumed),
         }
     }
 }
@@ -105,11 +114,72 @@ pub struct Proposal<'a> {
 
 type Prepare = Box<dyn Fn(Proposal<'_>) + Send + Sync>;
 
+/// Rebuild the goal from the original typed blocks, even if compaction
+/// removed them from the live conversation.
+pub(crate) struct Recovery {
+    work: Work,
+    goal: String,
+    baseline: Option<GitSha>,
+    checkpoint: Option<BlobRef>,
+}
+
+impl Recovery {
+    pub(crate) fn from_log(log: &[LogRecord]) -> Option<Self> {
+        let event = log.iter().rev().find(|r| {
+            matches!(
+                r.event,
+                LogEvent::CriticStarted {
+                    work: Work::Request { .. },
+                    ..
+                } | LogEvent::CriticSkipped {
+                    work: Work::Request { .. },
+                    ..
+                } | LogEvent::SessionEnded { .. }
+            )
+        })?;
+        let LogEvent::CriticStarted {
+            work: work @ Work::Request { seq, block },
+            baseline,
+            checkpoint,
+            ..
+        } = &event.event
+        else {
+            return None;
+        };
+        let mut goal = Vec::new();
+        for entry in log.iter().filter(|r| r.seq >= *seq) {
+            if let LogEvent::HistoryMessage {
+                typed: Some(typed),
+                message,
+                ..
+            } = &entry.event
+            {
+                for &index in typed {
+                    if goal.is_empty() && (entry.seq != *seq || index != *block) {
+                        return None;
+                    }
+                    if let Some(ContentBlock::Text { text, .. }) = message.content.get(index) {
+                        goal.push(text.as_str());
+                    }
+                }
+            }
+        }
+        Some(Self {
+            work: *work,
+            goal: goal.join("\n"),
+            baseline: baseline.clone(),
+            checkpoint: checkpoint.clone(),
+        })
+    }
+}
+
 pub(crate) struct Tracker {
+    recovery: Option<Recovery>,
     history: Option<Box<History>>,
     work: Option<Work>,
     goal: String,
     warned: bool,
+    resumed: bool,
 }
 
 struct History {
@@ -160,6 +230,7 @@ impl History {
         cancel: &CancellationToken,
         recording: EditRecording,
         policy: &Policy,
+        resumed: bool,
     ) -> bool {
         // Even when the first walk failed, a successful second one can
         // identify exclusions that must also apply to recorded writes.
@@ -218,6 +289,7 @@ impl History {
                         edits: &edits,
                         omitted: &omitted,
                         limit,
+                        resumed,
                     }
                 }
             };
@@ -248,8 +320,10 @@ impl Tracker {
         trust: TrustState,
         session: String,
         scanner: Arc<Scanner>,
+        recovery: Option<Recovery>,
     ) -> Self {
         Self {
+            recovery,
             history: Some(Box::new(History {
                 paths,
                 trust,
@@ -264,7 +338,36 @@ impl Tracker {
             work: None,
             goal: String::new(),
             warned: false,
+            resumed: false,
         }
+    }
+
+    pub(crate) fn baseline(
+        &self,
+        store: &SessionStore,
+        lock: &LiveLock,
+    ) -> (Option<GitSha>, Option<BlobRef>) {
+        let Some(h) = &self.history else {
+            return (None, None);
+        };
+        let (Some(source), Ok(before)) = (&h.source, &h.before) else {
+            return (None, None);
+        };
+        // Even if checkpointing fails, the pinned baseline is still good
+        // for this run. Recovery will know it has no usable checkpoint.
+        let checkpoint = source
+            .checkpoint(before)
+            .ok()
+            .and_then(|bytes| store.put_verified_blob(lock, &bytes).ok());
+        (Some(before.commit.clone()), checkpoint)
+    }
+
+    pub(crate) fn fallback(&self) -> &'static str {
+        fallback(self.resumed)
+    }
+
+    pub(crate) fn work(&self) -> Option<Work> {
+        self.work
     }
 
     pub(crate) fn prepare(&mut self, prepare: Prepare) {
@@ -307,7 +410,35 @@ impl Tracker {
         }
     }
 
-    pub(crate) async fn start(&mut self, ctx: &mut ToolCtx) -> bool {
+    pub(crate) async fn start(
+        &mut self,
+        ctx: &mut ToolCtx,
+        store: &SessionStore,
+        lock: &LiveLock,
+    ) -> bool {
+        self.resumed = self.recovery.is_some();
+        if let Some(active) = self.recovery.take() {
+            ctx.record_edits(true);
+            self.work = Some(active.work);
+            self.goal = active.goal;
+            let saved = active
+                .checkpoint
+                .and_then(|blob| store.get_blob(lock.id(), &blob, None).ok());
+            self.warned = self
+                .blocking(move |h| {
+                    h.source = SnapshotSource::new(&h.paths, h.trust, &h.session, &h.scanner).ok();
+                    h.before = h
+                        .source
+                        .as_mut()
+                        .zip(saved)
+                        .and_then(|(s, bytes)| s.restore(&bytes).ok())
+                        .filter(|snap| Some(&snap.commit) == active.baseline.as_ref())
+                        .ok_or(None);
+                    h.before.is_err()
+                })
+                .await;
+            return self.warned;
+        }
         self.work = None;
         self.goal.clear();
         ctx.record_edits(true);
@@ -326,8 +457,9 @@ impl Tracker {
         let goal = self.goal.clone();
         let cancel = ctx.cancel.clone();
         let recording = ctx.edit_recording().unwrap_or_default();
+        let resumed = self.resumed;
         let failed = self
-            .blocking(move |h| h.propose(work, &goal, &cancel, recording, &policy))
+            .blocking(move |h| h.propose(work, &goal, &cancel, recording, &policy, resumed))
             .await;
         let notify = failed && !self.warned;
         self.warned |= failed;

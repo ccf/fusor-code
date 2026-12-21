@@ -65,12 +65,44 @@ fn open_creates_private_dirs_and_files() {
     }
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 6 }));
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(store_json, serde_json::json!({ "schema": SCHEMA_VERSION }));
+    assert_eq!(SCHEMA_VERSION, 7);
 }
 
 #[test]
-fn a_schema_2_store_migrates_to_6_and_its_log_reads_unchanged() {
+fn migration_preserves_history_without_critic_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let path = store.log_path(&id);
+    drop((store, lock));
+
+    let old = concat!(
+        r#"{"seq":0,"ts":"2026-12-19T00:00:00Z","schema":2,"event":{"type":"history_message","message":{"role":"user","content":[]}}}"#,
+        "\n"
+    );
+    fs::write(&path, old).unwrap();
+    let marker = tmp.path().join("store.json");
+    for schema in [4, 6] {
+        fs::write(&marker, format!(r#"{{"schema":{schema}}}"#)).unwrap();
+        SessionStore::open(tmp.path()).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":7}"#);
+        assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+    }
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let event = &store.read_log(&id).unwrap()[0].event;
+    assert!(matches!(
+        event,
+        LogEvent::HistoryMessage { review: None, .. }
+    ));
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    store.append(&lock, event).unwrap();
+    assert_eq!(store.read_log(&id).unwrap()[1].schema, 2);
+    assert!(!fs::read_to_string(&path).unwrap().contains("review"));
+}
+
+#[test]
+fn a_schema_2_store_migrates_and_its_log_reads_unchanged() {
     use fusor_protocol::ErrorClass::{Dropped, PlanLimit, SignInEnded};
     use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
     use fusor_protocol::plan::PlanEntry;
@@ -91,7 +123,7 @@ fn a_schema_2_store_migrates_to_6_and_its_log_reads_unchanged() {
     drop((store, lock));
     for _ in 0..2 {
         let store = SessionStore::open(tmp.path()).unwrap();
-        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":6}"#);
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":7}"#);
         assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
         assert_eq!(
             store.read_log(&id).unwrap()[0].event,
@@ -371,10 +403,10 @@ fn corrupt_middle_line_is_an_error() {
 #[test]
 fn newer_schema_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":7}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":8}"#).unwrap();
     match SessionStore::open(tmp.path()) {
         Err(StoreError::NewerSchema { found, supported }) => {
-            assert_eq!((found, supported), (7, 6));
+            assert_eq!((found, supported), (8, 7));
         }
         other => panic!("expected NewerSchema, got {other:?}"),
     }
@@ -597,21 +629,21 @@ fn log_bytes(root: &Path, id: &fusor_store::SessionId) -> Vec<u8> {
 #[test]
 fn committed_newer_schema_line_is_refused_not_dropped() {
     let (tmp, id, lock, before) = session_with_committed_line(
-        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":7,"event":{"type":"future_thing","x":1}}"#,
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":8,"event":{"type":"future_thing","x":1}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
         store.read_log(&id),
         Err(StoreError::NewerSchema {
-            found: 7,
-            supported: 6
+            found: 8,
+            supported: 7
         })
     ));
     assert!(matches!(
         store.append(&lock, &ended(SessionOutcome::Completed)),
         Err(StoreError::NewerSchema {
-            found: 7,
-            supported: 6
+            found: 8,
+            supported: 7
         })
     ));
     assert_eq!(log_bytes(tmp.path(), &id), before);
@@ -620,14 +652,14 @@ fn committed_newer_schema_line_is_refused_not_dropped() {
 #[test]
 fn a_decodable_future_line_is_also_refused_without_truncation() {
     let (tmp, id, lock, before) = session_with_committed_line(
-        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":7,"event":{"type":"session_ended","outcome":"completed"}}"#,
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":8,"event":{"type":"session_ended","outcome":"completed"}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
         store.read_log(&id),
         Err(StoreError::NewerSchema {
-            found: 7,
-            supported: 6
+            found: 8,
+            supported: 7
         })
     ));
     assert!(matches!(
@@ -654,7 +686,7 @@ fn committed_unparseable_record_is_corrupt_not_dropped() {
 #[test]
 fn refused_store_is_left_unmodified() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":7}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":8}"#).unwrap();
     let before = fs::metadata(tmp.path()).unwrap().permissions().mode();
     assert!(matches!(
         SessionStore::open(tmp.path()),
@@ -667,7 +699,7 @@ fn refused_store_is_left_unmodified() {
     assert_eq!(names, vec!["store.json"]);
     assert_eq!(
         fs::read(tmp.path().join("store.json")).unwrap(),
-        br#"{"schema":7}"#
+        br#"{"schema":8}"#
     );
     assert_eq!(
         fs::metadata(tmp.path()).unwrap().permissions().mode(),

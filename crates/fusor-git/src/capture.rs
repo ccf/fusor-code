@@ -639,15 +639,31 @@ fn add_lines(b: &mut GitignoreBuilder, data: &[u8]) {
 /// [`add_lines`], with `!` lines (negations) dropped unless `negations`: rules that may only
 /// leave more out.
 pub(crate) fn add_rules(b: &mut GitignoreBuilder, data: &[u8], negations: bool) {
-    let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
-    for line in data.split(|c| *c == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if !negations && line.starts_with(b"!") {
-            continue;
-        }
+    for line in patterns(data, negations) {
         // A pattern that does not parse matches nothing, as in git.
         let _ = b.add_line(None, &rule_text(line));
     }
+}
+
+fn patterns(data: &[u8], negations: bool) -> impl Iterator<Item = &[u8]> {
+    data.strip_prefix("\u{feff}".as_bytes())
+        .unwrap_or(data)
+        .split(|c| *c == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(move |line| {
+            !line.is_empty() && !line.starts_with(b"#") && (negations || !line.starts_with(b"!"))
+        })
+}
+
+/// Retain the patterns a matcher used, without file comments. The initial
+/// newline keeps a literal BOM on an interior line literal on reloading.
+pub(crate) fn saved_patterns(data: &[u8], negations: bool) -> String {
+    let mut saved = String::new();
+    for line in patterns(data, negations) {
+        saved.push('\n');
+        saved.push_str(&rule_text(line));
+    }
+    saved
 }
 
 fn rule_digest(data: &[u8]) -> [u8; 32] {

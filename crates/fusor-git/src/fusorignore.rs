@@ -204,6 +204,24 @@ impl SessionIgnore {
         }
     }
 
+    /// For a trusted snapshot source, each generation compiles the two
+    /// files together, in this order. Keep negations within that generation.
+    pub(crate) fn saved_patterns(&self) -> Vec<String> {
+        debug_assert!(!self.adding_only);
+        self.generations()
+            .iter()
+            .map(|g| {
+                g.sources
+                    .user
+                    .iter()
+                    .chain(&g.sources.repo)
+                    .map(|bytes| crate::capture::saved_patterns(bytes, true))
+                    .collect()
+            })
+            .filter(|text: &String| !text.is_empty())
+            .collect()
+    }
+
     pub(crate) fn remember(&self, sources: Sources) {
         if self.generations().iter().any(|g| g.sources == sources) {
             return;

@@ -5,17 +5,19 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-use crate::task::TaskId;
+use crate::task::{GitSha, TaskId};
+use crate::{Access, BlobRef, Effort, ModelRef};
 
 /// A retry keeps the same key, as does a task taken over by the lead.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoundKey {
     pub lead_session: String,
     pub work: Work,
     pub round: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Work {
     /// Log record and index of the first human-typed block.
     Request {
@@ -25,7 +27,7 @@ pub enum Work {
     Task(TaskId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyLimits {
     pub max_findings: usize,
     pub max_problem_chars: usize,
@@ -66,6 +68,65 @@ impl TryFrom<String> for Severity {
             _ => Err("expected major or minor"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Depth {
+    #[default]
+    Context,
+    Diff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub timeout_seconds: u64,
+    pub reply: ReplyLimits,
+    /// Absent for a plan request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            timeout_seconds: 300,
+            reply: ReplyLimits::default(),
+            max_tokens: None,
+        }
+    }
+}
+
+/// Private inputs are never tool-result pointers. Compare the unframed
+/// content on recovery, and just the evidence when checking for a fix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    #[serde(flatten)]
+    pub key: RoundKey,
+    pub attempt: u8,
+    /// No commit is available when only recorded edits survived.
+    #[serde(default)]
+    pub revision: Option<GitSha>,
+    pub depth: Depth,
+    pub limits: Limits,
+    pub context_percent: u8,
+    pub window: u64,
+    pub effort: Effort,
+    pub model: ModelRef,
+    pub route: String,
+    pub access: Access,
+    pub omissions: String,
+    pub instructions: BlobRef,
+    pub message: BlobRef,
+    pub content_sha256: String,
+    pub evidence_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Findings(Vec<Finding>),
+    Failure(String),
 }
 
 /// Serde also accepts positional arrays for structs. Require an object at both

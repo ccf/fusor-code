@@ -3215,7 +3215,16 @@ async fn the_destinations_line_names_the_access() {
                 ))
             })),
         ));
-        l.text.destinations = |lead, _, label| format!("{lead} via {label:?}");
+        l.critic = crate::CriticChoice::Active(crate::CriticRole {
+            model: model(OpenAi, "gpt-6.3-astra"),
+            source: "--critic-model".into(),
+            access: fusor_protocol::Access::Plan,
+            depth: fusor_protocol::critic::Depth::Context,
+        });
+        l.text.destinations = |lead, _, label, critic| {
+            let access = critic.unwrap().access;
+            format!("{lead} via {label:?}, critic via {access:?}")
+        };
         let mut c = answered(l).await;
         if paid {
             c.app.on_plan_stops(fusor_supervisor::PlanStops {
@@ -3237,17 +3246,23 @@ async fn the_destinations_line_names_the_access() {
         assert_eq!(warning.contains('$'), paid);
         confirm(&mut c);
         let label = if paid { "Key" } else { "Plan" };
+        let access = if paid { "Metered" } else { "Plan" };
+        let payer = if paid { "API key" } else { "ChatGPT plan" };
         c.send("/status");
         assert!(has(
             &c.committed(),
-            &format!("code will go to: openai:{LUNA} via {label}")
+            &format!("Critic: GPT-6.3 Astra · OpenAI {payer} · context")
+        ));
+        assert!(has(
+            &c.committed(),
+            &format!("code will go to: openai:{LUNA} via {label}, critic via {access}")
         ));
         c.send("next");
         c.idle().await;
         c.send("/status");
         assert!(has(
             &c.committed(),
-            &format!("code goes to: openai:{LUNA} via {label}")
+            &format!("code goes to: openai:{LUNA} via {label}, critic via {access}")
         ));
         assert!(e.store.read_log(&c.id).unwrap().iter().any(|r| matches!(
             &r.event, LogEvent::ModelSwitch { confirmed: true, estimate_usd, .. }

@@ -181,9 +181,9 @@ fn main() -> ExitCode {
             LandCommand::Revert { landing } => land_cmd::revert(landing.as_deref()),
         },
         None if cli.run.print.is_some()
-            && (cli.run.continue_session || cli.run.resume.is_some()) =>
+            && (cli.run.continue_session || matches!(cli.run.resume, Some(None))) =>
         {
-            eprintln!("fusor: --continue and --resume are for the interactive session, not -p");
+            eprintln!("fusor: to resume in -p, specify --resume <session-id>");
             exit::USAGE
         }
         None if cli.run.print.is_some() => headless::run(cli.run),

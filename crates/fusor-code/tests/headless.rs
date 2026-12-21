@@ -2744,6 +2744,17 @@ fn critic_controls_never_enable_review_and_none_overrides_a_lower_model() {
         env.respond(end_turn("hello", usage(10, 0, 0, 5)));
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{source}: {out:?}");
+        let err = stderr_of(&out);
+        let off = line_starting(&err, "fusor: Critic    None");
+        assert!(
+            off.ends_with(match source {
+                "local" => ".fusor/settings.local.json",
+                "flag" => "--critic-model",
+                _ => "built-in default",
+            }),
+            "{err}"
+        );
+        assert!(err.find(off.as_str()).unwrap() < err.find("sending code to").unwrap());
         assert_eq!(out.stdout, b"hello\n");
         assert_eq!(env.requests().len(), 1);
     }
@@ -2951,4 +2962,188 @@ fn critic_never_reinterprets_a_refused_alias_as_the_builtin_model() {
     let out = run("anthropic:claude-fable-5-2");
     assert!(stderr_of(&out).contains(CRITIC_UNAVAILABLE), "{out:?}");
     assert!(env.requests().is_empty());
+}
+
+#[test]
+fn trusted_astra_disclosure_precedes_the_staged_refusal() {
+    let env = Env::new();
+    let dir = env.repo_path().join(".fusor");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
+    let out = env
+        .fusor()
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(["-p", "hello", "--trust", "--model", "opus", "--no-delegate"])
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    let block = "fusor: Lead      Opus 5.5       --model               Anthropic API key
+fusor: Sidekick  None           --no-delegate
+fusor: Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key
+fusor: sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)";
+    assert!(err.contains(block), "{err}");
+    assert!(err.find(block).unwrap() < err.find(CRITIC_UNAVAILABLE).unwrap());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        env.requests().is_empty() && env.openai_requests().is_empty() && env.sessions().is_empty()
+    );
+}
+
+#[test]
+fn two_routed_vendors_are_named_in_the_critic_preview() {
+    let env = Env::new();
+    let out = env
+        .fusor()
+        .env("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY)
+        .args([
+            "-p",
+            "hello",
+            "--trust",
+            "--no-delegate",
+            "--model",
+            "openrouter:anthropic/claude-opus-5.5",
+            "--critic-model",
+            "openrouter:openai/gpt-6-luna",
+        ])
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    assert!(err.contains(CRITIC_UNAVAILABLE), "{err}");
+    assert!(
+        line_starting(&err, "fusor: Lead ").contains("Anthropic through OpenRouter API key"),
+        "{err}"
+    );
+    assert!(
+        line_starting(&err, "fusor: Critic    ").contains("OpenAI through OpenRouter API key"),
+        "{err}"
+    );
+    assert!(err.contains("openrouter (lead anthropic/claude-opus-5.5, critic openai/gpt-6-luna from --critic-model, API key)"), "{err}");
+    assert!(env.openrouter_requests().is_empty() && env.sessions().is_empty());
+}
+
+#[test]
+fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
+    use fusor_protocol::critic::{Depth, Limits, Request, RoundKey, Work};
+    use fusor_protocol::{Access, Effort, LogEvent, ModelRef, ProviderId, task::TaskId};
+    use fusor_store::SessionStore;
+    let env = Env::new();
+    env.respond_then(
+        end_turn("first answer", usage(10, 0, 0, 5)),
+        end_turn("second answer", usage(10, 0, 0, 5)),
+    );
+    let first = env
+        .fusor()
+        .args(["-p", "first", "--trust", "--no-delegate", "--model", "opus"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let dir = env.lead_dir();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let id = name.parse().unwrap();
+    let store = SessionStore::open(&env.fusor_dir()).unwrap();
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    let blob = store.put_blob(&lock, b"private review evidence").unwrap();
+    for work in [Work::Request { seq: 1, block: 1 }, Work::Task(TaskId(3))] {
+        store
+            .append(
+                &lock,
+                &LogEvent::CriticStarted {
+                    work,
+                    baseline: None,
+                    checkpoint: None,
+                    rounds: 1,
+                },
+            )
+            .unwrap();
+        let request = Request {
+            key: RoundKey {
+                lead_session: name.into(),
+                work,
+                round: 1,
+            },
+            attempt: 1,
+            revision: None,
+            depth: Depth::Context,
+            limits: Limits::default(),
+            context_percent: 75,
+            window: 128_000,
+            effort: Effort::High,
+            model: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6.3-astra".into(),
+            },
+            route: "openai".into(),
+            access: Access::Metered,
+            omissions: String::new(),
+            instructions: blob.clone(),
+            message: blob.clone(),
+            content_sha256: blob.sha256.clone(),
+            evidence_sha256: blob.sha256.clone(),
+        };
+        store
+            .append(
+                &lock,
+                &LogEvent::CriticRequested {
+                    request: Box::new(request),
+                },
+            )
+            .unwrap();
+    }
+    drop(lock);
+    let old = env.log().len();
+    // Resume repairs this tail. The stream must include the whole first
+    // new line without printing anything from before the restart.
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("log.jsonl"))
+        .unwrap()
+        .write_all(br#"{"seq":"#)
+        .unwrap();
+    let out = env
+        .fusor()
+        .args([
+            "-p",
+            "second",
+            "--trust",
+            "--no-delegate",
+            "--resume",
+            name,
+            "--output-format",
+            "stream-json",
+        ])
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.matches("Critic round 1 was interrupted.").count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("Critic round 1 for t3 was interrupted.")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(err.matches("fusor: sending code to ").count(), 1, "{err}");
+    let lines = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines[0]["event"]["type"], "session_resumed");
+    assert_eq!(&lines[..lines.len() - 1], &env.log()[old..]);
+    let result = lines.last().unwrap();
+    assert_eq!(result["result"], "second answer");
+    assert_eq!(result["session_id"], name);
+    assert_eq!(env.requests().len(), 2);
+    assert!(
+        body(&env.requests()[1])["messages"]
+            .to_string()
+            .contains("first answer")
+    );
+    assert!(env.openai_requests().is_empty());
 }
