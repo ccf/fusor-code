@@ -1936,6 +1936,116 @@ mod resume {
         assert!(!sent.contains("example.invalid"), "{sent}");
     }
 
+    /// Whatever the machine does between two checks, the live session and a resume agree
+    /// on which of them belong to the takeover.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_takeover_keeps_its_checks_until_it_ends_live_and_after_a_resume() {
+        use fusor_supervisor::machine::Event as E;
+
+        let both: &[&str] = &["exit 17", "exit 18"];
+        let cases: [(&[E], S, &[&str]); 12] = [
+            // Suspended, then back in the same takeover.
+            (&[E::RunLimit, E::UserAnswered], S::Takeover, both),
+            (&[E::ProviderLimit, E::LimitLifted], S::Takeover, both),
+            (
+                &[E::ProviderLimit, E::RunLimit, E::UserAnswered],
+                S::Takeover,
+                both,
+            ),
+            // Its gates sent it back.
+            (&[E::TakeoverDone, E::TakeoverGatesFail], S::Takeover, both),
+            (&[E::TakeoverDone, E::TakeoverGatesInfra], S::Takeover, both),
+            (
+                &[
+                    E::TakeoverDone,
+                    E::RunLimit,
+                    E::UserAnswered,
+                    E::TakeoverGatesFail,
+                ],
+                S::Takeover,
+                both,
+            ),
+            // Still suspended when the session ends.
+            (&[E::RunLimit], S::Parked, &["exit 17"]),
+            (&[E::ProviderLimit], S::Waiting, &["exit 17"]),
+            // It ended. A later takeover of the task starts afresh.
+            (
+                &[
+                    E::TakeoverDone,
+                    E::TakeoverGatesPass,
+                    E::MergeConflict,
+                    E::TakeOver,
+                ],
+                S::Takeover,
+                &["exit 18"],
+            ),
+            (&[E::TakeoverCannot], S::Abandoned, &[]),
+            (&[E::Cancel], S::Cancelled, &[]),
+            (&[E::RunLimit, E::UserCancelled], S::Cancelled, &[]),
+        ];
+        let checked = cases.into_iter().map(|(moves, state, kept)| async move {
+            for resumed in [false, true] {
+                let what = format!("{moves:?}, resumed: {resumed}");
+                let critic = critic_provider(&[NO_ISSUES]);
+                let h = H::new(context_options(&critic)).await;
+                blocked_edit(&h, "t1").await;
+                let take = json!({"action":"take_over","task":"t1"});
+                assert!(!h.tool("TaskReview", take).await.is_error);
+                let dir = h.task_dir(1).join("work");
+                let run = |exit: u8| {
+                    let command = format!("cd {} && exit {exit}", dir.display());
+                    call(&format!("run{exit}"), "Bash", json!({"command":command}))
+                };
+                let (sup, seen) = (h.sup.clone(), what.clone());
+                h.router.before("lead", 2, move || {
+                    assert_eq!(sup.move_for_tests(TaskId(1), moves), Some(state), "{seen}");
+                });
+                let mut script = vec![run(17)];
+                if state == S::Takeover {
+                    script.push(run(18));
+                }
+                if state == S::Takeover && !resumed {
+                    script.extend(finish_script("t1", None));
+                } else {
+                    script.extend([
+                        call("skip", "TaskReview", json!({"action":"skip_critic"})),
+                        end("waiting"),
+                        end("later"),
+                    ]);
+                }
+                h.router.lead_script(script);
+                let mut lead = h.lead_session();
+                lead.run("check it".into(), Default::default()).await;
+                let (h, mut lead) = if resumed {
+                    drop(lead);
+                    h.sup.end_run(RunEnd::Quit).await;
+                    let h = resume_with_opts(h, true, |_| {}, context_options(&critic)).await;
+                    let lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+                    (h, lead)
+                } else {
+                    (h, lead)
+                };
+                if resumed || state != S::Takeover {
+                    let (commands, gaps) = lead.reviews().takeover_commands(TaskId(1));
+                    assert_eq!(commands.len(), kept.len(), "{what}");
+                    assert!(!gaps.unmatched && !gaps.before_resume, "{what}");
+                }
+                if resumed && h.sup.task_state(TaskId(1)) == Some(S::Takeover) {
+                    h.router.lead_script(finish_script("t1", None));
+                    lead.run("finish the task".into(), Default::default()).await;
+                } else if state != S::Takeover {
+                    continue;
+                }
+                assert_eq!(critic.requests().len(), 1, "{what}");
+                let sent = request_text(&critic.requests()[0]);
+                for exit in both {
+                    assert_eq!(sent.contains(exit), kept.contains(exit), "{what}: {sent}");
+                }
+            }
+        });
+        futures::future::join_all(checked).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_landing_in_the_project_does_not_date_the_checks_of_a_takeover() {
         for resumed in [false, true] {

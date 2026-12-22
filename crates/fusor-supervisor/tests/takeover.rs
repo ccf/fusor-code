@@ -507,7 +507,8 @@ async fn a_parked_takeover_is_not_charged() {
     use fusor_provider::retry::Clock;
     futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(700))).unwrap();
     assert_eq!(
-        h.sup.user_answered_for_tests(TaskId(1)),
+        h.sup
+            .move_for_tests(TaskId(1), &[fusor_supervisor::machine::Event::UserAnswered]),
         Some(TaskState::Takeover)
     );
     assert_eq!(

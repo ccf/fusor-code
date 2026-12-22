@@ -59,6 +59,13 @@ pub(crate) fn task_of(root: &Path) -> Option<TaskId> {
     root.parent()?.file_name()?.to_str()?.parse().ok()
 }
 
+/// Whether a task moved here has left its takeover. Failed gates return it to
+/// the same one, and so does a task that was only waiting or parked.
+fn ends_takeover(to: TaskState) -> bool {
+    use TaskState::{Parked, Takeover, TakeoverGates, Waiting};
+    !matches!(to, Takeover | TakeoverGates | Parked | Waiting)
+}
+
 impl Rounds {
     pub(crate) fn observe_command(&self, task: TaskId, record: RecordedCommand, ran: &Ran) {
         self.book()
@@ -89,14 +96,17 @@ impl Rounds {
             .unwrap_or_default()
     }
 
-    pub fn clear_takeover_commands(&self, task: TaskId) {
-        self.book().observed.remove(&task);
+    /// Forget a takeover's commands once a move ends it.
+    pub fn task_moved(&self, task: TaskId, to: TaskState) {
+        if ends_takeover(to) {
+            self.book().observed.remove(&task);
+        }
     }
 }
 
 impl Book {
     /// Only the open request needs its earlier commands. A takeover can
-    /// outlive a request or be parked between runs. Its journal entries say
+    /// outlive a request or be suspended between runs. Its journal entries say
     /// which records belong to the current one.
     pub(crate) fn restore_calls(
         &mut self,
@@ -107,11 +117,11 @@ impl Book {
     ) {
         let mut starts = HashMap::new();
         for entry in store.read_journal(id).unwrap_or_default() {
-            if let JournalEntry::TaskMoved { task, from, to, .. } = entry.entry {
-                if to == TaskState::Takeover && from != TaskState::Parked {
-                    starts.insert(task, entry.ts);
-                } else if from == TaskState::Takeover && to != TaskState::Parked {
+            if let JournalEntry::TaskMoved { task, to, .. } = entry.entry {
+                if ends_takeover(to) {
                     starts.remove(&task);
+                } else if to == TaskState::Takeover {
+                    starts.entry(task).or_insert(entry.ts);
                 }
             }
         }
