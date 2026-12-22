@@ -355,6 +355,12 @@ lead and you use Haiku locally, the shared lead stays Astra. If the
 shared file leaves a field unset, `fusor init` proposes sharing your
 local choice for it. The preview and result explain both cases.
 
+If you or the repository chose a critic, `fusor init` shares its full
+name, or `auto` or `"none"` as written. Otherwise it leaves the critic
+unset. It never shares your critic's depth, limits or number of rounds.
+It leaves out a critic that matches the shared lead and explains why.
+If the shared file already names one, it stays and `fusor init` says so.
+
 Fusor resolves both roles even before the first commit, when a sidekick
 can scout and edit. Only an explicit solo choice saves `"none"` for the
 sidekick. If you cannot run a shared model, `fusor init` leaves that role
@@ -365,8 +371,7 @@ If the settings and ignore rule are already in place, repeating a
 successful save also succeeds.
 
 Here is an example with comments. Fusor writes ordinary JSON without comments.
-The critic is off unless you name a model or `auto`. `fusor init` does not write this
-role yet, so add it by hand.
+The critic is off unless a file or flag names a model or `auto`.
 
 ```jsonc
 {
@@ -486,6 +491,10 @@ for a new chat. You can pass the same settings file and model flags you
 plan to use at launch. The sidekick row shows the chosen model or `none`
 and explains any problem resolving that role. Use `--no-delegate` to
 inspect a solo run.
+
+The `critic.model` row shows the critic for a new chat, or `none`. With
+`auto` it also says why Fusor picked that model. Each limit, such as
+`critic.rounds`, has its own source.
 
 In a trusted folder, `delegation.scouting` tells you whether the sidekick
 can answer questions about live files. Check `delegation.privateQuery`

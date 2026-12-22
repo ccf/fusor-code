@@ -43,6 +43,9 @@ fn model(role: &Result<Role, String>) -> Value {
             {
                 source.push_str(&format!(" ({reason})"));
             }
+            if let Some(explanation) = &role.automatic {
+                entry["note"] = json!(explanation);
+            }
             if let Some(check) = role.check {
                 entry["check"] = json!(check);
             }
@@ -74,7 +77,9 @@ pub(super) fn settings(
     let mut out = json!({
         "lead.model": model(&roles.lead),
         "sidekick.model": model(&roles.sidekick),
+        "critic.model": model(&roles.critic),
     });
+    critic_controls(&mut out, s, flags);
     model_settings(&mut out, s, flags, roles);
     out["maxBudgetUsd"] = budget(s, flags);
     permissions(&mut out, s, flags, invalid);
@@ -239,6 +244,25 @@ fn model_settings(out: &mut Value, s: &MergedSettings, flags: &Options, roles: &
     } else {
         row(Value::Null, &Source::Default)
     };
+}
+
+fn critic_controls(out: &mut Value, s: &MergedSettings, flags: &Options) {
+    let controls = flags.critic.controls(s);
+    let depth = match controls.depth {
+        headless::CriticDepth::Context => "context",
+        headless::CriticDepth::Diff => "diff",
+    };
+    let values = [
+        json!(depth),
+        json!(controls.timeout.as_secs()),
+        json!(controls.context_percent),
+        json!(controls.rounds),
+        json!(controls.reply.max_findings),
+        json!(controls.reply.max_problem_chars),
+    ];
+    for ((pointer, flag, set), value) in flags.critic.control_flags().into_iter().zip(values) {
+        out[pointer[1..].replace('/', ".")] = row(value, &source(s, pointer, flag, set));
+    }
 }
 
 fn budget(s: &MergedSettings, flags: &Options) -> Value {

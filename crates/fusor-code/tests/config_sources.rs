@@ -3,7 +3,7 @@ mod common;
 
 use std::fs;
 
-use common::{Env, TEST_KEY, end_turn, usage};
+use common::{Env, OPENAI_TEST_KEY, TEST_KEY, end_turn, usage};
 use serde_json::{Value, json};
 
 fn report(env: &Env, args: &[&str]) -> Value {
@@ -540,4 +540,368 @@ fn landing_note_explains_automatic_chat_landings_and_unattended_holds() {
         "{note}"
     );
     assert!(note.contains("-p holds unless --land in-place"), "{note}");
+}
+
+const CRITIC_CONTROLS: [(&str, &str, i64); 5] = [
+    ("critic.timeoutSeconds", "--critic-timeout-seconds", 300),
+    ("critic.contextPercent", "--critic-context-percent", 75),
+    ("critic.rounds", "--critic-rounds", 1),
+    ("critic.maxFindings", "--critic-max-findings", 32),
+    ("critic.maxProblemChars", "--critic-max-problem-chars", 2000),
+];
+
+/// The settings report as text, with the whitespace between columns collapsed.
+fn text_rows(env: &Env, args: &[&str]) -> Vec<String> {
+    let out = env
+        .fusor()
+        .arg("config")
+        .args(args)
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn a_repository_critic_and_its_default_controls_name_their_sources() {
+    let env = Env::git(&[(
+        ".fusor/settings.json",
+        r#"{"critic":{"model":"astra","depth":"diff","rounds":2}}"#,
+    )]);
+    // Before trust the repository chooses nothing.
+    let rows = text_rows(&env, &[]);
+    assert!(rows.contains(&"critic.model none built-in default".into()));
+    trust(&env);
+    let rows = text_rows(&env, &[]);
+    for row in [
+        "critic.model openai:gpt-6.3-astra .fusor/settings.json",
+        // Folder controls are refused, as they are at launch.
+        "critic.depth context built-in default",
+        "critic.timeoutSeconds 300 built-in default",
+        "critic.contextPercent 75 built-in default",
+        "critic.rounds 1 built-in default",
+        "critic.maxFindings 32 built-in default",
+        "critic.maxProblemChars 2000 built-in default",
+    ] {
+        assert!(rows.contains(&row.to_owned()), "{row}: {rows:#?}");
+    }
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn each_critic_control_has_its_own_source_and_never_turns_the_critic_on() {
+    let env = Env::git(&[(
+        "extra.json",
+        r#"{"critic":{"rounds":2,"maxFindings":5,"depth":"context"}}"#,
+    )]);
+    trust(&env);
+    env.write_fusor_settings(json!({"critic":{
+        "depth":"diff","timeoutSeconds":20,"contextPercent":50,"rounds":1,
+        "maxFindings":9,"maxProblemChars":80
+    }}));
+    let personal = env.fusor_dir().join("settings.json");
+    let source = |doc: &Value, key: &str| doc["effective"][key]["source"].clone();
+    let doc = report(&env, &[]);
+    let effective = &doc["effective"];
+    assert_eq!(effective["critic.model"]["value"], "none");
+    assert_eq!(effective["critic.model"]["source"], "built-in default");
+    assert_eq!(effective["critic.depth"]["value"], "diff");
+    for (key, value) in [
+        ("critic.timeoutSeconds", 20),
+        ("critic.contextPercent", 50),
+        ("critic.rounds", 1),
+        ("critic.maxFindings", 9),
+        ("critic.maxProblemChars", 80),
+    ] {
+        assert_eq!(effective[key]["value"], value, "{key}");
+        assert_eq!(effective[key]["file"], json!(personal), "{key}");
+    }
+    let doc = report(&env, &["--settings", "extra.json", "--critic-rounds", "1"]);
+    assert_eq!(doc["effective"]["critic.rounds"]["value"], 1);
+    assert_eq!(source(&doc, "critic.rounds"), "--critic-rounds");
+    assert_eq!(doc["effective"]["critic.maxFindings"]["value"], 5);
+    assert_eq!(source(&doc, "critic.maxFindings"), "--settings");
+    assert_eq!(doc["effective"]["critic.depth"]["value"], "context");
+    assert_eq!(source(&doc, "critic.maxProblemChars"), json!(personal));
+    // A flag is the source even when it repeats the value it replaces.
+    env.write_fusor_settings(json!({}));
+    for (key, flag, default) in CRITIC_CONTROLS {
+        let doc = report(&env, &[flag, &default.to_string()]);
+        assert_eq!(doc["effective"][key]["value"], default, "{key}");
+        assert_eq!(source(&doc, key), flag);
+        assert_eq!(doc["effective"]["critic.model"]["value"], "none");
+    }
+    let doc = report(&env, &["--critic-depth", "context"]);
+    assert_eq!(source(&doc, "critic.depth"), "--critic-depth");
+}
+
+#[test]
+fn critic_choices_skips_and_reasons_agree_with_launch() {
+    let env = Env::git(&[]);
+    trust(&env);
+    env.respond(end_turn("done", usage(10, 0, 0, 5)));
+    let root = env.repo_path();
+    fs::create_dir(root.join(".fusor")).unwrap();
+    let named = |name: &str| (!name.is_empty()).then(|| json!({"critic":{"model":name}}));
+    // Personal, shared, local, --settings, flag. An OpenAI key only where asked.
+    for (names, openai, shown, value, source, skips) in [
+        (
+            ["", "", "", "", ""],
+            true,
+            "None",
+            "none",
+            "built-in default",
+            0,
+        ),
+        (
+            ["fable", "", "", "", ""],
+            true,
+            "Fable 5.2",
+            "anthropic:claude-fable-5-2",
+            "settings.json",
+            0,
+        ),
+        (
+            ["fable", "astra", "", "", ""],
+            true,
+            "GPT-6.3 Astra",
+            "openai:gpt-6.3-astra",
+            ".fusor/settings.json",
+            0,
+        ),
+        (
+            ["fable", "astra", "none", "", ""],
+            true,
+            "None",
+            "none",
+            ".fusor/settings.local.json",
+            0,
+        ),
+        (
+            ["", "astra", "none", "fable", ""],
+            true,
+            "Fable 5.2",
+            "anthropic:claude-fable-5-2",
+            "--settings",
+            0,
+        ),
+        (
+            ["", "astra", "", "fable", "none"],
+            true,
+            "None",
+            "none",
+            "--critic-model",
+            0,
+        ),
+        (
+            ["", "auto", "", "", ""],
+            true,
+            "GPT-6.3 Astra",
+            "openai:gpt-6.3-astra",
+            ".fusor/settings.json",
+            0,
+        ),
+        (
+            ["", "auto", "", "", ""],
+            false,
+            "Fable 5.2",
+            "anthropic:claude-fable-5-2",
+            ".fusor/settings.json",
+            0,
+        ),
+        // No key, no price, the lead itself, then the personal choice.
+        (
+            ["fable", "astra", "", "", ""],
+            false,
+            "Fable 5.2",
+            "anthropic:claude-fable-5-2",
+            "settings.json",
+            1,
+        ),
+        (
+            ["fable", "best", "openai:unpriced", "", ""],
+            true,
+            "Fable 5.2",
+            "anthropic:claude-fable-5-2",
+            "settings.json",
+            2,
+        ),
+        (
+            ["", "astra", "opus", "", ""],
+            false,
+            "None",
+            "none",
+            "built-in default",
+            2,
+        ),
+    ] {
+        let [personal, shared, local, extra, flag] = names;
+        env.write_fusor_settings(named(personal).unwrap_or(json!({})));
+        for (file, name) in [
+            (".fusor/settings.json", shared),
+            (".fusor/settings.local.json", local),
+            ("extra.json", extra),
+        ] {
+            fs::write(
+                root.join(file),
+                named(name).unwrap_or(json!({})).to_string(),
+            )
+            .unwrap();
+        }
+        let mut args = vec!["--model", "opus", "--no-delegate", "--critic-depth", "diff"];
+        if !extra.is_empty() {
+            args.extend(["--settings", "extra.json"]);
+        }
+        if !flag.is_empty() {
+            args.extend(["--critic-model", flag]);
+        }
+        let run = |command: &[&str]| {
+            let mut cmd = env.fusor();
+            if openai {
+                cmd.env("OPENAI_API_KEY", OPENAI_TEST_KEY);
+            }
+            let out = cmd.args(command).args(&args).output().unwrap();
+            assert!(out.status.success(), "{names:?}: {out:?}");
+            (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        let doc: Value = serde_json::from_str(&run(&["config", "--json"]).0).unwrap();
+        let entry = &doc["effective"]["critic.model"];
+        assert_eq!(entry["value"], value, "{names:?}: {entry}");
+        assert!(
+            entry["source"].as_str().unwrap().ends_with(source),
+            "{names:?}: {entry}"
+        );
+        assert!(entry.get("error").is_none(), "{names:?}: {entry}");
+        let launched = run(&["-p", "hello"]).1;
+        let line = launched
+            .lines()
+            .find_map(|l| l.strip_prefix("fusor: Critic "))
+            .unwrap_or_else(|| panic!("{names:?}: {launched}"));
+        assert!(
+            line.trim_start().starts_with(shown) && line.contains(source),
+            "{names:?}: {line}"
+        );
+        if let Some(note) = entry["note"].as_str() {
+            assert!(
+                launched.contains(&format!("fusor: {note}\n")),
+                "{note}: {launched}"
+            );
+        }
+        assert_eq!(
+            entry["note"].is_string(),
+            shared == "auto",
+            "{names:?}: {entry}"
+        );
+        let skipped = doc["skipped_models"].as_array().unwrap();
+        assert_eq!(skipped.len(), skips, "{names:?}: {skipped:#?}");
+        let (text, _) = run(&["config"]);
+        for skip in skipped {
+            assert_eq!(skip["role"], "critic");
+            assert_eq!(skip["using"], *entry);
+            let reason = skip["reason"].as_str().unwrap();
+            assert!(
+                launched.contains(&format!("fusor: {reason}\n")),
+                "{reason}: {launched}"
+            );
+            assert!(text.contains(reason), "{text}");
+        }
+        assert_eq!(text.contains("Skipped critic choice"), skips > 0, "{text}");
+        assert_eq!(text.contains("Nothing was skipped."), skips == 0, "{text}");
+    }
+    // Reports and an unchanged checkout ask no critic anything.
+    assert!(env.openai_requests().is_empty());
+}
+
+#[test]
+fn a_critic_that_stops_launch_is_explained_with_the_same_reason() {
+    let env = Env::git(&[]);
+    trust(&env);
+    env.write_fusor_settings(json!({"critic":{"model":"claude-missing"}}));
+    for (args, value, reason) in [
+        (&[][..], json!("anthropic:claude-missing"), "has no price"),
+        (
+            &["--critic-model", "best[1M]"],
+            json!("anthropic:claude-opus-5-5[1m]"),
+            "must be different from the lead",
+        ),
+        (
+            &["--critic-model", "openrouter:anthropic/claude-opus-5.5"],
+            json!("openrouter:anthropic/claude-opus-5.5"),
+            "must be different from the lead",
+        ),
+        (
+            &["--critic-model", "astra"],
+            json!("openai:gpt-6.3-astra"),
+            "cannot run because no OpenAI API key was found",
+        ),
+        (
+            &["--critic-model", "no such model"],
+            Value::Null,
+            "no such model",
+        ),
+    ] {
+        let doc = report(&env, &[&["--model", "opus"][..], args].concat());
+        let entry = &doc["effective"]["critic.model"];
+        assert_eq!(entry["value"], value, "{entry}");
+        assert!(entry["error"].as_str().unwrap().contains(reason), "{entry}");
+        if entry["value"].is_null() {
+            assert_eq!(entry["source"], "unresolved");
+        } else if !args.is_empty() {
+            assert_eq!(entry["source"], "--critic-model");
+        }
+        // The pair stays in the report. Only the critic failed.
+        assert_eq!(
+            doc["effective"]["lead.model"]["value"],
+            "anthropic:claude-opus-5-5"
+        );
+        let out = env
+            .fusor()
+            .args(["-p", "hello", "--model", "opus", "--no-delegate"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains(entry["error"].as_str().unwrap()),
+            "{entry}: {err}"
+        );
+    }
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn a_critic_waits_for_a_lead_but_an_explicit_none_does_not() {
+    let env = Env::git(&[]);
+    trust(&env);
+    let read = |name: &str| {
+        env.write_fusor_settings(json!({"critic":{"model":name}}));
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .args(["config", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(doc["effective"]["lead.model"]["error"].is_string());
+        doc["effective"]["critic.model"].clone()
+    };
+    for name in ["auto", "fable"] {
+        let entry = read(name);
+        assert!(entry["value"].is_null(), "{entry}");
+        assert!(entry["error"].as_str().unwrap().contains("lead"), "{entry}");
+    }
+    let entry = read("none");
+    assert_eq!(entry["value"], "none");
+    assert_eq!(entry["file"], json!(env.fusor_dir().join("settings.json")));
 }

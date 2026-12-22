@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Output;
 
-use common::{Env, TEST_KEY};
+use common::{Env, OPENAI_TEST_KEY, OPENROUTER_TEST_KEY, TEST_KEY};
 use serde_json::{Value, json};
 
 const SHARED: &str = ".fusor/settings.json";
@@ -718,4 +718,249 @@ fn a_nested_worktree_gitignore_can_supply_the_local_rule() {
     init(&env, 0);
     assert!(!env.repo_path().join(".gitignore").exists());
     env.git_cmd(&["check-ignore", "--quiet", "--no-index", LOCAL]);
+}
+
+fn shared(env: &Env) -> Value {
+    serde_json::from_slice(&fs::read(env.repo_path().join(SHARED)).unwrap()).unwrap()
+}
+
+#[test]
+fn a_deliberate_critic_is_shared_by_full_name_without_any_personal_limit() {
+    for (choice, saved) in [
+        ("fable", "anthropic:claude-fable-5-2"),
+        ("best[1m]", "anthropic:claude-sonnet-5-5[1m]"),
+        ("auto", "auto"),
+        ("none", "none"),
+    ] {
+        let env = trusted(&[]);
+        env.write_fusor_settings(json!({
+            "modelAliases":{"opus":"claude-sonnet-5-5"},
+            "lead":{"model":"anthropic:claude-opus-5-5"},
+            "critic":{"model":choice,"depth":"diff","timeoutSeconds":20,"contextPercent":50,
+                "rounds":2,"maxFindings":9,"maxProblemChars":80},
+            "maxBudgetUsd":8
+        }));
+        let text = init(&env, 0);
+        assert!(
+            text.contains(&format!("critic.model: \"{saved}\"")),
+            "{text}"
+        );
+        let doc = shared(&env);
+        assert_eq!(doc["critic"], json!({"model":saved}));
+        assert!(doc.get("maxBudgetUsd").is_none());
+        let bytes = fs::read(env.repo_path().join(SHARED)).unwrap();
+        assert!(init(&env, 0).contains("Nothing needed changing"));
+        assert_eq!(fs::read(env.repo_path().join(SHARED)).unwrap(), bytes);
+        assert_eq!(
+            fs::read_to_string(env.repo_path().join(".gitignore")).unwrap(),
+            format!("{IGNORE}\n")
+        );
+        assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+    }
+}
+
+#[test]
+fn an_inherited_critic_stays_out_of_the_shared_file() {
+    let env = trusted(&[(SHARED, r#"{"critic":{"future":1}}"#)]);
+    // Controls alone choose no critic.
+    env.write_fusor_settings(json!({"critic":{"rounds":2}}));
+    let text = init(&env, 0);
+    assert!(!text.contains("critic"), "{text}");
+    assert_eq!(shared(&env)["critic"], json!({"future":1}));
+}
+
+#[test]
+fn a_local_critic_fills_a_gap_but_never_replaces_the_shared_one() {
+    let before = r#"{"z":1,"critic":{"note":"keep","model":"fable"},"a":2}"#;
+    let env = trusted(&[(SHARED, before), (LOCAL, r#"{"critic":{"model":"none"}}"#)]);
+    let file = env.repo_path().join(SHARED);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let text = init(&env, 0);
+    let kept =
+        r#"critic.model: local override "none" stays local. Shared choice "fable" unchanged."#;
+    assert_eq!(text.matches(kept).count(), 2, "{text}");
+    let doc = shared(&env);
+    assert_eq!(doc["critic"], json!({"note":"keep","model":"fable"}));
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    fs::write(&file, r#"{"z":1,"critic":{"note":"keep"},"a":2}"#).unwrap();
+    let text = init(&env, 0);
+    let filled = r#"critic.model: local value "none" becomes the shared choice."#;
+    assert_eq!(text.matches(filled).count(), 2, "{text}");
+    let doc = shared(&env);
+    assert_eq!(doc["critic"], json!({"note":"keep","model":"none"}));
+    let keys: Vec<_> = doc.as_object().unwrap().keys().take(3).collect();
+    assert_eq!(keys, ["z", "critic", "a"]);
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::read_to_string(env.repo_path().join(LOCAL)).unwrap(),
+        r#"{"critic":{"model":"none"}}"#
+    );
+}
+
+#[test]
+fn an_unavailable_shared_critic_is_kept_instead_of_the_personal_fallback() {
+    for (name, reason) in [
+        ("astra", "no OpenAI API key"),
+        ("openai:unknown", "has no price"),
+        ("opus", "must be different from the lead"),
+    ] {
+        let before = json!({"critic":{"model":name}}).to_string();
+        let env = trusted(&[(SHARED, &before)]);
+        env.write_fusor_settings(json!({"lead":{"model":"opus"},"critic":{"model":"fable"}}));
+        let text = init(&env, 0);
+        let kept = format!("critic.model unchanged ({name}).");
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.contains(&kept) && l.contains(reason))
+                .count(),
+            2,
+            "{text}"
+        );
+        let doc = shared(&env);
+        assert_eq!(doc["critic"]["model"], name);
+        assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5");
+        assert!(!text.contains("fable"), "{text}");
+    }
+}
+
+#[test]
+fn an_unavailable_local_critic_is_explained_and_the_next_choice_is_shared() {
+    let env = trusted(&[(LOCAL, r#"{"critic":{"model":"astra"}}"#)]);
+    env.write_fusor_settings(json!({"critic":{"model":"fable"}}));
+    let text = init(&env, 0);
+    assert!(
+        text.contains("GPT-6.3 Astra from .fusor/settings.local.json cannot run"),
+        "{text}"
+    );
+    assert_eq!(
+        shared(&env)["critic"]["model"],
+        "anthropic:claude-fable-5-2"
+    );
+}
+
+#[test]
+fn a_critic_that_would_match_the_shared_lead_is_left_out() {
+    // A teammate without the local lead would find Fable reviewing itself.
+    for lead in [
+        r#"{"lead":{"model":"fable"}}"#,
+        r#"{"model":"claude-fable-5-2"}"#,
+    ] {
+        let env = trusted(&[(SHARED, lead), (LOCAL, r#"{"lead":{"model":"opus"}}"#)]);
+        env.write_fusor_settings(json!({"critic":{"model":"fable"}}));
+        let text = init(&env, 0);
+        let line = "critic.model not saved. Fable 5.2 must be different from the shared lead.";
+        assert_eq!(text.matches(line).count(), 2, "{text}");
+        assert!(shared(&env).get("critic").is_none());
+    }
+    // The person's own lead and critic already conflict.
+    let env = trusted(&[]);
+    env.write_fusor_settings(json!({"lead":{"model":"opus"},"critic":{"model":"best"}}));
+    let text = init(&env, 0);
+    for line in [
+        "fusor: Critic anthropic:claude-opus-5-5 must be different from the lead.",
+        "critic.model not saved. Opus 5.5 must be different from the shared lead.",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    let doc = shared(&env);
+    assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5");
+    assert!(doc.get("critic").is_none());
+}
+
+#[test]
+fn a_routed_critic_matches_the_shared_lead_with_or_without_a_long_window() {
+    for (lead, critic, suffix) in [("opus[1m]", "opus", "[1m]"), ("opus", "best[1m]", "")] {
+        let env = trusted(&[]);
+        env.write_fusor_settings(json!({"lead":{"model":lead},"critic":{"model":critic}}));
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY)
+            .args(["init", "--yes"])
+            .output()
+            .unwrap();
+        let text = message(out, 0);
+        assert!(
+            text.contains("critic.model not saved."),
+            "{lead}, {critic}: {text}"
+        );
+        let doc = shared(&env);
+        assert_eq!(
+            doc["lead"]["model"],
+            format!("openrouter:anthropic/claude-opus-5.5{suffix}")
+        );
+        assert!(doc.get("critic").is_none(), "{doc}");
+    }
+}
+
+#[test]
+fn a_new_shared_lead_that_matches_the_shared_critic_is_explained() {
+    let line = "critic.model unchanged. Fable 5.2 must be different from the shared lead.";
+    for (critic, local) in [
+        ("fable", r#"{"critic":{"model":"none"}}"#),
+        ("fable", r#"{"critic":{"model":"astra"}}"#),
+        // Only a local lead keeps the shared critic usable here.
+        ("anthropic:claude-fable-5-2", r#"{"lead":{"model":"opus"}}"#),
+    ] {
+        let mut before = json!({"critic":{"model":critic}});
+        if local.contains("lead") {
+            before["lead"] = json!({"model":"anthropic:claude-fable-5-2"});
+        }
+        let env = trusted(&[(SHARED, &before.to_string()), (LOCAL, local)]);
+        env.write_fusor_settings(json!({"lead":{"model":"fable"}}));
+        let out = env
+            .fusor()
+            .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+            .args(["init", "--yes"])
+            .output()
+            .unwrap();
+        let text = message(out, 0);
+        assert_eq!(text.matches(line).count(), 2, "{local}: {text}");
+        assert!(!text.contains("critic.model not saved"), "{text}");
+        let doc = shared(&env);
+        assert_eq!(doc["critic"]["model"], critic);
+        assert_eq!(doc["lead"]["model"], "anthropic:claude-fable-5-2");
+    }
+}
+
+#[test]
+fn a_critic_that_cannot_be_resolved_does_not_stop_the_other_choices() {
+    let env = trusted(&[]);
+    env.write_fusor_settings(json!({"critic":{"model":"no such model"}}));
+    let text = init(&env, 0);
+    assert!(text.contains("critic.model not saved."), "{text}");
+    let doc = shared(&env);
+    assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5");
+    assert!(doc.get("critic").is_none());
+}
+
+#[test]
+fn a_critic_name_holding_a_credential_is_neither_shown_nor_shared() {
+    let env = trusted(&[]);
+    env.write_fusor_settings(json!({"critic":{"model":format!("anthropic:claude-{TEST_KEY}")}}));
+    let text = init(&env, 1);
+    assert!(text.contains("containing a credential"), "{text}");
+    assert!(!env.repo_path().join(SHARED).exists());
+    assert!(!env.repo_path().join(".gitignore").exists());
+}
+
+#[test]
+fn a_critic_choice_is_never_written_through_a_link() {
+    let env = trusted(&[]);
+    env.write_fusor_settings(json!({"critic":{"model":"auto"}}));
+    let personal = env.fusor_dir().join("settings.json");
+    let before = fs::read(&personal).unwrap();
+    fs::create_dir(env.repo_path().join(".fusor")).unwrap();
+    symlink(&personal, env.repo_path().join(SHARED)).unwrap();
+    let text = init(&env, 1);
+    assert!(text.contains("symlink"), "{text}");
+    assert_eq!(fs::read(&personal).unwrap(), before);
+    assert!(!env.repo_path().join(".gitignore").exists());
 }

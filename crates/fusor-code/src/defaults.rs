@@ -22,7 +22,7 @@ use crate::{credentials, exit};
 #[derive(Debug)]
 pub(crate) enum NotSaved {
     NotAnObject(PathBuf),
-    /// `lead` or `sidekick` is in the file and is not an object.
+    /// `lead`, `sidekick` or `critic` is in the file and is not an object.
     KeyNotAnObject(PathBuf, &'static str),
     Io(PathBuf, io::Error),
 }
@@ -33,14 +33,16 @@ pub(crate) fn write_pairing(
     lead: &ModelRef,
     sidekick: &ModelRef,
 ) -> Result<(), NotSaved> {
-    write_models(fusor_dir, Some(lead), Some(sidekick))
+    write_models(fusor_dir, Some(lead), Some(sidekick), None)
 }
 
 /// The one writer of the file. A role given `None` is left exactly as it is stored.
+/// The critic is a full reference, or a deliberate `auto` or `none`.
 pub(crate) fn write_models(
     fusor_dir: &Path,
     lead: Option<&ModelRef>,
     sidekick: Option<&ModelRef>,
+    critic: Option<&str>,
 ) -> Result<(), NotSaved> {
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
@@ -49,14 +51,18 @@ pub(crate) fn write_models(
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
         });
     SettingsLock::acquire(fusor_dir)?.update_settings(&claude_dir, |doc, file| {
-        for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
+        for (key, model) in [
+            ("lead", lead.map(ToString::to_string)),
+            ("sidekick", sidekick.map(ToString::to_string)),
+            ("critic", critic.map(str::to_owned)),
+        ] {
             let Some(model) = model else { continue };
             let entry = doc.entry(key).or_insert_with(|| json!({}));
             // Something else under that name is the person's own text. It is not replaced.
             if !entry.is_object() {
                 return Err(NotSaved::KeyNotAnObject(file.to_owned(), key));
             }
-            entry["model"] = json!(model.to_string());
+            entry["model"] = json!(model);
         }
         Ok(())
     })
@@ -591,7 +597,7 @@ mod tests {
         let file = dir.path().join("settings.json");
         let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
         fs::write(&file, r#"{"lead":{"model":"opus","x":1},"b":2}"#).unwrap();
-        super::write_models(dir.path(), None, Some(&pair.sidekick)).unwrap();
+        super::write_models(dir.path(), None, Some(&pair.sidekick), None).unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(
             saved,
@@ -606,8 +612,23 @@ mod tests {
         assert!(text.find("\"lead\"").unwrap() < text.find("\"b\"").unwrap());
         assert!(text.find("\"b\"").unwrap() < text.find("\"sidekick\"").unwrap());
         fs::write(&file, r#"{"lead":"opus"}"#).unwrap();
-        super::write_models(dir.path(), None, Some(&pair.sidekick)).unwrap();
-        super::write_models(dir.path(), Some(&pair.lead), None).unwrap_err();
+        super::write_models(dir.path(), None, Some(&pair.sidekick), None).unwrap();
+        super::write_models(dir.path(), Some(&pair.lead), None, None).unwrap_err();
+    }
+
+    #[test]
+    fn a_critic_is_saved_beside_its_personal_limits_and_left_alone_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{"critic":{"rounds":2},"b":1}"#).unwrap();
+        let read = || -> Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+        for choice in ["auto", "none", "openai:gpt-6.3-astra"] {
+            super::write_models(dir.path(), None, None, Some(choice)).unwrap();
+            let expected = serde_json::json!({"critic":{"rounds":2,"model":choice},"b":1});
+            assert_eq!(read(), expected);
+            super::write_models(dir.path(), None, None, None).unwrap();
+            assert_eq!(read(), expected);
+        }
     }
 
     #[test]

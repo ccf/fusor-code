@@ -89,6 +89,14 @@ impl Choice {
     }
 }
 
+/// A choice from a source that cannot fall through. Keep the model when it
+/// resolved, so a report can still name it.
+pub(crate) struct Refused {
+    pub source: ModelSource,
+    pub model: Option<ResolvedModel>,
+    pub why: String,
+}
+
 /// Keep the last choice, never the previous payer, depth or round allowance.
 pub(crate) fn recorded(store: &SessionStore, id: &SessionId) -> Result<Option<String>, u8> {
     let log = store.read_log(id).map_err(|e| {
@@ -166,7 +174,7 @@ impl ModelChoices<'_> {
         available: impl Fn(&ModelRef) -> Result<(), String>,
         refused_alias: impl Fn(&str) -> Option<String>,
         skipped: &mut Vec<String>,
-    ) -> Result<(RoleChoice, bool), (ModelSource, String)> {
+    ) -> Result<(RoleChoice, bool), Refused> {
         let check = |model: &ModelRef| {
             if same_model(lead, model) {
                 return Err("must be different from the lead".into());
@@ -191,12 +199,21 @@ impl ModelChoices<'_> {
                 source,
                 label: None,
             })
+        })
+        .map_err(|(source, why)| Refused {
+            source,
+            model: None,
+            why,
         })?;
         if let Some(model) = &choice.model
             && choice.source.folder().is_none()
             && let Err(why) = check(&model.model)
         {
-            return Err((choice.source, format!("{} {why}", model_name(&model.model))));
+            return Err(Refused {
+                source: choice.source,
+                model: choice.model,
+                why,
+            });
         }
         Ok((choice, automatic))
     }
@@ -232,7 +249,11 @@ impl Interactive<'_> {
         notes.extend(skipped.iter().map(|s| safe_line(s, scanner)));
         let (model, source, automatic) = match result {
             Ok((choice, automatic)) => (choice.model, choice.source, automatic),
-            Err((source, why)) => {
+            Err(Refused { source, model, why }) => {
+                let why = model.map_or_else(
+                    || why.clone(),
+                    |m| format!("{} {why}", model_name(&m.model)),
+                );
                 let (_, file) = model_label(None, &source, &self.launch.paths);
                 let reason = safe_line(
                     &format!("Critic from {file}: {}.", why.trim_end_matches('.')),

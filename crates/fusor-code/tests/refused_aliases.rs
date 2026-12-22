@@ -178,3 +178,36 @@ fn an_explicit_literal_with_brackets_does_not_look_up_the_alias() {
     );
     assert!(!err.contains("my fable"), "{err}");
 }
+
+#[test]
+fn the_report_refuses_a_critic_alias_for_the_same_reason_as_launch() {
+    let env = fixture(FABLE, "my fable");
+    let flags = &["--no-delegate", "--critic-model", "fable"];
+    let out = env
+        .fusor()
+        .args(["config", "--json"])
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doc["effective"]["lead.model"]["value"],
+        "anthropic:claude-sonnet-5-5"
+    );
+    let entry = &doc["effective"]["critic.model"];
+    assert!(entry["value"].is_null(), "{entry}");
+    let error = entry["error"].as_str().unwrap();
+    assert!(error.contains(FABLE), "{entry}");
+    let out = launch(&env, flags);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    // Only the report withholds the rejected value.
+    assert!(!error.contains("my fable"), "{entry}");
+    let (alias, _) = error.split_once(" (").unwrap();
+    let (_, reason) = error.split_once(" Fusor skipped").unwrap();
+    assert!(
+        err.contains(alias) && err.contains(reason),
+        "{error}: {err}"
+    );
+}

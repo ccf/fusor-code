@@ -3288,3 +3288,70 @@ fn model_report_can_reject_a_bad_plan_model_name_offline_even_when_priced() {
         "{text}"
     );
 }
+
+#[test]
+fn a_critic_on_a_plan_is_marked_unchecked_and_a_blocked_plan_is_skipped_with_its_reason() {
+    let env = Env::git(&[]);
+    let critic = |name: &str| {
+        set_in_folder(
+            &env,
+            ".fusor/settings.json",
+            "critic",
+            json!({"model":name}),
+        );
+    };
+    critic("astra");
+    // A custom OpenAI URL would itself block a plan.
+    env.write_fusor_settings(
+        json!({"lead":{"model":"opus"},"providers":{"openai":{"auth":"chatgpt"}}}),
+    );
+    assert!(env.fusor().arg("trust").output().unwrap().status.success());
+    // There is no grant yet. A spare key never replaces the plan.
+    for name in ["astra", "auto"] {
+        critic(name);
+        let (report, text) = model_report(&env, true);
+        let entry = &report["effective"]["critic.model"];
+        assert_ne!(entry["value"], "openai:gpt-6.3-astra", "{entry}");
+        assert!(entry.get("check").is_none(), "{entry}");
+        let skipped = report["skipped_models"].as_array().unwrap();
+        assert_eq!(skipped.len(), usize::from(name == "astra"), "{report:#}");
+        if let Some(skip) = skipped.first() {
+            let reason = skip["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with(
+                    "GPT-6.3 Astra from .fusor/settings.json cannot run: No ChatGPT sign-in"
+                ),
+                "{reason}"
+            );
+            assert!(text.contains(reason), "{text}");
+        }
+    }
+    report_sign_in(&env);
+    for name in ["astra", "auto"] {
+        critic(name);
+        for key in [false, true] {
+            let (report, text) = model_report(&env, key);
+            let entry = &report["effective"]["critic.model"];
+            assert_eq!(entry["value"], "openai:gpt-6.3-astra", "{entry}");
+            assert_eq!(entry["source"], ".fusor/settings.json");
+            assert_eq!(entry["check"], PLAN_UNCHECKED);
+            assert!(
+                text.lines()
+                    .any(|l| l.contains("critic.model") && l.contains(PLAN_UNCHECKED)),
+                "{text}"
+            );
+        }
+    }
+    // A fallback from an unlisted lead can change what the critic must differ from.
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "lead",
+        json!({"model":"astra"}),
+    );
+    let (report, _) = model_report(&env, false);
+    let entry = &report["effective"]["critic.model"];
+    assert_ne!(entry["value"], "openai:gpt-6.3-astra", "{entry}");
+    assert_eq!(entry["check"], PLAN_UNCHECKED);
+    assert!(env.sessions().is_empty());
+}
