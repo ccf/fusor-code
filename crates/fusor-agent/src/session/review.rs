@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 const BUDGET: &str =
     "The budget leaves no lead turn to check the review. Keeping the lead’s answer.";
+const UNSEEN: &str = "Critic review skipped. There was no snapshot, and no file edits were available to review. Command changes may be missing.";
 
 enum AnswerReview {
     Release,
@@ -309,6 +310,7 @@ impl Session {
             self.skip_review(work, "The reviewed evidence is unchanged.");
             return AnswerReview::Release;
         }
+        let snapshot = revision.is_some();
         let meter = self.reviews.meter(&self.meter);
         let result = Runner {
             client: &client,
@@ -346,9 +348,11 @@ impl Session {
                 self.notice(&line);
                 self.queue_events(vec![LeadEvent::runtime(line)]);
             }
-            Ok(Report::Skipped) if input.message.is_none() => {
-                self.notice("Critic review skipped. No safe changes to review.");
-            }
+            Ok(Report::Skipped) if input.message.is_none() => self.notice(if snapshot {
+                "Critic review skipped. No safe changes to review."
+            } else {
+                UNSEEN
+            }),
             Ok(Report::Reviewed { major: 0, minor: 0 }) if !input.partial => {
                 self.notice("Critic found no issues.");
             }

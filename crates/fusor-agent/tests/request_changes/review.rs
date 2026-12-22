@@ -264,6 +264,52 @@ async fn empty_diff_and_skip_release_once_and_skip_obeys_policy() {
 }
 
 #[tokio::test]
+async fn a_skip_without_a_snapshot_does_not_say_there_was_nothing_to_review() {
+    for lost in [true, false] {
+        let e = review_env();
+        // A dangling rules file fails only the opening snapshot. The command removes it.
+        let rules = e.root.join(".gitignore");
+        if lost {
+            std::os::unix::fs::symlink("missing", &rules).unwrap();
+        }
+        let critic = Arc::new(FakeProvider::new(vec![end(CLEAN)]));
+        let mut script = vec![end("answer")];
+        if lost {
+            let input = json!({"command":"rm .gitignore; printf saved > answer"});
+            script.insert(
+                0,
+                turn(vec![tool_use("cmd", "Bash", input)], StopReason::ToolUse),
+            );
+        }
+        let (mut s, _, mut rx) = setup_with(&e, script, Messages::default(), |d| {
+            reviewed(&e, d, critic.clone(), 1, 30)
+        });
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("answer")
+        );
+        assert_eq!(e.root.join("answer").exists(), lost);
+        assert!(critic.requests().is_empty());
+        let notices: Vec<_> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                LiveEvent::CriticNotice(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let expected = if lost {
+            "Critic review skipped. There was no snapshot, and no file edits were available to review. Command changes may be missing."
+        } else {
+            "Critic review skipped. No safe changes to review."
+        };
+        assert_eq!(notices, [expected]);
+        assert!(events(&e.store, s.id()).iter().any(|event| matches!(
+            event, LogEvent::CriticSkipped {reason,..} if reason.contains(FALLBACK) == lost
+        )));
+    }
+}
+
+#[tokio::test]
 async fn held_review_times_out_or_is_interrupted_without_undoing_the_write() {
     for interrupt in [false, true] {
         let e = review_env();
