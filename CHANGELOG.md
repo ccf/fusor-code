@@ -5,6 +5,8 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Added
 
 - A critic, a third model that reviews finished work in chat and `-p`. The lead
