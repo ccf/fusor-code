@@ -11,7 +11,7 @@ use fusor_protocol::{Access, LogEvent, ModelRef, ProviderId};
 use fusor_provider::catalogue::{MODELS, Tier};
 use fusor_provider::models::{same_model, upstream};
 use fusor_secrets::Scanner;
-use fusor_store::{SessionId, SessionStore};
+use fusor_store::LogRecord;
 use fusor_tui::model_name;
 
 use crate::headless::{
@@ -99,15 +99,11 @@ pub(crate) struct Refused {
 }
 
 /// Keep the last choice, never the previous payer, depth or round allowance.
-pub(crate) fn recorded(store: &SessionStore, id: &SessionId) -> Result<Option<String>, u8> {
-    let log = store.read_log(id).map_err(|e| {
-        eprintln!("fusor: cannot read the log of session {id}: {e}");
-        crate::exit::FAILED
-    })?;
-    Ok(log.into_iter().rev().find_map(|r| match r.event {
-        LogEvent::CriticChanged { choice, .. } => Some(choice),
+pub(crate) fn recorded(log: &[LogRecord]) -> Option<&str> {
+    log.iter().rev().find_map(|r| match &r.event {
+        LogEvent::CriticChanged { choice, .. } => Some(choice.as_str()),
         _ => None,
-    }))
+    })
 }
 
 /// One usable route per row, in catalogue order. Within a row try direct first.

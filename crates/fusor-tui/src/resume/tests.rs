@@ -3,7 +3,9 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{CreatedSession, FakeProvider, HeldProvider, Session, size};
 use fusor_protocol::task::TaskId;
-use fusor_protocol::{AgentRole, ContentBlock, Decision, ErrorClass, Role, StopReason, Usage};
+use fusor_protocol::{
+    AgentRole, ContentBlock, Decision, ErrorClass, ProviderId, Role, StopReason, Usage,
+};
 use fusor_secrets::KnownSecrets;
 use fusor_supervisor::reconcile::SessionReconciled;
 use serde_json::{Map, json};
@@ -292,10 +294,6 @@ fn switch(role: AgentRole, to: &str) -> LogEvent {
 }
 
 const LUNA: &str = "openai:gpt-6-luna";
-const MOVED: &str = "this session was last on openai:gpt-6-luna. It resumes on \
-    anthropic:claude-opus-5-5, so this conversation is now sent to Anthropic. \
-    The first request there may re-read the whole conversation.";
-
 fn start() -> fusor_protocol::SessionMeta {
     let e = env();
     launch(&e, Arc::new(FakeProvider::default()), None)
@@ -324,116 +322,45 @@ fn records(events: Vec<LogEvent>) -> Vec<LogRecord> {
 }
 
 #[test]
-fn a_resume_on_another_destination_than_the_last_says_so() {
-    let mut meta = start();
-    let moved = |meta: &fusor_protocol::SessionMeta, to| {
-        let log = records(vec![
-            LogEvent::SessionStarted { meta: meta.clone() },
-            switch(AgentRole::Lead, to),
-        ]);
-        moved_note(&log, &meta.model).unwrap()
-    };
-    assert_eq!(moved(&meta, LUNA), MOVED);
-    meta.model.provider = ProviderId::OpenRouter;
-    meta.model.model = "anthropic/claude-opus-5.5".into();
-    assert!(
-        moved(&meta, "openrouter:openai/gpt-6-luna")
-            .contains("sent to Anthropic through OpenRouter.")
-    );
-}
-
-#[test]
-fn a_resume_where_the_session_left_off_says_nothing() {
+fn the_last_lead_is_the_newest_that_took_effect() {
     let meta = start();
-    assert_eq!(moved_note(&[], &meta.model), None);
-    let away = switch(AgentRole::Lead, LUNA);
-    for mut events in [
-        vec![],
-        vec![switch(AgentRole::Lead, "anthropic:claude-sonnet-5-5")],
-        vec![
-            away.clone(),
-            switch(AgentRole::Lead, &meta.model.to_string()),
-        ],
-        vec![
-            away,
-            LogEvent::SessionResumed {
-                model: meta.model.clone(),
-                fusor_version: "test".into(),
-            },
-        ],
-        vec![switch(AgentRole::Sidekick, LUNA)],
+    let first = meta.model.to_string();
+    let resumed = |to: &str| LogEvent::SessionResumed {
+        model: fusor_provider::models::parse_model_ref(to, &|_| None).unwrap(),
+        fusor_version: "test".into(),
+    };
+    assert_eq!(last_lead(&[]), None);
+    for (mut events, last) in [
+        (vec![], first.as_str()),
+        (vec![switch(AgentRole::Lead, LUNA)], LUNA),
+        // An undo is a change back.
+        (
+            vec![
+                switch(AgentRole::Lead, LUNA),
+                switch(AgentRole::Lead, &first),
+            ],
+            &first,
+        ),
+        (vec![switch(AgentRole::Lead, LUNA), resumed(&first)], &first),
+        (vec![resumed(&first), switch(AgentRole::Lead, LUNA)], LUNA),
+        // Another role's model is never the lead.
+        (vec![switch(AgentRole::Sidekick, LUNA)], &first),
+        (
+            vec![LogEvent::CriticChanged {
+                choice: LUNA.into(),
+                source: "session".into(),
+                model: Some(fusor_provider::models::parse_model_ref(LUNA, &|_| None).unwrap()),
+                depth: Default::default(),
+                destination: Some("OpenAI".into()),
+                payer: None,
+            }],
+            &first,
+        ),
     ] {
         events.insert(0, LogEvent::SessionStarted { meta: meta.clone() });
-        assert_eq!(moved_note(&records(events), &meta.model), None);
+        let log = records(events);
+        assert_eq!(last_lead(&log).unwrap().to_string(), last);
     }
-}
-
-#[tokio::test]
-async fn resume_says_when_the_conversation_goes_back_to_another_destination() {
-    let e = env();
-    let id = one_exchange(&e, "done").await;
-    for moved in [false, true, false] {
-        if moved {
-            let lock = e.store.lock_session(&id).unwrap().unwrap();
-            e.store
-                .append(&lock, &switch(AgentRole::Lead, LUNA))
-                .unwrap();
-        }
-        let mut c = crate::tests::chat_sized(resumed(&e, &id, Arc::default(), None), 240, 30);
-        c.draw().unwrap();
-        let screen = c.committed().join("\n");
-        assert_eq!(
-            screen.matches(MOVED).count(),
-            usize::from(moved),
-            "{screen}"
-        );
-        if moved {
-            assert!(screen.find("resumed session").unwrap() < screen.find(MOVED).unwrap());
-        }
-        c.quit().await;
-    }
-}
-
-#[tokio::test]
-async fn a_preloaded_critic_does_not_hide_the_previous_lead_destination() {
-    use fusor_config::{ConfigPaths, StdFs, TrustState};
-    use fusor_git::fusorignore::SessionIgnore;
-
-    let e = env();
-    let id = one_exchange(&e, "done").await;
-    let lock = e.store.lock_session(&id).unwrap().unwrap();
-    e.store
-        .append(&lock, &switch(AgentRole::Lead, LUNA))
-        .unwrap();
-    drop(lock);
-
-    let mut l = resumed(&e, &id, Arc::default(), None);
-    let vars = [("HOME".to_owned(), e.base.join("home").display().to_string())].into();
-    let paths = ConfigPaths::from_env(&vars, &e.root, &StdFs::new(&vars));
-    let ignore = SessionIgnore::load(&e.root, &paths.fusor_dir, None, None).unwrap();
-    let created = l
-        .deps
-        .session
-        .take()
-        .unwrap()
-        .with_snapshots(paths, TrustState::Trusted, true)
-        .with_critic(fusor_agent::critic::Client {
-            depth: fusor_protocol::critic::Depth::Diff,
-            provider: Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi)),
-            model: fusor_provider::models::parse_model_ref(LUNA, &|_| None).unwrap(),
-            ignore: Arc::new(ignore),
-            context_percent: 75,
-            limits: Default::default(),
-        });
-    created
-        .task_critic(e.store.clone(), Arc::default(), true)
-        .unwrap();
-    l.deps.session = Some(created);
-    let mut c = crate::tests::chat_sized(l, 240, 30);
-    c.draw().unwrap();
-    let screen = c.committed().join("\n");
-    assert_eq!(screen.matches(MOVED).count(), 1, "{screen}");
-    c.quit().await;
 }
 
 #[tokio::test]
@@ -629,9 +556,11 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
     let e = env();
     let compatible = one_exchange(&e, "one").await;
     let mut meta = e.store.meta(&compatible).unwrap();
-    let explicit = meta.model.provider;
-    meta.model.provider = ProviderId::OpenAi;
-    meta.model.model = "gpt-6-luna".into();
+    let explicit = FixedLead {
+        destination: Destination::of(&meta.model),
+        managed: false,
+    };
+    meta.model.model = "claude-sonnet-5-5".into();
     let (other, lock) = e.store.create_session(&meta).unwrap();
     e.store
         .append(&lock, &LogEvent::SessionStarted { meta })
@@ -651,25 +580,22 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
             },
         )
         .unwrap();
+    // It moved to OpenAI after it started, so that is where it has to resume.
+    e.store
+        .append(&lock, &switch(AgentRole::Lead, LUNA))
+        .unwrap();
     drop(lock);
 
     let prices = launch(&e, Arc::new(FakeProvider::default()), None)
         .deps
         .prices;
-    let picker = |provider| {
-        let mut list = choices(
-            &e.store,
-            &e.root,
-            &Scanner::empty(),
-            &prices,
-            provider,
-            true,
-        );
+    let picker = |fixed: Option<&FixedLead>| {
+        let mut list = choices(&e.store, &e.root, &Scanner::empty(), &prices, fixed, true);
         list.sort_by_key(|c| c.id != other);
         Picker::new(list)
     };
     let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
-    let notice = "(started on openai; resume with --model openai:gpt-6-luna)";
+    let notice = "(last on openai:gpt-6-luna; start fusor without --model to resume it)";
     let mut unrestricted = picker(None);
     assert!(!has(&unrestricted.lines(80, Timestamp::now()), notice));
     assert_eq!(
@@ -677,7 +603,22 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
         Picked::Chosen(other)
     );
 
-    let mut picker = picker(Some(explicit));
+    // Leaving out `--model` does not help against managed policy.
+    let managed = FixedLead {
+        managed: true,
+        ..explicit.clone()
+    };
+    let refused = picker(Some(&managed))
+        .lines(200, Timestamp::now())
+        .join("\n");
+    assert!(
+        refused.contains(
+            "(last on openai:gpt-6-luna; managed policy sets a lead that sends requests elsewhere)"
+        ),
+        "{refused}"
+    );
+
+    let mut picker = picker(Some(&explicit));
     let before = picker.lines(80, Timestamp::now());
     assert_eq!(picker.on_key(key(KeyCode::Enter)), Picked::Open);
     assert!(

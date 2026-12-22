@@ -917,9 +917,6 @@ impl<B: Backend + Clone> Chat<B> {
                 "resumed session {} · the lead has its full history",
                 id.tag()
             ));
-            if let Some(note) = resume::moved_note(&log, &model) {
-                app.transcript.note(&scanner.redact(&note).text);
-            }
             if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
                 app.transcript.note(&note);
             }
@@ -935,7 +932,7 @@ impl<B: Backend + Clone> Chat<B> {
         };
         let mut session = made.map_err(|e| {
             let code = match e {
-                SessionError::Price(_) | SessionError::ProviderMismatch { .. } => 2,
+                SessionError::Price(_) | SessionError::DestinationMismatch { .. } => 2,
                 SessionError::Store(_) => 1,
             };
             (code, e.to_string())

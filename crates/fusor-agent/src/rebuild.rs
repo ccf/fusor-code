@@ -191,7 +191,7 @@ pub(crate) struct Replay {
     pub(crate) skill_catalog: Option<BlobRef>,
     pub(crate) history: Vec<Message>,
     pub(crate) origins: Vec<Option<Destination>>,
-    lead: Option<ModelRef>,
+    pub(crate) lead: Option<ModelRef>,
     /// On-demand instruction bodies and their positions in the current history.
     pub(crate) placed: Vec<(usize, String)>,
     /// All files placed in those bodies, including before compaction.

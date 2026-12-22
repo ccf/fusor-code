@@ -495,6 +495,69 @@ async fn resume_rejects_a_provider_change_before_logging() {
     assert_eq!(events(&e.store, &id), before);
 }
 
+/// The first model's provider is no exception once the lead has moved, and at OpenRouter
+/// the upstream vendor counts as `/model` counts it.
+#[tokio::test]
+async fn resume_compares_with_the_last_lead_not_the_first() {
+    let at = |provider, model: &str| ModelRef {
+        provider,
+        model: model.into(),
+    };
+    let first = cfg().model;
+    let luna = at(ProviderId::OpenAi, "gpt-6-luna");
+    let routed = at(ProviderId::OpenRouter, "anthropic/claude-opus-5.5");
+    for (last, requested, allowed) in [
+        (&luna, &first, false),
+        (&luna, &luna, true),
+        (
+            &routed,
+            &at(ProviderId::OpenRouter, "openai/gpt-6-luna"),
+            false,
+        ),
+        (
+            &routed,
+            &at(ProviderId::OpenRouter, "anthropic/claude-sonnet-5.5"),
+            true,
+        ),
+    ] {
+        let e = env();
+        let (d, _) = deps(&e, vec![end("done")], None);
+        let mut s = Session::new(d, cfg()).unwrap();
+        let id = *s.id();
+        s.run("start".into(), CancellationToken::new()).await;
+        drop(s);
+        let created = CreatedSession::reopen(&e.store, &id).unwrap();
+        let change = LogEvent::ModelSwitch {
+            role: AgentRole::Lead,
+            from: Some(first.clone()),
+            to: last.clone(),
+            fusion: None,
+            profile: None,
+            prompt_tokens: 0,
+            estimate_usd: None,
+            confirmed: true,
+        };
+        e.store.append(created.lock(), &change).unwrap();
+        let before = events(&e.store, &id);
+        let (mut d, _) = deps(&e, vec![], Some(created));
+        let mut c = cfg();
+        c.model = requested.clone();
+        d.provider = Arc::new(FakeProvider::default().with_id(requested.provider));
+        d.prices
+            .models
+            .insert(requested.to_string(), prices().models[MODEL].clone());
+        let resumed = Session::resume(d, c);
+        assert_eq!(resumed.is_ok(), allowed, "{last} to {requested}");
+        if let Err(err) = resumed {
+            assert!(
+                err.to_string().contains(&format!("--model {last}")),
+                "{err}"
+            );
+            assert_eq!(events(&e.store, &id), before);
+        }
+    }
+}
+
 #[tokio::test]
 async fn resume_of_an_open_session_is_refused() {
     let e = env();
@@ -1372,8 +1435,11 @@ async fn a_resumed_session_rebuilds_each_turns_destination() {
 
         let created = CreatedSession::reopen(&e.store, &id).unwrap();
         let (d, second) = routed(Some(created), vec![end("two")]);
-        let mut s = Session::resume(d, config.clone()).unwrap();
-        s.model_switch().request(change()).unwrap();
+        let last = LeadConfig {
+            model: luna.clone(),
+            ..config.clone()
+        };
+        let mut s = Session::resume(d, last).unwrap();
         let out = s.run("again".into(), CancellationToken::new()).await;
         assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
 

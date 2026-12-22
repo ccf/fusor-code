@@ -284,7 +284,7 @@ mark a row, then press Enter. Esc and Ctrl+C here quit with code 2.
 
 Choosing models here leaves your saved defaults unchanged. The choice lasts
 through `/clear` and `/resume`. A resumed session is offered only models at
-its original provider and, on OpenRouter, at the same upstream vendor. When
+the provider it last used and, on OpenRouter, at the same upstream vendor. When
 `/resume` opens a session whose lead cannot run with your keys, or one at
 another destination than the lead you chose, Fusor asks again and keeps the
 sidekick, or the lead alone, that you chose before. The key option asks only for the missing key and saves it if it passes the check.
@@ -506,8 +506,24 @@ tries the next source. If the local choice cannot run, it checks the
 shared file, then your personal choice. It uses the default if you have
 no personal choice. It leaves the other role and the files alone.
 
-On resume, including `--continue`, the session starts with its original
-lead unless you pass `--model`. The lead must use the original provider.
+On resume, including `--continue` and `/resume`, the session starts with
+the last lead it used. If you changed the lead with `/model`, that is the
+one you changed to, unless Fusor had to go back. `--model` overrides the
+last lead, and managed policy overrides both. The conversation goes only
+where it was last sent, so a lead at another provider, or at another
+upstream vendor on OpenRouter, is refused. To move it, resume without
+`--model` and use `/model` in chat, which asks first. If managed policy sets
+a lead at another destination, you cannot resume the session while that
+policy applies, even if you moved it there with `/model`.
+
+If the last lead has no key or price, or your plan no longer lists it, chat
+asks what to run and `-p` stops and says what is missing. After you change
+the lead, Fusor can go back to the old one only until that chat ends. If you
+quit before sending another prompt, the session resumes on the old lead. If
+you send one and quit before the new lead has answered, it resumes on the new
+lead. If that model then refuses the conversation, resume in chat and use
+`/model` to go back.
+
 Fusor resolves the sidekick, both efforts and the level again at launch.
 
 ### Effort and level

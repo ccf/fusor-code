@@ -40,8 +40,8 @@ belongs to the session (`protocol/usage.rs`, `protocol/event.rs`).
   the profile's effort. Both are fixed at launch. There is no `/effort`. The supervisor holds one
   `SidekickConfig` for the run. The sidekick cannot change in chat. Only the lead gets a `model_switch`
   (`code/launch.rs`, `supervisor/supervisor.rs`, `tui/commands.rs`, `agent/session.rs`).
-- Resume starts from the original lead in `meta.json` unless `--model` overrides it. It resolves the
-  sidekick and efforts afresh. Replaying requests already takes account of lead switches
+- Resume starts from the last lead in the log unless `--model` or managed policy overrides it. It
+  resolves the sidekick and efforts afresh. Replaying requests already takes account of lead switches
   (`code/launch.rs`, `agent/rebuild.rs`).
 - Setup and the defaults question write `lead.model` and `sidekick.model` to the person's
   `~/.fusor/settings.json`. Today a trusted folder can change the lead through plain `model`

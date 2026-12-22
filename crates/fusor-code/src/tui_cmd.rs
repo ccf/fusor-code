@@ -7,13 +7,13 @@ use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use fusor_config::LaunchBanner;
-use fusor_protocol::ProviderId;
-use fusor_provider::models::{Chosen, choose_ref};
-use fusor_provider::pairing::default_pairing;
+use fusor_protocol::{AgentRole, ProviderId};
+use fusor_provider::Destination;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{LandingInfo, PendingMerge};
 use fusor_supervisor::{RunEnd, RunReport};
+use fusor_tui::resume::FixedLead;
 use fusor_tui::{Banner, Input, PendingWork, Resumed, TuiLaunch, TuiText};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -213,10 +213,8 @@ async fn find_in(
         };
     }
     let (keys, scanner) = launch::keys_and_scanner(process);
-    let selection = picker_selection(process, &keys, &scanner, auth)?;
-    let provider = model_flag
-        .map(|name| picker_provider(name, &keys, &selection))
-        .transpose()
+    let (selection, settings) = picker_selection(process, &keys, &scanner, auth)?;
+    let fixed = picker_destination(process, &settings, model_flag, &selection.available(&keys))
         .map_err(|e| {
             eprintln!("fusor: {e}");
             exit::USAGE
@@ -225,7 +223,8 @@ async fn find_in(
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
-    let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider, loaded);
+    let choices =
+        fusor_tui::resume::choices(&store, root, &scanner, &prices, fixed.as_ref(), loaded);
     // Between chats there is no active session to cancel on a signal.
     let listen = |kind| {
         signal(kind).map_err(|e| {
@@ -259,14 +258,11 @@ fn picker_usage(
         eprintln!("fusor: {e}");
         exit::USAGE
     };
-    if let Some(name) = model_flag {
+    if model_flag.is_some() {
         let (keys, scanner) = launch::keys_and_scanner(process);
-        picker_provider(
-            name,
-            &keys,
-            &picker_selection(process, &keys, &scanner, auth)?,
-        )
-        .map_err(|e| usage(e.to_string()))?;
+        let (selection, settings) = picker_selection(process, &keys, &scanner, auth)?;
+        picker_destination(process, &settings, model_flag, &selection.available(&keys))
+            .map_err(|e| usage(e.to_string()))?;
     }
     stats::prices(&process.paths.fusor_dir).map_err(usage)?;
     Ok(())
@@ -278,10 +274,10 @@ fn picker_selection(
     keys: &headless::ProviderKeys,
     scanner: &fusor_secrets::Scanner,
     auth: Option<Access>,
-) -> Result<crate::access::Selection, u8> {
+) -> Result<(crate::access::Selection, fusor_config::MergedSettings), u8> {
     use fusor_config::{TrustState, load_settings};
     let (settings, _) = load_settings(&process.paths, &process.fs, TrustState::Untrusted, None);
-    access::with_backend(
+    let selection = access::with_backend(
         &process.paths,
         keys,
         scanner,
@@ -292,22 +288,39 @@ fn picker_selection(
     .map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
-    })
+    })?;
+    Ok((selection, settings))
 }
 
-/// Only an explicit --model constrains the picker. Alias overrides can change
-/// the model id but never its provider.
-fn picker_provider(
-    name: &str,
-    keys: &headless::ProviderKeys,
-    selection: &crate::access::Selection,
-) -> Result<ProviderId, headless::ModelError> {
-    Ok(match choose_ref(name, &|_| None)? {
-        Chosen::Model { model, .. } => model.provider,
-        Chosen::Default | Chosen::OpusPlan => {
-            default_pairing(&selection.available(keys))?.lead.provider
-        }
-    })
+/// Where a lead that overrides the session's own would send requests: one from managed
+/// policy, else an explicit `--model`. Without either the picker offers every session. It
+/// also does when the keys present give no pair for a managed `default` or `opusplan`:
+/// launch asks what to run, and checks the destination again.
+fn picker_destination(
+    process: &Process,
+    settings: &fusor_config::MergedSettings,
+    model_flag: Option<&str>,
+    available: &std::collections::BTreeSet<ProviderId>,
+) -> Result<Option<FixedLead>, headless::ModelError> {
+    let managed = settings.managed_lead();
+    if model_flag.is_none() && !managed {
+        return Ok(None);
+    }
+    let choices = headless::ModelChoices {
+        resuming: true,
+        settings,
+        env: &process.env,
+        available,
+        flags: (model_flag, None),
+    };
+    let lead = match choices.choose_role(AgentRole::Lead, None, &mut Vec::new()) {
+        Err(headless::ModelError::NoPairing(_)) if managed => return Ok(None),
+        lead => lead?,
+    };
+    Ok(lead.model.map(|m| FixedLead {
+        destination: Destination::of(&m.model),
+        managed,
+    }))
 }
 
 /// The interactive launch has already checked that both streams are terminals.
@@ -531,8 +544,21 @@ mod tests {
             [(Anthropic, "fake-a".into()), (OpenRouter, "fake-r".into())].into(),
         );
         let keys = headless::provider_keys(&Default::default(), &stored);
-        let plan = scripted(signed_in(), false, &[]);
-        assert_eq!(picker_provider("default", &keys, &plan).unwrap(), Anthropic);
+        let available = scripted(signed_in(), false, &[]).available(&keys);
+        let home = tempfile::tempdir().unwrap();
+        let env = [("HOME".into(), home.path().display().to_string())].into();
+        let fs = fusor_config::StdFs::new(&env);
+        let mut paths = fusor_config::ConfigPaths::from_env(&env, home.path(), &fs);
+        paths.managed_dir = None;
+        let process = Process { env, fs, paths };
+        let (settings, _) = fusor_config::load_settings(
+            &process.paths,
+            &process.fs,
+            fusor_config::TrustState::Untrusted,
+            None,
+        );
+        let at = picker_destination(&process, &settings, Some("default"), &available).unwrap();
+        assert_eq!(at.unwrap().destination.provider, Anthropic);
     }
 
     #[tokio::test]
@@ -559,7 +585,7 @@ mod tests {
             let (settings, _) =
                 load_settings(&process.paths, &process.fs, TrustState::Untrusted, None);
             let (keys, scanner) = launch::keys_and_scanner(&process);
-            let selection = picker_selection(&process, &keys, &scanner, None).unwrap();
+            let (selection, _) = picker_selection(&process, &keys, &scanner, None).unwrap();
             let available = selection.available(&keys);
             for (flag, provider, name) in [
                 ("default", lead, profile),
@@ -570,7 +596,9 @@ mod tests {
                 let picked =
                     find_in(&process, Target::Pick, Some(flag), None, true, &mut input).await;
                 assert_eq!(picked, Ok(None));
-                assert_eq!(picker_provider(flag, &keys, &selection).unwrap(), provider);
+                let at = picker_destination(&process, &settings, Some(flag), &available).unwrap();
+                let at = at.unwrap();
+                assert_eq!((at.destination.provider, at.managed), (provider, false));
                 for delegate in [false, true] {
                     let models = headless::ModelChoices {
                         resuming: false,
@@ -593,6 +621,75 @@ mod tests {
                 }
             }
             assert_eq!(picker_usage(&process, Some("unknown:x"), None), Err(2));
+            assert_eq!(
+                picker_destination(&process, &settings, None, &available).unwrap(),
+                None
+            );
+        }
+    }
+
+    /// A launch with one test key, where managed policy sets the lead.
+    fn managed_process(home: &std::path::Path, key: ProviderId, lead: &str) -> Process {
+        use fusor_config::{ConfigPaths, StdFs};
+        let env = [
+            ("HOME".into(), home.display().to_string()),
+            (headless::key_var(key).0.into(), "fake-key".into()),
+        ]
+        .into();
+        let fs = StdFs::new(&env);
+        let mut paths = ConfigPaths::from_env(&env, home, &fs);
+        let managed = home.join("managed");
+        std::fs::create_dir(&managed).unwrap();
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            serde_json::json!({"model": lead}).to_string(),
+        )
+        .unwrap();
+        paths.managed_dir = Some(managed);
+        Process { env, fs, paths }
+    }
+
+    #[tokio::test]
+    async fn a_managed_lead_without_its_pair_leaves_the_picker_to_the_launch() {
+        for lead in ["default", "opusplan"] {
+            let home = tempfile::tempdir().unwrap();
+            let process = managed_process(home.path(), ProviderId::OpenAi, lead);
+            for flag in [None, Some("openai:gpt-6-luna")] {
+                assert_eq!(
+                    picker_usage(&process, flag, None),
+                    Ok(()),
+                    "{lead} {flag:?}"
+                );
+                let mut input = Input::default();
+                let picked = find_in(&process, Target::Pick, flag, None, true, &mut input).await;
+                assert_eq!(picked, Ok(None), "{lead} {flag:?}");
+            }
+        }
+        // A flag that needs the missing pair is still refused.
+        let home = tempfile::tempdir().unwrap();
+        let mut process = managed_process(home.path(), ProviderId::OpenAi, "default");
+        process.paths.managed_dir = None;
+        assert_eq!(picker_usage(&process, Some("default"), None), Err(2));
+    }
+
+    #[test]
+    fn a_managed_lead_decides_which_sessions_the_picker_offers() {
+        let home = tempfile::tempdir().unwrap();
+        let process = managed_process(
+            home.path(),
+            ProviderId::Anthropic,
+            "openrouter:openai/gpt-6-luna",
+        );
+        let (keys, scanner) = launch::keys_and_scanner(&process);
+        let (selection, settings) = picker_selection(&process, &keys, &scanner, None).unwrap();
+        let available = selection.available(&keys);
+        for flag in [None, Some("opus")] {
+            let at = picker_destination(&process, &settings, flag, &available).unwrap();
+            let expected = FixedLead {
+                destination: Destination::at(ProviderId::OpenRouter, "openai/gpt-6-luna"),
+                managed: true,
+            };
+            assert_eq!(at, Some(expected), "{flag:?}");
         }
     }
 

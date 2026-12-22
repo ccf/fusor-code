@@ -960,23 +960,22 @@ async fn assemble(
             exit::FAILED
         })
     };
-    // Only --model overrides a resumed session's original lead. The
-    // sidekick and efforts are chosen from the current launch settings.
+    // Only managed policy and --model override a resumed session's last lead.
+    // The sidekick and efforts are chosen from the current launch settings.
     let resumed = if let Some(id) = resume {
         let store = open_store()?;
-        let meta = resumable(&store, &id, root, loaded).map_err(|reason| {
+        resumable(&store, &id, root, loaded).map_err(|reason| {
             eprintln!("fusor: {reason}");
             exit::USAGE
         })?;
-        Some((store, id, meta))
+        let recorded = Recorded::read(&store, &id)?;
+        Some((store, id, recorded))
     } else {
         None
     };
-    let recorded = resumed.as_ref().map(|(_, _, meta)| meta.model.to_string());
-    let recorded_critic = match &resumed {
-        Some((store, id, _)) => critic::recorded(store, id)?,
-        None => None,
-    };
+    let recorded = resumed.as_ref().map(|(_, _, recorded)| recorded.clone());
+    let last_lead = recorded.as_ref().map(|r| r.lead.to_string());
+    let recorded_critic = recorded.as_ref().and_then(|r| r.critic.as_deref());
     // Folder trust gates every sidekick. Git only gates work in a copy.
     let candidate = loaded && !args.no_delegate;
     // The supervisor hashes the folder's settings files with a plain read, which a pipe or
@@ -997,7 +996,7 @@ async fn assemble(
             )
         });
     let may_delegate = candidate && settings_off.is_none();
-    let lead_flag = args.model.as_deref().or(recorded.as_deref());
+    let lead_flag = args.model.as_deref().or(last_lead.as_deref());
     let sidekick_flag = args.sidekick_model.as_deref();
     // Use one price table throughout planning and launch.
     let prices = stats::prices(&paths.fusor_dir);
@@ -1125,8 +1124,7 @@ async fn assemble(
         let preview = choices
             .choose_critic(
                 &models.lead.model,
-                args.critic
-                    .choices(choices.settings, recorded_critic.as_deref()),
+                args.critic.choices(choices.settings, recorded_critic),
                 check,
                 |name| proposal.refused_alias(name),
                 &mut Vec::new(),
@@ -1180,7 +1178,7 @@ async fn assemble(
         may_delegate,
         sidekick_refusal: None,
         scout_only,
-        recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
+        recorded: recorded.as_ref().map(|r| &r.lead),
         draws,
     };
     if selection.launch_sub().is_some() && state == TrustState::Trusted {
@@ -1291,7 +1289,21 @@ async fn assemble(
                      or run fusor setup.",
                 ));
             }
-            Plan::Cannot(c) => return Err(usage(&c.remedy(&selection, print && args.no_delegate))),
+            Plan::Cannot(c) => {
+                // Nobody named this lead on the command line, so say where it came from.
+                let own = c
+                    .model
+                    .as_ref()
+                    .filter(|m| {
+                        c.which == crate::launch_plan::Which::Lead
+                            && args.model.is_none()
+                            && ctx.recorded == Some(*m)
+                    })
+                    .map(|m| format!("this session's lead, {m}, cannot run: "))
+                    .unwrap_or_default();
+                let remedy = c.remedy(&selection, print && args.no_delegate);
+                return Err(usage(&format!("{own}{remedy}")));
+            }
         }
     };
     let (keys, scanner) = access;
@@ -1303,7 +1315,7 @@ async fn assemble(
     let refused_alias = proposal.refusals();
     proposal.credit_unsaved_lead(&mut models.lead_source, saved);
     report_skipped(&skipped, Some(&models));
-    if resume.is_some() && args.model.is_none() {
+    if resume.is_some() && args.model.is_none() && !settings.managed_lead() {
         models.lead_source = ModelSource::Session;
     }
     if args.no_delegate || args.no_trust {
@@ -1339,11 +1351,19 @@ async fn assemble(
         );
     }
     let model = lead.model.clone();
-    // On resume, direct the person to the original provider before asking for a
-    // price or a key for a model that cannot use this history.
-    if let Some((_, id, meta)) = &resumed {
-        fusor_agent::Session::check_resume_provider(meta, model.provider).map_err(|e| {
-            eprintln!("fusor: session {id}: {e}");
+    // A resume sends the history only where it was last sent. `/model` asks before it
+    // moves one.
+    if let (Some(id), Some(recorded)) = (resume, &recorded) {
+        let last = &recorded.lead;
+        fusor_agent::Session::check_resume_destination(last, &model).map_err(|e| {
+            if settings.managed_lead() {
+                eprintln!(
+                    "fusor: session {id} was last on {last}, and managed policy sets the lead \
+                     to {model}, which would send its history somewhere new. Start a new session."
+                );
+            } else {
+                eprintln!("fusor: session {id}: {e}");
+            }
             exit::USAGE
         })?;
     }
@@ -1355,7 +1375,7 @@ async fn assemble(
     let critic = ctx
         .critic(
             &model,
-            (&args.critic, recorded_critic.as_deref()),
+            (&args.critic, recorded_critic),
             (&keys, &scanner),
             |name| proposal.refused_alias(name),
             asker.as_mut(),
@@ -1736,7 +1756,7 @@ async fn assemble(
                 scanner: scanner.clone(),
                 fusorignore: fusorignore.clone(),
                 resume,
-                recorded_critic: recorded_critic.clone(),
+                recorded: recorded.clone(),
                 critic: critic_client.clone(),
                 critic_rounds: critic.controls.rounds,
                 trust: state,
@@ -1856,7 +1876,7 @@ async fn assemble(
             {
                 reconciled = Some(reconcile::run(&store, paths, user, None).await);
             }
-            reopen(&store, &id, &prices, &meter, recorded_critic.as_deref())?
+            reopen(&store, &id, &prices, &meter, recorded.as_ref())?
         }
     };
     // A solo launch has no supervisor to close live queries. The reopened
@@ -2172,6 +2192,34 @@ async fn assemble(
     })
 }
 
+/// What a resume takes from the session's own log. `meta.json` keeps the first lead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    /// The last lead in effect.
+    pub lead: ModelRef,
+    /// The last choice of critic, if one was recorded.
+    pub critic: Option<String>,
+}
+
+impl Recorded {
+    pub fn read(store: &SessionStore, id: &SessionId) -> Result<Self, u8> {
+        let unreadable = |e: fusor_store::StoreError| {
+            eprintln!("fusor: cannot read the log of session {id}: {e}");
+            exit::FAILED
+        };
+        let log = store.read_log(id).map_err(unreadable)?;
+        let lead = match fusor_tui::resume::last_lead(&log) {
+            Some(lead) => lead.clone(),
+            // It stopped before its first record.
+            None => store.meta(id).map_err(unreadable)?.model,
+        };
+        Ok(Self {
+            lead,
+            critic: critic::recorded(&log).map(str::to_owned),
+        })
+    }
+}
+
 /// Carry forward the same costs as /cost while holding the lead lock, before
 /// starting a supervisor or writing anything to the conversation, so no resumed task can
 /// spend against the session ceiling before it is counted.
@@ -2180,7 +2228,7 @@ pub(crate) fn reopen(
     id: &SessionId,
     prices: &PriceTable,
     meter: &SpendMeter,
-    recorded_critic: Option<&str>,
+    planned: Option<&Recorded>,
 ) -> Result<CreatedSession, u8> {
     let lead = CreatedSession::reopen(store, id).map_err(|e| {
         eprintln!("fusor: {e}");
@@ -2188,9 +2236,17 @@ pub(crate) fn reopen(
     })?;
     // Planning checks access before recovery. Another process could have
     // changed this session while a launch question was on screen.
-    if critic::recorded(store, id)?.as_deref() != recorded_critic {
-        eprintln!("fusor: the session's critic changed during launch. Resume again.");
-        return Err(exit::USAGE);
+    if let Some(planned) = planned {
+        let now = Recorded::read(store, id)?;
+        if now != *planned {
+            let role = if now.lead == planned.lead {
+                "critic"
+            } else {
+                "lead"
+            };
+            eprintln!("fusor: the session's {role} changed during launch. Resume again.");
+            return Err(exit::USAGE);
+        }
     }
     let summary = stats::Summary::for_reopen(store, id, prices).map_err(|e| {
         eprintln!("fusor: cannot read the log of session {id}: {e}");
@@ -3073,7 +3129,7 @@ pub(crate) mod tests {
             }
         }
         assert!(!dir.join("store.json").exists());
-        // Resume with the original lead but no keys. No first-run list.
+        // Resume with the last lead but no keys. No first-run list.
         let (id, _) = started(&f, "--no-trust").await;
         let mut io = Screen::new(unexpected_login);
         let _ = prepare_access(
@@ -4176,72 +4232,250 @@ pub(crate) mod tests {
         (*session.id(), launch.store)
     }
 
-    #[tokio::test]
-    async fn continue_uses_the_original_lead_after_a_model_switch() {
-        use ProviderId::{Anthropic, OpenAi};
-        use fusor_agent::SwitchRequest;
-        use fusor_protocol::LogEvent;
+    fn model(provider: ProviderId, name: &str) -> ModelRef {
+        ModelRef {
+            provider,
+            model: name.into(),
+        }
+    }
 
-        let kind = LaunchMode::Interactive;
-        for (switch, name_original) in [
-            (None, false),
-            (Some((Anthropic, "claude-sonnet-5-5")), false),
-            (Some((OpenAi, "gpt-6-luna")), false),
-            (Some((OpenAi, "gpt-6-luna")), true),
-        ] {
+    fn sonnet() -> ModelRef {
+        model(ProviderId::Anthropic, "claude-sonnet-5-5")
+    }
+
+    fn luna() -> ModelRef {
+        model(ProviderId::OpenAi, "gpt-6-luna")
+    }
+
+    /// Resume the session with both keys, choose `to` as `/model` does, and send a prompt
+    /// through `client`, or quit before the next request when there is none.
+    async fn switch_lead(
+        f: &Fixture,
+        id: SessionId,
+        to: &ModelRef,
+        client: Option<Arc<FakeProvider>>,
+    ) {
+        use fusor_agent::SwitchRequest;
+
+        let mut process = f.process();
+        process
+            .env
+            .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+        let flags = args(&["--trust", "--no-delegate"]);
+        let mut run = prepare_resuming(process, &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        run.deps.provider = fake_lead(1);
+        let mut session = Session::resume(run.deps, run.cfg).unwrap();
+        let sends = client.is_some();
+        session
+            .model_switch()
+            .request(SwitchRequest {
+                confirmed: true,
+                provider: Some(client.unwrap_or_else(|| fake_lead_at(to.provider, 0))),
+                ..SwitchRequest::new(to.clone(), (run.cache_intent)(to), (run.compact_at)(to))
+            })
+            .unwrap();
+        if sends {
+            session.run("switch".into(), run.cancel).await;
+        }
+    }
+
+    /// `--continue` with both keys, plus `flags`.
+    async fn continued(
+        f: &Fixture,
+        store: &SessionStore,
+        flags: &[&str],
+        managed: Option<&str>,
+    ) -> Result<Launch, u8> {
+        let mut process = f.process();
+        process
+            .env
+            .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+        process.paths.managed_dir = managed.map(|name| {
+            let dir = f.home.path().join("managed");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("managed-settings.json"),
+                json!({"model": name}).to_string(),
+            )
+            .unwrap();
+            dir
+        });
+        let latest = fusor_tui::resume::latest(store, &process.paths.project_root).unwrap();
+        assert!(latest.is_some());
+        let argv = [&["--trust", "--continue", "--no-delegate"], flags].concat();
+        prepare_resuming(process, &args(&argv), LaunchMode::Interactive, latest).await
+    }
+
+    fn lead_row(run: &Launch) -> &str {
+        run.role_lines.lines().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn continue_uses_the_last_lead_after_a_model_switch() {
+        for to in [None, Some(sonnet()), Some(luna())] {
             let f = Fixture::new();
             let (id, store) = started(&f, "--trust").await;
-            if let Some((provider, name)) = switch {
-                let flags = args(&["--trust", "--no-delegate"]);
-                let mut run = prepare_resuming(f.process(), &flags, kind, Some(id))
-                    .await
-                    .unwrap();
-                run.deps.provider = fake_lead(1);
+            let first = store.meta(&id).unwrap();
+            if let Some(to) = &to {
+                switch_lead(&f, id, to, Some(fake_lead_at(to.provider, 1))).await;
+            }
+            let last = to.unwrap_or_else(|| first.model.clone());
+            // A second resume finds it from the first one's record.
+            for _ in 0..2 {
+                let mut run = continued(&f, &store, &[], None).await.unwrap();
+                assert_eq!(run.cfg.model, last);
+                assert_eq!(run.deps.provider.id(), last.provider);
+                assert!(lead_row(&run).contains("session"), "{}", run.role_lines);
+                let fake = fake_lead_at(last.provider, 1);
+                run.deps.provider = fake.clone();
                 let mut session = Session::resume(run.deps, run.cfg).unwrap();
-                let to = ModelRef {
-                    provider,
-                    model: name.into(),
-                };
-                session
-                    .model_switch()
-                    .request(SwitchRequest {
-                        confirmed: true,
-                        provider: Some(fake_lead_at(provider, 1)),
-                        ..SwitchRequest::new(
-                            to.clone(),
-                            (run.cache_intent)(&to),
-                            (run.compact_at)(&to),
-                        )
-                    })
-                    .unwrap();
-                session.run("switch".into(), run.cancel).await;
-                let log = store.read_log(&id).unwrap();
-                assert!(log.iter().any(
-                    |r| matches!(&r.event, LogEvent::ModelSwitch { to: model, .. } if *model == to)
-                ));
+                session.run("go on".into(), run.cancel).await;
+                assert_eq!(fake.requests()[0].model, last.model);
             }
-            let mut process = f.process();
-            process
-                .env
-                .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
-            let latest = fusor_tui::resume::latest(&store, &process.paths.project_root).unwrap();
-            assert_eq!(latest, Some(id));
-            let mut argv = vec!["--trust", "--continue", "--no-delegate"];
-            if name_original {
-                argv.extend(["--model", "opus"]);
-            }
-            let run = prepare_resuming(process, &args(&argv), kind, latest)
-                .await
-                .unwrap();
-            assert_eq!(
-                run.cfg.model.to_string(),
-                "anthropic:claude-opus-5-5",
-                "{switch:?}"
-            );
-            let source = if name_original { "--model" } else { "session" };
-            assert!(run.role_lines.lines().next().unwrap().contains(source));
-            Session::resume(run.deps, run.cfg).unwrap();
+            assert_eq!(store.meta(&id).unwrap(), first);
         }
+    }
+
+    #[tokio::test]
+    async fn resume_after_an_undone_switch_uses_the_lead_it_went_back_to() {
+        use fusor_protocol::{ErrorClass, LogEvent};
+        use fusor_provider::ProviderError;
+
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        // The new model refuses the history, so the session goes back and sends again.
+        let refused = Err(ProviderError {
+            class: ErrorClass::ContextOverflow,
+            status: None,
+            message: "too long".into(),
+            usage: None,
+        });
+        let client = Arc::new(FakeProvider::new(vec![refused]).with_id(ProviderId::OpenAi));
+        switch_lead(&f, id, &luna(), Some(client)).await;
+        let opus = store.meta(&id).unwrap().model;
+        let switches: Vec<_> = store
+            .read_log(&id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                LogEvent::ModelSwitch { to, .. } => Some(to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(switches, [luna(), opus.clone()]);
+        let run = continued(&f, &store, &[], None).await.unwrap();
+        assert_eq!(run.cfg.model, opus);
+    }
+
+    /// The undo goes with the chat. The person confirmed the move, so it stands.
+    #[tokio::test]
+    async fn a_switch_that_never_got_an_answer_is_still_the_last_lead() {
+        use fusor_protocol::ErrorClass;
+        use fusor_provider::ProviderError;
+
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        let lost = Err(ProviderError {
+            class: ErrorClass::Invalid,
+            status: None,
+            message: "stopped".into(),
+            usage: None,
+        });
+        let client = Arc::new(FakeProvider::new(vec![lost]).with_id(ProviderId::OpenAi));
+        switch_lead(&f, id, &luna(), Some(client)).await;
+        let run = continued(&f, &store, &[], None).await.unwrap();
+        assert_eq!(run.cfg.model, luna());
+        let back = continued(&f, &store, &["--model", "opus"], None).await;
+        assert_eq!(back.err(), Some(exit::USAGE));
+    }
+
+    #[tokio::test]
+    async fn a_switch_that_was_only_queued_is_not_the_last_lead() {
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        switch_lead(&f, id, &sonnet(), None).await;
+        let run = continued(&f, &store, &[], None).await.unwrap();
+        assert_eq!(run.cfg.model, store.meta(&id).unwrap().model);
+    }
+
+    #[tokio::test]
+    async fn a_model_flag_still_overrides_the_last_lead() {
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        switch_lead(&f, id, &sonnet(), Some(fake_lead(1))).await;
+        for (flags, managed, expected, source) in [
+            (&["--model", "opus"][..], None, "claude-opus-5-5", "--model"),
+            (&[], Some("haiku"), "claude-haiku-5-5", "managed"),
+            (
+                &["--model", "opus"],
+                Some("haiku"),
+                "claude-haiku-5-5",
+                "managed",
+            ),
+        ] {
+            let run = continued(&f, &store, flags, managed).await.unwrap();
+            assert_eq!(run.cfg.model.model, expected, "{flags:?} {managed:?}");
+            assert!(lead_row(&run).contains(source), "{}", run.role_lines);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_never_sends_the_history_to_another_destination() {
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        switch_lead(&f, id, &luna(), Some(fake_lead_at(ProviderId::OpenAi, 1))).await;
+        let before = store.read_log(&id).unwrap();
+        // The session's first provider is another destination by now.
+        for (flags, managed) in [(&["--model", "opus"][..], None), (&[], Some("sonnet"))] {
+            let refused = continued(&f, &store, flags, managed).await;
+            assert_eq!(refused.err(), Some(exit::USAGE), "{flags:?} {managed:?}");
+        }
+        assert_eq!(store.read_log(&id).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_last_lead_without_its_key_asks_in_chat_and_stops_in_print() {
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        switch_lead(&f, id, &luna(), Some(fake_lead_at(ProviderId::OpenAi, 1))).await;
+        let before = store.read_log(&id).unwrap();
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            // Only the first lead's key is left.
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            let mut io = Screen::new(unexpected_login);
+            io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+            let result = prepare_access(
+                p,
+                &args(&["--trust", "--no-delegate"]),
+                kind,
+                Some(id),
+                Some(&mut io),
+                |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+                None,
+            )
+            .await;
+            assert_eq!(result.err(), Some(exit::USAGE));
+            if kind == LaunchMode::Print {
+                assert!(io.questions.is_empty());
+                continue;
+            }
+            assert_eq!(
+                io.questions[0].text,
+                [
+                    "This session's lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found."
+                ]
+            );
+            let labels: Vec<_> = io.questions[0]
+                .rows
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect();
+            assert_eq!(labels, ["Enter an OpenAI key", "Quit"]);
+        }
+        assert_eq!(store.read_log(&id).unwrap(), before);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4256,10 +4490,7 @@ pub(crate) mod tests {
                 &LogEvent::ModelSwitch {
                     role: AgentRole::Sidekick,
                     from: None,
-                    to: ModelRef {
-                        provider: ProviderId::Anthropic,
-                        model: "claude-opus-5-5".into(),
-                    },
+                    to: luna(),
                     fusion: None,
                     profile: None,
                     prompt_tokens: 0,
@@ -4295,12 +4526,12 @@ pub(crate) mod tests {
                 "claude-opus-5-5",
                 "session",
             ),
-            (&["--trust"], true, "claude-opus-5-5", "session"),
+            (&["--trust"], true, "claude-sonnet-5-5", "managed"),
             (
                 &["--trust", "--model", "haiku"],
                 true,
-                "claude-haiku-5-5",
-                "--model",
+                "claude-sonnet-5-5",
+                "managed",
             ),
         ] {
             let mut process = f.process();
@@ -4513,10 +4744,23 @@ pub(crate) mod tests {
         // the lead lock must refuse the stale choice before a task can run.
         let prices = stats::prices(&f.process().paths.fusor_dir).unwrap();
         let meter = SpendMeter::new(None, None);
-        assert_eq!(
-            reopen(&store, &id, &prices, &meter, Some("none")).err(),
-            Some(exit::USAGE)
-        );
+        let current = Recorded::read(&store, &id).unwrap();
+        for stale in [
+            Recorded {
+                critic: Some("none".into()),
+                ..current.clone()
+            },
+            Recorded {
+                lead: sonnet(),
+                ..current.clone()
+            },
+        ] {
+            assert_eq!(
+                reopen(&store, &id, &prices, &meter, Some(&stale)).err(),
+                Some(exit::USAGE)
+            );
+        }
+        assert!(reopen(&store, &id, &prices, &meter, Some(&current)).is_ok());
         for listed in [&["gpt-6.2-sol"][..], &["gpt-6.3-astra"]] {
             let mut p = f.process();
             p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());

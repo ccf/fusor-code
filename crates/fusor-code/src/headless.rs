@@ -136,7 +136,8 @@ impl Skipped {
 }
 
 pub(crate) struct ModelChoices<'a> {
-    /// Resumes use the original lead unless `--model` overrides it.
+    /// A resume passes its last lead as the flag unless `--model` names one. Only managed
+    /// policy comes first.
     pub resuming: bool,
     pub settings: &'a MergedSettings,
     pub env: &'a BTreeMap<String, String>,
@@ -325,6 +326,7 @@ impl ModelChoices<'_> {
         if self.resuming
             && role == AgentRole::Lead
             && let Some(name) = flag
+            && !self.settings.managed_lead()
         {
             return self.resolve(role, Some(name), ModelSource::Flag(key));
         }
@@ -1008,8 +1010,8 @@ pub(crate) struct DelegationIn {
     pub(crate) fusorignore: Arc<SessionIgnore>,
     /// The lead session to reopen and continue, in place of a new one.
     pub(crate) resume: Option<SessionId>,
-    /// The session choice whose access launch checked before recovery.
-    pub(crate) recorded_critic: Option<String>,
+    /// The session's own choices, whose access launch checked before recovery.
+    pub(crate) recorded: Option<launch::Recorded>,
     /// Bind the same checked client before restoring any task driver.
     pub(crate) critic: Option<Arc<fusor_agent::critic::Client>>,
     /// A chat can choose a critic later, with these rounds and this folder trust.
@@ -1154,13 +1156,7 @@ pub(crate) async fn start_delegation(
         // Read the settled journal under the lead's lock. Reconcile may just have
         // parked orphaned tasks or recorded a held landing (Ruling T16).
         Some(id) => {
-            let lead = launch::reopen(
-                &d.store,
-                &id,
-                &d.prices,
-                &d.meter,
-                d.recorded_critic.as_deref(),
-            )?;
+            let lead = launch::reopen(&d.store, &id, &d.prices, &d.meter, d.recorded.as_ref())?;
             lead.set_resume_model(&d.meta.model);
             if let Some(error) = reconciled.session_error(&id.to_string()) {
                 return Ok(Delegation {
@@ -1486,7 +1482,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         Err(e) => {
             eprintln!("fusor: {e}");
             return match e {
-                SessionError::Price(_) | SessionError::ProviderMismatch { .. } => exit::USAGE,
+                SessionError::Price(_) | SessionError::DestinationMismatch { .. } => exit::USAGE,
                 SessionError::Store(_) => exit::FAILED,
             };
         }
@@ -2949,7 +2945,7 @@ mod tests {
                     SessionIgnore::load(&self.repo, &self.paths.fusor_dir, None, None).unwrap(),
                 ),
                 resume: None,
-                recorded_critic: None,
+                recorded: None,
                 critic: None,
                 critic_rounds: 1,
                 trust: TrustState::Trusted,

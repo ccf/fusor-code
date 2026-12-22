@@ -424,9 +424,10 @@ pub struct SessionDeps {
 pub enum SessionError {
     Store(StoreError),
     Price(PriceError),
-    ProviderMismatch {
-        original: ModelRef,
-        requested: ProviderId,
+    /// The history was last sent to one destination, and this resume names another.
+    DestinationMismatch {
+        last: ModelRef,
+        requested: ModelRef,
     },
 }
 
@@ -435,13 +436,11 @@ impl fmt::Display for SessionError {
         match self {
             Self::Store(e) => e.fmt(f),
             Self::Price(e) => e.fmt(f),
-            Self::ProviderMismatch {
-                original,
-                requested,
-            } => write!(
+            Self::DestinationMismatch { last, requested } => write!(
                 f,
-                "this session used {} and cannot resume on {requested}. Pass `--model {original}` to resume it.",
-                original.provider
+                "this session was last on {last} and cannot resume on {requested}, which would \
+                 send its history somewhere new. Pass `--model {last}` to resume it. In chat, \
+                 `/model {requested}` then asks before it moves."
             ),
         }
     }
@@ -452,7 +451,7 @@ impl std::error::Error for SessionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Price(e) => Some(e),
-            Self::ProviderMismatch { .. } => None,
+            Self::DestinationMismatch { .. } => None,
         }
     }
 }
@@ -734,16 +733,17 @@ pub struct Session {
 }
 
 impl Session {
-    /// Provider-specific blocks in the history must go back to their own provider.
+    /// A resume sends the history only where its last lead sent it. Moving it takes
+    /// `/model`, which asks first.
     /// Launch also checks this before reconciliation or delegation can write to the log.
-    pub fn check_resume_provider(
-        meta: &SessionMeta,
-        requested: ProviderId,
+    pub fn check_resume_destination(
+        last: &ModelRef,
+        requested: &ModelRef,
     ) -> Result<(), SessionError> {
-        if meta.model.provider != requested {
-            return Err(SessionError::ProviderMismatch {
-                original: meta.model.clone(),
-                requested,
+        if Destination::of(last) != Destination::of(requested) {
+            return Err(SessionError::DestinationMismatch {
+                last: last.clone(),
+                requested: requested.clone(),
             });
         }
         Ok(())
@@ -772,13 +772,15 @@ impl Session {
                 "only a reopened session can be resumed".into(),
             )));
         };
-        Self::check_resume_provider(created.meta(), cfg.model.provider)?;
         let replay = Replay::resume(
             &deps.store,
             created.id(),
             &deps.prices,
             deps.stored.get_or_insert_with(Default::default),
         )?;
+        // A supervisor has already logged this resume, after launch made the same check.
+        let last = replay.lead.as_ref().unwrap_or(&created.meta().model);
+        Self::check_resume_destination(last, &cfg.model)?;
         Self::open(deps, cfg, Some(replay))
     }
 
