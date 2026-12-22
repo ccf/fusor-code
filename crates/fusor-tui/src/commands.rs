@@ -18,9 +18,9 @@ use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::app::App;
-use crate::models::{Menu, PICKER_FLOOR, Picker, Warning};
+use crate::models::{CriticChange, Menu, PICKER_FLOOR, Picker, RoleChanges, Warning};
 use crate::status::SANDBOX;
-use crate::{CriticChoice, CriticRole, InUse, ModelRoles, OpenAiLabel, TuiText};
+use crate::{CriticChoice, CriticPick, CriticRole, InUse, ModelRoles, OpenAiLabel, TuiText};
 
 pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
@@ -349,37 +349,90 @@ fn refuse_critic(app: &mut App, why: impl std::fmt::Display) {
     }
 }
 
-/// The same change for a typed name and a pick, with no question: the rows it writes
-/// say where code goes before the next review sends any.
+/// The same change for a typed name and a pick. One that would send code somewhere new
+/// is asked about first.
 pub(crate) fn change_critic(app: &mut App, name: &str) {
-    let open = app.request_open();
-    let Some(ctl) = &mut app.ctl else {
+    let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
-    if let Some(source) = ctl.roles.fixed() {
-        return refuse_critic(app, fixed_by(&source));
-    }
-    let next = ctl.waiting();
-    let picked = ctl
-        .roles
-        .choose(name, &ctl.model, next.as_ref(), ctl.openai_key.clone());
-    let pick = match picked {
+    let pick = match ctl.pick_critic(name, None) {
         Ok(pick) => pick,
         Err(why) => return refuse_critic(app, why),
     };
-    let model = pick.choice.active().map(|c| c.model.clone());
-    if let (Some(model), Some(next)) = (&model, next)
-        && same_model(model, &next)
+    if let Some(role) = pick.choice.active()
+        && ctl.critic_moves(&role.model)
     {
-        let why = format!(
-            "{} becomes the lead from the {}, and a model cannot review its own work",
-            crate::model_name(model),
-            ctl.change_time(&next)
+        let critic = CriticChange {
+            choice: name.to_owned(),
+            role: role.clone(),
+        };
+        return ask(
+            app,
+            RoleChanges {
+                critic: Some(critic),
+                ..Default::default()
+            },
         );
-        return refuse_critic(app, why);
     }
+    if let Err(why) = use_critic(app, pick) {
+        refuse_critic(app, why);
+    }
+}
+
+fn ask(app: &mut App, changes: RoleChanges) {
+    app.plan_prompt.leave_front();
+    app.warning = Some(Warning::new(changes));
+    app.wait_out_enter();
+}
+
+/// Applies the changes a question asked about, the critic's before the lead's. A refusal
+/// stops there and says what did change.
+pub(crate) fn answer(app: &mut App, mut changes: RoleChanges, answer: Change) {
+    let mut done = String::new();
+    if let Some(asked) = &mut changes.critic {
+        let Some(ctl) = &app.ctl else {
+            return no_session(app);
+        };
+        // A key, a plan or the lead can have changed since the question was asked.
+        let pick = match ctl.pick_critic(&asked.choice, changes.lead.as_ref()) {
+            Ok(pick) => pick,
+            Err(why) => {
+                app.warning = None;
+                return refuse_critic(app, why);
+            }
+        };
+        let Some(role) = pick.choice.active() else {
+            // `auto` found one when it was asked about, and none now.
+            app.warning = None;
+            return refuse_critic(app, "no model can be the critic now");
+        };
+        let now = (&role.model, role.access, role.depth);
+        if now != (&asked.role.model, asked.role.access, asked.role.depth) {
+            // The answer was to another question.
+            asked.role = role.clone();
+            return ask(app, changes);
+        }
+        let critic = crate::model_name(&role.model);
+        if let Err(why) = use_critic(app, pick) {
+            app.warning = None;
+            return refuse_critic(app, why);
+        }
+        done = format!(". The critic did change, to {critic}");
+    }
+    if let Some(next) = changes.lead
+        && let Err(why) = try_change(app, next, answer)
+    {
+        refuse(app, format!("{why}{done}"));
+    }
+}
+
+/// Use a critic that was checked and, where it had to be, confirmed.
+pub(crate) fn use_critic(app: &mut App, pick: CriticPick) -> Result<(), String> {
+    let open = app.request_open();
+    let ctl = app.ctl.as_mut().ok_or("the session has not started")?;
+    let model = pick.choice.active().map(|c| c.model.clone());
     let LogEvent::CriticChanged { choice, .. } = &pick.event else {
-        return refuse_critic(app, "the choice could not be recorded");
+        return Err("the choice could not be recorded".into());
     };
     let choice = choice.clone();
     let before = ctl.critic_switch.model();
@@ -390,19 +443,19 @@ pub(crate) fn change_critic(app: &mut App, name: &str) {
     {
         let now = model.as_ref().map_or("off".into(), crate::model_name);
         app.transcript.aside_note(&format!("critic: already {now}"));
-        return app.close_overlay();
+        app.close_overlay();
+        return Ok(());
     }
     // Read first: from here on, a new request takes up the choice.
     let later = ctl.reviews_later(open);
     if let Err(refused) = ctl.critic_switch.set(pick.client, pick.event) {
-        let why = match refused {
+        return Err(match refused {
             CriticRefused::IsLead => format!(
                 "{} is the lead, and a model cannot review its own work",
                 model.as_ref().map_or_else(String::new, crate::model_name)
             ),
             CriticRefused::Store(e) => format!("the choice could not be recorded: {e}"),
-        };
-        return refuse_critic(app, why);
+        });
     }
     ctl.critic = pick.choice;
     ctl.critic_choice = Some(choice);
@@ -426,6 +479,7 @@ pub(crate) fn change_critic(app: &mut App, name: &str) {
     }
     app.transcript.aside_note(&lines.join("\n"));
     app.close_overlay();
+    Ok(())
 }
 
 /// The session found the critic's model leading, after a switch or an undo.
@@ -529,10 +583,13 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
         if let Err(e) = ctl.lead_provider(next.provider) {
             return refuse(app, e);
         }
-        app.plan_prompt.leave_front();
-        app.warning = Some(Warning::new(next));
-        app.wait_out_enter();
-        return;
+        return ask(
+            app,
+            RoleChanges {
+                lead: Some(next),
+                ..Default::default()
+            },
+        );
     }
     request_change(app, next, Change::Skipped);
 }
@@ -543,10 +600,14 @@ pub(crate) enum Change {
     Compact,
 }
 
-pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
-    let Some(ctl) = &mut app.ctl else {
-        return no_session(app);
-    };
+fn request_change(app: &mut App, next: ModelRef, answer: Change) {
+    if let Err(why) = try_change(app, next, answer) {
+        refuse(app, why);
+    }
+}
+
+fn try_change(app: &mut App, next: ModelRef, answer: Change) -> Result<(), String> {
+    let ctl = app.ctl.as_mut().ok_or("the session has not started")?;
     // Only an unpriced request, which the handle refuses, goes without a client.
     let provider = if ctl.switch.prices().lookup_ref(&next).is_none() {
         None
@@ -560,7 +621,7 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
             }
             Err(e) => {
                 app.warning = None;
-                return refuse(app, e);
+                return Err(e);
             }
         }
     };
@@ -583,9 +644,7 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
             (ctl.compact_at)(&next),
         )
     };
-    if let Err(e) = ctl.switch.request(request) {
-        return refuse(app, e);
-    }
+    ctl.switch.request(request).map_err(|e| e.to_string())?;
     let when = ctl.change_time(&next);
     // The model on screen is requested too, never only cancelled: the session drops the
     // request when it is on that model. When a change took effect before its event was
@@ -630,6 +689,7 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
     };
     app.transcript.aside_note(&note);
     app.close_overlay();
+    Ok(())
 }
 
 fn permissions(app: &mut App, arg: &str) {
@@ -758,8 +818,37 @@ impl CriticRole {
 }
 
 impl Controls {
+    /// Resolve a critic by launch's rules and build its client, sending nothing. `next` is
+    /// a lead chosen with it, ahead of one that waits.
+    fn pick_critic(&self, name: &str, next: Option<&ModelRef>) -> Result<CriticPick, String> {
+        if let Some(source) = self.roles.fixed() {
+            return Err(fixed_by(&source));
+        }
+        let next = next.cloned().or_else(|| self.waiting());
+        let key = self.openai_key.clone();
+        let pick = self.roles.choose(name, &self.model, next.as_ref(), key)?;
+        if let (Some(role), Some(next)) = (pick.choice.active(), next)
+            && same_model(&role.model, &next)
+        {
+            return Err(format!(
+                "{} becomes the lead from the {}, and a model cannot review its own work",
+                crate::model_name(&role.model),
+                self.change_time(&next)
+            ));
+        }
+        Ok(pick)
+    }
+
+    /// Whether a critic would send code somewhere the one in use does not, or the lead
+    /// when there is none. A sidekick gets only briefs and the files they name, so its
+    /// destination does not count.
+    pub(crate) fn critic_moves(&self, model: &ModelRef) -> bool {
+        let critic = self.critic.active().map(|role| &role.model);
+        Destination::of(critic.unwrap_or(&self.model)) != Destination::of(model)
+    }
+
     /// The critic with the payer its next review would use.
-    fn critic_role(&self) -> Option<CriticRole> {
+    pub(crate) fn critic_role(&self) -> Option<CriticRole> {
         let mut role = self.critic.active()?.clone();
         if let Some(access) = self.critic_switch.access() {
             role.access = access;

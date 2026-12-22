@@ -243,7 +243,11 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
     rig.send("4");
     rig.see("OpenAI API key · new destination");
     rig.send("\r");
-    // The new destination is named before anything is sent there, with no question.
+    // The new destination is named before anything is sent there.
+    rig.see("Change the critic to GPT-6.3 Astra?");
+    rig.see("OpenAI, using your API key");
+    rig.see("Enter change · Esc keep None");
+    rig.send("\r");
     rig.see("openai (critic gpt-6.3-astra from session, API key)");
     rig.see(READY);
     rig.send("/status\r");
@@ -289,6 +293,10 @@ fn a_repository_critic_can_be_replaced_on_a_narrow_screen_and_saved() {
     rig.see("GPT-6.3 Astra ✓");
     rig.send("3");
     rig.see("❯   3. Fable 5.2");
+    rig.send("\r");
+    // Another destination than the critic in use, asked about on this screen too.
+    rig.see("Change the critic to Fable 5.2?");
+    rig.see("Enter change · Esc keep GPT-6.3 Astra");
     rig.send("\r");
     rig.see("critic claude-fable-5-2");
     rig.resize(132, 40);

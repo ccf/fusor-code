@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
+use fusor_protocol::critic::Depth;
 use fusor_protocol::{CacheTier, ModelRef, ProviderId};
 use fusor_provider::pricing::{ModelPrice, PriceTable};
 use fusor_provider::{Destination, catalogue};
@@ -16,9 +17,10 @@ use ratatui::widgets::{Paragraph, Widget};
 use rust_decimal::Decimal;
 use unicode_width::UnicodeWidthStr;
 
+use crate::CriticRole;
 use crate::app::App;
 use crate::banner;
-use crate::commands::{self, Change, Controls, change_time};
+use crate::commands::{self, Change, Controls, change_time, payer};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
 mod menu;
@@ -303,23 +305,28 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
         }
         // A key that follows another was not pressed to accept a cost: the rest of a
         // typed line, a held Enter, the second of a doubled answer to a prompt. Nor was
-        // one pressed before the question was on screen with where it sends the
-        // conversation.
+        // one pressed before the question was on screen with where it sends code.
         if !quiet || !warning.drawn {
             return;
         }
-        let facts = warning.facts(ctl);
+        let lead = warning.lead_facts(ctl, ctl.waiting());
         let answer = match key.code {
-            KeyCode::Enter if key.modifiers.is_empty() && facts.limit.is_none() => {
-                let now = facts.estimate.map(|est| est.dollars);
+            KeyCode::Enter
+                if key.modifiers.is_empty() && lead.as_ref().is_none_or(|l| l.limit.is_none()) =>
+            {
+                let now = lead.and_then(|l| l.estimate).map(|est| est.dollars);
                 Change::Enter(warning.shown.get().unwrap_or(now))
             }
-            KeyCode::Char('c' | 'C') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+            // Only a lead has a conversation to compact.
+            KeyCode::Char('c' | 'C')
+                if lead.is_some() && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+            {
                 Change::Compact
             }
             _ => return,
         };
-        commands::request_change(app, warning.target.clone(), answer);
+        let changes = warning.changes.clone();
+        commands::answer(app, changes, answer);
         if app.warning.is_none() {
             app.wait_out(key);
         }
@@ -878,11 +885,26 @@ impl Picker {
     }
 }
 
-/// The picker stays in place behind a warning opened from its list.
+/// What one question asks about: at most one change for each role.
+#[derive(Clone, Default)]
+pub(crate) struct RoleChanges {
+    pub(crate) lead: Option<ModelRef>,
+    pub(crate) critic: Option<CriticChange>,
+}
+
+/// A critic as the question shows it. The answer resolves `choice` again.
+#[derive(Clone)]
+pub(crate) struct CriticChange {
+    /// The name asked for, which can be `auto`.
+    pub(crate) choice: String,
+    pub(crate) role: CriticRole,
+}
+
+/// The list stays in place behind a warning opened from it.
 pub(crate) struct Warning {
-    target: ModelRef,
-    /// Set only after the terminal successfully draws the question and, for a target at
-    /// another destination, its `Sent to` row with it: Enter and `c` answer nothing else.
+    changes: RoleChanges,
+    /// Set only after the terminal successfully draws the question and, for a change to
+    /// another destination, the rows that name it: Enter and `c` answer nothing else.
     pub(crate) drawn: bool,
     /// Whether the last frame rendered could be answered, as [`WarningLayout::answerable`]
     /// says. The chat clears it before each draw, so only that draw's frame sets it.
@@ -916,7 +938,8 @@ fn estimate(price: &ModelPrice, tier: CacheTier, size: u64) -> Option<Estimate> 
     })
 }
 
-/// One draw or key, using the same size for the limit and the estimate.
+/// One draw or key for a change of the lead, using the same size for the limit and the
+/// estimate.
 struct WarningFacts<'a> {
     lead: &'a ModelRef,
     target: &'a ModelRef,
@@ -931,9 +954,9 @@ struct WarningFacts<'a> {
 }
 
 impl Warning {
-    pub(crate) fn new(target: ModelRef) -> Self {
+    pub(crate) fn new(changes: RoleChanges) -> Self {
         Self {
-            target,
+            changes,
             drawn: false,
             named: Cell::new(false),
             announced: None,
@@ -953,20 +976,20 @@ impl Warning {
 
     /// Show the full question again, including the short form's rows above the area.
     pub(crate) fn reset(&mut self) {
-        *self = Self::new(self.target.clone());
+        *self = Self::new(self.changes.clone());
     }
 
-    fn facts<'a>(&'a self, ctl: &'a Controls) -> WarningFacts<'a> {
-        self.facts_with(ctl, ctl.waiting())
-    }
-
-    fn facts_with<'a>(&'a self, ctl: &'a Controls, waiting: Option<ModelRef>) -> WarningFacts<'a> {
+    fn lead_facts<'a>(
+        &'a self,
+        ctl: &'a Controls,
+        waiting: Option<ModelRef>,
+    ) -> Option<WarningFacts<'a>> {
+        let target = self.changes.lead.as_ref()?;
         let facts = Facts::new(ctl, waiting);
-        let target = &self.target;
         let tier = fusor_provider::cache::family(target.provider, &target.model)
             .resolve((ctl.cache_intent)(target));
         let price = facts.price(target);
-        WarningFacts {
+        Some(WarningFacts {
             lead: &ctl.model,
             target,
             size: facts.size,
@@ -981,7 +1004,112 @@ impl Warning {
             limit: price.and_then(|p| facts.too_large(target, p)),
             waiting: facts.waiting,
             waits: false,
+        })
+    }
+
+    /// The question's parts, the lead's first.
+    fn parts(&self, ctl: &Controls, lead: Option<&WarningFacts<'_>>, waits: bool) -> Vec<Part> {
+        let critic = self.changes.critic.as_ref();
+        lead.map(WarningFacts::part)
+            .into_iter()
+            .chain(critic.map(|c| critic_part(&c.role, ctl.critic_role().as_ref(), waits)))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RowName {
+    Title,
+    Subtitle,
+    Blank,
+    History,
+    Estimate,
+    When,
+    SentTo,
+    Sees,
+    Kept,
+}
+
+/// One role's share of the question.
+struct Part {
+    rows: Vec<(RowName, String)>,
+    /// The rows an answer confirms: without them and the title on screen, none is taken.
+    needs: &'static [RowName],
+    /// The answer keys, and the same without their words for an area with few rows.
+    keys: &'static str,
+    short: &'static str,
+    /// What Esc leaves in effect.
+    keep: String,
+    waits: bool,
+}
+
+impl Part {
+    fn text(&self, name: RowName) -> Option<&str> {
+        let row = self.rows.iter().find(|(n, _)| *n == name);
+        row.map(|(_, text)| text.as_str())
+    }
+
+    fn lines(&self, name: RowName, width: u16) -> Vec<Line<'static>> {
+        self.text(name)
+            .map_or_else(Vec::new, |text| row_lines(name, text, width))
+    }
+}
+
+fn row_lines(name: RowName, text: &str, width: u16) -> Vec<Line<'static>> {
+    let rows = match name {
+        RowName::Blank => return vec![Line::default()],
+        RowName::Sees => hang(text, usize::from(width)),
+        _ => wrap(text, width),
+    };
+    let line = |text| match name {
+        RowName::Title => Line::from(text).bold(),
+        RowName::Subtitle => Line::from(text).dim(),
+        _ => Line::from(text),
+    };
+    rows.into_iter().map(line).collect()
+}
+
+/// A labelled row broken between words, its later rows under the first one's text.
+fn hang(text: &str, width: usize) -> Vec<String> {
+    const LABEL: usize = 13;
+    if width < 3 * LABEL {
+        return menu::words(text, width);
+    }
+    let (label, value) = text.split_at(LABEL);
+    let rows = menu::words(value, width - LABEL).into_iter().enumerate();
+    rows.map(|(i, row)| format!("{:LABEL$}{row}", if i == 0 { label } else { "" }))
+        .collect()
+}
+
+/// What the person reads before a critic sends code somewhere new. `now` is the critic
+/// in use.
+fn critic_part(role: &CriticRole, now: Option<&CriticRole>, waits: bool) -> Part {
+    let sees = match role.depth {
+        Depth::Context => {
+            "your goal, the redacted changes with surrounding code, commands with their \
+             results, including text from files they read, and the draft answer"
         }
+        Depth::Diff => "your goal and the redacted changes",
+    };
+    let sent = sent_to(&Destination::of(&role.model));
+    let now = now.map_or("None".to_owned(), |c| name(&c.model));
+    Part {
+        rows: vec![
+            (
+                RowName::Title,
+                format!("Change the critic to {}?", name(&role.model)),
+            ),
+            (
+                RowName::SentTo,
+                format!("  Sent to    {sent}, using your {}", payer(role.access)),
+            ),
+            (RowName::Sees, format!("  It sees    {sees}")),
+        ],
+        needs: &[RowName::SentTo, RowName::Sees],
+        keys: "Enter change · ",
+        short: "Enter · Esc",
+        keep: format!("Esc keep {now}"),
+        waits,
     }
 }
 
@@ -991,9 +1119,8 @@ struct WarningLayout {
     fits: bool,
     /// The Estimate row is in the area.
     live: bool,
-    /// Enter and `c` can be taken: the area shows where the conversation is sent. False
-    /// only for a target at another destination whose title, `Sent to` row and answer
-    /// row do not fit the area together.
+    /// Enter and `c` can be taken: the area shows every new destination. False only when
+    /// the titles, the rows that name one and the answer row do not fit the area together.
     answerable: bool,
 }
 
@@ -1015,19 +1142,7 @@ impl WarningFacts<'_> {
         Destination::of(self.target) != Destination::of(self.lead)
     }
 
-    /// The answer row of an area too small to show where the conversation would be sent:
-    /// the longest form that takes one row. Esc still declines.
-    fn too_small(&self, width: u16) -> String {
-        let forms = [
-            format!("window too small to confirm · {}", self.keep()),
-            "window too small to confirm · esc".to_owned(),
-        ];
-        let fits = |text: &String| wrap(text, width).len() == 1;
-        let form = forms.into_iter().find(fits);
-        form.unwrap_or_else(|| "too small · esc".to_owned())
-    }
-
-    fn rows(&self) -> [String; 10] {
+    fn part(&self) -> Part {
         let target = name(self.target);
         let size = separated(self.size);
         let mut history = format!("{size} tokens");
@@ -1043,10 +1158,9 @@ impl WarningFacts<'_> {
                 " at ${rate:.decimals$} per million ({tier}cache write{long})"
             ));
         }
-        let keep = self.keep();
         let destination = Destination::of(self.target);
         let crosses = self.crosses();
-        let (subtitle, cost, answers) = if let Some(limit) = self.limit {
+        let (subtitle, cost, keys, short) = if let Some(limit) = self.limit {
             (
                 format!(
                     "About {size} tokens here; {target} takes {}. Compact first.",
@@ -1054,6 +1168,7 @@ impl WarningFacts<'_> {
                 ),
                 "not shown: the conversation is compacted first".to_owned(),
                 "c compact first, then change · ",
+                "c · esc",
             )
         } else {
             let cost = match &self.estimate {
@@ -1082,6 +1197,7 @@ impl WarningFacts<'_> {
                 ),
                 cost,
                 "enter change · c compact first, then change · ",
+                "enter · c · esc",
             )
         };
         let mut sent = sent_to(&destination);
@@ -1093,113 +1209,152 @@ impl WarningFacts<'_> {
             sent.push_str(", as now");
             format!("at the {time}")
         };
-        [
-            format!("Change the lead to {target}?"),
-            subtitle,
-            String::new(),
-            format!("  History    {history}"),
-            format!("  Estimate   {cost}"),
-            format!("  When       {when}"),
-            format!("  Sent to    {sent}"),
-            "  Kept       for this session only".into(),
-            String::new(),
-            format!("{answers}{keep}"),
-        ]
+        Part {
+            rows: vec![
+                (RowName::Title, format!("Change the lead to {target}?")),
+                (RowName::Subtitle, subtitle),
+                (RowName::Blank, String::new()),
+                (RowName::History, format!("  History    {history}")),
+                (RowName::Estimate, format!("  Estimate   {cost}")),
+                (RowName::When, format!("  When       {when}")),
+                (RowName::SentTo, format!("  Sent to    {sent}")),
+                (RowName::Kept, "  Kept       for this session only".into()),
+                (RowName::Blank, String::new()),
+            ],
+            needs: if crosses { &[RowName::SentTo] } else { &[] },
+            keys,
+            short,
+            keep: self.keep(),
+            waits: self.waits,
+        }
     }
+}
 
-    fn layout(&self, width: u16, height: u16) -> WarningLayout {
-        let width = width.min(MAX_WIDTH);
-        let height = usize::from(height);
-        let rows = self.rows();
-        let row = |i: usize| {
-            wrap(&rows[i], width).into_iter().map(move |text| {
-                let line = Line::from(text);
-                match i {
-                    0 => line.bold(),
-                    1 | 9 => line.dim(),
-                    _ => line,
-                }
+/// The answer row and what Esc leaves in effect.
+fn answer_row(parts: &[Part]) -> (String, String) {
+    let keep = match parts {
+        [part] => part.keep.clone(),
+        _ => "esc change nothing".to_owned(),
+    };
+    let keys = parts.first().map_or("", |part| part.keys);
+    (format!("{keys}{keep}"), keep)
+}
+
+/// The answer row of an area too small to show where code would be sent: the longest form
+/// that takes one row. Esc still declines.
+fn too_small(keep: &str, width: u16) -> String {
+    let forms = [
+        format!("window too small to confirm · {keep}"),
+        "window too small to confirm · esc".to_owned(),
+    ];
+    let fits = |text: &String| wrap(text, width).len() == 1;
+    let form = forms.into_iter().find(fits);
+    form.unwrap_or_else(|| "too small · esc".to_owned())
+}
+
+/// The answer row of an area with few rows while the keys wait.
+const SHORT_WAIT: &str = "wait · esc";
+
+fn layout(parts: &[Part], width: u16, height: u16) -> WarningLayout {
+    let width = width.min(MAX_WIDTH);
+    let height = usize::from(height);
+    let rows = parts.iter().flat_map(|part| &part.rows);
+    let mut lines: Vec<_> = rows
+        .flat_map(|(name, text)| row_lines(*name, text, width))
+        .collect();
+    let dim = |text: &str| wrap(text, width).into_iter().map(|s| Line::from(s).dim());
+    let (answer, keep) = answer_row(parts);
+    let mut answers: Vec<_> = dim(&answer).collect();
+    let mut wait: Vec<_> = dim(&format!("keys active in a moment · {keep}")).collect();
+    if lines.len() + answers.len() > height {
+        lines.retain(|line| !line.spans.is_empty());
+    }
+    let fits = lines.len() + answers.len() <= height;
+    let mut live = fits;
+    let mut answerable = true;
+    if !fits {
+        // The rows that name a new destination are the last to go: they stay in the area
+        // under their titles, ahead of the figures and the pointer.
+        let needed: Vec<Vec<_>> = parts
+            .iter()
+            .map(|part| {
+                let rows = part.needs.iter();
+                rows.flat_map(|name| part.lines(*name, width)).collect()
             })
-        };
-        let mut lines = Vec::new();
-        for (i, text) in rows[..9].iter().enumerate() {
-            if text.is_empty() {
-                lines.push(Line::default());
-            }
-            lines.extend(row(i));
+            .collect();
+        let sent = needed.iter().map(Vec::len).sum::<usize>();
+        // A critic's question confirms every model it names, so its titles stay whole. The
+        // lead's own keeps the first row of its title.
+        let whole = parts.iter().any(|part| part.text(RowName::Sees).is_some());
+        let titles: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                let mut title = part.lines(RowName::Title, width);
+                title.truncate(if whole { title.len() } else { 1 });
+                title
+            })
+            .collect();
+        let titled = titles.iter().map(Vec::len).sum::<usize>();
+        let named = if sent == 0 { 0 } else { titled + sent };
+        // Keep the answers even when they wrap over several rows.
+        if named + answers.len() > height {
+            answers = dim(parts.first().map_or("esc", |part| part.short)).collect();
+            wait = dim(SHORT_WAIT).collect();
         }
-        let dim = |text: &str| wrap(text, width).into_iter().map(|s| Line::from(s).dim());
-        let mut answers: Vec<_> = row(9).collect();
-        // Shorter than either set of answers, so it never takes more rows than they do.
-        let mut wait = format!("keys active in a moment · {}", self.keep());
-        if lines.len() + answers.len() > height {
-            lines.retain(|line| !line.spans.is_empty());
-        }
-        let fits = lines.len() + answers.len() <= height;
-        let mut live = fits;
-        let mut answerable = true;
-        if !fits {
-            // For a target at another destination the `Sent to` row is the last to go: it
-            // stays in the area under the title, ahead of the figures and the pointer.
-            let sent: Vec<_> = if self.crosses() {
-                row(6).collect()
-            } else {
-                Vec::new()
-            };
-            let named = if sent.is_empty() { 0 } else { 1 + sent.len() };
-            // Keep the answers even when they wrap over several rows.
-            if named + answers.len() > height {
-                let keys = if self.limit.is_some() {
-                    "c · esc"
+        answerable = named == 0 || named + answers.len() <= height;
+        if answerable {
+            let room = height.saturating_sub(answers.len());
+            let pointer: Vec<_> = dim("  (shown in full above)").collect();
+            // Under the title, the figures Enter confirms stay in the area while rows
+            // allow, so they are the session's as it is now and not as it was when the
+            // rest was written above. History goes before the pointer does.
+            let mut spare = room.saturating_sub(titled + sent);
+            live = true;
+            lines.clear();
+            for ((part, title), needed) in parts.iter().zip(titles).zip(needed) {
+                lines.extend(title);
+                let history = part.lines(RowName::History, width);
+                let estimate = part.lines(RowName::Estimate, width);
+                if estimate.len() > spare {
+                    live = false;
                 } else {
-                    "enter · c · esc"
-                };
-                answers = dim(keys).collect();
-                wait = "wait · esc".to_owned();
-            }
-            answerable = sent.is_empty() || named + answers.len() <= height;
-            if answerable {
-                let room = height.saturating_sub(answers.len());
-                let pointer: Vec<_> = dim("  (shown in full above)").collect();
-                let (history, estimate) = (row(3).count(), row(4).count());
-                // Under the title, the figures Enter confirms stay in the area while rows
-                // allow, so they are the session's as it is now and not as it was when the
-                // rest was written above. History goes before the pointer does.
-                let spare = room.saturating_sub(1 + sent.len());
-                live = estimate <= spare;
-                lines.truncate(1);
-                if live {
-                    if history + estimate + pointer.len() <= spare {
-                        lines.extend(row(3));
+                    if history.len() + estimate.len() + pointer.len() <= spare {
+                        spare -= history.len();
+                        lines.extend(history);
                     }
-                    lines.extend(row(4));
+                    spare -= estimate.len();
+                    lines.extend(estimate);
                 }
-                lines.extend(sent);
-                lines.extend(pointer);
-                lines.truncate(room);
-            } else {
-                // Nothing here can be confirmed, and the answer row says so. What rows
-                // are left show where the conversation would be sent.
-                answers = dim(&self.too_small(width)).collect();
-                live = false;
-                lines = sent;
-                lines.truncate(height.saturating_sub(answers.len()));
+                lines.extend(needed);
             }
+            lines.extend(pointer);
+            lines.truncate(room);
+        } else {
+            // Nothing here can be confirmed, and the answer row says so. What rows
+            // are left show where code would be sent.
+            answers = dim(&too_small(&keep, width)).collect();
+            live = false;
+            lines = needed.into_iter().flatten().collect();
+            lines.truncate(height.saturating_sub(answers.len()));
         }
-        if self.waits && answerable {
-            // In place of the answers and on as many rows, so nothing moves when the keys
-            // come alive. Esc never waits.
-            let rows = answers.len();
-            answers = dim(&wait).collect();
-            answers.resize(rows, Line::default());
+    }
+    if answerable && parts.iter().any(|part| part.waits) {
+        // In place of the answers and on as many rows, so nothing moves when the keys
+        // come alive. Esc never waits.
+        // A critic's answers can be shorter than the wait line, which is then the short one.
+        let rows = answers.len();
+        if wait.len() > rows {
+            wait = dim(SHORT_WAIT).collect();
         }
-        lines.extend(answers.into_iter().take(height));
-        WarningLayout {
-            lines,
-            fits,
-            live,
-            answerable,
-        }
+        answers = wait;
+        answers.resize(rows, Line::default());
+    }
+    lines.extend(answers.into_iter().take(height));
+    WarningLayout {
+        lines,
+        fits,
+        live,
+        answerable,
     }
 }
 
@@ -1211,41 +1366,56 @@ pub(crate) fn announce(app: &mut App, area: Rect) {
     let (Some(warning), Some(ctl)) = (&mut app.warning, &app.ctl) else {
         return;
     };
-    let facts = warning.facts(ctl);
-    let layout = facts.layout(area.width, height);
+    let lead = warning.lead_facts(ctl, ctl.waiting());
+    let parts = warning.parts(ctl, lead.as_ref(), false);
+    let layout = layout(&parts, area.width, height);
     if layout.fits {
         return;
     }
-    let rows = facts.rows();
+    // Only the lead's part has figures, and it comes first.
+    let figures = [RowName::Title, RowName::History, RowName::Estimate]
+        .map(|name| parts[0].text(name).unwrap_or_default().to_owned());
+    let estimate = figures[2].clone();
     let notes = match &warning.announced {
-        None => rows.to_vec(),
-        Some(estimate) if !layout.live && *estimate != rows[4] => {
-            vec![rows[0].clone(), rows[3].clone(), rows[4].clone()]
+        None => {
+            let rows = parts.iter().flat_map(|part| &part.rows);
+            let mut notes: Vec<_> = rows.map(|(_, text)| text.clone()).collect();
+            notes.push(answer_row(&parts).0);
+            notes
         }
+        Some(last) if !layout.live && *last != estimate => figures.to_vec(),
         Some(_) => return,
     };
-    warning
-        .shown
-        .set(Some(facts.estimate.map(|est| est.dollars)));
-    warning.announced = Some(rows[4].clone());
+    if let Some(lead) = lead {
+        warning
+            .shown
+            .set(Some(lead.estimate.map(|est| est.dollars)));
+    }
+    warning.announced = Some(estimate);
     app.transcript
         .block(notes.into_iter().map(crate::transcript::Row::note));
 }
 
-/// The warning's question is answered once its model is the one in use: it closes, and
-/// an Enter on its way to it chooses nothing under it.
+/// A question about the lead is answered once its model is the one in use: it closes, and
+/// an Enter on its way to it chooses nothing under it. A critic asked about with it is
+/// still asked about.
 pub(crate) fn close_answered(app: &mut App) {
-    let (Some(warning), Some(ctl)) = (&app.warning, &app.ctl) else {
+    let (Some(warning), Some(ctl)) = (&mut app.warning, &app.ctl) else {
         return;
     };
-    if warning.target != ctl.model {
+    if warning.changes.lead.as_ref() != Some(&ctl.model) {
         return;
     }
+    warning.changes.lead = None;
+    let asks = warning.changes.critic.is_some();
+    warning.reset();
     let line = format!(
         "model: {} is in use now, so the question about changing to it is closed",
         ctl.model
     );
-    app.warning = None;
+    if !asks {
+        app.warning = None;
+    }
     app.wait_out_enter();
     app.transcript.aside_note(&line);
 }
@@ -1274,14 +1444,18 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         ..area
     };
     if let Some(warning) = &app.warning {
-        let mut facts = warning.facts_with(ctl, waiting);
-        facts.waits = !warning.drawn || app.answers_wait(std::time::Instant::now());
-        let layout = facts.layout(rect.width, height);
+        let waits = !warning.drawn || app.answers_wait(std::time::Instant::now());
+        let mut lead = warning.lead_facts(ctl, waiting);
+        if let Some(lead) = &mut lead {
+            lead.waits = waits;
+        }
+        let parts = warning.parts(ctl, lead.as_ref(), waits);
+        let layout = layout(&parts, rect.width, height);
         warning.named.set(layout.answerable);
-        if layout.live {
+        if let Some(lead) = lead.filter(|_| layout.live) {
             warning
                 .shown
-                .set(Some(facts.estimate.map(|est| est.dollars)));
+                .set(Some(lead.estimate.map(|est| est.dollars)));
         }
         Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
         return None;

@@ -2779,6 +2779,15 @@ async fn the_launchs_notes_open_the_chat() {
     c.quit().await;
 }
 
+/// The rules on what a critic may see of `root`.
+pub(crate) fn ignore_in(
+    root: &std::path::Path,
+    fusor: &std::path::Path,
+) -> Arc<fusor_git::fusorignore::SessionIgnore> {
+    let ignore = fusor_git::fusorignore::SessionIgnore::load(root, fusor, None, None);
+    Arc::new(ignore.unwrap())
+}
+
 /// Launch's rules, as far as the chat's own tests need them.
 pub(crate) struct TestRoles {
     pub fixed: Option<String>,
@@ -2786,6 +2795,9 @@ pub(crate) struct TestRoles {
     /// Models that cannot be used, with their marks and reasons.
     pub missing: Vec<(&'static str, &'static str, &'static str)>,
     pub client: Arc<dyn Provider>,
+    pub depth: fusor_protocol::critic::Depth,
+    /// What a chosen critic may see. By default, nothing in the session's folder.
+    pub ignore: Option<Arc<fusor_git::fusorignore::SessionIgnore>>,
     pub saves: Vec<&'static str>,
     pub saved: Arc<Mutex<Vec<String>>>,
 }
@@ -2797,6 +2809,8 @@ impl Default for TestRoles {
             chosen: None,
             missing: vec![],
             client: Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi)),
+            depth: Default::default(),
+            ignore: None,
             saves: vec!["~/.fusor/settings.json"],
             saved: Arc::default(),
         }
@@ -2860,23 +2874,19 @@ impl crate::ModelRoles for TestRoles {
                     model: model.clone(),
                     source: "session".into(),
                     access: key.as_ref().unwrap_or(&self.client).access(),
-                    depth: Default::default(),
+                    depth: self.depth,
                 }),
             },
             client: model.as_ref().map(|model| {
-                let dir = tempfile::tempdir().unwrap();
-                let ignore = fusor_git::fusorignore::SessionIgnore::load(
-                    dir.path(),
-                    &dir.path().join("fusor"),
-                    None,
-                    None,
-                )
-                .unwrap();
+                let ignore = self.ignore.clone().unwrap_or_else(|| {
+                    let dir = tempfile::tempdir().unwrap();
+                    ignore_in(dir.path(), &dir.path().join("fusor"))
+                });
                 Arc::new(fusor_agent::critic::Client {
-                    depth: Default::default(),
+                    depth: self.depth,
                     provider: key.unwrap_or_else(|| self.client.clone()),
                     model: model.clone(),
-                    ignore: Arc::new(ignore),
+                    ignore,
                     context_percent: 75,
                     limits: Default::default(),
                 })
@@ -2892,7 +2902,7 @@ impl crate::ModelRoles for TestRoles {
                 },
                 source: "session".into(),
                 model,
-                depth: Default::default(),
+                depth: self.depth,
                 destination: None,
                 payer: None,
             },
@@ -2927,22 +2937,30 @@ impl crate::ModelRoles for TestRoles {
     }
 }
 
-/// Start with this OpenAI provider as the critic, as launch does.
-pub(crate) fn with_critic(e: &Env, l: &mut TuiLaunch, provider: Arc<dyn Provider>) {
+/// Record what each request changes, as launch does, so that a critic has work to review.
+pub(crate) fn with_snapshots(e: &Env, l: &mut TuiLaunch) {
     use fusor_config::{ConfigPaths, StdFs, TrustState};
-    let model = ModelRef {
-        provider: ProviderId::OpenAi,
-        model: "gpt-6.3-astra".into(),
-    };
     let vars = [("HOME".into(), e.base.join("home").display().to_string())].into();
     let paths = ConfigPaths::from_env(&vars, &e.root, &StdFs::new(&vars));
-    let ignore =
-        fusor_git::fusorignore::SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None)
-            .unwrap();
     let now = fusor_protocol::Timestamp::now();
     let meta = l
         .cfg
         .meta(&e.root, &e.root, false, now, AgentRole::Lead, None);
+    l.deps.session = Some(
+        fusor_agent::CreatedSession::lead(&e.store, meta)
+            .unwrap()
+            .with_snapshots(paths, TrustState::Trusted, true),
+    );
+}
+
+/// Start with this OpenAI provider as the critic, as launch does.
+pub(crate) fn with_critic(e: &Env, l: &mut TuiLaunch, provider: Arc<dyn Provider>) {
+    with_snapshots(e, l);
+    let model = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6.3-astra".into(),
+    };
+    let ignore = ignore_in(&e.root, &e.base.join("fusor"));
     l.critic = crate::CriticChoice::Active(crate::CriticRole {
         model: model.clone(),
         source: "session".into(),
@@ -2953,17 +2971,13 @@ pub(crate) fn with_critic(e: &Env, l: &mut TuiLaunch, provider: Arc<dyn Provider
         chosen: Some(model.to_string()),
         ..Default::default()
     });
-    l.deps.session = Some(
-        fusor_agent::CreatedSession::lead(&e.store, meta)
-            .unwrap()
-            .with_snapshots(paths, TrustState::Trusted, true)
-            .with_critic(fusor_agent::critic::Client {
-                depth: Default::default(),
-                provider,
-                model,
-                ignore: Arc::new(ignore),
-                context_percent: 75,
-                limits: Default::default(),
-            }),
-    );
+    let session = l.deps.session.take().unwrap();
+    l.deps.session = Some(session.with_critic(fusor_agent::critic::Client {
+        depth: Default::default(),
+        provider,
+        model,
+        ignore,
+        context_percent: 75,
+        limits: Default::default(),
+    }));
 }

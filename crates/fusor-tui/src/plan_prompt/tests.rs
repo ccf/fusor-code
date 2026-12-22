@@ -1561,6 +1561,12 @@ mod choice {
             }
             let mut c = chat(l);
             c.send(&format!("/model critic {typed}"));
+            // Only a critic away from the lead's destination is asked about.
+            assert_eq!(c.app.warning.is_some(), on_plan);
+            if on_plan {
+                c.app.pause();
+                press(&mut c, Enter);
+            }
             let access = |c: &TestChat| c.app.ctl.as_ref().unwrap().critic_switch.access();
             let status = |c: &mut TestChat| {
                 c.send("/status");

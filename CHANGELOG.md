@@ -5,6 +5,14 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Changed
+
+- `/model critic` asks before a critic sends code somewhere new, whether you type
+  a name or pick one. The question names the model, where code goes, who pays and
+  what the critic will see. Press Esc to keep the critic you have. A critic at the
+  destination already in use changes at once, and a trusted repository's critic
+  still starts without a question.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

@@ -184,8 +184,9 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
 - **Where your code is sent.** A trusted repository can choose a different provider
   or OpenRouter vendor without asking. Check both models and who pays in the
   opening chat or on stderr in `-p`. `/status` shows where code goes, and `/model`
-  asks before it sends the conversation somewhere new. `/model critic` names the
-  destination and who pays without asking.
+  asks before it sends the conversation somewhere new. `/model critic`
+  asks before a critic sends code somewhere new, and names who pays and what the
+  critic will see.
 - **Landings.** In a chat, accepted work lands in your tree as soon as it merges, unless
   something holds it. Only some flags hold a landing: a change to a protected file such as
   a CI workflow or a test, a removed test, a symlink, a mode change, a secret in a file's
