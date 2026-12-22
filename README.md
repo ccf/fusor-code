@@ -17,7 +17,7 @@ best single model on the same budget per task. It is off by default. Turn it on
 with `/model critic` in chat, `--critic-model auto` or `critic.model` in settings.
 
 > [!NOTE]
-> Fusor is at version 0.6.0, an early release for macOS and Linux. Lines marked
+> Fusor is at version 0.7.0, an early release for macOS and Linux. Lines marked
 > <sup>soon</sup> describe planned features. See [Status](#status).
 
 ## Install
@@ -317,15 +317,17 @@ and instructions and run the lead alone. Read
 
 ## Status
 
-The current release is 0.6.0. It supports interactive chat, unattended runs, delegation
-and landings on macOS on Apple silicon and on Linux. You can choose to have Fusor
-remember a trusted folder. A sidekick can scout read-only in any trusted folder,
-with or without git history. See the [0.6.0 notes](CHANGELOG.md#060---2026-12-20).
+The current release is 0.7.0. It supports interactive chat, unattended runs, delegation
+and landings on macOS on Apple silicon and on Linux. A critic can review finished work
+before you see it. A sidekick can edit in any trusted folder, with or without git
+history, and the lead can load skills when it needs them. See the
+[0.7.0 notes](CHANGELOG.md#070---2026-12-22).
 Lines marked <sup>soon</sup> are not in a release yet.
 See the [roadmap](docs/roadmap.md) for what's planned and in what order.
 
-Only the Anthropic path has been run against a live key so far. A ChatGPT sign-in and one
-plan request have been run against the live service, but no whole session on a plan has.
+Only the Anthropic path has been run against a live key so far, including a lead with a
+critic. A ChatGPT sign-in and one plan request have been run against the live service,
+but no whole session on a plan has.
 The OpenAI key and OpenRouter paths are covered only by tests against a mock server. Expect breaking changes between 0.x
 releases; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its known limits.
 
