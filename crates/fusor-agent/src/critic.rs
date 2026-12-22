@@ -7,11 +7,13 @@ mod observations;
 mod reader;
 mod rounds;
 mod runner;
+mod switch;
 
 pub(crate) use observations::{Observations, task_of};
 pub(crate) use rounds::Book;
 pub use rounds::Rounds;
 pub use runner::{Report, Runner, instructions};
+pub use switch::{CriticRefused, CriticSwitch};
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -35,6 +37,7 @@ pub use fusor_tools::review::{BashInvocation, CommandStatus};
 
 /// A checked, scanned provider and the personal controls for its calls.
 /// The provider owns the payer. No key or alternate route is selected here.
+#[derive(Clone)]
 pub struct Client {
     pub depth: Depth,
     pub provider: Arc<dyn fusor_provider::Provider>,
@@ -45,10 +48,17 @@ pub struct Client {
 }
 
 /// Shared by task drivers, using the lead's log and live round claims.
+/// Present even while the critic is off, so a chat can turn it on.
 pub struct TaskCritic {
-    pub client: Arc<Client>,
     pub rounds: Arc<Rounds>,
     pub allowance: u8,
+}
+
+impl TaskCritic {
+    /// Read once per review. `None` while the critic is off.
+    pub fn client(&self) -> Option<Arc<Client>> {
+        self.rounds.client()
+    }
 }
 
 impl Client {
@@ -96,6 +106,8 @@ pub struct Gaps {
     /// Run while a takeover was open, with nothing to show which work they
     /// belonged to.
     pub unmatched: bool,
+    /// Run during a takeover while there was no critic to record them for.
+    pub critic_off: bool,
 }
 
 /// Supply the effective policy at review time and the session's accumulating

@@ -2,6 +2,7 @@
 //! Preview candidates locally before a plan check. Only select a critic with
 //! checked access. No client is built here.
 
+pub(crate) mod chat;
 pub(crate) mod snapshots;
 
 use fusor_config::{ConfigPaths, Scope};

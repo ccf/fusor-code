@@ -68,6 +68,37 @@ pub(crate) fn write_models(
     })
 }
 
+/// What [`write_models`] would change, read without the lock.
+pub(crate) fn preview_models(
+    fusor_dir: &Path,
+    models: [(&'static str, Option<String>); 3],
+) -> Result<Vec<String>, NotSaved> {
+    let file = fusor_dir.join("settings.json");
+    let doc = match fs::read(&file) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(Value::Object(doc)) => doc,
+            _ => return Err(NotSaved::NotAnObject(file)),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(NotSaved::Io(file, e)),
+    };
+    let mut lines = Vec::new();
+    for (key, model) in models {
+        let Some(model) = model else { continue };
+        if doc.get(key).is_some_and(|v| !v.is_object()) {
+            return Err(NotSaved::KeyNotAnObject(file, key));
+        }
+        let new = json!(model);
+        let old = doc.get(key).and_then(|v| v.get("model"));
+        lines.push(match old {
+            Some(old) if *old == new => format!("{key}.model: {new} (unchanged)"),
+            Some(old) => format!("{key}.model: {old} -> {new}"),
+            None => format!("{key}.model: {new}"),
+        });
+    }
+    Ok(lines)
+}
+
 /// Lock the stable directory, since both JSON files are replaced by rename.
 /// Opening a fresh descriptor makes writers in this process serialize too.
 /// Never hold the lock while asking a question or checking a provider.

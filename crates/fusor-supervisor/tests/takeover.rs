@@ -2044,6 +2044,113 @@ async fn an_unreadable_command_line_is_reported_to_the_takeover_review() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_critic_chosen_during_a_takeover_records_from_then_on_and_reports_the_rest() {
+    let critic = critic_provider(&[NO_ISSUES]);
+    let h = Arc::new(H::new(Opts::production()).await);
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    let run = |id: &str| {
+        let command = format!("cd {} && echo {id}_ran", work(&h, 1).display());
+        call(id, "Bash", json!({"command":command}))
+    };
+    let (chosen, provider) = (Arc::downgrade(&h), critic.clone());
+    h.router.before("lead", 2, move || {
+        choose_critic(&chosen.upgrade().unwrap(), Some(provider));
+    });
+    let edit = json!({"file_path":work(&h, 1).join("done.txt"),"content":"done\n"});
+    let lead = h.router.lead_script(vec![
+        run("unseen"),
+        run("early"),
+        call("edit", "Write", edit),
+        run("late"),
+        call(
+            "finish",
+            "TaskReview",
+            json!({"action":"finish_takeover","task":"t1"}),
+        ),
+        end("waiting"),
+        end("done"),
+    ]);
+    h.run_lead("check the work").await;
+    assert_eq!(critic.requests().len(), 1);
+    let sent = request_text(&critic.requests()[0]);
+    assert!(!sent.contains("unseen_ran"), "{sent}");
+    let (early, late) = sent.split_once("/commands/2").unwrap();
+    let label = "This result predates later edits.";
+    assert!(
+        early.contains("early_ran") && early.contains(label),
+        "{sent}"
+    );
+    assert!(late.contains("late_ran") && !late.contains(label), "{sent}");
+    let notice = "Commands run while the critic was off are not included.";
+    assert_eq!(sent.matches(notice).count(), 1, "{sent}");
+    let (feedback, _) = result_of(&lead.requests(), "finish");
+    assert!(feedback.contains(notice), "{feedback}");
+    // A later resume can restore every command but the first.
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    let recorded: Vec<_> = (log.iter())
+        .filter_map(|r| match &r.event {
+            fusor_protocol::LogEvent::CriticCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, ["early", "edit", "late"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_review_keeps_commands_from_before_the_critic_was_off() {
+    let critic = critic_provider(&[NO_ISSUES]);
+    let h = Arc::new(H::new(Opts::production()).await);
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    let run = |id: &str| {
+        let command = format!("cd {} && echo {id}_ran", work(&h, 1).display());
+        call(id, "Bash", json!({"command":command}))
+    };
+    for (request, on) in [(1, true), (2, false), (5, true)] {
+        let (chosen, provider) = (Arc::downgrade(&h), critic.clone());
+        h.router.before("lead", request, move || {
+            let provider = on.then_some(provider as Arc<dyn fusor_provider::Provider>);
+            choose_critic(&chosen.upgrade().unwrap(), provider);
+        });
+    }
+    let edit = json!({"file_path":work(&h, 1).join("done.txt"),"content":"done\n"});
+    let lead = h.router.lead_script(vec![
+        run("early"),
+        run("unseen"),
+        run("hidden"),
+        call("edit", "Write", edit),
+        run("late"),
+        call(
+            "finish",
+            "TaskReview",
+            json!({"action":"finish_takeover","task":"t1"}),
+        ),
+        end("waiting"),
+        end("done"),
+    ]);
+    h.run_lead("check the work").await;
+    assert_eq!(critic.requests().len(), 1);
+    let sent = request_text(&critic.requests()[0]);
+    assert!(
+        !sent.contains("unseen_ran") && !sent.contains("hidden_ran"),
+        "{sent}"
+    );
+    // The edit was made while the critic was off.
+    let (early, late) = sent.split_once("/commands/2").unwrap();
+    let label = "This result predates later edits.";
+    assert!(
+        early.contains("early_ran") && early.contains(label),
+        "{sent}"
+    );
+    assert!(late.contains("late_ran") && !late.contains(label), "{sent}");
+    let notice = "Commands run while the critic was off are not included.";
+    assert_eq!(sent.matches(notice).count(), 1, "{sent}");
+    let (feedback, _) = result_of(&lead.requests(), "finish");
+    assert_eq!(feedback.matches(notice).count(), 1, "{feedback}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_takeover_reader_can_report_failure_output_but_redacts_across_chunks() {
     for plain in [false, true] {
         let critic = critic_provider(&[NO_ISSUES]);
@@ -2456,6 +2563,46 @@ async fn takeover_critic_needs_both_a_mark_and_a_changed_diff() {
         assert!(!out.content.contains("Missing timestamp"));
         assert!(one_event(&h).await.contains("self_reviewed"));
         assert_eq!(critic.requests().len(), 1 + usize::from(mark && change));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_during_a_takeover_decides_its_next_review() {
+    // Once as the preview is read, and once while the lead checks the findings.
+    for (early, off) in [(true, false), (true, true), (false, false), (false, true)] {
+        let first = critic_provider(if early { &[] } else { &[DONE_ISSUE] });
+        let second = critic_provider(&[NO_ISSUES]);
+        let h = Arc::new(
+            H::new(Opts {
+                critic: Some(first.clone()),
+                critic_rounds: 2,
+                ..Opts::default()
+            })
+            .await,
+        );
+        blocked_task(&h, "t1").await;
+        take_over(&h, "t1").await;
+        let path = work(&h, 1).join("done.txt");
+        fs::write(&path, "done\n").unwrap();
+        let (chosen, provider) = (Arc::downgrade(&h), second.clone());
+        let choose = move || {
+            let provider = (!off).then_some(provider as Arc<dyn fusor_provider::Provider>);
+            choose_critic(&chosen.upgrade().unwrap(), provider);
+        };
+        if early {
+            h.sup.set_review_input_hook(choose);
+        } else {
+            assert!(finish(&h).await.content.contains("Missing timestamp"));
+            choose();
+            fs::write(&path, "done at noon\n").unwrap();
+            assert!(!mark_fix(&h).await.is_error);
+        }
+        let out = finish(&h).await;
+        assert!(out.content.contains("takeover_gates"), "{}", out.content);
+        assert!(one_event(&h).await.contains("self_reviewed"));
+        assert_no_previews(&h);
+        assert_eq!(first.requests().len(), usize::from(!early));
+        assert_eq!(second.requests().len(), usize::from(!off));
     }
 }
 

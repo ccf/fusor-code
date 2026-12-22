@@ -21,6 +21,9 @@ use crate::banner;
 use crate::commands::{self, Change, Controls, change_time};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
+mod menu;
+pub(crate) use menu::Menu;
+
 pub(crate) const PICKER_FLOOR: u16 = 10;
 /// The picker's area is never taller than this: a longer list scrolls. Closing the picker
 /// over a full screen leaves its rows past the chat's own blank, so they are kept few.
@@ -321,6 +324,9 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             app.wait_out(key);
         }
         return;
+    }
+    if app.menu.is_some() {
+        return menu::on_key(app, key);
     }
     let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
@@ -1252,6 +1258,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     let (groups, height) = app.picker.as_ref().map_or((Vec::new(), LIVE_HEIGHT), |p| {
         p.visible_groups(ctl, waiting.as_ref())
     });
+    let height = app.menu.as_ref().map_or(height, |m| m.rows_wanted(ctl));
     let height = height.min(area.height);
     let panel = app.panel.lines(
         area.width,
@@ -1279,7 +1286,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
         return None;
     }
-    let picker = app.picker.as_ref()?;
     let style = if !app.colour_enabled {
         Style::new()
     } else if app.true_colour {
@@ -1287,6 +1293,12 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     } else {
         Style::new().fg(Color::Blue)
     };
+    if let Some(menu) = &app.menu {
+        let lines = menu.lines(ctl, (rect.width, rect.height), style);
+        Paragraph::new(lines).render(rect, frame.buffer_mut());
+        return None;
+    }
+    let picker = app.picker.as_ref()?;
     let facts = Facts::new(ctl, waiting);
     let lines = picker.lines(&groups, &facts, rect.width, rect.height, style);
     if picker.filter_open {

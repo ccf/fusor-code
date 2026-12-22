@@ -15,9 +15,9 @@ The order below is approximate.
 
 The [critic (B6)][b6] works in chat and `-p` and is off by default. It reviews the
 goal, the redacted diff with surrounding code, the commands and the lead's draft,
-with or without a sidekick. The lead decides what to fix. Choosing a critic
-disables [the result check (B5)][b5]. `fusor init` can
-share the choice. Choosing it in `/model` comes next.
+with or without a sidekick. The lead decides what to fix. Choose it at launch, in
+settings or [with `/model critic`](setup.md#model-names). Choosing a critic
+disables [the result check (B5)][b5].
 
 ### The sidekick works everywhere
 
@@ -43,8 +43,8 @@ tool definitions on demand.
 ### Choosing models
 
 - **[Model picker][picker].** Choose the lead and sidekick side by side in
-  `/model` and set effort for both with one scale. The [Critic column][critic]
-  depends on [B6][b6] and works with or without a sidekick. New attempts use
+  `/model` and set effort for both with one scale. A [Critic column][critic]
+  would replace the separate `/model critic` list. New attempts use
   your pick. Running attempts keep their model. Fusor asks before sending code
   somewhere new.
 - **[Named pairs][pairs].** Pick both models with `/model opus+luna` or
@@ -113,9 +113,9 @@ tool definitions on demand.
 - **[Memory across sessions][memory] (proposal).** Keep personal and project notes
   under `~/.fusor`, with a `MEMORY.md` index and topics read on demand. Offer
   opt-in, read-only access to memory under `~/.claude`.
-- **[Saved pairs][save].** Name your own pairs and use `/model save` in chat
-  to set personal defaults or [share a pair](setup.md#repository-settings)
-  as `fusor init` does. Restore the last pair on resume and use `--fusion` in scripts.
+- **[Saved pairs][save].** Name your own pairs. `/model save` already sets
+  personal defaults or [shares your models](setup.md#repository-settings).
+  Restore the last pair on resume and use `--fusion` in scripts.
   At a [plan limit][limit], switch sidekicks for this session only.
 - **Gemini (no design yet).** Use a Google API key to choose Gemini as lead or sidekick.
 - **[Cache counts for scripts][tiers].** Retire `cache_write_5m` and `cache_write_1h`.

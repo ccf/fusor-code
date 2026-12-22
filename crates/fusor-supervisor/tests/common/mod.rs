@@ -550,6 +550,36 @@ pub mod sup {
         )
     }
 
+    /// A chat's choice of `provider`, recorded in the lead's log as `/model critic` does.
+    pub fn choose_critic(h: &H, provider: Option<Arc<dyn fusor_provider::Provider>>) {
+        let model = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        };
+        let client = provider.map(|provider| {
+            Arc::new(fusor_agent::critic::Client {
+                provider,
+                model: model.clone(),
+                ignore: h.fusorignore.clone(),
+                depth: Default::default(),
+                context_percent: 75,
+                limits: Default::default(),
+            })
+        });
+        let event = fusor_protocol::LogEvent::CriticChanged {
+            choice: client
+                .as_ref()
+                .map_or_else(|| "none".into(), |_| model.to_string()),
+            source: "session".into(),
+            model: client.as_ref().map(|c| c.model.clone()),
+            depth: Default::default(),
+            destination: None,
+            payer: None,
+        };
+        let switch = h.lead_session().critic_switch();
+        switch.set(client, event).unwrap();
+    }
+
     pub fn report(notes: &str) -> Value {
         json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": notes})
     }
@@ -967,10 +997,14 @@ pub mod sup {
                 .unwrap(),
             ),
         };
+        // As at launch, a session with no critic can still choose one later.
+        let trust = fusor_config::TrustState::Trusted;
+        d.lead = d
+            .lead
+            .with_snapshots(d.paths.clone(), trust, o.critic.is_some());
         if let Some(provider) = &o.critic {
             d.lead = d
                 .lead
-                .with_snapshots(d.paths.clone(), fusor_config::TrustState::Trusted, true)
                 .with_critic(fusor_agent::critic::Client {
                     provider: provider.clone(),
                     model: ModelRef {

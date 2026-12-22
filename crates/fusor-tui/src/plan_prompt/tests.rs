@@ -826,6 +826,8 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
 
     assert_eq!(all.matches("use_openai_key(").count(), 2);
     assert_eq!(all.matches(".to_key(").count(), 1);
+    assert_eq!(all.matches("critic_to_key(").count(), 2); // definition and confirmed answer
+    assert_eq!(all.matches("critic_switch.use_key(").count(), 1);
     assert_eq!(all.matches("fn to_key(").count(), 1);
     let compact = |s: &str| s.split_whitespace().collect::<String>();
     for call in [
@@ -833,6 +835,7 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
         ".to_key(",
         ".plan_limit_key_hook()",
         "build_key()",
+        "critic_to_key(",
     ] {
         assert!(compact(confirmed).contains(call), "{call}");
     }
@@ -932,6 +935,7 @@ mod choice {
     use fusor_protocol::{Billing, LogEvent, ModelRef, ProviderId::OpenAi};
     use fusor_store::SessionId;
     use rust_decimal::Decimal;
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     const K: KeyCode = Char('k');
@@ -1529,6 +1533,183 @@ mod choice {
         assert_eq!(lead.requests().len(), 1);
         assert!(!c.app.ctl.as_ref().unwrap().access.on_plan());
         assert!(clients.paid.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_key_choice_moves_the_critic_and_its_shown_payer_together() {
+        use fusor_protocol::Access;
+        // The person's choice stays as it was made, a picked model included.
+        for (typed, model) in [
+            ("sol", "GPT-6.2 Sol"),
+            ("auto", "GPT-6.3 Astra"),
+            ("fable", "Fable 5.2"),
+        ] {
+            let e = env();
+            let (clients, mut l) = setup(&e);
+            anthropic(&mut l);
+            let on_plan = typed != "fable";
+            if on_plan {
+                l.roles = Arc::new(crate::tests::TestRoles {
+                    client: clients.first.clone(),
+                    ..Default::default()
+                });
+            } else {
+                l.roles = Arc::new(crate::tests::TestRoles {
+                    client: Arc::new(FakeProvider::default()),
+                    ..Default::default()
+                });
+            }
+            let mut c = chat(l);
+            c.send(&format!("/model critic {typed}"));
+            let access = |c: &TestChat| c.app.ctl.as_ref().unwrap().critic_switch.access();
+            let status = |c: &mut TestChat| {
+                c.send("/status");
+                c.committed().join("\n")
+            };
+            if on_plan {
+                assert_eq!(access(&c), Some(Access::Plan));
+                let said = status(&mut c);
+                let row = format!("Critic: {model} · OpenAI ChatGPT plan · context");
+                assert!(said.contains(&row), "{said}");
+            }
+            c.app.on_plan_stops(stops(&[PlanLimit]));
+            choose(&mut c);
+            assert_eq!(access(&c), Some(Access::Metered));
+            let provider = if on_plan { "OpenAI" } else { "Anthropic" };
+            let said = status(&mut c);
+            let row = format!("Critic: {model} · {provider} API key · context");
+            assert!(said.contains(&row), "{said}");
+            let choices: Vec<_> = e
+                .store
+                .read_log(&c.id)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| match r.event {
+                    LogEvent::CriticChanged { choice, payer, .. } => Some((choice, payer)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(choices.len(), if on_plan { 2 } else { 1 });
+            assert_eq!(choices[0].0, choices.last().unwrap().0);
+            if on_plan {
+                assert_eq!(choices[1].1, Some(Access::Metered));
+            }
+            c.send(&format!("/model critic {typed}"));
+            let said = c.committed().join("\n");
+            assert!(said.contains("critic: already"));
+            assert!(!said.contains("on again"), "{said}");
+            c.quit().await;
+        }
+    }
+
+    /// A chat whose critic stopped on the plan's limit.
+    async fn stopped_critic(e: &Env) -> TestChat {
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        let (_, mut l) = setup(e);
+        anthropic(&mut l);
+        let critic = FakeProvider::new(vec![limit()]).with_id(OpenAi).on_plan();
+        crate::tests::with_critic(e, &mut l, Arc::new(critic));
+        let mut c = chat(l);
+        c.send("go");
+        c.idle().await;
+        let switch = &c.app.ctl.as_ref().unwrap().critic_switch;
+        assert_eq!(switch.stopped(), Some("plan limit reached"));
+        c.app.on_plan_stops(stops(&[PlanLimit]));
+        c
+    }
+
+    #[tokio::test]
+    async fn the_key_choice_says_that_a_stopped_critic_is_on_again() {
+        let e = env();
+        let mut c = stopped_critic(&e).await;
+        choose(&mut c);
+        assert_eq!(c.app.ctl.as_ref().unwrap().critic_switch.stopped(), None);
+        assert_eq!(c.app.notice, None);
+        c.draw().unwrap();
+        let said = c.committed().join("\n");
+        assert!(
+            said.contains("The critic is on again: GPT-6.3 Astra · OpenAI API key."),
+            "{said}"
+        );
+        // Nothing is in progress, so the next request needs no mention.
+        assert!(!said.contains("from your next request"), "{said}");
+        c.send("/status");
+        let said = c.committed().join("\n");
+        assert!(
+            said.contains("Critic: GPT-6.3 Astra · OpenAI API key · context"),
+            "{said}"
+        );
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn a_critic_turned_on_at_a_plan_stop_says_it_starts_with_the_next_request() {
+        const LINE: &str = "The critic reviews the lead's own work from your next request";
+        for by_key in [true, false] {
+            let e = env();
+            fs::remove_dir(e.root.join(".git")).unwrap();
+            let (clients, mut l) = setup(&e);
+            // The first request is answered, the second stops the lead.
+            let lead = FakeProvider::new(vec![end("first"), limit(), end("second")]);
+            let lead = Arc::new(lead.with_id(OpenAi).on_plan());
+            l.deps.provider = lead.clone();
+            l.providers.add_fake(lead);
+            let critic = Arc::new(FakeProvider::new(vec![limit()]).with_id(OpenAi).on_plan());
+            crate::tests::with_critic(&e, &mut l, critic.clone());
+            let mut c = chat(l);
+            c.send("go");
+            c.idle().await;
+            let switch = c.app.ctl.as_ref().unwrap().critic_switch.clone();
+            assert_eq!(switch.stopped(), Some("plan limit reached"));
+            c.send("again");
+            c.pump_until(|c| c.app.plan_prompt.lead_paused() == Some(PlanLimit))
+                .await;
+            assert!(!c.app.busy && !switch.covers_request());
+            if by_key {
+                choose(&mut c);
+            } else {
+                c.send("/model critic sol");
+            }
+            assert_eq!(switch.stopped(), None);
+            c.draw().unwrap();
+            let said = c.committed().join("\n");
+            assert_eq!(said.contains("The critic is on again"), by_key, "{said}");
+            assert_eq!(said.matches(LINE).count(), 1, "{said}");
+            if by_key {
+                c.pump_until(|c| c.screen().contains("paid turn") && !c.app.busy)
+                    .await;
+                // The lead's answer is the only thing the key paid for.
+                assert_eq!(clients.paid.requests().len(), 1);
+            }
+            assert_eq!(critic.requests().len(), 1);
+            c.quit().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_move_that_cannot_be_recorded_leaves_the_critic_as_it_was() {
+        use fusor_protocol::Access;
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+        let e = env();
+        let mut c = stopped_critic(&e).await;
+        let path = e.store.log_path(&c.id);
+        let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        log.write_all(b"x").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        choose(&mut c);
+        let ctl = c.app.ctl.as_ref().unwrap();
+        // The lead and sidekick still move.
+        assert!(ctl.openai_key.is_some());
+        assert_eq!(ctl.critic_switch.access(), Some(Access::Plan));
+        assert_eq!(ctl.critic_switch.stopped(), Some("plan limit reached"));
+        let notice = c.app.notice.clone().unwrap();
+        assert!(
+            notice.starts_with("Could not record the critic's change: ")
+                && notice.ends_with(". It stays on your ChatGPT plan."),
+            "{notice}"
+        );
+        c.draw().unwrap();
+        assert!(!c.committed().join("\n").contains("on again"));
     }
 
     #[tokio::test]

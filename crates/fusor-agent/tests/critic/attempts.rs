@@ -2,7 +2,7 @@
 use super::*;
 use std::time::Duration;
 
-use fusor_agent::critic::{Report, Runner, instructions};
+use fusor_agent::critic::{Client, Report, Runner, instructions};
 use fusor_agent::{
     DenyAll, FakeProvider, HeldProvider, LeadConfig, ScriptedTurn, Session, SessionDeps, SpendMeter,
 };
@@ -57,9 +57,35 @@ fn error(class: ErrorClass) -> Result<ScriptedTurn, ProviderError> {
     })
 }
 
+fn client(f: &Fixture) -> Client {
+    let ignore = SessionIgnore::load(f.root(), &f.paths.fusor_dir, None, None).unwrap();
+    Client {
+        depth: Depth::Diff,
+        provider: Arc::new(FakeProvider::default()),
+        model: f.model.clone(),
+        ignore: Arc::new(ignore),
+        context_percent: 75,
+        limits: Limits::default(),
+    }
+}
+
+fn choose(session: &Session, client: Arc<Client>) {
+    let event = LogEvent::CriticChanged {
+        choice: client.model.to_string(),
+        source: "session".into(),
+        model: Some(client.model.clone()),
+        depth: Depth::Diff,
+        destination: None,
+        payer: None,
+    };
+    session.critic_switch().set(Some(client), event).unwrap();
+}
+
 struct Round {
     fixture: Fixture,
     session: Session,
+    /// The choice in use. Each runner's provider stands in for its own.
+    client: Arc<Client>,
     store: Arc<SessionStore>,
     prepared: Prepared,
     meter: SpendMeter,
@@ -131,10 +157,13 @@ impl Round {
             },
         )
         .unwrap();
+        let client = Arc::new(client(&f));
+        choose(&session, client.clone());
         session.reviews().start(WORK, None, None, 1).unwrap();
         Self {
             fixture: f,
             session,
+            client,
             store,
             prepared,
             meter: SpendMeter::new(None, Some(ceiling)),
@@ -144,6 +173,7 @@ impl Round {
 
     fn runner<'a>(&'a self, provider: &'a dyn Provider) -> Runner<'a> {
         Runner {
+            client: &self.client,
             provider,
             prices: &self.fixture.prices,
             meter: &self.meter,
@@ -495,4 +525,80 @@ async fn a_priced_route_keeps_the_upstream_output_limit_and_the_selected_provide
     let sent = fake.requests();
     assert_eq!(sent[0].max_tokens, 128_000);
     assert_eq!(sent[0].model, "openai/gpt-6.3-astra");
+}
+
+#[tokio::test]
+async fn another_choice_stops_an_unsent_review_but_not_a_retry() {
+    let r = Round::new(None, 5000);
+    let fake = FakeProvider::new(vec![]).with_id(ProviderId::OpenAi);
+    choose(&r.session, Arc::new(client(&r.fixture)));
+    let before = r.log().len();
+    assert_eq!(r.run(&fake).await, Report::Changed);
+    assert!(fake.requests().is_empty());
+    assert_eq!(r.log().len(), before);
+
+    // The first send is out, so the retry goes to the same critic.
+    let r = Round::new(None, 5000);
+    let held = HeldProvider::indexed(
+        vec![
+            error(ErrorClass::Overloaded),
+            reply(EMPTY, StopReason::EndTurn),
+        ],
+        vec![],
+    )
+    .with_id(ProviderId::OpenAi);
+    let switch = r.session.critic_switch();
+    let (report, ()) = tokio::join!(r.run(&held), async {
+        held.wait_for(0).await;
+        choose(&r.session, Arc::new(client(&r.fixture)));
+        assert_eq!(switch.in_flight(), std::slice::from_ref(&r.client.model));
+        held.release_at(0);
+        held.wait_for(1).await;
+        assert_eq!(switch.in_flight().len(), 1);
+        held.release_at(1);
+    });
+    assert_eq!(report, Report::Reviewed { major: 0, minor: 0 });
+    assert!(switch.in_flight().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_critic_that_stops_leaves_the_former_ones_retry_to_finish() {
+    let r = Round::new(None, 5000);
+    let held = HeldProvider::indexed(
+        vec![
+            error(ErrorClass::Overloaded),
+            reply(EMPTY, StopReason::EndTurn),
+        ],
+        vec![],
+    )
+    .with_id(ProviderId::OpenAi);
+    let switch = r.session.critic_switch();
+    let (report, ()) = tokio::join!(r.run(&held), async {
+        held.wait_for(0).await;
+        held.release_at(0);
+        while !(r.log().iter()).any(|e| matches!(e.event, LogEvent::CriticFinished { .. })) {
+            tokio::task::yield_now().await;
+        }
+        // The first critic now waits to try again.
+        let second = Arc::new(client(&r.fixture));
+        choose(&r.session, second.clone());
+        let other = Work::Task(fusor_protocol::task::TaskId(1));
+        r.session.reviews().start(other, None, None, 1).unwrap();
+        let limit = FakeProvider::new(vec![error(ErrorClass::PlanLimit)])
+            .with_id(ProviderId::OpenAi)
+            .on_plan();
+        let runner = Runner {
+            client: &second,
+            ..r.runner(&limit)
+        };
+        let stopped = runner.run(other, None, &r.prepared).await.unwrap();
+        assert_eq!(stopped, Report::Disabled("plan limit reached"));
+        assert_eq!(switch.stopped(), Some("plan limit reached"));
+        held.wait_for(1).await;
+        held.release_at(1);
+    });
+    assert_eq!(report, Report::Reviewed { major: 0, minor: 0 });
+    assert_eq!(held.requests().len(), 2);
+    // The former critic's reply does not turn the new one back on.
+    assert_eq!(switch.stopped(), Some("plan limit reached"));
 }

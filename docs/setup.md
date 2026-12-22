@@ -331,6 +331,38 @@ Run `fusor --model openai:gpt-6.3-astra --no-delegate` to start Astra alone.
 In chat, choose it from `/model` or type `/model astra`. This changes only
 the lead for this session.
 
+Type `/model critic` to choose who reviews finished work, with or without a
+sidekick. The list has None, Auto and the lead-tier models other than your
+lead. You can also type a name, `auto` or `none`, as in `/model critic astra`.
+Fusor shows where your code goes and who pays, then uses your choice for the
+next review. A review already sent finishes on its own critic. If you turn a
+critic on while the lead is working, it reviews the lead's own work from your
+next request, so it sees every change. If the lead is finishing a task in the
+sidekick's place, that review can use the critic at once, and tells the lead
+that commands run while the critic was off are missing. A task never gets an
+extra review because you changed critics.
+
+By default a review has `context` depth: the goal, the changes with
+surrounding code, the commands and the lead's draft answer. Start Fusor with
+`--critic-depth diff`, or set `critic.depth` to `"diff"`, to send only the goal
+and the changes. A critic you choose in chat uses the same depth and limits as
+one chosen at launch.
+
+The critic must differ from the lead. If you make the critic's model the
+lead, or Fusor goes back to it after a failed change, the critic turns off
+and Fusor says why. You cannot change a critic set by a flag, the
+`--settings` file or managed policy from chat. If you move OpenAI from your
+ChatGPT plan to your API key during a chat, an OpenAI critic moves too. If
+it had stopped at the plan's limit, it starts again and Fusor says so.
+`/status` shows the critic, who pays and the review depth, or `Critic: Off`.
+
+Type `/model save` to start new sessions with the models in use. Fusor lists
+the changes, then offers **Save for me** in `~/.fusor/settings.json` and, in
+a repository you have trusted, **Save for this repository** in
+[`.fusor/settings.json`](#sharing-settings-with-a-repository). It leaves out
+a lead change that has not happened yet, and keeps a saved sidekick if the
+lead is working alone.
+
 ## Repository settings
 
 ### Sharing settings with a repository
@@ -415,9 +447,9 @@ Fusor resolves each role, its effort and the level separately. For Fusor
 settings, the first source that makes a choice wins.
 
 1. Managed policy.
-2. A specific flag (`--model`, `--sidekick-model`, `--effort` or `--level`),
-   then the file passed with `--settings`.
-3. A lead chosen in chat with `/model`.
+2. A specific flag (`--model`, `--sidekick-model`, `--critic-model`, `--effort`
+   or `--level`), then the file passed with `--settings`.
+3. A lead or critic chosen in chat with `/model`.
 4. `.fusor/settings.local.json` in the repository.
 5. `.fusor/settings.json` in the repository.
 6. Your personal `~/.fusor/settings.json`.

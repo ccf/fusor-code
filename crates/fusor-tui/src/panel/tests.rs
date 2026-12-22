@@ -1359,6 +1359,7 @@ pub(crate) async fn delegating_with(
         sup: Some(sup.clone()),
         cancel,
         sidekick: None,
+        roles: Arc::new(crate::tests::TestRoles::default()),
         critic: crate::CriticChoice::Off("built-in default".into()),
         profile: "generic@2/standard".into(),
         text: crate::tests::test_text(),

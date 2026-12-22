@@ -5,7 +5,7 @@
 use super::*;
 use fusor_agent::changes::Revision;
 use fusor_agent::critic::{
-    Command, Context, Depth, Report, Review, Runner, TaskCritic, instructions,
+    Client, Command, Context, Depth, Report, Review, Runner, TaskCritic, instructions,
 };
 use fusor_protocol::critic::Work;
 use fusor_protocol::task::CheckOutcome;
@@ -58,6 +58,7 @@ impl Drop for PreviewPin {
     }
 }
 
+#[derive(Clone)]
 enum ReviewSource {
     Edit,
     Recovery,
@@ -106,7 +107,7 @@ impl Supervisor {
         };
         let version = (0, attempt);
         let mut advice = Advice::default();
-        if let Some(critic) = &self.critic {
+        if let Some((critic, client)) = self.reviewer() {
             let work = Work::Task(task);
             if let Some(count) = critic.rounds.pending_findings(work)
                 && let (Some(base), Some(head)) = (&result.base_sha, &result.head_sha)
@@ -121,7 +122,7 @@ impl Supervisor {
                         head,
                         &result.flags,
                         Some(&result.checks),
-                        critic.client.deadline(),
+                        client.deadline(),
                         ReviewSource::Recovery,
                     )
                     .await;
@@ -164,7 +165,7 @@ impl Supervisor {
         header: &HeaderExtra,
         extra: &Extra,
     ) -> Option<Advice> {
-        let critic = self.critic.as_ref()?;
+        let (critic, client) = self.reviewer()?;
         let id = result.task_id;
         let work = Work::Task(id);
         if result.status != Status::Done
@@ -176,7 +177,7 @@ impl Supervisor {
         let (Some(base), Some(head)) = (&result.base_sha, &result.head_sha) else {
             return None;
         };
-        let deadline = critic.client.deadline();
+        let deadline = client.deadline();
         {
             let mut st = lock(&self.state);
             if !current(&st, id, state, version) || st.tasks[&id].head != result.head_sha {
@@ -227,6 +228,13 @@ impl Supervisor {
         )
     }
 
+    /// The critic in use now. A chat can change it between any two reviews.
+    fn reviewer(&self) -> Option<(&TaskCritic, Arc<Client>)> {
+        let critic = self.critic.as_ref()?;
+        Some((critic, critic.client()?))
+    }
+
+    /// Start over with the new critic if the choice changes before anything is sent.
     #[allow(clippy::too_many_arguments)]
     async fn check_task(
         &self,
@@ -241,10 +249,55 @@ impl Supervisor {
         deadline: Instant,
         source: ReviewSource,
     ) -> Advice {
+        while let Some(client) = critic.client() {
+            let mut changed = false;
+            let advice = self
+                .check_with(
+                    critic,
+                    &client,
+                    &mut changed,
+                    id,
+                    state,
+                    version,
+                    base,
+                    head,
+                    flags,
+                    checks,
+                    deadline,
+                    source.clone(),
+                )
+                .await;
+            if !changed {
+                return advice;
+            }
+        }
+        let reason = "The critic was turned off.";
+        let _ = critic.rounds.skip(Work::Task(id), reason);
+        Advice {
+            notice: Some(format!("{id} · Critic review skipped. {reason}")),
+            feedback: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn check_with(
+        &self,
+        critic: &TaskCritic,
+        client: &Arc<Client>,
+        changed: &mut bool,
+        id: TaskId,
+        state: TaskState,
+        version: (u64, u8),
+        base: &GitSha,
+        head: &GitSha,
+        flags: &[Flag],
+        checks: Option<&BTreeMap<String, CheckOutcome>>,
+        deadline: Instant,
+        source: ReviewSource,
+    ) -> Advice {
         let recovering = matches!(source, ReviewSource::Recovery);
         let work = Work::Task(id);
         let rounds = &critic.rounds;
-        let client = &critic.client;
         let skip = |reason: &'static str| {
             let _ = rounds.skip(work, reason);
             Advice {
@@ -265,7 +318,7 @@ impl Supervisor {
         if brief.skip_critic {
             return skip("Skipped in the task brief.");
         }
-        if rounds.disabled().is_some() {
+        if rounds.stopped(client).is_some() {
             return skip("The critic is off for this run.");
         }
         if rounds.is_lead(&client.model) {
@@ -315,7 +368,13 @@ impl Supervisor {
             } else {
                 Default::default()
             };
+            #[cfg(feature = "test-util")]
+            let hook = lock(&self.review_input_hook).take();
             blocking(move || {
+                #[cfg(feature = "test-util")]
+                if let Some(hook) = hook {
+                    hook();
+                }
                 // The input builder can still be reading blobs after interruption.
                 let _reader = match source {
                     ReviewSource::Preview(pin) => Some(pin),
@@ -408,6 +467,7 @@ impl Supervisor {
         }
         let meter = rounds.meter(&self.session_meter);
         let runner = Runner {
+            client,
             provider: client.provider.as_ref(),
             prices: &self.prices,
             meter: &meter,
@@ -477,6 +537,10 @@ impl Supervisor {
             Ok(Report::Disabled(reason)) => {
                 format!("Critic off for the rest of this run ({reason}).")
             }
+            Ok(Report::Changed) => {
+                *changed = true;
+                return advice;
+            }
             Ok(Report::Budget) => "Critic review skipped. The session budget is exhausted.".into(),
             Ok(Report::Interrupted) => "Critic review interrupted.".into(),
             Ok(Report::TimedOut) => "Critic review timed out.".into(),
@@ -520,7 +584,7 @@ impl Supervisor {
         self: &Arc<Self>,
         id: TaskId,
     ) -> Result<Option<String>, String> {
-        let Some(critic) = &self.critic else {
+        let Some((critic, client)) = self.reviewer() else {
             return Ok(None);
         };
         let work = Work::Task(id);
@@ -536,7 +600,7 @@ impl Supervisor {
             }
             return Ok(None);
         }
-        let deadline = critic.client.deadline();
+        let deadline = client.deadline();
         let (version, step, clock, base, dir, brief, cancel) = {
             let st = lock(&self.state);
             let t = st

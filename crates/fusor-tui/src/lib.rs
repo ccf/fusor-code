@@ -106,6 +106,67 @@ pub struct CriticRole {
     pub depth: fusor_protocol::critic::Depth,
 }
 
+/// Why a model cannot be chosen.
+pub struct Unusable {
+    /// A word or two for the model's row.
+    pub mark: &'static str,
+    /// What is missing and how to add it, to follow the model's name.
+    pub why: String,
+}
+
+/// A critic checked against the lead, with its client built.
+pub struct CriticPick {
+    pub choice: CriticChoice,
+    pub client: Option<Arc<fusor_agent::critic::Client>>,
+    /// The record that `/model save` and a resume read the choice from.
+    pub event: fusor_protocol::LogEvent,
+    /// Why `auto` picked this model, or none.
+    pub note: Option<String>,
+}
+
+/// The models this chat is using, never a change that waits.
+#[derive(Clone)]
+pub struct InUse {
+    pub lead: ModelRef,
+    /// `None` when the lead works alone, which leaves a saved sidekick as it is.
+    pub sidekick: Option<ModelRef>,
+    /// A full reference, `auto` or `none`. `None` when nothing ever chose one.
+    pub critic: Option<String>,
+}
+
+type Save = Box<dyn Fn() -> Result<Vec<String>, String> + Send>;
+
+/// One place `/model save` can write to.
+pub struct SaveOffer {
+    pub label: &'static str,
+    pub file: String,
+    /// What would change, or why nothing can be saved there.
+    pub lines: Result<Vec<String>, String>,
+    pub save: Save,
+}
+
+/// Choosing and saving models by launch's rules. `key` says that OpenAI requests moved
+/// to the person's API key during this chat.
+pub trait ModelRoles: Send + Sync {
+    /// The flag or policy that sets the critic, which a chat cannot change.
+    fn fixed(&self) -> Option<String>;
+    /// The critic asked for at launch, as [`InUse::critic`] has it.
+    fn chosen(&self) -> Option<String>;
+    /// Who pays for the model.
+    fn usable(&self, model: &ModelRef, key: bool) -> Result<fusor_protocol::Access, Unusable>;
+    /// What `auto` would pick now, for `next` if that lead change waits. Never either lead.
+    fn auto(&self, lead: &ModelRef, next: Option<&ModelRef>, key: bool) -> Option<ModelRef>;
+    /// Resolve a name, `auto` or `none`. Contacts no provider.
+    fn choose(
+        &self,
+        name: &str,
+        lead: &ModelRef,
+        next: Option<&ModelRef>,
+        key: Option<Arc<dyn Provider>>,
+    ) -> Result<CriticPick, String>;
+    fn save(&self, models: &InUse) -> Vec<SaveOffer>;
+}
+
 /// Text `fusor-code` formats, passed in so this crate need not depend on it.
 #[derive(Clone, Copy)]
 pub struct TuiText {
@@ -126,7 +187,7 @@ pub struct TuiText {
     pub reconcile_notes: fn(&ReconcileReport) -> Vec<String>,
 }
 
-type BuildProvider = Arc<dyn Fn(ProviderId) -> Result<Arc<dyn Provider>, String> + Send + Sync>;
+pub type BuildProvider = Arc<dyn Fn(ProviderId) -> Result<Arc<dyn Provider>, String> + Send + Sync>;
 type CheckModel = Arc<dyn Fn(&ModelRef) -> Result<(), String> + Send + Sync>;
 type KeyProvider = Arc<dyn Fn() -> Result<Arc<dyn Provider>, String> + Send + Sync>;
 
@@ -216,6 +277,7 @@ pub struct TuiLaunch {
     pub sidekick: Option<ModelRef>,
     /// Independent of the sidekick, including in a solo chat.
     pub critic: CriticChoice,
+    pub roles: Arc<dyn ModelRoles>,
     /// The pairing profile and level, as in the headless JSON result.
     pub profile: String,
     pub text: TuiText,
@@ -722,6 +784,7 @@ impl<B: Backend + Clone> Chat<B> {
             cancel,
             sidekick,
             critic,
+            roles,
             profile,
             text,
             cache_intent,
@@ -907,6 +970,9 @@ impl<B: Backend + Clone> Chat<B> {
             lock: session.lock().clone(),
             sidekick,
             critic,
+            critic_choice: roles.chosen(),
+            critic_switch: session.critic_switch(),
+            roles,
             delegation_off,
             profile,
             text,
@@ -1023,6 +1089,7 @@ impl<B: Backend + Clone> Chat<B> {
                 // A switch or undo may already be in the channel when a person
                 // chooses again. Compare destinations after those events.
                 if (self.app.picker.is_some()
+                    || self.app.menu.is_some()
                     || self.app.warning.is_some()
                     || self.app.editor.text().trim_start().starts_with("/model"))
                     && matches!(
@@ -1209,7 +1276,7 @@ impl<B: Backend + Clone> Chat<B> {
         {
             // The picker is not left open over an area that was never made for it. The
             // area is as it was, so this draw goes on in it and shows why the picker closed.
-            if self.app.picker.is_none() {
+            if self.app.picker.is_none() && self.app.menu.is_none() {
                 return Err(io(e));
             }
             self.app.close_overlay();

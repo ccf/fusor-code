@@ -380,6 +380,7 @@ pub fn run(app: &mut App, act: Act) {
             if !offers_key(app) {
                 return lost_offer(app);
             }
+            let open = app.request_open();
             let Some(ctl) = &mut app.ctl else { return };
             let Some(build_key) = ctl
                 .plan_hooks
@@ -415,6 +416,7 @@ pub fn run(app: &mut App, act: Act) {
                 return;
             }
             ctl.access.to_key(provider.clone());
+            let critic = ctl.critic_to_key(provider.clone(), open);
             ctl.openai_key = Some(provider);
             ctl.plan_provider = None;
             let p = &mut app.plan_prompt;
@@ -422,13 +424,27 @@ pub fn run(app: &mut App, act: Act) {
             p.slots.clear();
             p.leave_front();
             p.go.give(p.lead_paused().unwrap_or(cause));
-            app.notice = None;
+            let (critic, notice) = match critic {
+                Ok(line) => (line, None),
+                Err(why) => (
+                    None,
+                    Some(format!(
+                        "Could not record the critic's change: {why}. It stays on your ChatGPT plan."
+                    )),
+                ),
+            };
+            app.notice = notice;
             let paused = ctl
                 .sup
                 .as_ref()
                 .map(|sup| sup.run_report().paused)
                 .unwrap_or_default();
-            return app.transcript.aside_note(&key_note(&paused));
+            let mut note = key_note(&paused);
+            if let Some(line) = critic {
+                note.push('\n');
+                note.push_str(&line);
+            }
+            return app.transcript.aside_note(&note);
         }
         Act::NotNow(c) => (c, PlanAnswer::NotNow),
         Act::TryAgain(c) => (c, PlanAnswer::TryAgain),

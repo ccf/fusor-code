@@ -562,6 +562,15 @@ impl Tracker {
         (Some(before.commit.clone()), checkpoint)
     }
 
+    /// The critic went off before the resumed request continued. One chosen later
+    /// starts afresh, as it does after a launch without a critic.
+    pub(crate) fn forget_recovery(&mut self) {
+        if self.recovery.take().is_some() {
+            let state = &self.history.source.state;
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = Source::New;
+        }
+    }
+
     pub(crate) fn fallback(&self) -> &'static str {
         fallback(self.resumed)
     }

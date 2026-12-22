@@ -257,7 +257,8 @@ impl Supervisor {
                 })
                 && (!st.tasks[&id].delivered
                     || self.critic.as_ref().is_some_and(|c| {
-                        c.rounds.has_advice(fusor_protocol::critic::Work::Task(id))
+                        c.client().is_some()
+                            && c.rounds.has_advice(fusor_protocol::critic::Work::Task(id))
                     }))
             {
                 let pending = pending.clone();

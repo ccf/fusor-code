@@ -513,6 +513,8 @@ pub(crate) struct Launch {
     /// The opening chat's model and access rows, also written to stderr in print mode.
     pub role_lines: String,
     pub critic: fusor_tui::CriticChoice,
+    /// Checks and builds what `/model critic` and `/model save` choose.
+    pub roles: Arc<dyn fusor_tui::ModelRoles>,
     /// The sidekicks' model, when the run delegates.
     pub sidekick: Option<ModelRef>,
     /// Personal and higher-priority alias overrides for typed /model choices.
@@ -1298,6 +1300,7 @@ async fn assemble(
         saved = committed;
         left_out.extend(notices);
     }
+    let refused_alias = proposal.refusals();
     proposal.credit_unsaved_lead(&mut models.lead_source, saved);
     report_skipped(&skipped, Some(&models));
     if resume.is_some() && args.model.is_none() {
@@ -1674,21 +1677,29 @@ async fn assemble(
         );
     }
     let attribution = settings.attribution();
+    let new_critic = {
+        let (ignore, controls) = (fusorignore.clone(), critic.controls);
+        let depth = critic.depth();
+        move |model: &ModelRef, provider| {
+            Arc::new(fusor_agent::critic::Client {
+                depth,
+                provider,
+                model: model.clone(),
+                ignore: ignore.clone(),
+                context_percent: controls.context_percent,
+                limits: fusor_protocol::critic::Limits {
+                    timeout_seconds: controls.timeout.as_secs(),
+                    reply: controls.reply,
+                    max_tokens: None,
+                },
+            })
+        }
+    };
     let critic_client = if let Some(model) = critic.model() {
-        Some(Arc::new(fusor_agent::critic::Client {
-            provider: providers
-                .get(model.provider)
-                .map_err(|e| stop(e.to_string()))?,
-            model: model.clone(),
-            ignore: fusorignore.clone(),
-            depth: critic.depth(),
-            context_percent: critic.controls.context_percent,
-            limits: fusor_protocol::critic::Limits {
-                timeout_seconds: critic.controls.timeout.as_secs(),
-                reply: critic.controls.reply,
-                max_tokens: None,
-            },
-        }))
+        let provider = providers
+            .get(model.provider)
+            .map_err(|e| stop(e.to_string()))?;
+        Some(new_critic(model, provider))
     } else {
         None
     };
@@ -1726,9 +1737,9 @@ async fn assemble(
                 fusorignore: fusorignore.clone(),
                 resume,
                 recorded_critic: recorded_critic.clone(),
-                critic: critic_client
-                    .clone()
-                    .map(|c| (c, critic.controls.rounds, state)),
+                critic: critic_client.clone(),
+                critic_rounds: critic.controls.rounds,
+                trust: state,
                 accepted: accepted.clone(),
             };
             let mut limits = level.apply(run_limits(&launch.env));
@@ -1913,7 +1924,9 @@ async fn assemble(
         Some(client) => lead_session.with_critic(client),
         None => lead_session,
     };
-    let lead_session = match critic.event(paths, &scanner) {
+    let critic_event = critic.event(paths, &scanner);
+    let critic_asked = critic::chat::asked(critic_event.as_ref());
+    let lead_session = match critic_event {
         Some(event) => lead_session.with_critic_choice(event),
         None => lead_session,
     };
@@ -2027,42 +2040,66 @@ async fn assemble(
     };
     let clients = Mutex::new(providers);
     let blocked = selection.blocked_reason();
+    let openai_label = selection.label();
+    let available = selection.available(&keys);
+    let selection = Arc::new(selection);
+    let build: fusor_tui::BuildProvider = {
+        let (settings, scanner) = (settings.clone(), scanner.clone());
+        Arc::new(move |id| {
+            let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(client) = clients.get(id) {
+                return Ok(client);
+            }
+            if on_plan && id == ProviderId::OpenAi {
+                return Err(blocked.clone().unwrap_or_else(|| UNAVAILABLE.into()));
+            }
+            #[cfg(all(feature = "test-rig", debug_assertions))]
+            if scripted {
+                if id == ProviderId::Local {
+                    return Err(MissingProvider { provider: id }.to_string());
+                }
+                return Err(missing_key(id));
+            }
+            let client = configured_provider(id, &keys, &settings, &scanner)?;
+            *clients = std::mem::take(&mut *clients).with(client.clone());
+            Ok(client)
+        })
+    };
+    let roles = critic::chat::ChatRoles {
+        process: Process {
+            env: launch.env.clone(),
+            fs: launch.fs.clone(),
+            paths: paths.clone(),
+        },
+        settings: settings.clone(),
+        selection: selection.clone(),
+        available,
+        prices: Ok(prices.clone()),
+        scanner: scanner.clone(),
+        controls: critic.controls,
+        refused: Box::new(refused_alias),
+        build: build.clone(),
+        client: Box::new(new_critic),
+        fixed: critic::chat::fixed(&critic.source, &launch),
+        chosen: critic_asked,
+        loaded,
+    };
     Ok(Launch {
         critic: critic.role(paths, &scanner),
+        roles: Arc::new(roles),
         deps,
         cfg,
         plan: source,
         openai_key,
         providers: fusor_tui::LeadProviders {
             keyed,
-            openai_label: selection.label(),
+            openai_label,
             check_model: if on_plan {
                 Some(Arc::new(move |m| selection.check_role("lead", m)))
             } else {
                 None
             },
-            build: {
-                let settings = settings.clone();
-                Arc::new(move |id| {
-                    let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok(client) = clients.get(id) {
-                        return Ok(client);
-                    }
-                    if on_plan && id == ProviderId::OpenAi {
-                        return Err(blocked.clone().unwrap_or_else(|| UNAVAILABLE.into()));
-                    }
-                    #[cfg(all(feature = "test-rig", debug_assertions))]
-                    if scripted {
-                        if id == ProviderId::Local {
-                            return Err(MissingProvider { provider: id }.to_string());
-                        }
-                        return Err(missing_key(id));
-                    }
-                    let client = configured_provider(id, &keys, &settings, &scanner)?;
-                    *clients = std::mem::take(&mut *clients).with(client.clone());
-                    Ok(client)
-                })
-            },
+            build,
         },
         prompt,
         prices,
@@ -2403,6 +2440,7 @@ fn print_prompt(given: Option<String>) -> Result<String, u8> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod chat_roles;
     mod critic_clients;
     mod skills;
     use std::collections::BTreeMap;
