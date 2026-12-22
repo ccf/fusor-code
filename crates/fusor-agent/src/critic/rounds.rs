@@ -425,6 +425,32 @@ impl Rounds {
         }
     }
 
+    /// Drop recorded advice that no longer covers this work, and say so once.
+    /// A complete report without findings had nothing left to deliver.
+    pub fn drop_stale(&self, work: Work, p: &Prepared, what: &str) -> Option<String> {
+        let stale = match self.book().work.get(&work) {
+            Some(Review {
+                stage: Stage::Advice(items),
+                last: Some((_, req)),
+                ..
+            }) => (!items.is_empty() || req.partial) && matches!(self.matches(req, p), Ok(false)),
+            _ => false,
+        };
+        stale.then(|| {
+            let _ = self.skip(work, "The work changed.");
+            format!(
+                "An earlier critic review was not delivered because the work changed. This {what} was not reviewed."
+            )
+        })
+    }
+
+    /// Whether the last request for this work left something out.
+    pub fn partial(&self, work: Work) -> bool {
+        let book = self.book();
+        let last = book.work.get(&work).and_then(|r| r.last.as_ref());
+        last.is_some_and(|(_, req)| req.partial)
+    }
+
     pub fn has_advice(&self, work: Work) -> bool {
         self.pending_findings(work).is_some()
     }

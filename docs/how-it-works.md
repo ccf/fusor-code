@@ -14,8 +14,10 @@ and also works with a lead alone. With `--critic-depth diff` it reads only the g
 and the redacted diff.
 
 The critic never receives files that `.fusorignore`, your permission rules or Fusor's
-own protections withhold, and their names are hidden. The lead's answer or a command
-line can still repeat text from a file the lead was allowed to read. Secrets in it are
+own protections withhold. It does not see the names of those that the request changed. In a
+command line, the name of a withheld file is also hidden when it is one of the command's
+operands, but any other mention stays, such as one in inline code. The lead's answer or a
+command line can still repeat text from a file the lead was allowed to read. Secrets in it are
 redacted. Command output is sent only for read-only commands that name permitted files,
 such as `cat`, `grep` and `diff`. It is withheld when a file is an exact copy of a
 withheld one, or is ignored by Git so that Fusor cannot check. For other commands the critic sees the command line

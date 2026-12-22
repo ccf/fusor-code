@@ -3849,6 +3849,43 @@ for f in big1 big2 big3; do printf '%40000s\n' x > "$f"; done"#;
     }
 
     #[test]
+    fn resuming_with_a_new_prompt_says_that_an_earlier_review_was_not_delivered() {
+        const DROPPED: &str = "An earlier critic review was not delivered because the work changed. This answer was not reviewed.";
+        for format in ["text", "stream-json"] {
+            let mut lead = draft();
+            for text in [FINAL, "Next answer.", "Last answer."] {
+                lead.push(end_turn(text, usage(10, 0, 0, 5)).into());
+            }
+            let env = astra(lead);
+            let first = run(&env, "json", &[]);
+            assert!(first.status.success(), "{first:?}");
+            let result = json_out(&first.stdout);
+            let id = result["session_id"].as_str().unwrap();
+            // Fusor stopped after the review and before the lead saw it.
+            let path = env.sessions()[0].join("log.jsonl");
+            let log = fs::read_to_string(&path).unwrap();
+            let finished = r#""type":"critic_finished""#;
+            let end = log.find(finished).unwrap();
+            let end = end + log[end..].find('\n').unwrap() + 1;
+            fs::write(&path, &log[..end]).unwrap();
+
+            let next = run(&env, format, &["--resume", id]);
+            let err = stderr_of(&next);
+            assert!(next.status.success(), "{err}");
+            assert_eq!(err.matches(DROPPED).count(), 1, "{err}");
+            assert!(err.contains(&format!("fusor: {DROPPED}")), "{err}");
+            let out = String::from_utf8(next.stdout).unwrap();
+            assert!(out.contains("Next answer.") && !out.contains("Expired entry."));
+            let last = run(&env, format, &["--resume", id]);
+            assert!(last.status.success(), "{last:?}");
+            assert!(!stderr_of(&last).contains(DROPPED));
+            let lead = body(env.requests().last().unwrap())["messages"].to_string();
+            assert_eq!(lead.matches(DROPPED).count(), 1, "{lead}");
+            assert_eq!(env.openai_requests().len(), 1);
+        }
+    }
+
+    #[test]
     fn a_zero_ceiling_sends_neither_the_lead_nor_the_critic() {
         for flag in [true, false] {
             let env = astra(draft());

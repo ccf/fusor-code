@@ -393,6 +393,16 @@ impl Supervisor {
         if !current_head {
             return skip("The task changed.");
         }
+        let what = match state {
+            TaskState::Takeover => "takeover",
+            _ => "edit",
+        };
+        if let Some(line) = rounds.drop_stale(work, &input, what) {
+            return Advice {
+                notice: Some(format!("{id} · {line}")),
+                feedback: None,
+            };
+        }
         if rounds.unchanged_fix(work, &input) {
             return skip("The reviewed evidence is unchanged.");
         }
@@ -454,6 +464,8 @@ impl Supervisor {
                 }
                 if empty {
                     PARTIAL.into()
+                } else if rounds.partial(work) {
+                    format!("Critic feedback restored. {PARTIAL}")
                 } else {
                     "Critic feedback restored.".into()
                 }

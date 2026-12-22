@@ -20,6 +20,8 @@ pub(super) struct Files {
     pub hidden: Hidden,
     /// All excluded paths, even those that must not affect name scrubbing.
     pub excluded: BTreeSet<PathBuf>,
+    /// The paths among them that this request changed.
+    pub changed: BTreeSet<PathBuf>,
     /// Command inputs that copy a withheld file, or that the pinned tree
     /// lacks, so that nobody can tell.
     pub unsafe_inputs: BTreeSet<PathBuf>,
@@ -372,6 +374,7 @@ pub(super) fn collect(
         hidden,
         withheld: excluded.changed.len(),
         excluded: excluded.paths,
+        changed: excluded.changed,
         unsafe_inputs: excluded.inputs,
         copy_check_incomplete,
         limit,

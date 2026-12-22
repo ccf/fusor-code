@@ -11,7 +11,7 @@ use fusor_protocol::{ContentBlock, Message, Role};
 use fusor_secrets::Scanner;
 use fusor_store::SessionStore;
 
-use super::access::{Access, CommandEvidence};
+use super::access::Access;
 use super::files::{File, Files, Line};
 use super::{CommandStatus, Context, Depth, Gaps, Hidden, Prepared, Review, wrap};
 use crate::{scanning, size};
@@ -172,7 +172,9 @@ fn extra(
     }
     if !context.draft.trim().is_empty() {
         if let Some(mut item) = numbered(review.scanner, "/draft".into(), context.draft) {
-            item.scrub(&[hidden], notes);
+            if scrub(hidden, &mut item.hunks[0]) {
+                item.note_withheld(notes);
+            }
             draft.push(item);
         } else {
             partial = true;
@@ -182,14 +184,22 @@ fn extra(
     let mut withheld = 0;
     for (i, c) in context.commands.iter().enumerate() {
         let path = format!("/commands/{}", i + 1);
-        let evidence = access.command(c, files);
+        let count = c.command.split('\n').count();
+        let mut changed = false;
+        let mut read = |text: &str| {
+            let mut item = numbered(review.scanner, path.clone(), text)?;
+            let rows = &mut item.hunks[0];
+            let end = count.min(rows.len());
+            changed = access.hide_names(c, files, &mut rows[..end])?;
+            Some(item)
+        };
         // Scan the command and result together before any cuts. If the
         // output cannot be numbered safely, keep the command and status.
-        let complete = matches!(evidence, CommandEvidence::WithOutput)
-            .then(|| format!("{}\n{}", c.command, c.output))
-            .and_then(|text| numbered(review.scanner, path.clone(), &text));
+        let complete = access
+            .shows_output(c, files)
+            .then(|| read(&format!("{}\n{}", c.command, c.output)))
+            .flatten();
         let mut item = if let Some(mut item) = complete {
-            let count = c.command.split('\n').count();
             let mut output = item.hunks[0].split_off(count);
             if let Some(run) = c.invocation.filter(|run| run.output_cut()) {
                 partial = true;
@@ -201,26 +211,22 @@ fn extra(
                     output.retain(|l| l.new.map(|i| i as usize) != Some(gap));
                 }
             }
+            changed |= scrub(hidden, &mut output);
             if !output.is_empty() {
                 item.hunks.push(output);
             }
             item
         } else {
             withheld += 1;
-            let line = match &evidence {
-                CommandEvidence::Unreadable => None,
-                _ => numbered(review.scanner, path.clone(), c.command),
-            };
-            let mut item = line.unwrap_or_else(|| File {
+            let mut item = read(c.command).unwrap_or_else(|| File {
                 fact: command_summary(review.scanner, hidden, c.command),
-                ..File::new(path)
+                ..File::new(path.clone())
             });
             item.fact.push_str("Output withheld.\n");
             item
         };
-        match &evidence {
-            CommandEvidence::CommandOnly(own) => item.scrub(&[own, hidden], notes),
-            _ => item.scrub(&[hidden], notes),
+        if changed {
+            item.note_withheld(notes);
         }
         let _ = writeln!(item.fact, "{}", c.status);
         if c.invocation.is_some_and(|run| run.predates_edits()) {
@@ -247,20 +253,20 @@ impl File {
         }
     }
 
-    /// Replace names on their own lines, so that every line keeps its number.
-    fn scrub(&mut self, hidden: &[&Hidden], notes: &mut String) {
-        let mut changed = false;
-        for line in self.hunks.iter_mut().flatten() {
-            for names in hidden {
-                let clean = names.scrub(&line.text);
-                changed |= clean != line.text;
-                line.text = clean;
-            }
-        }
-        if changed {
-            let _ = writeln!(notes, "Some text in {} was withheld.", self.path);
-        }
+    fn note_withheld(&self, notes: &mut String) {
+        let _ = writeln!(notes, "Some text in {} was withheld.", self.path);
     }
+}
+
+/// Replace names on their own lines, so that every line keeps its number.
+fn scrub(hidden: &Hidden, lines: &mut [Line]) -> bool {
+    let mut changed = false;
+    for line in lines {
+        let clean = hidden.scrub(&line.text);
+        changed |= clean != line.text;
+        line.text = clean;
+    }
+    changed
 }
 
 fn header(file: &File) -> String {

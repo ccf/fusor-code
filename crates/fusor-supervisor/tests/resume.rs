@@ -384,6 +384,15 @@ mod resume {
                 "{event:?}"
             );
             assert_eq!(event.review, if changed { None } else { old.review });
+            // The person and the lead both learn that the advice is gone.
+            let notice = event.critic_notice.as_deref().unwrap();
+            assert_eq!(
+                notice
+                    == "t1 · An earlier critic review was not delivered because the work changed. This edit was not reviewed.",
+                changed,
+                "{notice}"
+            );
+            assert_eq!(event.text.matches(notice).count(), 1, "{event:?}");
             for nonce in nonces_in(&old.text) {
                 assert!(!event.text.contains(&nonce));
             }
@@ -1452,10 +1461,20 @@ mod resume {
         // tell the lead that the output it covered was cut.
         let finding = r#"{"findings":[{"path":"/commands/1","line":2,"severity":"major","problem":"Missing timestamp"}]}"#;
         let cut = "/commands/1 output was cut by the tool.";
-        for (reply, file, text, advice, changed) in [
-            (finding, "README.md", "hello", "Missing timestamp", false),
-            (finding, "README.md", "hello", "Missing timestamp", true),
-            (NO_ISSUES, "long.txt", "a row", cut, false),
+        let restored = "t1 · Critic feedback restored.";
+        let partial =
+            "Critic review covered only part of the changes. The lead will check the rest.";
+        let dropped = "t1 · An earlier critic review was not delivered because the work changed. This takeover was not reviewed.";
+        let both = format!("{restored} {partial}");
+        let partial = format!("t1 · {partial}");
+        let missing = "Missing timestamp";
+        for (reply, file, text, advice, changed, notice) in [
+            (finding, "README.md", "hello", missing, false, restored),
+            (finding, "README.md", "hello", missing, true, dropped),
+            (finding, "long.txt", "a row", cut, false, &*both),
+            (NO_ISSUES, "long.txt", "a row", cut, false, &*partial),
+            // A clean report had nothing left to deliver.
+            (NO_ISSUES, "README.md", "hello", dropped, true, ""),
         ] {
             let critic = critic_provider(&[reply]);
             let options = || Opts {
@@ -1516,7 +1535,10 @@ mod resume {
             let lead = h
                 .router
                 .lead_script(vec![finish(), skip(), end("working"), end("done")]);
-            let mut session = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+            let mut deps = h.lead_deps(None);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            deps.live = Some(tx);
+            let mut session = Session::resume(deps, lead_cfg()).unwrap();
             session
                 .run(
                     "finish the task".into(),
@@ -1526,6 +1548,21 @@ mod resume {
             assert_eq!(critic.requests().len(), 1);
             let sent = request_text(lead.requests().last().unwrap());
             assert_eq!(sent.contains(advice), !changed, "{sent}");
+            // The person sees what the lead is told, once.
+            let shown: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    fusor_agent::LiveEvent::CriticNotice(line) if line.starts_with("t1") => {
+                        Some(line)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = Some(notice).filter(|s| !s.is_empty()).into_iter().collect();
+            assert_eq!(shown, expected);
+            assert!(
+                notice.is_empty() || sent.matches(notice).count() == 1,
+                "{sent}"
+            );
         }
     }
 
@@ -1849,6 +1886,56 @@ mod resume {
         }
     }
 
+    /// The person cancels the turn instead of answering.
+    struct Cancels(tokio_util::sync::CancellationToken);
+
+    #[async_trait::async_trait]
+    impl fusor_agent::Approver for Cancels {
+        async fn ask(&self, _: fusor_agent::ApprovalRequest) -> fusor_agent::Answered {
+            self.0.cancel();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_cancelled_at_its_prompt_is_not_missing_after_a_resume() {
+        let critic = critic_provider(&[NO_ISSUES]);
+        let h = H::new(context_options(&critic)).await;
+        blocked_edit(&h, "t1").await;
+        let take = json!({"action":"take_over","task":"t1"});
+        assert!(!h.tool("TaskReview", take).await.is_error);
+        let command = "curl https://example.invalid/never";
+        h.router
+            .lead_script(vec![call("asked", "Bash", json!({"command":command}))]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut deps = h.lead_deps(None);
+        deps.policy.mode = fusor_policy::PermissionMode::Default;
+        deps.policy.unattended = false;
+        deps.approver = Arc::new(Cancels(cancel.clone()));
+        let mut lead = Session::new(deps, lead_cfg()).unwrap();
+        let outcome = lead.run("work on it".into(), cancel).await;
+        assert_eq!(outcome, fusor_agent::TurnOutcome::Interrupted);
+        drop(lead);
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        assert!(log.iter().any(|r| matches!(
+            &r.event,
+            fusor_protocol::LogEvent::ToolCall {
+                decision: fusor_protocol::Decision::Ask { .. },
+                ..
+            }
+        )));
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        let h = resume_with_opts(h, true, |_| {}, context_options(&critic)).await;
+        fs::write(h.task_dir(1).join("work/done.txt"), "done\n").unwrap();
+        h.router.lead_script(finish_script("t1", None));
+        go_on(Session::resume(h.lead_deps(None), lead_cfg()).unwrap()).await;
+        assert_eq!(critic.requests().len(), 1);
+        let sent = request_text(&critic.requests()[0]);
+        assert!(sent.contains("+done"), "{sent}");
+        assert!(!sent.contains("are not included"), "{sent}");
+        assert!(!sent.contains("example.invalid"), "{sent}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_landing_in_the_project_does_not_date_the_checks_of_a_takeover() {
         for resumed in [false, true] {
@@ -2007,6 +2094,12 @@ mod resume {
                 !changed,
                 "{out:?}"
             );
+            let log = h.repo.store.read_log(h.lead.id()).unwrap();
+            let dropped = log.iter().any(|r| {
+                matches!(&r.event, fusor_protocol::LogEvent::CriticSkipped { reason, .. }
+                    if reason == "The work changed.")
+            });
+            assert_eq!(dropped, changed);
             if changed {
                 assert!(out.content.contains("takeover_gates"), "{out:?}");
                 h.until_state_within(1, S::Merged, 60).await;

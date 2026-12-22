@@ -2387,11 +2387,12 @@ impl Session {
                 ..out
             };
             let skill_activation = self.save_skill_activation(first_pending)?;
-            // Without a record, a resume reports that a command is missing.
-            let call = self
-                .called
-                .take()
-                .or_else(|| (name == "Bash" && !interrupted).then_some(Call::Unrelated));
+            // Without a record, a resume reports that a command is missing. An
+            // interrupted command leaves its own record once it has started.
+            let call = self.called.take().or_else(|| {
+                (name == "Bash" && (!interrupted || self.changes.is_some()))
+                    .then_some(Call::Unrelated)
+            });
             if let Some(call) = call
                 && self
                     .critic

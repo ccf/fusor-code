@@ -2666,10 +2666,23 @@ fn a_takeover_without_recoverable_observations_is_partial_even_between_requests(
 /// Sessions whose critic sees the default evidence, stopped and reopened.
 mod context_resume {
     use super::*;
-    use fusor_agent::{HeldProvider, critic::Client};
+    use fusor_agent::{
+        HeldProvider, Inbox, LeadEvent, LiveEvent, Pause, SafePoint,
+        critic::{Client, Depth},
+    };
     use fusor_git::fusorignore::SessionIgnore;
 
     fn configured(
+        e: &Env,
+        critic: &Arc<FakeProvider>,
+        created: CreatedSession,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+    ) -> (SessionDeps, Arc<FakeProvider>) {
+        configured_at(Depth::default(), e, critic, created, script)
+    }
+
+    fn configured_at(
+        depth: Depth,
         e: &Env,
         critic: &Arc<FakeProvider>,
         created: CreatedSession,
@@ -2681,7 +2694,7 @@ mod context_resume {
         };
         let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
         let created = created.with_critic(Client {
-            depth: Default::default(),
+            depth,
             model: model.clone(),
             provider: critic.clone(),
             ignore: Arc::new(ignore),
@@ -2721,17 +2734,44 @@ mod context_resume {
     }
 
     /// Run a request until its first batch of calls has finished, then stop.
-    async fn stopped_after(mut deps: SessionDeps, calls: Vec<ContentBlock>) {
-        let lead = Arc::new(HeldProvider::new(vec![
-            turn(calls, StopReason::ToolUse),
-            end("unsent"),
-        ]));
+    async fn stopped_after(e: &Env, deps: SessionDeps, calls: Vec<ContentBlock>) {
+        stopped_during(e, deps, vec![turn(calls, StopReason::ToolUse)]).await;
+    }
+
+    /// Run a request through these lead turns, then stop as a crash would.
+    async fn stopped_during(
+        e: &Env,
+        mut deps: SessionDeps,
+        mut script: Vec<Result<ScriptedTurn, ProviderError>>,
+    ) {
+        let turns = script.len();
+        script.push(end("unsent"));
+        let lead = Arc::new(HeldProvider::new(script));
         deps.provider = lead.clone();
         let mut session = Session::new(deps, cfg()).unwrap();
-        lead.release();
+        for _ in 0..turns {
+            lead.release();
+        }
         tokio::select! {
-            _ = lead.wait_for(1) => (),
+            _ = lead.wait_for(turns) => (),
             result = session.run("verify".into(), CancellationToken::new()) => panic!("{result:?}"),
+        }
+        // A killed process never drops its session, so it keeps its snapshots.
+        let mut source = fusor_git::snapshot::SnapshotSource::new(
+            &review_paths(e),
+            fusor_config::TrustState::Trusted,
+            &session.id().to_string(),
+            &fusor_secrets::Scanner::empty(),
+        )
+        .unwrap();
+        source.take(Default::default(), |_| true).unwrap();
+        let repo = source.shared_repo().unwrap();
+        let refs = repo.for_each_ref("refs/").unwrap();
+        assert!(!refs.is_empty());
+        drop(session);
+        let left = repo.for_each_ref("refs/").unwrap();
+        for (name, commit) in refs.iter().filter(|pin| !left.contains(pin)) {
+            repo.pin(name, commit).unwrap();
         }
     }
 
@@ -2748,7 +2788,7 @@ mod context_resume {
                 bash("reader", "cat a.txt"),
                 bash("check", "printf 'exit code: 99'; false"),
             ];
-            stopped_after(configured(&e, &critic, created, vec![]).0, calls).await;
+            stopped_after(&e, configured(&e, &critic, created, vec![]).0, calls).await;
             // An older log has no record of the call.
             if incomplete {
                 forget(&e, &id, "reader");
@@ -2777,8 +2817,12 @@ mod context_resume {
             let warning = "Commands run before this resume are not included.";
             assert_eq!(sent.contains(warning), incomplete, "{sent}");
             let requests = lead.requests();
-            let feedback = serde_json::to_string(requests[1].messages.last().unwrap()).unwrap();
-            assert_eq!(feedback.contains(warning), incomplete, "{feedback}");
+            // Only a partial review comes back to the lead.
+            let feedback = requests
+                .get(1)
+                .map(|request| serde_json::to_string(request.messages.last().unwrap()).unwrap());
+            assert_eq!(feedback.is_some(), incomplete, "{feedback:?}");
+            assert!(feedback.is_none_or(|text| text.contains(warning)));
         }
     }
 
@@ -2885,7 +2929,7 @@ mod context_resume {
                 tool_use("edit", name, input.clone()),
                 tool_use("late", "Bash", json!({"command":"true late"})),
             ];
-            stopped_after(before, calls).await;
+            stopped_after(&e, before, calls).await;
             let edited = events(&e.store, &id).into_iter().any(|event| {
                 matches!(event, LogEvent::ToolResult { id, is_error: false, .. } if id == "edit")
             });
@@ -2929,52 +2973,162 @@ mod context_resume {
         }
     }
 
+    /// One person who types `next` when the lead ends its turn.
+    struct Next(std::sync::Mutex<Option<&'static str>>);
+
+    #[async_trait::async_trait]
+    impl Inbox for Next {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+        async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            let next = self.0.lock().unwrap().take()?;
+            Some(vec![LeadEvent::human(next)])
+        }
+    }
+
+    fn next(text: &'static str) -> Option<Arc<dyn Inbox>> {
+        Some(Arc::new(Next(std::sync::Mutex::new(Some(text)))))
+    }
+
+    fn notices(rx: &mut tokio::sync::mpsc::UnboundedReceiver<LiveEvent>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                LiveEvent::CriticNotice(line) => Some(line),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Fusor stopped after the review and before the lead saw it.
+    fn stop_after_review(e: &Env, id: &SessionId) {
+        let path = e.store.log_path(id);
+        let log = fs::read_to_string(&path).unwrap();
+        let rows: Vec<_> = log.lines().collect();
+        let last = rows
+            .iter()
+            .position(|row| row.contains(r#""type":"critic_finished""#))
+            .unwrap();
+        fs::write(path, rows[..=last].join("\n") + "\n").unwrap();
+    }
+
+    fn write_b() -> Result<ScriptedTurn, ProviderError> {
+        let input = json!({"file_path":"b.txt","content":"changed\n"});
+        turn(vec![tool_use("write", "Write", input)], StopReason::ToolUse)
+    }
+
+    const DROPPED: &str = "An earlier critic review was not delivered because the work changed. This answer was not reviewed.";
+
     #[tokio::test]
-    async fn a_new_message_drops_undelivered_solo_advice_without_another_review() {
+    async fn a_new_message_drops_undelivered_solo_advice_and_says_so_once() {
         // The message that continues the request is part of its goal, so the
         // review no longer covers the same request. That holds even when the
         // lead repeats its answer.
-        for answer in ["same answer", "another answer"] {
+        for (depth, answer) in [
+            (Depth::Context, "same answer"),
+            (Depth::Context, "another answer"),
+            (Depth::Diff, "same answer"),
+        ] {
             let e = env();
             fs::remove_dir(e.root.join(".git")).unwrap();
-            let critic = Arc::new(FakeProvider::new(vec![end(
-                r#"{"findings":[{"path":"/draft","line":1,"severity":"major","problem":"Unproven."}]}"#,
-            )]));
+            let critic = Arc::new(FakeProvider::new(vec![
+                end(
+                    r#"{"findings":[{"path":"b.txt","line":1,"severity":"major","problem":"Unproven."}]}"#,
+                ),
+                end(r#"{"findings":[]}"#),
+            ]));
             let created = new_review_lead(&e);
             let id = *created.id();
-            let script = vec![
-                turn(
-                    vec![tool_use("run", "Bash", json!({"command":"cat a.txt"}))],
-                    StopReason::ToolUse,
-                ),
-                end("same answer"),
-                end("checked"),
-            ];
-            let (before, lead) = configured(&e, &critic, created, script);
-            let mut first = Session::new(before, cfg()).unwrap();
-            first.run("check".into(), CancellationToken::new()).await;
-            drop(first);
-            assert_eq!(lead.requests().len(), 3);
-            // Fusor stopped after the review and before the lead saw it.
-            let path = e.store.log_path(&id);
-            let log = fs::read_to_string(&path).unwrap();
-            let rows: Vec<_> = log.lines().collect();
-            let last = rows
-                .iter()
-                .position(|row| row.contains(r#""type":"critic_finished""#))
-                .unwrap();
-            fs::write(path, rows[..=last].join("\n") + "\n").unwrap();
+            let (before, _) = configured_at(depth, &e, &critic, created, vec![]);
+            stopped_during(&e, before, vec![write_b(), end("same answer")]).await;
+            stop_after_review(&e, &id);
 
-            let (after, lead) = configured(&e, &critic, reopen(&e, &id), vec![end(answer)]);
+            let script = vec![end(answer), end("next answer")];
+            let (mut after, lead) =
+                configured_at(depth, &e, &critic, reopen(&e, &id), script.clone());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            after.live = Some(tx);
+            after.inbox = next("one more thing");
             let mut resumed = Session::resume(after, cfg()).unwrap();
-            let outcome = resumed
+            resumed
                 .run("continue".into(), CancellationToken::new())
                 .await;
-            let text = answer.into();
-            assert_eq!(outcome, TurnOutcome::Completed { text });
-            assert_eq!(critic.requests().len(), 1);
-            let sent = serde_json::to_string(&lead.requests()[0].messages).unwrap();
+            let requests = lead.requests();
+            assert_eq!(requests.len(), 2);
+            let sent = serde_json::to_string(&requests[0].messages).unwrap();
+            assert!(!sent.contains("Unproven.") && !sent.contains(DROPPED));
+            let sent = serde_json::to_string(&requests[1].messages).unwrap();
             assert!(!sent.contains("Unproven."), "{sent}");
+            assert_eq!(sent.matches(DROPPED).count(), 1, "{sent}");
+            let shown = notices(&mut rx);
+            let dropped = shown.iter().filter(|line| *line == DROPPED);
+            assert_eq!(dropped.count(), 1, "{shown:?}");
+            // The new request has its own review, unless nothing changed.
+            let sends = if depth == Depth::Diff { 1 } else { 2 };
+            assert_eq!(critic.requests().len(), sends, "{shown:?}");
+            let released = |text: &str| {
+                events(&e.store, &id)
+                    .iter()
+                    .filter(|r| matches!(r, LogEvent::ReplyReleased { text: t, .. } if t == text))
+                    .count()
+            };
+            assert_eq!(released(answer), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_with_dropped_advice_leaves_the_notice_in_lead_history() {
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        let finding =
+            r#"{"findings":[{"path":"b.txt","line":1,"severity":"major","problem":"Unproven."}]}"#;
+        let critic = Arc::new(FakeProvider::new(vec![end(finding)]));
+        let created = new_review_lead(&e);
+        let id = *created.id();
+        let (before, _) = configured(&e, &critic, created, vec![]);
+        stopped_during(&e, before, vec![write_b(), end("answer")]).await;
+        stop_after_review(&e, &id);
+        let mut sent = Vec::new();
+        for prompt in ["continue", "go on"] {
+            let (after, lead) = configured_at(
+                Depth::Diff,
+                &e,
+                &critic,
+                reopen(&e, &id),
+                vec![end("later answer")],
+            );
+            let mut resumed = Session::resume(after, cfg()).unwrap();
+            let outcome = resumed.run(prompt.into(), CancellationToken::new()).await;
+            let text = "later answer".into();
+            assert_eq!(outcome, TurnOutcome::Completed { text });
+            sent.push(serde_json::to_string(&lead.requests()[0].messages).unwrap());
+        }
+        assert_eq!(sent[0].matches(DROPPED).count(), 0, "{}", sent[0]);
+        assert_eq!(sent[1].matches(DROPPED).count(), 1, "{}", sent[1]);
+        assert_eq!(critic.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_clean_review_followed_by_more_work_does_not_count_as_dropped() {
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        let critic = Arc::new(FakeProvider::new(vec![end(r#"{"findings":[]}"#)]));
+        let created = new_review_lead(&e);
+        let id = *created.id();
+        let (mut before, _) = configured(&e, &critic, created, vec![]);
+        // Wait for the person so that nothing is released before the stop.
+        before.inbox = next("unsent");
+        stopped_during(&e, before, vec![write_b(), end("answer")]).await;
+        stop_after_review(&e, &id);
+        let (mut after, _) = configured(&e, &critic, reopen(&e, &id), vec![end("answer")]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        after.live = Some(tx);
+        let mut resumed = Session::resume(after, cfg()).unwrap();
+        resumed
+            .run("continue".into(), CancellationToken::new())
+            .await;
+        let shown = notices(&mut rx);
+        assert!(!shown.iter().any(|line| line == DROPPED), "{shown:?}");
+        assert_eq!(critic.requests().len(), 1);
     }
 }

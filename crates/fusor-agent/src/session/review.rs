@@ -278,6 +278,13 @@ impl Session {
                 return AnswerReview::Release;
             }
         };
+        if let Some(line) = self.reviews.drop_stale(work, &input, "answer") {
+            self.notice(&line);
+            // An unattended run can end here. Unlike an event, this then
+            // still reaches the lead's history for a later resume.
+            self.outbox.push(text(line));
+            return AnswerReview::Release;
+        }
         if self.cfg.delegation && input.message.is_none() && input.files == 0 && !input.partial {
             return AnswerReview::Empty(work, input.notes);
         }

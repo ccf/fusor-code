@@ -218,6 +218,7 @@ fn a_search_pattern_cannot_double_as_a_filename() {
 #[test]
 fn a_hidden_argument_is_redacted_without_losing_the_command_or_its_status() {
     let f = Fixture::new();
+    fs::write(f.root().join(".env"), "private").unwrap();
     f.scanner.learn("TEST", "private-data");
     let edits = Edits::from([("notes.txt".into(), added("private-data"))]);
     let input = f
@@ -499,4 +500,231 @@ fn every_gate_outcome_reaches_the_critic_beside_its_own_command() {
         assert!(body(&input).contains(&title), "{}", body(&input));
     }
     assert!(!body(&input).contains("sensitive program output"));
+}
+
+/// The lines of one command as the critic sees them, for a request and for a
+/// takeover, with the notes of each.
+fn shown(f: &Fixture, command: &str) -> [(String, String); 2] {
+    let mut source = f.source("names");
+    let snapshot = source.take(Caps::default(), |_| true).unwrap();
+    let revisions = [
+        recorded(&Edits::new()),
+        Revision::Task {
+            repo: source.repo().unwrap(),
+            base: &snapshot.commit,
+            head: &snapshot.commit,
+            base_flags: &[],
+            head_flags: &[],
+            policy: &f.policy,
+        },
+    ]
+    .map(|revision| {
+        let commands = [Command {
+            invocation: Some(&f.invocation(command, f.root())),
+            cwd: f.root(),
+            command,
+            status: CommandStatus::Exit(7),
+            output: OUTPUT,
+        }];
+        let context = Context {
+            draft: "",
+            commands: &commands,
+        };
+        let input = f.review().prepare("check", revision, context).unwrap();
+        let body = body(&input);
+        assert!(!body.contains("sensitive program output"), "{body}");
+        assert!(body.contains("exit 7"), "{body}");
+        let rows = body.split_once("@@\n").map_or("", |(_, rows)| rows);
+        let rows: Vec<_> = (rows.lines())
+            .zip(1..=command.lines().count())
+            .map(|(row, n)| row.strip_prefix(&format!("{n} ")).unwrap_or(row))
+            .collect();
+        (rows.join("\n"), input.notes)
+    });
+    drop(source);
+    revisions
+}
+
+fn lock(f: &mut Fixture, path: &str) {
+    f.policy.deny.push(
+        fusor_policy::parse_rule(
+            &format!("Edit(/{path})"),
+            fusor_config::RuleOrigin {
+                scope: fusor_config::Scope::Flag,
+                base_dir: f.root().to_owned(),
+            },
+        )
+        .unwrap(),
+    );
+}
+
+#[test]
+fn words_that_name_no_withheld_file_are_never_hidden() {
+    let mut f = Fixture::new();
+    let made = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(f.root())
+        .status();
+    assert!(made.unwrap().success());
+    fs::write(f.root().join(".fusorignore"), "build/\nlocked.toml\n").unwrap();
+    for dir in ["build", "sub", "bin"] {
+        fs::create_dir(f.root().join(dir)).unwrap();
+    }
+    for name in [
+        "build/out",
+        "locked.toml",
+        "sub/locked.toml.bak",
+        "sub/open",
+    ] {
+        fs::write(f.root().join(name), "text").unwrap();
+    }
+    // A tool outside the project, reached by a link as in a virtual environment.
+    fs::write(f.paths.home.join("python3"), "tool").unwrap();
+    std::os::unix::fs::symlink(f.paths.home.join("python3"), f.root().join("bin/python")).unwrap();
+    lock(&mut f, "HEAD");
+    lock(&mut f, "head");
+    let long = format!("git commit -m \"{}\"", "word ".repeat(80));
+    let unbroken = format!("git commit -m \"{}\"", "x".repeat(400));
+    for command in [
+        "git diff HEAD | head -5",
+        "git rev-parse HEAD && cargo test",
+        "git push origin HEAD",
+        "git --git-dir=.git --work-tree=. diff HEAD",
+        "cargo test -p foo head",
+        &long,
+        &unbroken,
+        "git commit -m \"fix: keep HEAD\n\nIt drops head, build and data.\n- one\"",
+        "npm run build",
+        "ls sub/locked.toml.bak",
+        "bin/python -m pytest",
+        "diff <(git show HEAD:sub/open) sub/open",
+        "cat missing LOCKED",
+    ] {
+        for (line, notes) in shown(&f, command) {
+            assert_eq!(line, command);
+            assert!(!notes.contains("Some text in"), "{command}: {notes}");
+        }
+    }
+}
+
+#[test]
+fn an_operand_that_names_a_withheld_file_is_hidden() {
+    let mut f = Fixture::new();
+    for name in ["locked.toml", "Bob's plan.txt", "sub/inner.toml"] {
+        lock(&mut f, name);
+    }
+    fs::write(f.root().join(".fusorignore"), "Secret plan.docx\nkept/\n").unwrap();
+    for dir in ["sub", "kept"] {
+        fs::create_dir(f.root().join(dir)).unwrap();
+    }
+    for name in [
+        "locked.toml",
+        "Bob's plan.txt",
+        "Secret plan.docx",
+        "sub/inner.toml",
+        "kept/plan",
+        "open",
+        ".env",
+    ] {
+        fs::write(f.root().join(name), "text").unwrap();
+    }
+    std::os::unix::fs::symlink("locked.toml", f.root().join("alias")).unwrap();
+    fs::create_dir(f.paths.home.join(".ssh")).unwrap();
+    fs::write(f.paths.home.join(".ssh/id_rsa"), "key").unwrap();
+    let full = format!("cat {}/locked.toml", f.root().display());
+    for (command, expected) in [
+        ("cat locked.toml", "cat [withheld]"),
+        ("cat \"Bob's plan.txt\"", "cat \"[withheld]\""),
+        (
+            "git add \"Secret plan.docx\" open",
+            "git add \"[withheld]\" open",
+        ),
+        ("echo x > locked.toml", "echo x > [withheld]"),
+        ("echo x > alias", "echo x > [withheld]"),
+        ("cat kept/plan .env", "cat [withheld] [withheld]"),
+        ("cat ~/.ssh/id_rsa", "cat [withheld]"),
+        ("cat $HOME/.ssh/id_rsa", "cat [withheld]"),
+        ("cat sub/../locked.toml open", "cat [withheld] open"),
+        ("cd sub && cat inner.toml", "cd sub && cat [withheld]"),
+        (&full, "cat [withheld]"),
+        // Every other word that repeats the name, but not a longer word.
+        (
+            "cat locked.toml && echo locked.toml my-locked.toml locked.toml.bak",
+            "cat [withheld] && echo [withheld] my-locked.toml locked.toml.bak",
+        ),
+    ] {
+        for (line, notes) in shown(&f, command) {
+            assert_eq!(line, expected);
+            assert!(notes.contains("Some text in"), "{command}: {notes}");
+        }
+    }
+    // Quotes or an escape spell the name, so only the program is sent.
+    for command in ["cat lock\"ed\".toml", "cat Secret\\ plan.docx"] {
+        for (line, _) in shown(&f, command) {
+            assert_eq!(line, "", "{command}");
+        }
+    }
+    // The accepted limit: a name that is no operand stays.
+    for command in [
+        "git commit -m 'Update locked.toml'",
+        "git show HEAD:locked.toml",
+        "python3 -c \"print(open('locked.toml').read())\"",
+        "diff <(cat locked.toml) open",
+    ] {
+        for (line, _) in shown(&f, command) {
+            assert_eq!(line, command);
+        }
+    }
+}
+
+#[test]
+fn the_name_of_a_changed_withheld_file_is_hidden_in_any_command_line() {
+    let mut f = Fixture::new();
+    lock(&mut f, "sub/a.txt");
+    // The request removed the file, so no operand finds it.
+    let edits = Edits::from([(
+        "sub/a.txt".into(),
+        RecordedEdit {
+            before: Some(Arc::from(&b"text"[..])),
+            after: None,
+        },
+    )]);
+    for (command, expected) in [
+        ("rm sub/a.txt", "rm [withheld]"),
+        (
+            "git commit -m 'drop a.txt'",
+            "git commit -m 'drop [withheld]'",
+        ),
+        // These two cannot be parsed.
+        (
+            "diff <(git show HEAD:sub/a.txt) open",
+            "diff <(git show HEAD:[withheld]) open",
+        ),
+        ("echo ${X:-1}; cat 'a.txt", "echo ${X:-1}; cat '[withheld]"),
+        (
+            "git commit -m 'Drop a.txt.'",
+            "git commit -m 'Drop [withheld].'",
+        ),
+        ("cat data.txt.bak a.txt.bak", "cat data.txt.bak a.txt.bak"),
+        ("cat ba.txt a.txt-old A.TXT", "cat ba.txt a.txt-old A.TXT"),
+        ("cd sub/a.txt/ && ls", "cd [withheld] && ls"),
+        ("rm sub/a\".txt\"", "rm [arguments withheld]"),
+    ] {
+        let context = Context {
+            draft: "",
+            commands: &[Command {
+                invocation: None,
+                cwd: f.root(),
+                command,
+                status: CommandStatus::Exit(0),
+                output: "",
+            }],
+        };
+        let input = f
+            .review()
+            .prepare("check", recorded(&edits), context)
+            .unwrap();
+        let body = body(&input);
+        assert!(body.contains(&format!("{expected}\n")), "{command}: {body}");
+    }
 }
