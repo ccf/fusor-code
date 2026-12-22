@@ -150,6 +150,8 @@ impl Supervisor {
     ) -> Result<(), SupervisorError> {
         let retired = match self.private.get() {
             Some(copy) => {
+                let owner = self.clone();
+                super::blocking(move || owner.release_stranded_previews()).await;
                 crate::reconcile::retired_copies(
                     journal.iter().map(|r| &r.entry),
                     &copy.user,
@@ -233,8 +235,40 @@ impl Supervisor {
                     continue;
                 }
             };
+            // A parked task may have passed gates without ever publishing
+            // its result. Recover that exact redacted packet, not a recapture.
+            if matches!(state, S::Review | S::LeadDecision)
+                && let Some(pending) = journal.iter().rev().find_map(|r| match &r.entry {
+                    J::CriticPending {
+                        task,
+                        attempt,
+                        result,
+                        ..
+                    } if *task == id
+                        && *attempt == st.tasks[&id].counters.attempt
+                        && result.head_sha == st.tasks[&id].head =>
+                    {
+                        Some(&r.entry)
+                    }
+                    _ => None,
+                })
+                && (!st.tasks[&id].delivered
+                    || self.critic.as_ref().is_some_and(|c| {
+                        c.rounds.has_advice(fusor_protocol::critic::Work::Task(id))
+                    }))
+            {
+                let pending = pending.clone();
+                st.tasks.get_mut(&id).unwrap().busy = true;
+                let sup = self.clone();
+                self.spawn_driver(
+                    id,
+                    0,
+                    async move { sup.restore_pending(state, pending).await },
+                );
+                continue;
+            }
             match state {
-                S::LeadDecision => decisions.push((id, st.tasks[&id].cx.saved)),
+                S::LeadDecision => decisions.push(id),
                 S::Queued
                 | S::Setup
                 | S::Running
@@ -255,24 +289,37 @@ impl Supervisor {
         }
         self.sync_write_roots(&st);
         drop(st);
-        for (id, saved) in decisions {
-            let reason = if saved == Some(S::Running) {
-                "The retry for this attempt has already been used."
-            } else {
-                "The task was waiting for a lead decision when it was parked."
-            };
-            self.failure_event(
-                id,
-                S::LeadDecision,
-                "needs a decision after restart",
-                reason,
-            );
+        for id in decisions {
+            self.decision_after_restart(id);
         }
         for (id, state) in drivers {
             let sup = self.clone();
             self.spawn_driver(id, 0, async move { sup.resume_driver(id, state).await });
         }
         Ok(())
+    }
+
+    pub(super) fn decision_after_restart(&self, id: TaskId) {
+        let saved = {
+            let st = lock(&self.state);
+            let task = &st.tasks[&id];
+            // Restoring a critic report can take long enough for a cancel.
+            if task.state != S::LeadDecision {
+                return;
+            }
+            task.cx.saved
+        };
+        let reason = if saved == Some(S::Running) {
+            "The retry for this attempt has already been used."
+        } else {
+            "The task was waiting for a lead decision when it was parked."
+        };
+        self.failure_event(
+            id,
+            S::LeadDecision,
+            "needs a decision after restart",
+            reason,
+        );
     }
 
     /// Read the existing records without writing new ones. Reopen the marks of
@@ -405,13 +452,23 @@ impl Supervisor {
                     st.parked_reasons.insert(*task, reason.clone());
                 }
                 J::SupervisorStopped { reason } => st.last_stop_reason = Some(reason.clone()),
+                J::TakeoverReview {
+                    step,
+                    elapsed,
+                    paused,
+                } => {
+                    if let Some(clock) = takeovers.get_mut(step) {
+                        clock.elapsed = *elapsed;
+                        clock.since = (!paused && clock.active != 0).then_some(at);
+                    }
+                }
                 J::StepSpend { step, usd } => {
                     spend.insert(*step, *usd);
                 }
                 J::StepRaised { step, usd, secs } => Self::apply_raise(st, *step, *usd, *secs),
-                J::TaskResult { task, result } => {
+                J::CriticPending { task, result, .. } | J::TaskResult { task, result } => {
                     if let Some(t) = st.tasks.get_mut(task) {
-                        t.delivered = true;
+                        t.delivered = matches!(r.entry, J::TaskResult { .. });
                         t.finding_count = result.report.findings.len();
                         t.head.clone_from(&result.head_sha);
                         t.head_flags.clone_from(&result.flags);
@@ -523,7 +580,7 @@ impl Supervisor {
                 .store
                 .read_log(self.lead.id())
                 .map_err(|e| SupervisorError::Resume(e.to_string()))?;
-            let seen = self.lead_spent(st);
+            let seen = self.lead_spent();
             for (step, periods) in takeovers {
                 let mut meter = self.takeover_meter(st.steps[&step].budget, seen);
                 meter.clock.add_elapsed(periods.elapsed);

@@ -81,6 +81,8 @@ pub(crate) struct Task {
     pub taken_over: bool,
     /// Captures of the lead's work at `finish_takeover`, which name their refs.
     pub takeover_captures: u32,
+    /// Preview workers and reviews still borrowing this checkout and its refs.
+    pub previews: usize,
     /// The gate logs the runtime stored for the task as `gate_log` blobs, by their runtime
     /// name, oldest first: a takeover lists these and never reads notes/ (review m5).
     pub gate_logs: Vec<(String, fusor_protocol::BlobRef)>,

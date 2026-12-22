@@ -59,6 +59,26 @@ impl Report {
         }
     }
 
+    pub fn findings_notice(self) -> Option<String> {
+        let Self::Reviewed { major, minor } = self else {
+            return None;
+        };
+        let kinds = match (major, minor) {
+            (0, 0) => return None,
+            (0, n) => format!("{n} minor"),
+            (n, 0) => format!("{n} major"),
+            (m, n) => format!("{m} major and {n} minor"),
+        };
+        let (issues, pronoun) = if major + minor == 1 {
+            ("issue", "it")
+        } else {
+            ("issues", "them")
+        };
+        Some(format!(
+            "Critic found {kinds} {issues}. The lead will check {pronoun}."
+        ))
+    }
+
     fn provider_error(class: &ErrorClass) -> Self {
         // Never log provider text, which can quote the request or a raw reply.
         match class {
@@ -111,6 +131,7 @@ impl Runner<'_> {
 
     fn before_send(&self) -> Option<Report> {
         self.stopped()
+            .or_else(|| self.rounds.disabled().map(Report::Disabled))
             .or_else(|| self.meter.exhausted().then_some(Report::Budget))
     }
 
@@ -217,6 +238,9 @@ impl Runner<'_> {
                     }
                 }
             };
+            if let Report::Disabled(reason) = report {
+                self.rounds.disable(reason);
+            }
             self.rounds
                 .fail(id, report.reason(), usage, cost, elapsed, wait.is_some())?;
             let Some(delay) = wait else {

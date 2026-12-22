@@ -9,7 +9,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::sup::*;
-use fusor_agent::Pause;
+use fusor_agent::{Pause, TurnOutcome};
+use fusor_protocol::LogEvent;
+use fusor_protocol::critic::Work;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandMode, LandingId, LandingKind};
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{Flag, GitSha, TaskBrief, TaskId, TaskState};
@@ -200,6 +202,236 @@ async fn end(h: &H, why: RunEnd) -> RunReport {
 }
 
 // ---- the final gates ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn final_gate_wake_can_produce_the_first_lead_edit_before_one_answer() {
+    let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+    let h = H::try_new(
+        Repo::with(&[("keep.txt", "original\n")]),
+        Opts {
+            attended: false,
+            land: LandMode::InPlace,
+            allow: vec!["Bash(cat keep.txt)".into(), "Write".into()],
+            critic: Some(critic.clone()),
+            lead: vec![
+                common::sup::end("HIDDEN_GATE_DRAFT"),
+                call(
+                    "fix",
+                    "Write",
+                    json!({"file_path":"keep.txt", "content":"repaired\n"}),
+                ),
+                common::sup::end("gates repaired"),
+            ],
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let b = common::brief(&["done.txt"], &["cat keep.txt"], false);
+    merge(&h, "t1", &[("done.txt", "done\n")], &[], &[], &b).await;
+    // The deletion predates this request. The first answer has no lead diff,
+    // but the sync reveals that a final gate now needs the lead's help.
+    fs::remove_file(h.repo.user.join("keep.txt")).unwrap();
+    let store = h.repo.store.clone();
+    let id = *h.lead.id();
+    let checked = critic.clone();
+    h.sup
+        .set_after_final_gates_for_tests(Some(Box::new(move || {
+            assert!(
+                checked
+                    .requests()
+                    .iter()
+                    .any(|r| request_text(r).contains("+repaired"))
+            );
+            assert!(
+                store
+                    .read_log(&id)
+                    .unwrap()
+                    .iter()
+                    .all(|r| !matches!(r.event, LogEvent::ReplyReleased { .. }))
+            );
+        })));
+    let outcome = h.run_lead("finish the repair").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            text: "gates repaired".into()
+        }
+    );
+    assert_eq!(final_gates(&h.journal()), vec![false, true]);
+    assert_eq!(user_file(&h, "done.txt").as_deref(), Some("done\n"));
+    assert!(request_text(&h.router.lead.requests()[1]).contains("final_gates"));
+    let log = h.repo.store.read_log(&id).unwrap();
+    assert!(
+        !serde_json::to_string(&log)
+            .unwrap()
+            .contains("HIDDEN_GATE_DRAFT")
+    );
+    assert!(!log.iter().any(|r| matches!(
+        r.event,
+        LogEvent::CriticSkipped {
+            work: Work::Request { .. },
+            ..
+        }
+    )));
+    let answers: Vec<_> = log
+        .iter()
+        .filter_map(|r| match &r.event {
+            LogEvent::ReplyReleased { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, ["gates repaired"]);
+    assert!(!end(&h, RunEnd::Done).await.needs_you());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_reminder_precedes_the_leads_own_review_and_is_not_repeated() {
+    let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        lead: vec![
+            call(
+                "write",
+                "Write",
+                json!({"file_path":"mine.txt", "content":"lead only\n"}),
+            ),
+            common::sup::end("progress"),
+            common::sup::end("leaving it for later"),
+        ],
+        ..Opts::default()
+    })
+    .await;
+    to_review(
+        &h,
+        "t1",
+        &[("done.txt", "delegated\n")],
+        &[],
+        &[],
+        &done_brief(),
+    )
+    .await;
+    drain(&h).await;
+    let earlier = critic.clone();
+    h.router.before("lead", 3, move || {
+        assert!(
+            !earlier
+                .requests()
+                .iter()
+                .any(|r| request_text(r).contains("mine.txt"))
+        );
+    });
+    assert_eq!(
+        h.run_lead("write mine.txt").await,
+        TurnOutcome::Completed {
+            text: "leaving it for later".into()
+        }
+    );
+    let lead = h.router.lead.requests();
+    assert_eq!(lead.len(), 3);
+    assert!(request_text(&lead[2]).contains("These tasks wait for your decision"));
+    let requests = critic.requests();
+    let direct = request_text(requests.last().unwrap());
+    assert!(
+        direct.contains("write mine.txt") && direct.contains("+lead only"),
+        "{direct}"
+    );
+    assert!(!direct.contains("delegated") && !direct.contains("These tasks wait"));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_sidekick_or_a_query_allows_review_of_the_leads_own_changes() {
+    for query in [false, true] {
+        let critic = critic_provider(&[NO_ISSUES]);
+        let h = H::new(Opts {
+            critic: Some(critic.clone()),
+            lead: vec![
+                call(
+                    "write",
+                    "Write",
+                    json!({"file_path":"own.txt", "content":"direct edit\n"}),
+                ),
+                common::sup::end("answer"),
+            ],
+            ..Opts::default()
+        })
+        .await;
+        if query {
+            let mut brief = common::brief(&[], &[], false);
+            brief.kind = fusor_protocol::task::TaskKind::Query;
+            brief.goal = "A private question".into();
+            h.router
+                .sidekick("t1", vec![call("r", "Report", report("a scout result"))]);
+            let step = h.add_step("look around").await;
+            assert!(!h.start(&step, &brief).await.is_error);
+            h.until_state_within(1, TaskState::Delivered, 60).await;
+        }
+        assert_eq!(
+            h.run_lead("do it here").await,
+            TurnOutcome::Completed {
+                text: "answer".into()
+            }
+        );
+        let sent = critic.requests();
+        assert_eq!(sent.len(), 1);
+        let body = request_text(&sent[0]);
+        assert!(
+            body.contains("do it here") && body.contains("+direct edit"),
+            "{body}"
+        );
+        assert!(!body.contains("private question") && !body.contains("a scout result"));
+        assert_eq!(
+            request_text(&h.router.lead.requests()[1]).contains("a scout result"),
+            query
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_during_final_checks_keeps_the_answer_private_and_shutdown_does_not_review() {
+    let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+    let h = H::new(Opts {
+        attended: false,
+        land: LandMode::InPlace,
+        critic: Some(critic.clone()),
+        lead: vec![common::sup::end("HIDDEN_INTERRUPTED_DRAFT")],
+        ..Opts::default()
+    })
+    .await;
+    merge(
+        &h,
+        "t1",
+        &[("done.txt", "ready\n")],
+        &[],
+        &[],
+        &done_brief(),
+    )
+    .await;
+    let before = critic.requests().len();
+    let interrupt = h.cancel.clone();
+    h.sup
+        .set_after_final_gates_for_tests(Some(Box::new(move || interrupt.cancel())));
+    let (outcome, fallback) = h
+        .lead_session()
+        .run_with_fallback("finish".into(), h.cancel.clone())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Interrupted);
+    assert!(fallback.is_none());
+    end(&h, RunEnd::Interrupted).await;
+    assert_eq!(critic.requests().len(), before);
+    assert_eq!(user_file(&h, "done.txt"), None);
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    assert!(
+        !log.iter()
+            .any(|r| matches!(r.event, LogEvent::ReplyReleased { .. }))
+    );
+    assert!(
+        !serde_json::to_string(&log)
+            .unwrap()
+            .contains("HIDDEN_INTERRUPTED_DRAFT")
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn final_gate_failure_adds_lead_step_and_reruns_once() {

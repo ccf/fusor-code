@@ -2,7 +2,7 @@
 //! independent of model turns, compaction, task delivery and the live branch.
 //! Never log these raw inputs or pass them directly to a model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +11,7 @@ use fusor_git::snapshot::{LiveSnapshot, SnapshotChanges, SnapshotSource};
 use fusor_git::{Caps, CaptureError, HarnessRepo};
 use fusor_policy::Policy;
 use fusor_protocol::critic::Work;
+use fusor_protocol::journal::{FileChange, LandingId};
 use fusor_protocol::task::{Flag, GitSha};
 use fusor_protocol::{BlobRef, ContentBlock, LogEvent};
 use fusor_secrets::Scanner;
@@ -20,6 +21,7 @@ use fusor_tools::{EditRecording, RecordedEdit, ToolCtx};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::Inbox;
 use crate::critic::Command;
 
 pub const REQUEST_LABEL: &str = "These files changed during the request. Some changes may be the user’s. Check the goal before attributing a change to the lead.";
@@ -108,11 +110,85 @@ pub struct Proposal<'a> {
     pub work: Work,
     pub goal: &'a str,
     pub revision: Revision<'a>,
+    /// A subset of the snapshot diff. Exclude only after the builder has
+    /// checked both versions and any copies for withheld content.
+    pub(crate) landed: &'a BTreeSet<PathBuf>,
     /// Ordered local records, checked against the current files by Review.
     pub commands: &'a [Command<'a>],
     /// Current lead policy including session overrides as of this answer.
     pub policy: &'a Policy,
     pub scanner: &'a Scanner,
+}
+
+/// An accepted merge and the exact changes it wrote, in landing order.
+/// Paths and object IDs stay local, including on a partial landing.
+pub struct ReviewedLanding {
+    pub base: GitSha,
+    pub head: GitSha,
+    pub written: Vec<FileChange>,
+}
+
+/// Last landing and number of writes already present at request start.
+/// Landings run in order. Only the last can still have writes outstanding.
+pub type LandingMark = (LandingId, usize);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    landed_through: LandingMark,
+    snapshot: String,
+}
+
+/// As in landed_sync, the result of merging local edits into a file is
+/// not the task's version. Require *both* sides of each actual write to
+/// match the approved patch, and a continuous chain from request start
+/// to proposal. A gap, a direct write or a failed comparison keeps it in.
+fn explained_by_landings(
+    repo: &HarnessRepo,
+    delta: &SnapshotChanges,
+    recording: &EditRecording,
+    landings: Vec<ReviewedLanding>,
+    cancel: &CancellationToken,
+) -> BTreeSet<PathBuf> {
+    if landings.is_empty() || delta.changes.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut expected: BTreeMap<_, _> = delta
+        .changes
+        .iter()
+        .map(|c| (&c.path, c.before.clone()))
+        .collect();
+    for path in recording
+        .recorded_edits()
+        .keys()
+        .chain(&recording.omitted_edits())
+    {
+        expected.remove(path);
+    }
+    for landing in landings {
+        if cancel.is_cancelled() || expected.is_empty() {
+            return BTreeSet::new();
+        }
+        let Ok(changes) = fusor_git::diff::changes(repo, &landing.base, &landing.head) else {
+            return BTreeSet::new();
+        };
+        let patch: BTreeMap<_, _> = changes.iter().map(|c| (&c.path, c)).collect();
+        for write in landing.written {
+            let Some(prior) = expected.get_mut(&write.path) else {
+                continue;
+            };
+            if *prior == write.before && patch.get(&write.path).copied() == Some(&write) {
+                *prior = write.after;
+            } else {
+                expected.remove(&write.path);
+            }
+        }
+    }
+    delta
+        .changes
+        .iter()
+        .filter(|c| expected.get(&c.path) == Some(&c.after))
+        .map(|c| c.path.clone())
+        .collect()
 }
 
 type Prepare = Arc<dyn Fn(Proposal<'_>) + Send + Sync>;
@@ -205,6 +281,7 @@ pub(crate) struct Tracker {
     goal: String,
     warned: bool,
     resumed: bool,
+    landed_through: Option<LandingMark>,
 }
 
 /// The same source sees every walk, including any validated rules from a
@@ -309,7 +386,7 @@ impl History {
         &mut self,
         (work, goal): (Work, &str),
         cancel: &CancellationToken,
-        recording: EditRecording,
+        (recording, landings): (EditRecording, Vec<ReviewedLanding>),
         policy: &Policy,
         resumed: bool,
         pack: impl FnOnce(Proposal<'_>) -> T,
@@ -346,14 +423,19 @@ impl History {
         }
         let edits;
         let mut omitted;
+        let landed;
         let revision = match &captured {
-            Some((repo, before, after, delta)) => Revision::Snapshots {
-                repo,
-                before,
-                after,
-                delta,
-            },
+            Some((repo, before, after, delta)) => {
+                landed = explained_by_landings(repo, delta, &recording, landings, cancel);
+                Revision::Snapshots {
+                    repo,
+                    before,
+                    after,
+                    delta,
+                }
+            }
             None => {
+                landed = BTreeSet::new();
                 edits = recording.recorded_edits();
                 omitted = recording.omitted_edits();
                 // Keep omitted originals local for copy detection. Only
@@ -393,6 +475,7 @@ impl History {
         let commands: Vec<_> = self.commands.iter().map(Command::from).collect();
         let proposal = Proposal {
             commands: &commands,
+            landed: &landed,
             work,
             goal,
             revision,
@@ -440,6 +523,7 @@ impl Tracker {
             goal: String::new(),
             warned: false,
             resumed: false,
+            landed_through: None,
         }
     }
 
@@ -460,6 +544,14 @@ impl Tracker {
         let checkpoint = source
             .checkpoint(before)
             .ok()
+            .and_then(|bytes| match self.landed_through {
+                None => Some(bytes),
+                Some(landed_through) => serde_json::to_vec(&Checkpoint {
+                    landed_through,
+                    snapshot: String::from_utf8(bytes).ok()?,
+                })
+                .ok(),
+            })
             .and_then(|bytes| store.put_verified_blob(lock, &bytes).ok());
         (Some(before.commit.clone()), checkpoint)
     }
@@ -529,6 +621,7 @@ impl Tracker {
         ctx: &mut ToolCtx,
         store: &SessionStore,
         lock: &LiveLock,
+        inbox: Option<&dyn Inbox>,
         deadline: Option<Instant>,
     ) -> bool {
         self.resumed = self.recovery.is_some();
@@ -538,7 +631,14 @@ impl Tracker {
             self.goal = active.goal;
             let saved = active
                 .checkpoint
-                .and_then(|blob| store.get_blob(lock.id(), &blob, None).ok());
+                .and_then(|blob| store.get_blob(lock.id(), &blob, None).ok())
+                .map(|bytes| match serde_json::from_slice::<Checkpoint>(&bytes) {
+                    Ok(saved) => {
+                        self.landed_through = Some(saved.landed_through);
+                        saved.snapshot.into_bytes()
+                    }
+                    Err(_) => bytes,
+                });
             self.warned = self
                 .capture(&ctx.cancel, deadline, move |h, _| {
                     h.restore(saved, active.baseline);
@@ -550,6 +650,7 @@ impl Tracker {
         }
         self.work = None;
         self.goal.clear();
+        self.landed_through = inbox.and_then(Inbox::landed_through);
         ctx.record_edits(true);
         self.warned = self
             .capture(&ctx.cancel, deadline, move |h, cancel| {
@@ -567,16 +668,27 @@ impl Tracker {
         &mut self,
         ctx: &ToolCtx,
         policy: Policy,
+        inbox: Option<&dyn Inbox>,
         deadline: Option<Instant>,
         pack: impl FnOnce(Proposal<'_>) -> T + Send + 'static,
     ) -> Option<(bool, T)> {
         let work = self.work?;
         let goal = self.goal.clone();
         let recording = ctx.edit_recording().unwrap_or_default();
+        let landings = inbox
+            .map(|i| i.reviewed_landings(self.landed_through))
+            .unwrap_or_default();
         let resumed = self.resumed;
         let (failed, input) = self
             .capture(&ctx.cancel, deadline, move |h, cancel| {
-                h.propose((work, &goal), cancel, recording, &policy, resumed, pack)
+                h.propose(
+                    (work, &goal),
+                    cancel,
+                    (recording, landings),
+                    &policy,
+                    resumed,
+                    pack,
+                )
             })
             .await??;
         let notify = failed && !self.warned;
@@ -672,7 +784,7 @@ mod tests {
                     .propose(
                         (Work::Request { seq: 2, block: 0 }, "goal"),
                         token,
-                        EditRecording::default(),
+                        (EditRecording::default(), Vec::new()),
                         &policy,
                         false,
                         |p| {

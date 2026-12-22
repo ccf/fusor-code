@@ -11,6 +11,7 @@ use fusor_provider::Destination;
 use fusor_store::{LiveLock, LogRecord, SessionStore, StoreError};
 use fusor_tools::envelope::Nonces;
 use rust_decimal::Decimal;
+use tokio_util::sync::CancellationToken;
 
 use super::{Prepared, Report};
 
@@ -20,6 +21,22 @@ pub(crate) struct Book {
     // Independent of stage: a previous resume may have closed the round
     // without ever getting to write the missing receipt.
     pending: BTreeMap<u64, Access>,
+    disabled: Option<&'static str>,
+    meter: Option<Arc<crate::SpendMeter>>,
+    prior_spend: Decimal,
+    preloaded: Option<Preloaded>,
+    pub(crate) lead: Option<fusor_protocol::ModelRef>,
+    turn: Option<CancellationToken>,
+    // TaskReview returns advice inside the action result. Carry its delivery
+    // metadata alongside that result, without parsing model-visible text.
+    action: Option<crate::LeadEvent>,
+}
+
+/// The supervisor opened this run under the same lock as the lead.
+struct Preloaded {
+    interrupted: Vec<RoundKey>,
+    ready: CancellationToken,
+    log_start: (usize, u64),
 }
 
 struct Review {
@@ -33,6 +50,9 @@ enum Stage {
     InFlight,
     Retry,
     Advice(Vec<Finding>),
+    // Feedback is in the inbox or a tool result, but the lead has not
+    // yet seen it. In particular it cannot address it in this tool batch.
+    Queued(Vec<Finding>),
     Delivered(usize),
     Fixed,
     Closed,
@@ -40,7 +60,10 @@ enum Stage {
 
 impl Book {
     pub(crate) fn rebuild(log: &[LogRecord]) -> Self {
-        let mut book = Self::default();
+        let mut book = Self {
+            prior_spend: crate::critic_costs(log).sum(),
+            ..Self::default()
+        };
         for record in log {
             book.apply(record.seq, &record.event);
         }
@@ -54,10 +77,12 @@ impl Book {
     }
 
     fn deliver(&mut self, id: u64) {
-        if let Some(r) = self.lookup(id)
-            && let Stage::Advice(items) = &r.stage
-        {
-            r.stage = Stage::Delivered(items.len());
+        if let Some(r) = self.lookup(id) {
+            let n = match &r.stage {
+                Stage::Advice(items) | Stage::Queued(items) => items.len(),
+                _ => return,
+            };
+            r.stage = Stage::Delivered(n);
         }
     }
 
@@ -120,17 +145,73 @@ impl Book {
         }
     }
 
+    /// Open the run before returning the book to any task driver. The
+    /// resume marker must precede even the first new claim, both for live
+    /// accounting and for the next replay. Settle old claims now: the lead
+    /// may never start, and the pending map will soon hold live sends.
+    pub(crate) fn preload(
+        &mut self,
+        store: &SessionStore,
+        lock: &LiveLock,
+        model: &fusor_protocol::ModelRef,
+        enabled: bool,
+    ) -> Result<(), StoreError> {
+        if self.preloaded.is_some() || !self.work.is_empty() {
+            return Ok(());
+        }
+        let (log, offset) = store.read_log_with_end(lock.id())?;
+        let mut recovered = Self::rebuild(&log);
+        if !enabled && recovered.pending.is_empty() {
+            return Ok(());
+        }
+        let model = self.lead.as_ref().unwrap_or(model);
+        store.append(
+            lock,
+            &LogEvent::SessionResumed {
+                model: model.clone(),
+                fusor_version: env!("CARGO_PKG_VERSION").into(),
+            },
+        )?;
+        let interrupted = recovered.close_interrupted(store, lock)?;
+        recovered.preloaded = Some(Preloaded {
+            interrupted,
+            ready: CancellationToken::new(),
+            log_start: (log.len(), offset),
+        });
+        recovered.lead = Some(model.clone());
+        *self = recovered;
+        Ok(())
+    }
+
+    pub(crate) fn preloaded_start(&self) -> Option<(usize, u64)> {
+        self.preloaded.as_ref().map(|p| p.log_start)
+    }
+
     pub(crate) fn resume(
         &mut self,
         recovered: Self,
         store: &SessionStore,
         lock: &LiveLock,
     ) -> Result<Vec<RoundKey>, StoreError> {
+        if let Some(preloaded) = self.preloaded.take() {
+            // The prior subtotal and missing receipts were fixed at preload.
+            // Replaying over the live meter would count new charges twice.
+            preloaded.ready.cancel();
+            return Ok(preloaded.interrupted);
+        }
         // A clone may have advanced the log while we were rebuilding. Only
         // seed a freshly acquired lock from disk.
         if self.work.is_empty() {
             *self = recovered;
         }
+        self.close_interrupted(store, lock)
+    }
+
+    fn close_interrupted(
+        &mut self,
+        store: &SessionStore,
+        lock: &LiveLock,
+    ) -> Result<Vec<RoundKey>, StoreError> {
         let interrupted = self.interrupt();
         // The original claim may already have reached its provider. Never
         // infer a zero charge from silence or issue a receipt for a retry
@@ -201,6 +282,62 @@ impl Rounds {
         }
     }
 
+    pub fn meter(&self, parent: &Arc<crate::SpendMeter>) -> Arc<crate::SpendMeter> {
+        self.book()
+            .meter
+            .get_or_insert_with(|| Arc::new(crate::SpendMeter::new(None, Some(parent.clone()))))
+            .clone()
+    }
+
+    pub(crate) fn spent(&self) -> Decimal {
+        let book = self.book();
+        book.prior_spend + book.meter.as_ref().map_or(Decimal::ZERO, |m| m.spent())
+    }
+
+    pub fn action_result(&self, event: crate::LeadEvent) {
+        self.book().action = Some(event);
+    }
+
+    pub(crate) fn take_action(&self) -> Option<crate::LeadEvent> {
+        self.book().action.take()
+    }
+
+    pub fn disabled(&self) -> Option<&'static str> {
+        self.book().disabled
+    }
+
+    pub(super) fn disable(&self, reason: &'static str) {
+        self.book().disabled = Some(reason);
+    }
+
+    pub(crate) fn set_lead(&self, model: &fusor_protocol::ModelRef) {
+        self.book().lead = Some(model.clone());
+    }
+
+    pub fn is_lead(&self, model: &fusor_protocol::ModelRef) -> bool {
+        self.book()
+            .lead
+            .as_ref()
+            .is_some_and(|m| fusor_provider::models::same_model(m, model))
+    }
+
+    /// Wait for the lead to finish opening its history before an automatic
+    /// review. Recovery of already returned advice requires no provider.
+    pub async fn wait_for_resume(&self) {
+        let pending = self.book().preloaded.as_ref().map(|p| p.ready.clone());
+        if let Some(ready) = pending {
+            ready.cancelled().await;
+        }
+    }
+
+    pub(crate) fn set_turn(&self, turn: CancellationToken) {
+        self.book().turn = Some(turn);
+    }
+
+    pub fn turn(&self) -> Option<CancellationToken> {
+        self.book().turn.clone()
+    }
+
     pub fn interrupted(&self) -> &[RoundKey] {
         &self.interrupted
     }
@@ -257,6 +394,56 @@ impl Rounds {
         Ok(true)
     }
 
+    /// A retry or changed patch must not consume the lead's fix round.
+    pub fn first(&self, work: Work) -> bool {
+        self.book()
+            .work
+            .get(&work)
+            .is_none_or(|r| matches!(r.stage, Stage::Ready))
+    }
+
+    /// Even an empty report can carry undelivered omissions. Only a
+    /// fresh preparation can establish whether coverage was complete.
+    pub fn pending_findings(&self, work: Work) -> Option<usize> {
+        match &self.book().work.get(&work)?.stage {
+            Stage::Advice(items) => Some(items.len()),
+            _ => None,
+        }
+    }
+
+    pub fn has_advice(&self, work: Work) -> bool {
+        self.pending_findings(work).is_some()
+    }
+
+    pub fn queued(&self, work: Work) -> bool {
+        self.book()
+            .work
+            .get(&work)
+            .is_some_and(|r| matches!(r.stage, Stage::Queued(_)))
+    }
+
+    /// The takeover action was discarded before reaching lead history. Restore
+    /// only that exact attempt, so a later finish can validate and rewrap it.
+    pub fn discard_feedback(&self, id: u64) {
+        let mut book = self.book();
+        if let Some(review) = book.lookup(id)
+            && let Stage::Queued(items) = &mut review.stage
+        {
+            review.stage = Stage::Advice(std::mem::take(items));
+        }
+    }
+
+    pub(crate) fn sent(&self, id: u64) {
+        self.book().deliver(id);
+    }
+
+    pub fn takeover_eligible(&self, work: Work) -> bool {
+        self.book()
+            .work
+            .get(&work)
+            .is_none_or(|r| matches!(r.stage, Stage::Ready | Stage::Fixed | Stage::Advice(_)))
+    }
+
     pub(crate) fn eligible(&self, work: Work) -> bool {
         self.book()
             .work
@@ -266,7 +453,7 @@ impl Rounds {
 
     /// At a proposed answer an unchanged marked fix is a terminal skip.
     /// Probing claim() alone must not use up a possible later fix.
-    pub(crate) fn unchanged_fix(&self, work: Work, p: &Prepared) -> bool {
+    pub fn unchanged_fix(&self, work: Work, p: &Prepared) -> bool {
         self.book().work.get(&work).is_some_and(|r| {
             matches!(r.stage, Stage::Fixed)
                 && r.last
@@ -275,7 +462,7 @@ impl Rounds {
         })
     }
 
-    pub(crate) fn delivered(&self, work: Work) -> Option<u64> {
+    pub fn delivered(&self, work: Work) -> Option<u64> {
         let book = self.book();
         let review = book.work.get(&work)?;
         if matches!(review.stage, Stage::Delivered(_)) {
@@ -288,7 +475,7 @@ impl Rounds {
         self.nonces.clone()
     }
 
-    pub fn skip(&self, work: Work, reason: &'static str) -> Result<bool, StoreError> {
+    pub fn skip(&self, work: Work, reason: impl Into<String>) -> Result<bool, StoreError> {
         let mut book = self.book();
         if book
             .work
@@ -541,6 +728,32 @@ impl Rounds {
         p: &Prepared,
         append: impl FnOnce(u64, String) -> Result<(), StoreError>,
     ) -> Result<bool, StoreError> {
+        self.deliver_with(work, p, |id, body| {
+            let wrapped = super::wrap(&self.nonces, "critic-feedback", &body).map_err(invalid)?;
+            append(id, wrapped)
+        })
+    }
+
+    /// Task results apply their own envelope and page limits to this item.
+    pub fn task_feedback(
+        &self,
+        task: fusor_protocol::task::TaskId,
+        p: &Prepared,
+    ) -> Result<Option<(u64, String)>, StoreError> {
+        let mut item = None;
+        self.deliver_with(Work::Task(task), p, |id, body| {
+            item = Some((id, body));
+            Ok(())
+        })?;
+        Ok(item)
+    }
+
+    fn deliver_with(
+        &self,
+        work: Work,
+        p: &Prepared,
+        append: impl FnOnce(u64, String) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
         let mut book = self.book();
         let Some(Review {
             stage: Stage::Advice(items),
@@ -550,9 +763,6 @@ impl Rounds {
         else {
             return Ok(false);
         };
-        if items.is_empty() && !p.partial {
-            return Ok(false);
-        }
         // Stale inputs may still match a later proposal. A damaged private
         // copy cannot be trusted again, but it need not stop the lead.
         match self.matches(req, p) {
@@ -566,6 +776,14 @@ impl Rounds {
             }
             Err(e) => return Err(e),
         }
+        if items.is_empty() && !p.partial {
+            // The verified input settles the ambiguity of an empty reply.
+            // There is nothing to deliver, even on a later takeover.
+            if let Some(r) = book.work.get_mut(&work) {
+                r.stage = Stage::Closed;
+            }
+            return Ok(false);
+        }
         let id = *id;
         // The response was checked before logging. Redaction can lengthen
         // a problem. Check citations and redact again against current rules
@@ -573,12 +791,22 @@ impl Rounds {
         let reply = serde_json::json!({"findings":items}).to_string();
         let mut limits = req.limits.reply;
         limits.max_problem_chars = usize::MAX;
-        let body = match p.feedback(&reply, limits, &self.nonces) {
+        let body = match p.feedback_body(&reply, limits) {
             Ok(body) => body,
             Err(reason) => return self.withhold(&mut book, work, reason),
         };
         append(id, body)?;
-        book.deliver(id);
+        // A direct tool caller gets the result synchronously. A running
+        // lead session first flushes tools and queued events to history.
+        if matches!(work, Work::Task(_)) && book.turn.is_some() {
+            if let Some(review) = book.lookup(id)
+                && let Stage::Advice(items) = &mut review.stage
+            {
+                review.stage = Stage::Queued(std::mem::take(items));
+            }
+        } else {
+            book.deliver(id);
+        }
         Ok(true)
     }
 

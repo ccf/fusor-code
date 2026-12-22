@@ -17,6 +17,10 @@ pub struct LeadEvent {
     pub human: bool,
     /// A message queued while working, even if it arrived through an end-turn wait.
     pub steering: bool,
+    /// The logged critic attempt carried by this task result.
+    pub review: Option<u64>,
+    /// A runtime-generated notice for the person, separate from model text.
+    pub critic_notice: Option<String>,
 }
 
 impl LeadEvent {
@@ -26,6 +30,8 @@ impl LeadEvent {
             text: text.into(),
             human: false,
             steering: false,
+            review: None,
+            critic_notice: None,
         }
     }
 
@@ -43,6 +49,8 @@ impl LeadEvent {
             text: text.into(),
             human: true,
             steering: false,
+            review: None,
+            critic_notice: None,
         }
     }
 }
@@ -158,6 +166,33 @@ pub trait Inbox: Send + Sync {
     /// Distinguish messages typed during the closing snapshot from steering
     /// that was already queued for this turn. Called only for reviewed work.
     fn set_request_closing(&self, _closing: bool) {}
+
+    /// After draining steering, wait for work that can still wake the lead,
+    /// including a reminder about undecided tasks. Stop before final gates
+    /// or a wait for the person. Like a safe point, this can be interrupted.
+    async fn before_review(&self, _cancel: &CancellationToken) -> Vec<LeadEvent> {
+        Vec::new()
+    }
+
+    /// Don't attribute a change to an identical landing from an earlier request.
+    fn landed_through(&self) -> Option<crate::changes::LandingMark> {
+        None
+    }
+
+    /// Writes since request start already covered by task review.
+    fn reviewed_landings(
+        &self,
+        _after: Option<crate::changes::LandingMark>,
+    ) -> Vec<crate::changes::ReviewedLanding> {
+        Vec::new()
+    }
+
+    /// Finish an unattended run while the reviewed answer is still private.
+    /// A final gate failure can wake the lead for a fix. Let the supervisor
+    /// settle its own cancellation so landing records stay paired.
+    async fn finish_answer(&self) -> Vec<LeadEvent> {
+        Vec::new()
+    }
 
     /// Called when the session would stop for `why`. `Some(events)` continues the session
     /// with them; `None` ends it with the outcome `why` names.

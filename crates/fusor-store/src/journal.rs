@@ -33,6 +33,8 @@ impl Record for JournalRecord {
 
     fn write_schema(body: &JournalEntry) -> u32 {
         match body {
+            JournalEntry::CriticPending { .. } | JournalEntry::TakeoverReview { .. } => 7,
+            JournalEntry::TaskClaimed { brief, .. } if brief.skip_critic => 7,
             JournalEntry::SnapshotProgress { .. }
             | JournalEntry::ScoutInit {
                 identity: Some(_), ..

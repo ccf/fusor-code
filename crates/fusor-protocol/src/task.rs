@@ -208,6 +208,9 @@ pub struct TaskBrief {
     pub acceptance: Vec<AcceptanceCommand>,
     /// Otherwise changes to protected paths such as tests are flagged.
     pub may_edit_tests: bool,
+    /// Skip critic review of this task, including a takeover.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_critic: bool,
     /// Narrows the session's grant; never widens it.
     pub capabilities: Capabilities,
     /// Per step, across all attempts; clamped by the runtime.

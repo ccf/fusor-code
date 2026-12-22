@@ -738,6 +738,7 @@ async fn check_retained_rules(abandon: Abandon, recorded: bool) {
         );
     });
     let (seen, observations) = std::sync::mpsc::channel();
+    let (pins, pinned) = std::sync::mpsc::channel();
     let (release, blocked) = std::sync::mpsc::channel::<()>();
     let blocked = Mutex::new(blocked);
     s.on_proposal(move |p| {
@@ -746,9 +747,17 @@ async fn check_retained_rules(abandon: Abandon, recorded: bool) {
                 .unwrap();
             return;
         }
-        let Revision::Snapshots { after, .. } = p.revision else {
+        let Revision::Snapshots {
+            repo,
+            before,
+            after,
+            ..
+        } = p.revision
+        else {
             panic!("expected snapshot")
         };
+        pins.send([before, after].map(|s| repo.path().join(&s.reference)))
+            .unwrap();
         seen.send(after.protects(std::path::Path::new("converted.dat")))
             .unwrap();
         match abandon {
@@ -766,7 +775,19 @@ async fn check_retained_rules(abandon: Abandon, recorded: bool) {
     let result = s
         .run("first request".into(), CancellationToken::new())
         .await;
+    let refs = pinned.try_recv().unwrap();
+    if matches!(abandon, Abandon::Timeout | Abandon::Interrupt) {
+        // The second request is done, but the first reader still owns both pins.
+        assert!(refs.iter().all(|p| p.exists()));
+    }
     drop(release);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while refs.iter().any(|p| p.exists()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker must release both request pins when its reader finishes");
     assert!(observations.try_recv().unwrap());
     assert!(observations.try_recv().unwrap());
     let requests = critic.requests();

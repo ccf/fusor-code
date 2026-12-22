@@ -1201,6 +1201,8 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::Snapshot { .. } => "snapshot",
             JournalEntry::TaskClaimed { .. } => "task_claimed",
             JournalEntry::TaskMoved { .. } => "task_moved",
+            JournalEntry::CriticPending { .. } => "critic_pending",
+            JournalEntry::TakeoverReview { .. } => "takeover_review",
             JournalEntry::TaskResult { .. } => "task_result",
             JournalEntry::StepSpend { .. } => "step_spend",
             JournalEntry::StepRaised { .. } => "step_raised",
@@ -1238,7 +1240,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::PlanAccessAnswer { .. } => "plan_access_answer",
         }
     }
-    const ALL: [&str; 44] = [
+    const ALL: [&str; 46] = [
         "snapshot_progress",
         "copy_unavailable",
         "scout_init",
@@ -1249,6 +1251,8 @@ fn journal_fixture_round_trips_every_variant() {
         "snapshot",
         "task_claimed",
         "task_moved",
+        "critic_pending",
+        "takeover_review",
         "task_result",
         "step_spend",
         "step_raised",

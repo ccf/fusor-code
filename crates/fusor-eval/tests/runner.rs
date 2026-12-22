@@ -2143,15 +2143,35 @@ fn pending_critic(id: &str, blob: &BlobRef, access: fusor_protocol::Access) -> L
 
 #[test]
 fn eval_reports_known_charges_after_an_interrupted_critic_request() {
+    check_interrupted_critic(
+        fusor_protocol::critic::Work::Request { seq: 1, block: 0 },
+        false,
+    );
+}
+
+#[test]
+fn eval_keeps_partial_spend_for_a_task_before_and_after_crash_recovery() {
+    for recovered in [false, true] {
+        check_interrupted_critic(
+            fusor_protocol::critic::Work::Task(fusor_protocol::task::TaskId(1)),
+            recovered,
+        );
+    }
+}
+
+fn check_interrupted_critic(work: fusor_protocol::critic::Work, recovered: bool) {
     let (repo, sha) = fixture_repo();
     let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
     let sessions = h.path("sessions-template");
     session_store_with_turn(&sessions, Decimal::new(25, 2));
-    let store = SessionStore::open(&sessions).unwrap();
+    let store = std::sync::Arc::new(SessionStore::open(&sessions).unwrap());
     let id = store.latest_lead().unwrap().unwrap();
     let lock = store.lock_session(&id).unwrap().unwrap();
     let blob = store.put_blob(&lock, b"private").unwrap();
-    let pending = pending_critic(&id.to_string(), &blob, fusor_protocol::Access::Metered);
+    let mut pending = pending_critic(&id.to_string(), &blob, fusor_protocol::Access::Metered);
+    if let LogEvent::CriticRequested { request } = &mut pending {
+        request.key.work = work;
+    }
     let request = store.append(&lock, &pending).unwrap();
     store
         .append(
@@ -2171,10 +2191,18 @@ fn eval_reports_known_charges_after_an_interrupted_critic_request() {
         unreachable!()
     };
     request.attempt = 2;
-    store
+    let retry = store
         .append(&lock, &LogEvent::CriticRequested { request })
         .unwrap();
     drop(lock);
+    if recovered {
+        let lead = fusor_agent::CreatedSession::reopen(&store, &id).unwrap();
+        lead.task_critic(store.clone(), Default::default(), true)
+            .unwrap();
+        assert!(store.read_log(&id).unwrap().iter().any(|r| matches!(
+            r.event, LogEvent::CriticFinished {request, cost_usd: None, ..} if request == retry
+        )));
+    }
     h.run(
         &[],
         &[

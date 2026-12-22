@@ -3030,6 +3030,22 @@ fn two_routed_vendors_are_named_in_the_critic_preview() {
 
 #[test]
 fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
+    check_interrupted_stream(&["--no-delegate"]);
+}
+
+#[test]
+fn a_resumed_supervisor_streams_its_recovered_critic_receipts_once() {
+    check_interrupted_stream(&[
+        "--sidekick-model",
+        "haiku",
+        "--critic-model",
+        "fable",
+        "--critic-depth",
+        "diff",
+    ]);
+}
+
+fn check_interrupted_stream(roles: &[&str]) {
     use fusor_protocol::critic::{Depth, Limits, Request, RoundKey, Work};
     use fusor_protocol::{Access, Effort, LogEvent, ModelRef, ProviderId, task::TaskId};
     use fusor_store::SessionStore;
@@ -3040,7 +3056,8 @@ fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
     );
     let first = env
         .fusor()
-        .args(["-p", "first", "--trust", "--no-delegate", "--model", "opus"])
+        .args(["-p", "first", "--trust", "--model", "opus"])
+        .args(roles)
         .output()
         .unwrap();
     assert!(first.status.success(), "{first:?}");
@@ -3111,6 +3128,27 @@ fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
         costs["models"]["anthropic:claude-opus-5-5"]["cost_usd"],
         "0.00014"
     );
+    let assert_capped_resume_refused = || {
+        let prior = env.log();
+        let out = env
+            .fusor()
+            .args([
+                "-p",
+                "capped",
+                "--trust",
+                "--resume",
+                name,
+                "--max-budget-usd",
+                "10",
+            ])
+            .args(roles)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(6), "{out:?}");
+        assert!(stderr_of(&out).contains("earlier spend could not be established"));
+        assert_eq!(env.log(), prior);
+    };
+    assert_capped_resume_refused();
     let old = env.log().len();
     // Resume repairs this tail. The stream must include the whole first
     // new line without printing anything from before the restart.
@@ -3127,12 +3165,12 @@ fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
             "-p",
             "second",
             "--trust",
-            "--no-delegate",
             "--resume",
             name,
             "--output-format",
             "stream-json",
         ])
+        .args(roles)
         .output()
         .unwrap();
     let err = stderr_of(&out);
@@ -3156,6 +3194,13 @@ fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
         .collect::<Vec<_>>();
     assert_eq!(lines[0]["event"]["type"], "session_resumed");
     assert_eq!(&lines[..lines.len() - 1], &env.log()[old..]);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l["event"]["type"] == "critic_finished")
+            .count(),
+        2
+    );
     let result = lines.last().unwrap();
     assert!(result["total_cost_usd"].is_null());
     assert_eq!(result["fusor"]["known_cost_usd"], "0.00028");
@@ -3164,6 +3209,8 @@ fn print_resume_reports_each_interrupted_round_and_streams_only_new_records() {
         result["fusor"]["critic"]["failure_reasons"],
         json!(["interrupted", "interrupted"])
     );
+    // The synthetic interruption receipt still leaves the cost unknown.
+    assert_capped_resume_refused();
     assert_eq!(result["result"], "second answer");
     assert_eq!(result["session_id"], name);
     assert_eq!(env.requests().len(), 2);

@@ -22,6 +22,8 @@ struct State {
     since: Option<Instant>,
     /// Time added by a budget raise.
     extra: Duration,
+    suspended: bool,
+    restart: bool,
 }
 
 impl StepClock {
@@ -38,7 +40,9 @@ impl StepClock {
     pub fn start(&self) {
         let now = self.clock.now();
         let mut s = self.lock();
-        if s.since.is_none() {
+        if s.suspended {
+            s.restart = true;
+        } else if s.since.is_none() {
             s.since = Some(now);
         }
     }
@@ -47,9 +51,26 @@ impl StepClock {
     pub fn stop(&self) {
         let now = self.clock.now();
         let mut s = self.lock();
+        s.restart = false;
         if let Some(since) = s.since.take() {
             s.banked += now.saturating_duration_since(since);
         }
+    }
+
+    /// Hold the takeover clock through preview and both attempts, including
+    /// any intervening calls that would otherwise restart it. Dropping the
+    /// future on an interrupt releases the hold too.
+    pub(crate) fn suspend(&self) -> Option<Suspension<'_>> {
+        let mut s = self.lock();
+        if s.suspended {
+            return None;
+        }
+        s.suspended = true;
+        s.restart = s.since.is_some();
+        if let Some(since) = s.since.take() {
+            s.banked += self.clock.now().saturating_duration_since(since);
+        }
+        Some(Suspension(self))
     }
 
     /// Whether the clock is running.
@@ -94,6 +115,18 @@ impl StepClock {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(crate) struct Suspension<'a>(&'a StepClock);
+
+impl Drop for Suspension<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.suspended = false;
+        if s.restart {
+            s.since = Some(self.0.clock.now());
+        }
     }
 }
 

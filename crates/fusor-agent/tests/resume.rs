@@ -1591,6 +1591,233 @@ mod reviews {
     }
 
     #[test]
+    fn preload_settles_only_old_claims_and_keeps_the_drivers_meter_and_live_request() {
+        use fusor_agent::{critic::Client, critic_costs, unfinished_critic_requests};
+
+        let e = env();
+        let p = prepared(&e, "goal", "draft");
+        let s = open(&e);
+        let id = *s.id();
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let first = claim(&s, &p).unwrap();
+        s.reviews()
+            .fail(first, "dropped", Some(usage()), Decimal::ONE, 12, true)
+            .unwrap();
+        let missing = s.reviews().retry(first).unwrap().unwrap();
+        drop(s);
+
+        let created = CreatedSession::reopen(&e.store, &id)
+            .unwrap()
+            .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, true)
+            .with_critic(Client {
+                provider: Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi)),
+                model: ModelRef {
+                    provider: ProviderId::OpenAi,
+                    model: "gpt-6.3-astra".into(),
+                },
+                ignore: Arc::new(
+                    SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap(),
+                ),
+                context_percent: 75,
+                limits: Limits::default(),
+            });
+        let preload = || {
+            created
+                .task_critic(e.store.clone(), Arc::default(), true)
+                .unwrap()
+                .unwrap()
+        };
+        let driver = preload();
+        let old = e.store.read_log(&id).unwrap();
+        assert_eq!(unfinished_critic_requests(&old, false).count(), 0);
+        let (d, _) = deps(&e, vec![], Some(created.clone()));
+        let meter = driver.rounds.meter(&d.meter);
+        let start = |task| {
+            let work = Work::Task(TaskId(task));
+            driver.rounds.start(work, None, None, 1).unwrap();
+            driver
+                .rounds
+                .claim(
+                    work,
+                    None,
+                    &p,
+                    Access::Metered,
+                    Effort::High,
+                    Limits::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let done = start(2);
+        meter.charge(Decimal::TWO);
+        driver
+            .rounds
+            .finish(done, &p, REPORT, Some(usage()), Decimal::TWO, 3)
+            .unwrap();
+        let live = start(3);
+        // Neither a second holder nor the lead may mistake a claim made
+        // under this lock for a claim from the run that crashed.
+        let again = preload();
+        assert!(Arc::ptr_eq(&meter, &again.rounds.meter(&d.meter)));
+        let s = Session::resume(d, cfg()).unwrap();
+        assert_eq!(s.reviews().interrupted().len(), 1);
+        assert_eq!(s.reviews().interrupted()[0].work, WORK);
+        assert_eq!(s.spend_usd(), Decimal::from(3));
+        let log = e.store.read_log(&id).unwrap();
+        assert_eq!(
+            unfinished_critic_requests(&log, false)
+                .map(|(seq, _)| seq)
+                .collect::<Vec<_>>(),
+            [live]
+        );
+        assert_eq!(unfinished_critic_requests(&log, true).count(), 0);
+        assert_eq!(
+            log.iter()
+                .filter(|r| matches!(r.event, LogEvent::SessionResumed { .. }))
+                .count(),
+            1
+        );
+        meter.charge(Decimal::from(4));
+        driver
+            .rounds
+            .finish(live, &p, REPORT, Some(usage()), Decimal::from(4), 7)
+            .unwrap();
+        assert_eq!(s.spend_usd(), Decimal::from(7));
+        drop((driver, again, created));
+        let s = resume(&e, s);
+        assert!(s.reviews().interrupted().is_empty());
+        assert!(s.reviews().has_advice(Work::Task(TaskId(3))));
+        assert_eq!(s.spend_usd(), Decimal::from(7));
+        let log = e.store.read_log(&id).unwrap();
+        assert_eq!(critic_costs(&log).sum::<Decimal>(), Decimal::from(7));
+        let unknown: Vec<_> = log
+            .iter()
+            .filter_map(|r| match &r.event {
+                LogEvent::CriticFinished {
+                    request,
+                    cost_usd: None,
+                    ..
+                } => Some(*request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unknown, [missing]);
+    }
+
+    #[test]
+    fn supervisor_recovery_records_missing_receipts_even_with_the_critic_now_off() {
+        let e = env();
+        let s = open(&e);
+        s.reviews().start(WORK, None, None, 1).unwrap();
+        let missing = claim(&s, &prepared(&e, "goal", "draft")).unwrap();
+        let id = *s.id();
+        drop(s);
+        let created = CreatedSession::reopen(&e.store, &id).unwrap();
+        assert!(
+            created
+                .task_critic(e.store.clone(), Arc::default(), true)
+                .unwrap()
+                .is_none()
+        );
+        let log = e.store.read_log(&id).unwrap();
+        assert!(
+            matches!(log.last().unwrap().event, LogEvent::CriticFinished {
+            request, usage: None, cost_usd: None, billing: None, closed: true, ..
+        } if request == missing)
+        );
+        let s = Session::resume(deps(&e, vec![], Some(created)).0, cfg()).unwrap();
+        assert_eq!(s.reviews().interrupted().len(), 1);
+        assert_eq!(
+            fusor_agent::critic_receipts(&e.store.read_log(&id).unwrap()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_kill_during_preload_leaves_only_the_missing_receipts_for_the_next_resume() {
+        use fusor_protocol::{Billing, critic::Outcome};
+
+        for kept in [0, 1] {
+            let e = env();
+            let p = prepared(&e, "goal", "draft");
+            let s = open(&e);
+            let id = *s.id();
+            let rounds = s.reviews();
+            rounds.start(WORK, None, None, 1).unwrap();
+            let paid = claim(&s, &p).unwrap();
+            rounds
+                .fail(paid, "dropped", Some(usage()), Decimal::ONE, 12, true)
+                .unwrap();
+            let metered = rounds.retry(paid).unwrap().unwrap();
+            let task = Work::Task(TaskId(2));
+            rounds.start(task, None, None, 1).unwrap();
+            let plan = rounds
+                .claim(
+                    task,
+                    None,
+                    &p,
+                    Access::Plan,
+                    Effort::High,
+                    Limits::default(),
+                )
+                .unwrap()
+                .unwrap();
+            drop(s);
+
+            let preload = || {
+                let created = CreatedSession::reopen(&e.store, &id).unwrap();
+                created
+                    .task_critic(e.store.clone(), Arc::default(), true)
+                    .unwrap();
+                created
+            };
+            // Keep the actual committed prefix as if killed just after
+            // SessionResumed, or after the first of its two receipts.
+            let first = preload();
+            let (start, _) = first.preloaded_log_start().unwrap();
+            drop(first);
+            let path = e.store.log_path(&id);
+            let cut = start + 1 + kept;
+            let prefix: String = fs::read_to_string(&path)
+                .unwrap()
+                .split_inclusive('\n')
+                .take(cut)
+                .collect();
+            fs::write(&path, &prefix).unwrap();
+
+            let created = preload();
+            let log = events(&e.store, &id);
+            assert!(fs::read_to_string(&path).unwrap().starts_with(&prefix));
+            assert!(matches!(log[start], LogEvent::SessionResumed { .. }));
+            assert!(matches!(log[cut], LogEvent::SessionResumed { .. }));
+            // Compare raw events so deduplication cannot hide a second receipt.
+            let receipt = |request, billing| LogEvent::CriticFinished {
+                request,
+                billing,
+                cost_usd: None,
+                usage: None,
+                duration_ms: 0,
+                closed: true,
+                outcome: Outcome::Failure("interrupted".into()),
+            };
+            let expected = [receipt(metered, None), receipt(plan, Some(Billing::Plan))];
+            assert_eq!(log[start + 1..cut], expected[..kept]);
+            assert_eq!(log[cut + 1..], expected[kept..]);
+
+            let s = Session::resume(deps(&e, vec![], Some(created)).0, cfg()).unwrap();
+            assert_eq!(s.spend_usd(), Decimal::ONE);
+            assert_eq!(events(&e.store, &id), log);
+            let s = resume(&e, s);
+            assert_eq!(s.spend_usd(), Decimal::ONE);
+            assert!(claim(&s, &p).is_none());
+            assert!(matches!(
+                &events(&e.store, &id)[log.len()..],
+                [LogEvent::SessionResumed { .. }]
+            ));
+        }
+    }
+
+    #[test]
     fn a_previous_resume_without_a_receipt_stays_unknown_during_the_next_live_attempt() {
         let e = env();
         let p = prepared(&e, "goal", "draft");

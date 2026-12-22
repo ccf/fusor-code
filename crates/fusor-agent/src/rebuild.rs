@@ -226,10 +226,9 @@ impl Replay {
     ) -> Result<Self, StoreError> {
         let log = store.read_log(id)?;
         let mut replay = Self {
-            spend: billed_costs(&log, prices)
-                .flatten()
-                .chain(critic_costs(&log))
-                .sum(),
+            // Review spend belongs to the shared book, including attempts
+            // made by resumed drivers before this history was rebuilt.
+            spend: billed_costs(&log, prices).flatten().sum(),
             reviews: crate::critic::Book::rebuild(&log),
             ..Self::default()
         };

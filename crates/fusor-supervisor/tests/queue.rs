@@ -528,6 +528,22 @@ async fn changed_patch_id_goes_back_to_review() {
     check_changed_patch(with_lines(Opts::default()).await).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_patch_returns_to_the_lead_without_another_critic_round() {
+    let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+    let h = with_lines(Opts {
+        critic: Some(critic.clone()),
+        critic_rounds: 2,
+        ..Opts::default()
+    })
+    .await;
+    check_changed_patch(h).await;
+    let requests = critic.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(request_text(&requests[0]).contains("three"));
+    assert!(request_text(&requests[1]).contains("five"));
+}
+
 async fn check_changed_patch(h: H) {
     let three = LINES.replace("3\n", "three\n");
     let five = LINES.replace("5\n", "five\n");

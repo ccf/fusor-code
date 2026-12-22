@@ -20,6 +20,18 @@ pub(crate) fn journal_entry(scanner: &Scanner, e: &JournalEntry) -> JournalEntry
     };
     let mut e = e.clone();
     match &mut e {
+        JournalEntry::CriticPending {
+            result,
+            checks,
+            notes,
+            error,
+            ..
+        } => {
+            task_result(scanner, result);
+            r(checks);
+            notes.iter_mut().for_each(r);
+            opt(error);
+        }
         JournalEntry::TaskResult { result, .. } => task_result(scanner, result),
         JournalEntry::Approval { command, .. } => r(command),
         JournalEntry::ProcessLeftover { cmd, .. } => r(cmd),
@@ -237,6 +249,17 @@ mod tests {
         for (i, set) in fields.iter().enumerate() {
             let mut result = task_result();
             set(&mut result, with());
+            let pending = JournalEntry::CriticPending {
+                task: TaskId(1),
+                attempt: 0,
+                result: result.clone(),
+                has_packet: true,
+                checks: String::new(),
+                notes: vec![with()],
+                error: Some(with()),
+            };
+            let text = serde_json::to_string(&super::journal_entry(&s, &pending)).unwrap();
+            assert!(!text.contains(&t), "field {i}: {text}");
             let e = JournalEntry::TaskResult {
                 task: TaskId(1),
                 result,
