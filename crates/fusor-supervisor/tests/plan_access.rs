@@ -20,7 +20,7 @@ use fusor_protocol::journal::{
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_protocol::{ErrorClass, ModelRef, ProviderId, StopReason};
 use fusor_provider::ProviderError;
-use fusor_supervisor::{PlanStopReport, RunEnd, RunReport, Supervisor, reconcile};
+use fusor_supervisor::{PlanStopReport, RunEnd, RunReport, SidekickChange, Supervisor, reconcile};
 use serde_json::json;
 
 fn pause(class: ErrorClass) -> Result<ScriptedTurn, ProviderError> {
@@ -697,6 +697,98 @@ async fn a_failed_answer_write_leaves_plan_delegation_closed() {
                 .any(|e| matches!(e, J::PlanAccessAnswer { .. }))
         );
     }
+}
+
+/// A confirmed change of the sidekick to `name` at `provider`, whose client the supervisor has.
+fn change_to(provider: ProviderId, name: &str) -> SidekickChange {
+    SidekickChange {
+        model: ModelRef {
+            provider,
+            model: name.into(),
+        },
+        provider: None,
+        effort: fusor_protocol::Effort::Medium,
+        cache_intent: fusor_protocol::CacheIntent::Long,
+        fusion: None,
+        profile: None,
+        confirmed: true,
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_lifts_the_plan_refusal_tells_the_lead_delegation_is_open() {
+    let (h, _) = stopped().await;
+    let events = async || h.inbox.at_safe_point().await.events;
+    assert!(!h.sup.accepting_tasks());
+    let change = |provider, name| h.sup.change_sidekick(change_to(provider, name)).unwrap();
+    change(ProviderId::Anthropic, HAIKU);
+    let open = events().await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        open[0].text,
+        "<fusor_event kind=\"delegation\" status=\"open\">\nthe person acted: new tasks are accepted again, on the sidekick anthropic:claude-haiku-5-5. A paused task stays paused; cancel it and delegate again to redo its work.\n</fusor_event>"
+    );
+    assert!(h.sup.accepting_tasks());
+    h.router
+        .sidekick("t2", vec![pause(ErrorClass::CreditsExhausted)]);
+    start(&h).await;
+    h.next_events().await.unwrap();
+    assert_eq!(h.router.sidekick_requests("t2").len(), 1);
+    // The cause still stands for the plan.
+    assert_eq!(h.sup.plan_stops().closed, [PlanLimit]);
+
+    // Between two metered models nothing opens, and back on the plan nothing is said.
+    change(ProviderId::Anthropic, MODEL);
+    change(ProviderId::OpenAi, LUNA);
+    assert!(events().await.is_empty());
+    assert!(!h.sup.accepting_tasks());
+    let step = h.add_step("one more").await;
+    let out = h.start(&step, &done_brief()).await;
+    assert_eq!(out.content, format!("Delegate start refused: {REFUSAL}"));
+}
+
+/// Delegation that a change of the sidekick opened is not announced again by the answer to
+/// the plan stop, whose key the sidekick would not use.
+#[tokio::test]
+async fn an_answer_says_nothing_when_a_change_already_opened_delegation() {
+    for answer in [TryAgain, UseKey] {
+        let (h, _) = stopped().await;
+        h.sup
+            .change_sidekick(change_to(ProviderId::Anthropic, HAIKU))
+            .unwrap();
+        assert_eq!(h.inbox.at_safe_point().await.events.len(), 1);
+        if answer == UseKey {
+            h.sup.use_openai_key(PlanLimit, key()).unwrap();
+        } else {
+            h.sup.reopen_plan_delegation(PlanLimit, answer).unwrap();
+        }
+        assert_answer(&h, answer);
+        assert!(h.sup.plan_stops().closed.is_empty());
+        assert!(h.inbox.at_safe_point().await.events.is_empty());
+    }
+}
+
+/// An attempt still on the plan stops there after the sidekick moved off it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_stop_after_a_change_does_not_say_new_tasks_are_refused() {
+    let router = Router::on_plan();
+    router.sidekick("t1", vec![pause(ErrorClass::PlanLimit)]);
+    let (entered, release) = hold(&router);
+    let h = H::new(options(&router)).await;
+    start(&h).await;
+    tokio::time::timeout(Duration::from_secs(60), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    h.sup
+        .change_sidekick(change_to(ProviderId::Anthropic, HAIKU))
+        .unwrap();
+    release.send(()).unwrap();
+    let events = h.next_events().await.unwrap();
+    assert!(events[0].text.contains("plan_limit"), "{events:?}");
+    assert!(!events[0].text.contains("New tasks are refused"));
+    assert_eq!(h.sup.plan_stops().closed, [PlanLimit]);
+    assert!(h.sup.accepting_tasks());
 }
 
 async fn unattended() -> H {

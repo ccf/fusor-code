@@ -628,6 +628,7 @@ pub mod sup {
         let mut luna = models[MODEL].clone();
         luna.base.cache_write = [(CacheTier::M30, d("6.25")), (CacheTier::H12, d("10"))].into();
         models.insert(format!("openai:{LUNA}"), luna);
+        models.insert(HAIKU.to_owned(), models[MODEL].clone());
         PriceTable {
             as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
             source: "test".into(),
@@ -637,6 +638,9 @@ pub mod sup {
 
     /// An OpenAI sidekick model.
     pub const LUNA: &str = "gpt-6-luna";
+
+    /// A second model at the launch sidekick's provider.
+    pub const HAIKU: &str = "claude-haiku-5-5";
 
     pub fn model() -> ModelRef {
         ModelRef {

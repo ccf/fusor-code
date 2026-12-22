@@ -546,7 +546,7 @@ impl Supervisor {
             n,
             mark: format!("{}/g{n}", self.session),
             parent_env: self.parent_env.clone(),
-            keep_remote: self.sidekick.keep_remote,
+            keep_remote: self.keep_remote,
             root: self.private().root.clone(),
             run_dir: gates_dir.join(n.to_string()),
             pin: format!("refs/fusor/gate/{}/{n}", self.session),
