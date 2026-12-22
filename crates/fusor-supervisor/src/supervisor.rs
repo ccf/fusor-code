@@ -343,6 +343,8 @@ pub struct Supervisor {
     /// The session's `.fusorignore` matcher.
     pub(crate) fusorignore: Arc<SessionIgnore>,
     integration_ref: String,
+    #[cfg(feature = "test-util")]
+    stop_after_ref: Mutex<Option<String>>,
     pub(crate) state: Mutex<State>,
     pub(crate) notify: Notify,
     /// The one Running sidekick (Ruling 9).
@@ -639,6 +641,8 @@ impl Supervisor {
             scanner: deps.scanner,
             fusorignore: deps.fusorignore,
             integration_ref,
+            #[cfg(feature = "test-util")]
+            stop_after_ref: Mutex::new(None),
             state: Mutex::new(State {
                 plan_access: Default::default(),
                 plan: Vec::new(),
@@ -727,6 +731,56 @@ impl Supervisor {
     /// Only commit-backed tasks reach the checkout, gate and integration paths.
     pub(crate) fn private(&self) -> &PrivateCopy {
         self.private.get().expect("a private task was admitted")
+    }
+
+    /// First setup publishes snapshot 1, then the integration ref, then
+    /// SessionInit. Under the lead and landing locks, undo only an unfinished
+    /// prefix, in reverse order so another interruption is recoverable too.
+    fn clear_unrecorded_init(
+        &self,
+        h: &HarnessRepo,
+        user: &UserRepo,
+        first: &str,
+    ) -> Result<(), SupervisorError> {
+        for name in [first, &self.integration_ref] {
+            h.clear_stale_lock(name).map_err(SupervisorError::Git)?;
+        }
+        let snapshot = h.direct_ref(first).map_err(SupervisorError::Git)?;
+        let tip = h
+            .direct_ref(&self.integration_ref)
+            .map_err(SupervisorError::Git)?;
+        if snapshot.is_none() && tip.is_none() {
+            return Ok(());
+        }
+
+        // A lazy request passes no restore journal, even on resume. Check
+        // the locked session's actual records. Progress counts own no ref.
+        let records = self
+            .store
+            .read_journal(self.lead.id())
+            .map_err(|e| SupervisorError::Journal(e.to_string()))?;
+        let identity = user.identity().map_err(SupervisorError::Git)?;
+        let ours = records.iter().any(|r| matches!(&r.entry,
+            JournalEntry::ScoutInit { root, identity: Some(id), branch, .. }
+                if root == &self.paths.project_root && id == &identity && branch == &self.initial_branch
+        ));
+        let refuse =
+            || SupervisorError::Resume("cannot verify an unfinished first snapshot".into());
+        let base = snapshot.ok_or_else(refuse)?;
+        if !ours
+            || records
+                .iter()
+                .any(|r| crate::landing::needs_private_copy(&r.entry))
+            || tip.as_ref().is_some_and(|old| old != &base)
+            || !snapshot::is_snapshot(h, &base).map_err(SupervisorError::Git)?
+        {
+            return Err(refuse());
+        }
+        if tip.is_some() {
+            h.unpin_if(&self.integration_ref, &base)
+                .map_err(SupervisorError::Git)?;
+        }
+        h.unpin_if(first, &base).map_err(SupervisorError::Git)
     }
 
     async fn prepare_copy(
@@ -819,22 +873,29 @@ impl Supervisor {
                     }
                     (branch, base, tree)
                 } else {
-                    let progress = self.snapshot_progress();
+                    let sup = self.clone();
                     let (h, u) = (harness.clone(), user.clone());
                     let caps = self.limits.capture;
                     let to_ref = format!("refs/fusor/snapshot/{}/1", self.session);
+                    #[cfg(feature = "test-util")]
+                    let snapshot_ref = to_ref.clone();
                     let ignore = self.fusorignore.clone();
                     let (snap, _held) = blocking(move || {
+                        sup.clear_unrecorded_init(&h, &u, &to_ref)?;
+                        let progress = sup.snapshot_progress();
+                        drop(sup);
                         snapshot::take_with_progress(
                             &h, &u, &held, &to_ref, caps, &ignore, progress,
                         )
                         .map(|s| (s, held))
+                        .map_err(SupervisorError::Snapshot)
                     })
                     .await
                     .ok_or_else(|| {
                         SupervisorError::Io(io::Error::other("the snapshot task panicked"))
-                    })?
-                    .map_err(SupervisorError::Snapshot)?;
+                    })??;
+                    #[cfg(feature = "test-util")]
+                    self.check_init_stop(&snapshot_ref)?;
                     if user.branch().map_err(SupervisorError::Git)? != branch {
                         return Err(SupervisorError::Git(GitError::Refused(
                             "the folder or branch changed during the first snapshot".into(),
@@ -843,6 +904,8 @@ impl Supervisor {
                     harness
                         .update_ref(&self.integration_ref, &snap.commit, None)
                         .map_err(SupervisorError::Git)?;
+                    #[cfg(feature = "test-util")]
+                    self.check_init_stop(&self.integration_ref)?;
                     let mut st = lock(&self.state);
                     let init = JournalEntry::SessionInit {
                         repo: user.root().to_path_buf(),
@@ -1073,6 +1136,21 @@ impl Supervisor {
                 t.gate_logs.push((format!("filler-{i}"), r.clone()));
             }
         }
+    }
+
+    /// Stop immediately after publishing this ref, before the next setup effect.
+    #[cfg(feature = "test-util")]
+    pub fn stop_after_ref_for_tests(&self, name: &str) {
+        *lock(&self.stop_after_ref) = Some(name.to_owned());
+    }
+
+    #[cfg(feature = "test-util")]
+    fn check_init_stop(&self, name: &str) -> Result<(), SupervisorError> {
+        if lock(&self.stop_after_ref).as_deref() == Some(name) {
+            self.stop_for_tests("interrupted setup");
+            return Err(SupervisorError::Journal("interrupted setup".into()));
+        }
+        Ok(())
     }
 
     /// Stops the supervisor as a journal failure does (Ruling 63), for tests, and waits for
@@ -1808,7 +1886,8 @@ impl Supervisor {
         tokio::spawn(DRIVER.scope((id, generation), async move {
             let queued = sup.task_state(id) == Some(TaskState::Queued);
             if queued {
-                sup.clone().drive(id).await;
+                // The failed setup may be a cleanup that could not finish.
+                sup.clone().resume_checkout(id).await;
             } else {
                 sup.run_loop(id, note, false).await;
             }

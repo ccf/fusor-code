@@ -358,15 +358,18 @@ impl Supervisor {
     /// `Ungated` with no gate to run); a failed capture or gate goes back to Takeover, or to
     /// Abandoned at the cycle cap. The lead gets the result.
     pub(crate) async fn takeover_gates(self: &Arc<Self>, id: TaskId) {
-        let Some((dir, base, brief, k)) = lock(&self.state).tasks.get_mut(&id).map(|t| {
-            t.takeover_captures += 1;
-            (
-                t.dir.clone(),
-                t.envelope.base_sha.clone().expect("edit takeover base"),
-                t.brief.clone(),
-                t.takeover_captures,
-            )
-        }) else {
+        let Some((dir, base, brief, k, setup_failed)) =
+            lock(&self.state).tasks.get_mut(&id).map(|t| {
+                t.takeover_captures += 1;
+                (
+                    t.dir.clone(),
+                    t.envelope.base_sha.clone().expect("edit takeover base"),
+                    t.brief.clone(),
+                    t.takeover_captures,
+                    t.cx.setup_failed(),
+                )
+            })
+        else {
             return;
         };
         let mut this_finish = Vec::new();
@@ -384,6 +387,9 @@ impl Supervisor {
             self.scanner.clone(),
         );
         let captured = blocking(move || {
+            if setup_failed {
+                return Err(crate::review::NOT_SET_UP.to_owned());
+            }
             snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin, &scanner)
                 .map_err(|e| e.to_string())
         })
@@ -393,6 +399,11 @@ impl Supervisor {
         let mut flags = Vec::new();
         let mut errors = Vec::new();
         let (ev, report) = match captured {
+            // A restart can bring back gates that an earlier version started.
+            Err(e) if setup_failed => {
+                errors.push(e);
+                (Event::TakeoverGatesInfra, None)
+            }
             Err(e) => {
                 errors.push(format!("the capture failed: {e}"));
                 (Event::TakeoverGatesFail, None)

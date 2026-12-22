@@ -834,7 +834,6 @@ fn fixed_target(from: S, ev: E) -> Option<S> {
         (S::MergeQueue, PatchChanged) => S::Review,
         (S::Queued | S::Running, Superseded) => S::Cancelled,
         (S::Gates | S::Review | S::MergeQueue, Superseded) => S::LeadDecision,
-        (S::Takeover, TakeoverDone) => S::TakeoverGates,
         (S::Takeover, TakeoverCannot) => S::Abandoned,
         (S::TakeoverGates, TakeoverGatesPass | NoGate) => S::MergeQueue,
         (S::TakeoverGates, TakeoverGatesInfra) => S::Takeover,
@@ -1050,6 +1049,41 @@ fn into_lead_decision_is_complete() {
     want.sort_by_key(|e| format!("{e:?}"));
     seen.sort_by_key(|e| format!("{e:?}"));
     assert_eq!(seen, want);
+}
+
+#[test]
+fn a_checkout_that_was_never_set_up_is_not_taken_over() {
+    let l = Limits::default();
+    for by in INTO_LEAD_DECISION {
+        for c in [fresh(), takeovers(2)] {
+            for (from, ev) in [
+                (S::LeadDecision, E::TakeOver),
+                // A journal from before the first row was guarded can be in Takeover.
+                (S::Takeover, E::TakeoverDone),
+            ] {
+                let mut after = c;
+                let r = next(from, &ev, &mut after, &entered_by(by), &l);
+                if by == E::SetupFailed {
+                    assert_eq!(r.unwrap_err().why, Why::NoRow, "{ev:?}");
+                    assert_eq!(after, c);
+                } else {
+                    assert!(r.is_ok(), "{ev:?} entered by {by:?}");
+                }
+            }
+        }
+    }
+    // The other ways out stay.
+    let cx = entered_by(E::SetupFailed);
+    for (ev, to) in [
+        (E::Answer, S::Queued),
+        (E::Rebrief, S::Cancelled),
+        (E::GiveUp, S::Abandoned),
+    ] {
+        let s = next(S::LeadDecision, &ev, &mut fresh(), &cx, &l).unwrap();
+        assert_eq!(s.to, to);
+    }
+    let s = next(S::Takeover, &E::TakeoverCannot, &mut fresh(), &cx, &l).unwrap();
+    assert_eq!(s.to, S::Abandoned);
 }
 
 #[test]

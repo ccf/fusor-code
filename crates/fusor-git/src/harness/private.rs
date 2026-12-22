@@ -192,11 +192,13 @@ impl HarnessRepo {
         let lock = format!("{leaf}.lock");
         let mut file = create(&dir, &lock)?;
         let result = (|| {
-            if let Some(new) = new {
+            if new.is_some() || old.is_some() {
                 let current = self.resolve(name)?;
                 if current.as_ref() != old {
                     return Err(GitError::Refused(format!("private ref {name} changed")));
                 }
+            }
+            if let Some(new) = new {
                 self.git.run_str(&["cat-file", "-e", new.as_str()])?;
                 writeln!(file, "{new}")?;
                 drop(file);
@@ -213,6 +215,29 @@ impl HarnessRepo {
             let _ = unlinkat(dir.fd(), lock.as_str(), AtFlags::empty());
         }
         result
+    }
+
+    /// Only this process writes a session's private refs, and it holds the
+    /// session's live lock, so during recovery a leftover lock has no owner.
+    pub(super) fn clear_private_lock(&self, name: &str) -> Result<(), GitError> {
+        crate::capture::check_capture_ref(name)?;
+        let lock = format!("{name}.lock");
+        let mut parts = lock.split('/').peekable();
+        let mut dir = self.private_dir()?.open_dir(b".")?;
+        while let Some(part) = parts.next() {
+            let found = match dir.lstat(part.as_bytes()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                found => found?,
+            };
+            if parts.peek().is_some() {
+                dir = open_checked(&dir, part.as_bytes(), &found)?;
+            } else if found.kind == Kind::File {
+                unlinkat(dir.fd(), part, AtFlags::empty()).map_err(io::Error::from)?;
+            } else {
+                return Err(GitError::Refused(format!("unexpected lock for {name}")));
+            }
+        }
+        Ok(())
     }
 
     /// An unlinked spool cannot be redirected by renaming a storage parent.

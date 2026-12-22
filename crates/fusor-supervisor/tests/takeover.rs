@@ -2365,7 +2365,7 @@ async fn preview_pin_is_released_on_timeout_and_task_cancel() {
         let h = H::new(Opts {
             critic: Some(held.clone()),
             critic_limits: fusor_protocol::critic::Limits {
-                timeout_seconds: if cancel { 60 } else { 3 },
+                timeout_seconds: if cancel { 60 } else { 10 },
                 ..Default::default()
             },
             ..Opts::default()

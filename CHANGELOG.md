@@ -24,6 +24,15 @@ Entries are written for people who use Fusor or script against it.
   identities and critic records. This version reads earlier sessions.
   Older versions refuse to open the upgraded store.
 
+### Fixed
+
+- If Fusor is killed while it prepares a private copy or a sidekick's
+  checkout, the resumed session clears the unfinished setup and starts it
+  again. A sidekick no longer runs in a checkout that was cut off partway,
+  where missing files could look like deletions. If the clearing fails,
+  answering the task tries it again. The lead can no longer take over a task
+  whose checkout was never set up.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

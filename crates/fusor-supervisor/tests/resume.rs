@@ -3,6 +3,11 @@
 mod common;
 
 mod resume {
+    mod checkout;
+    mod init;
+    mod recovery;
+    mod setup;
+
     use std::fs;
     use std::sync::Arc;
     use std::time::Duration;
@@ -77,6 +82,12 @@ mod resume {
         let (mut d, nonces, stored, meter, overlay, mut policy, cancel, clock) =
             deps(&repo, &mut opts, &router, &approver, &lead);
         let lead = d.lead.clone();
+        if !journal
+            .iter()
+            .any(|r| matches!(r.entry, J::SessionInit { .. }))
+        {
+            d.harness = None;
+        }
         d.base_policy.mode = mode;
         policy.mode = mode;
         // Launch has already counted the lead and its children before resume.

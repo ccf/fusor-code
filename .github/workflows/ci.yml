@@ -242,6 +242,9 @@ jobs:
           FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-supervisor --test reconcile \
             -- --exact reconcile_kills_a_journalled_cgroups_members 2>&1 | tee "$RUNNER_TEMP/reconcile.log"
           grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/reconcile.log"
+          FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-supervisor --lib \
+            a_task_cgroup_with_a_member_survives_cleanup 2>&1 | tee "$RUNNER_TEMP/cleanup.log"
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/cleanup.log"
       - name: Dependency checks
         if: env.FULL == 'true'
         # As intended, a newly published advisory fails every open pull request

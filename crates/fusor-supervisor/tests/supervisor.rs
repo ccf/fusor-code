@@ -1697,6 +1697,19 @@ async fn a_failed_setup_takes_the_setup_failed_row() {
         m.iter().map(|x| x.3.as_str()).collect::<Vec<_>>(),
         vec!["SetupNeeded", "SetupFailed"]
     );
+    // There is no checkout to take over: the lead sets it up again or starts anew.
+    assert!(!h.task_dir(1).join("work").exists());
+    let out = h
+        .tool("TaskReview", json!({"action": "take_over", "task": "t1"}))
+        .await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content
+            .contains("answer to set it up again, or rebrief"),
+        "{}",
+        out.content
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
 }
 
 #[tokio::test(flavor = "multi_thread")]

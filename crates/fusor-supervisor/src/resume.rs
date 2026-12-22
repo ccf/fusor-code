@@ -21,6 +21,9 @@ use super::{MoveError, Next, State, Supervisor, SupervisorDeps, SupervisorError,
 use crate::admit::kind_name;
 use crate::machine::{self, Event};
 
+#[path = "resume/setup.rs"]
+mod setup;
+
 /// A step has one clock even when split siblings work concurrently. Open an
 /// interval on the first entry and close it on the last exit.
 #[derive(Default)]
@@ -680,14 +683,7 @@ impl Supervisor {
                     }
                     return;
                 }
-                if dir.join("work").is_dir() && lock(&self.state).tasks[&id].mark.is_some() {
-                    if state == S::Setup && self.move_task(id, Event::SetupDone).is_err() {
-                        return;
-                    }
-                    self.run_loop(id, String::new(), true).await;
-                } else {
-                    self.drive(id).await;
-                }
+                self.resume_checkout(id).await;
             }
             S::Gates | S::CitationCheck => {
                 let (report, mut flags) = self.prepare_report(self.submitted_report(id));
