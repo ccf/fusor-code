@@ -994,7 +994,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_sign_in_keeps_the_grant_and_drains_on_a_bad_plan_list() {
-        for (unlisted, named) in [(false, false), (true, false), (false, true)] {
+        for (malformed, named) in [(false, false), (true, false), (false, true)] {
             let mut b = Local::new().await;
             let dir = b.r.dir.path();
             let home = dir.join("settings.json");
@@ -1004,8 +1004,9 @@ mod tests {
                 fs::write(&home, text).unwrap();
             }
             b.responses = FakeResponses::start().await;
-            if unlisted {
-                b.responses.models(json!({"data":[{"id":"other"}]})).await;
+            if malformed {
+                let unsafe_id = json!({"data":[{"id":"bad\nslug"}]});
+                b.responses.models(unsafe_id).await;
             }
             assert_eq!(b.first(None, None, Some(PLAN_SCOPE)).await.err(), Some(2));
             sent(&b.responses, &[ACCESS]).await;

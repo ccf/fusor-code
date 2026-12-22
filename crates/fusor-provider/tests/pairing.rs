@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use fusor_protocol::{ModelRef, ProviderId};
 use fusor_provider::models::{RETIRED, openrouter_claude, retired_replacement};
-use fusor_provider::pairing::{FALLBACK_LABEL, default_pairing, pairings};
+use fusor_provider::pairing::{FALLBACK_LABEL, PlanModels, default_pairing, pairings, suggest};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 
 fn keys(ids: &[ProviderId]) -> BTreeSet<ProviderId> {
@@ -194,4 +194,148 @@ fn retired_models_name_a_replacement() {
         retired_replacement("anthropic/claude-opus-5.5", &offered).as_deref(),
         Some("anthropic/claude-opus-6.10")
     );
+}
+
+const OPUS: &str = "anthropic:claude-opus-5-5";
+const HAIKU: &str = "anthropic:claude-haiku-5-5";
+const ASTRA: &str = "openai:gpt-6.3-astra";
+const SOL: &str = "openai:gpt-6.2-sol";
+const TERRA: &str = "openai:gpt-6.1-terra";
+const LUNA: &str = "openai:gpt-6-luna";
+const ROUTED_OPUS: &str = "openrouter:anthropic/claude-opus-5.5";
+const ROUTED_LUNA: &str = "openrouter:openai/gpt-6-luna";
+
+fn suggested(ids: &[ProviderId], plan: PlanModels<'_>) -> Option<(String, Option<String>)> {
+    let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    suggest(&keys(ids), plan, &prices)
+        .map(|s| (s.lead.to_string(), s.sidekick.map(|m| m.to_string())))
+}
+
+fn some(lead: &str, sidekick: Option<&str>) -> Option<(String, Option<String>)> {
+    Some((lead.into(), sidekick.map(Into::into)))
+}
+
+/// A plan's list holds the bare IDs of these models.
+fn list(models: &[&str]) -> Vec<String> {
+    let id = |m: &&str| m.strip_prefix("openai:").unwrap().to_owned();
+    models.iter().map(id).collect()
+}
+
+#[test]
+fn every_row_of_the_access_table_gets_its_suggestion() {
+    use PlanModels::{Listed, Unused};
+    use ProviderId::{Anthropic, OpenAi, OpenRouter};
+    let all = list(&[ASTRA, SOL, TERRA, LUNA]);
+    for (ids, plan, lead, sidekick) in [
+        (&[Anthropic, OpenAi][..], Unused, OPUS, LUNA),
+        (&[Anthropic], Unused, OPUS, HAIKU),
+        (&[OpenAi], Unused, ASTRA, TERRA),
+        (&[OpenAi], Listed(&all), ASTRA, TERRA),
+        (&[Anthropic, OpenAi], Listed(&all), OPUS, LUNA),
+        (&[OpenRouter], Unused, ROUTED_OPUS, ROUTED_LUNA),
+        // Overlapping access keeps the order of the default pairings.
+        (&[Anthropic, OpenAi, OpenRouter], Unused, OPUS, LUNA),
+        (&[Anthropic, OpenRouter], Unused, ROUTED_OPUS, ROUTED_LUNA),
+        (
+            &[OpenAi, OpenRouter],
+            Listed(&all),
+            ROUTED_OPUS,
+            ROUTED_LUNA,
+        ),
+    ] {
+        assert_eq!(
+            suggested(ids, plan),
+            some(lead, Some(sidekick)),
+            "{ids:?} {plan:?}"
+        );
+    }
+    assert_eq!(suggested(&[], Unused), None);
+}
+
+#[test]
+fn openai_alone_takes_the_first_listed_model_for_each_role() {
+    for (models, lead, sidekick) in [
+        (&[SOL, TERRA][..], SOL, Some(TERRA)),
+        (&[LUNA, ASTRA], ASTRA, Some(LUNA)),
+        (&[SOL, LUNA], SOL, Some(LUNA)),
+        (&[ASTRA], ASTRA, None),
+        (&[TERRA, LUNA], TERRA, None),
+    ] {
+        let models = list(models);
+        assert_eq!(
+            suggested(&[ProviderId::OpenAi], PlanModels::Listed(&models)),
+            some(lead, sidekick),
+            "{models:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plan_without_luna_suggests_opus_with_terra_or_opus_alone() {
+    use ProviderId::{Anthropic, OpenAi};
+    for (models, sidekick) in [
+        (&[ASTRA, TERRA][..], Some(TERRA)),
+        (&[ASTRA, SOL], None),
+        (&[], None),
+    ] {
+        let models = list(models);
+        assert_eq!(
+            suggested(&[Anthropic, OpenAi], PlanModels::Listed(&models)),
+            some(OPUS, sidekick),
+            "{models:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plan_with_only_luna_suggests_it_as_a_solo_lead() {
+    let models = list(&[LUNA]);
+    assert_eq!(
+        suggested(&[ProviderId::OpenAi], PlanModels::Listed(&models)),
+        some(LUNA, None)
+    );
+}
+
+#[test]
+fn an_empty_or_failed_plan_list_suggests_nothing() {
+    use PlanModels::{Failed, Listed};
+    use ProviderId::{Anthropic, OpenAi, OpenRouter};
+    let other = ["other".to_owned()];
+    for plan in [Listed(&[]), Listed(&other), Failed] {
+        assert_eq!(suggested(&[OpenAi], plan), None, "{plan:?}");
+    }
+    // A failed check says nothing about Luna, so it is no reason to suggest Opus alone.
+    assert_eq!(suggested(&[Anthropic, OpenAi], Failed), None);
+    assert_eq!(suggested(&[Anthropic, OpenAi, OpenRouter], Failed), None);
+    // This pair would not have used the plan.
+    assert_eq!(
+        suggested(&[OpenAi, OpenRouter], Failed),
+        some(ROUTED_OPUS, Some(ROUTED_LUNA))
+    );
+}
+
+#[test]
+fn a_gap_in_a_plan_is_never_filled_by_a_key() {
+    use ProviderId::{Anthropic, OpenAi, OpenRouter};
+    // Neither an OpenRouter route to Luna nor Haiku on the Anthropic key stands in.
+    for (models, sidekick) in [(&[TERRA][..], Some(TERRA)), (&[ASTRA], None)] {
+        let models = list(models);
+        assert_eq!(
+            suggested(
+                &[Anthropic, OpenAi, OpenRouter],
+                PlanModels::Listed(&models)
+            ),
+            some(OPUS, sidekick)
+        );
+    }
+}
+
+#[test]
+fn a_model_without_a_price_is_not_suggested() {
+    let mut prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    prices.models.remove(ASTRA);
+    prices.models.remove(TERRA);
+    let s = suggest(&keys(&[ProviderId::OpenAi]), PlanModels::Unused, &prices).unwrap();
+    assert_eq!(s.lead.to_string(), SOL);
+    assert_eq!(s.sidekick.unwrap().to_string(), LUNA);
 }

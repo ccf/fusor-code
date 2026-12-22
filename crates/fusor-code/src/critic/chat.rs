@@ -145,11 +145,15 @@ impl ChatRoles {
             file,
             lines,
             save: Box::new(move || {
-                defaults::write_models(
+                let sidekick = in_use.sidekick.as_ref().map(ToString::to_string);
+                defaults::write_personal(
                     &dir,
-                    Some(&in_use.lead),
-                    in_use.sidekick.as_ref(),
-                    in_use.critic.as_deref(),
+                    &defaults::Personal {
+                        lead: Some(&in_use.lead),
+                        sidekick: sidekick.as_deref(),
+                        critic: in_use.critic.as_deref(),
+                        pair_effort: None,
+                    },
                 )
                 .map_err(|e| safe_line(&carry::error(e), &scanner))?;
                 Ok(vec![format!("Saved {saved}.")])

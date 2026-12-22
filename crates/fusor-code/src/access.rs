@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use fusor_config::{ConfigPaths, OpenAiAuthChoice, OpenAiSettings};
 use fusor_protocol::{ErrorClass, ModelRef, ProviderId, Timestamp};
+use fusor_provider::pairing::PlanModels;
 use fusor_provider::{Provider, ProviderError};
 use fusor_secrets::Scanner;
 
@@ -271,6 +272,17 @@ impl Selection {
             && matches!(&self.models, Some(Ok((ids, scanner))) if safe_slug(&model.model, scanner) && !ids.contains(&model.model))
     }
 
+    /// The plan's list as suggestions see it, with a failed check kept apart from a short list.
+    pub fn plan_models(&self) -> PlanModels<'_> {
+        if !self.uses_plan(ProviderId::OpenAi) {
+            return PlanModels::Unused;
+        }
+        match &self.models {
+            Some(Ok((ids, _))) if self.local_stop().is_none() => PlanModels::Listed(ids),
+            _ => PlanModels::Failed,
+        }
+    }
+
     /// A report can check the grant and the requested name locally. Launch
     /// must also verify that the plan lists this exact ID in `check_role`.
     pub fn check_role_offline(&self, model: &ModelRef, scanner: &Scanner) -> Result<(), String> {
@@ -478,6 +490,13 @@ pub(crate) mod tests {
             &Scanner::empty(),
             || unreachable!(),
         );
+        s
+    }
+
+    /// A sign-in whose plan list could not be read.
+    pub(crate) fn failed(snapshot: Snapshot, has_key: bool) -> Selection {
+        let mut s = select(None, Default::default(), Ok(snapshot), has_key).unwrap();
+        s.record_models(Ok(None), &Scanner::empty(), || unreachable!());
         s
     }
 

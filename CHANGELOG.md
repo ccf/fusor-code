@@ -25,12 +25,23 @@ Entries are written for people who use Fusor or script against it.
   While it does, a session last on another provider, or another upstream
   vendor on OpenRouter, cannot be resumed. That includes a session you moved
   there with `/model`.
+- With OpenAI as your only access, by API key or ChatGPT plan, chat now offers
+  GPT-6.3 Astra with GPT-6.1 Terra before GPT-6 Luna alone. You can save the pair
+  for new chats. Nothing runs until you answer, and `-p` still needs a named model
+  or a saved one.
+- If you have an Anthropic key and a ChatGPT plan without GPT-6 Luna, a new chat
+  says so and offers GPT-6.1 Terra as the sidekick when the plan lists it.
+  Until you choose it, the lead works alone. Fusor does not replace the missing
+  model with one that an API key pays for.
 
 ### Fixed
 
 - When Fusor could not take a snapshot and no file edits were recorded, a skipped
   critic review said there were no safe changes to review. It now says that there
   was no snapshot and that command changes may be missing.
+- A ChatGPT plan that lists GPT-6.3 Astra but not GPT-6 Luna no longer stops the
+  launch. Chat offers the models your plan lists. If the list cannot be read,
+  Fusor says so and offers no model on the plan.
 
 ## [0.7.0] - 2026-12-22
 

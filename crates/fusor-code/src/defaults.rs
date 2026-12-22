@@ -6,17 +6,19 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use fusor_config::{ReadFs, StdFs};
-use fusor_protocol::{ModelRef, ProviderId};
+use fusor_config::{ReadFs, Scope, StdFs};
+use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId};
 use fusor_provider::Destination;
-use fusor_provider::pairing::{Pairing, pairings};
+use fusor_provider::pairing::{Pairing, pairings, suggest};
 use fusor_provider::pricing::PriceTable;
 use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{model_name, sent_to, shown_safely};
 use serde_json::{Value, json};
 
-use crate::headless::{ModelChoices, Models, Skipped};
-use crate::launch_plan::{Interactive, Prompts, list_rates, shown_path};
+use crate::headless::{ModelChoices, ModelSource, Models, Skipped};
+use crate::launch_plan::{
+    Interactive, Prompts, list_rates, plan_lacks_luna, plan_note, shown_path,
+};
 use crate::{credentials, exit};
 
 #[derive(Debug)]
@@ -33,17 +35,30 @@ pub(crate) fn write_pairing(
     lead: &ModelRef,
     sidekick: &ModelRef,
 ) -> Result<(), NotSaved> {
-    write_models(fusor_dir, Some(lead), Some(sidekick), None)
+    write_personal(
+        fusor_dir,
+        &Personal {
+            lead: Some(lead),
+            sidekick: Some(&sidekick.to_string()),
+            ..Personal::default()
+        },
+    )
 }
 
-/// The one writer of the file. A role given `None` is left exactly as it is stored.
-/// The critic is a full reference, or a deliberate `auto` or `none`.
-pub(crate) fn write_models(
-    fusor_dir: &Path,
-    lead: Option<&ModelRef>,
-    sidekick: Option<&ModelRef>,
-    critic: Option<&str>,
-) -> Result<(), NotSaved> {
+/// The choices to save. The file keeps what it says about each one left `None`.
+#[derive(Default)]
+pub(crate) struct Personal<'a> {
+    pub lead: Option<&'a ModelRef>,
+    /// A full reference, or a deliberate `none`.
+    pub sidekick: Option<&'a str>,
+    /// A full reference, or a deliberate `auto` or `none`.
+    pub critic: Option<&'a str>,
+    /// The effort asked of both the lead and the sidekick.
+    pub pair_effort: Option<Effort>,
+}
+
+/// The one writer of the file.
+pub(crate) fn write_personal(fusor_dir: &Path, choices: &Personal<'_>) -> Result<(), NotSaved> {
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -52,9 +67,9 @@ pub(crate) fn write_models(
         });
     SettingsLock::acquire(fusor_dir)?.update_settings(&claude_dir, |doc, file| {
         for (key, model) in [
-            ("lead", lead.map(ToString::to_string)),
-            ("sidekick", sidekick.map(ToString::to_string)),
-            ("critic", critic.map(str::to_owned)),
+            ("lead", choices.lead.map(ToString::to_string)),
+            ("sidekick", choices.sidekick.map(str::to_owned)),
+            ("critic", choices.critic.map(str::to_owned)),
         ] {
             let Some(model) = model else { continue };
             let entry = doc.entry(key).or_insert_with(|| json!({}));
@@ -64,11 +79,14 @@ pub(crate) fn write_models(
             }
             entry["model"] = json!(model);
         }
+        if let Some(effort) = choices.pair_effort {
+            doc.insert("pairEffort".into(), json!(effort));
+        }
         Ok(())
     })
 }
 
-/// What [`write_models`] would change, read without the lock.
+/// What [`write_personal`] would change, read without the lock.
 pub(crate) fn preview_models(
     fusor_dir: &Path,
     models: [(&'static str, Option<String>); 3],
@@ -219,6 +237,8 @@ fn offers(
     prices: &PriceTable,
     lead: &ModelRef,
     sidekick: Option<ModelRef>,
+    // The sidekick in the person's own Fusor settings.
+    saved: Option<ModelRef>,
     // Whether `lead` runs this session. It does not when a folder's model leads: the
     // person's own pair keeps the mark, and no row says `in use`.
     in_use: bool,
@@ -232,10 +252,34 @@ fn offers(
     if selection.uses_plan(ProviderId::OpenAi) {
         pairs.retain(|pair| runnable(&pair.lead) && runnable(&pair.sidekick));
     }
-    let recommended = !pairs.is_empty();
+    let sidekick = sidekick.filter(|m| runnable(lead) && runnable(m));
+    // With no default pair, a lead that works alone was named or chosen that way.
+    let no_default = pairings(available).is_empty();
+    let lacks_luna = plan_lacks_luna(selection, available);
+    let saved = saved.filter(|m| (no_default || lacks_luna) && runnable(m));
+    let suggested = suggest(available, selection.plan_models(), prices)
+        .filter(|_| sidekick.is_some() || !no_default)
+        .and_then(|s| {
+            Some(Pairing {
+                // Only the sidekick is missing here, so keep the person's lead.
+                lead: if lacks_luna && runnable(lead) {
+                    lead.clone()
+                } else {
+                    s.lead
+                },
+                sidekick: saved.or(s.sidekick)?,
+                label: None,
+            })
+        })
+        .filter(|pair| pair.lead != pair.sidekick);
+    let recommended = suggested.is_some();
+    if let Some(first) = suggested {
+        pairs.retain(|p| (&p.lead, &p.sidekick) != (&first.lead, &first.sidekick));
+        pairs.insert(0, first);
+    }
     let mut used = vec![Destination::of(lead)];
     let mut active = None;
-    if let Some(sidekick) = sidekick.filter(|m| runnable(lead) && runnable(m)) {
+    if let Some(sidekick) = sidekick {
         used = places(lead, &sidekick);
         let index = pairs
             .iter()
@@ -306,15 +350,22 @@ fn row(label: &str) -> Row {
     }
 }
 
-fn defaults_question(offers: &[Offer], marked: Option<usize>, path: &str) -> Question {
+fn defaults_question(
+    offers: &[Offer],
+    marked: Option<usize>,
+    path: &str,
+    note: Option<&str>,
+) -> Question {
     let mut rows: Vec<_> = offers.iter().map(|r| row(&r.label)).collect();
     rows.push(row("Not now"));
+    let mut text: Vec<_> = note.map(shown_safely).into_iter().collect();
+    text.extend([
+        "Pick the models new sessions start with. The lead plans and reviews; the".into(),
+        "sidekick does the delegated work. Rates are list prices per million tokens,".into(),
+        "input/output.".into(),
+    ]);
     Question {
-        text: vec![
-            "Pick the models new sessions start with. The lead plans and reviews; the".into(),
-            "sidekick does the delegated work. Rates are list prices per million tokens,".into(),
-            "input/output.".into(),
-        ],
+        text,
         footer: format!(
             "Enter saves the marked row to {path}. ↑ ↓ or 1 to {} move.",
             rows.len()
@@ -342,17 +393,23 @@ pub(crate) async fn ask_defaults(
 ) -> Result<Option<Pairing>, u8> {
     // As in the launch question, reject every folder candidate. Resolve a
     // sidekick even for a solo session, solely for the list of future defaults.
-    let own = |delegate| {
-        ModelChoices {
-            resuming: false,
-            flags: (None, None),
-            settings: ctx.settings,
-            env: &ctx.launch.env,
-            available,
-        }
-        .choose_models(delegate, None, &mut Skipped::default())
-        .ok()
+    let choices = ModelChoices {
+        resuming: false,
+        flags: (None, None),
+        settings: ctx.settings,
+        env: &ctx.launch.env,
+        available,
     };
+    let own = |delegate| {
+        choices
+            .choose_models(delegate, None, &mut Skipped::default())
+            .ok()
+    };
+    let saved = choices
+        .choose_role(AgentRole::Sidekick, None, &mut Vec::new())
+        .ok()
+        .filter(|c| matches!(c.source, ModelSource::File(Scope::FusorUser, _)))
+        .and_then(|c| Some(c.model?.model));
     let lead = if models.lead_source.folder().is_some() {
         let Some(personal) = own(false) else {
             return Ok(None);
@@ -363,7 +420,15 @@ pub(crate) async fn ask_defaults(
     };
     let sidekick = models.sidekick.clone().or_else(|| own(true)?.sidekick);
     let in_use = models.lead_source.folder().is_none();
-    let (offers, marked) = offers(ctx.selection, available, prices, &lead, sidekick, in_use);
+    let (offers, marked) = offers(
+        ctx.selection,
+        available,
+        prices,
+        &lead,
+        sidekick,
+        saved,
+        in_use,
+    );
     if offers.is_empty() {
         return Ok(None);
     }
@@ -374,7 +439,8 @@ pub(crate) async fn ask_defaults(
     }
     let paths = &ctx.launch.paths;
     let path = shown_path(&paths.fusor_dir.join("settings.json"), &paths.home);
-    let chosen = choose(io, &offers, marked, &path).await;
+    let note = plan_note(ctx.selection, available);
+    let chosen = choose(io, &offers, marked, &path, note.as_deref()).await;
     // No key prompt follows either question, so the terminal echoes again from here,
     // whatever the answer was.
     io.show_typing();
@@ -413,9 +479,13 @@ async fn choose<'a>(
     offers: &'a [Offer],
     marked: Option<usize>,
     path: &str,
+    note: Option<&str>,
 ) -> Result<Option<&'a Offer>, u8> {
     loop {
-        let offer = match io.question(defaults_question(offers, marked, path)).await {
+        let offer = match io
+            .question(defaults_question(offers, marked, path, note))
+            .await
+        {
             Answer::Interrupt => return Err(exit::INTERRUPTED),
             Answer::Row(index) => offers.get(index),
             Answer::Esc => None,
@@ -442,7 +512,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    use super::{NotSaved, write_pairing};
+    use super::{NotSaved, Personal, write_pairing, write_personal};
 
     #[test]
     fn a_busy_settings_directory_times_out_and_preserves_the_file() {
@@ -627,8 +697,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
         let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        let sidekick = pair.sidekick.to_string();
+        let sidekick = Personal {
+            sidekick: Some(&sidekick),
+            ..Personal::default()
+        };
         fs::write(&file, r#"{"lead":{"model":"opus","x":1},"b":2}"#).unwrap();
-        super::write_models(dir.path(), None, Some(&pair.sidekick), None).unwrap();
+        write_personal(dir.path(), &sidekick).unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(
             saved,
@@ -643,8 +718,12 @@ mod tests {
         assert!(text.find("\"lead\"").unwrap() < text.find("\"b\"").unwrap());
         assert!(text.find("\"b\"").unwrap() < text.find("\"sidekick\"").unwrap());
         fs::write(&file, r#"{"lead":"opus"}"#).unwrap();
-        super::write_models(dir.path(), None, Some(&pair.sidekick), None).unwrap();
-        super::write_models(dir.path(), Some(&pair.lead), None, None).unwrap_err();
+        write_personal(dir.path(), &sidekick).unwrap();
+        let lead = Personal {
+            lead: Some(&pair.lead),
+            ..Personal::default()
+        };
+        write_personal(dir.path(), &lead).unwrap_err();
     }
 
     #[test]
@@ -654,11 +733,70 @@ mod tests {
         fs::write(&file, r#"{"critic":{"rounds":2},"b":1}"#).unwrap();
         let read = || -> Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
         for choice in ["auto", "none", "openai:gpt-6.3-astra"] {
-            super::write_models(dir.path(), None, None, Some(choice)).unwrap();
+            let critic = Personal {
+                critic: Some(choice),
+                ..Personal::default()
+            };
+            write_personal(dir.path(), &critic).unwrap();
             let expected = serde_json::json!({"critic":{"rounds":2,"model":choice},"b":1});
             assert_eq!(read(), expected);
-            super::write_models(dir.path(), None, None, None).unwrap();
+            write_personal(dir.path(), &Personal::default()).unwrap();
             assert_eq!(read(), expected);
+        }
+    }
+
+    #[test]
+    fn the_writer_saves_none_and_pair_effort_and_leaves_omitted_keys() {
+        use fusor_protocol::Effort;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let original = r#"{"lead":{"model":"opus"},"sidekick":{"model":"luna","x":1},"effortLevel":"max","b":2}"#;
+        fs::write(&file, original).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let read = || -> Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+        let none = Personal {
+            sidekick: Some("none"),
+            ..Personal::default()
+        };
+        write_personal(dir.path(), &none).unwrap();
+        let mut expected = json!({"lead":{"model":"opus"},"sidekick":{"model":"none","x":1},"effortLevel":"max","b":2});
+        assert_eq!(read(), expected);
+        for (effort, name) in [(Effort::High, "high"), (Effort::XHigh, "xhigh")] {
+            let effort = Personal {
+                pair_effort: Some(effort),
+                ..Personal::default()
+            };
+            write_personal(dir.path(), &effort).unwrap();
+            expected["pairEffort"] = json!(name);
+            assert_eq!(read(), expected);
+        }
+        // Another choice, and no choice at all, leave the saved effort alone.
+        write_personal(dir.path(), &none).unwrap();
+        write_personal(dir.path(), &Personal::default()).unwrap();
+        assert_eq!(read(), expected);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let choices = Personal {
+            sidekick: Some("none"),
+            pair_effort: Some(fusor_protocol::Effort::Low),
+            ..Personal::default()
+        };
+        // Neither a sidekick that is the person's own text nor a file that cannot be
+        // replaced loses anything, and the effort is not saved without the sidekick.
+        for (original, blocked) in [(r#"{"sidekick":"luna"}"#, false), (r#"{"b":2}"#, true)] {
+            fs::write(&file, original).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            if blocked {
+                let staged = format!(".settings.json.{}", std::process::id());
+                fs::create_dir(dir.path().join(staged)).unwrap();
+            }
+            write_personal(dir.path(), &choices).unwrap_err();
+            assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
         }
     }
 
@@ -1268,5 +1406,200 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
             chat.saved(),
             json!({"lead":{"model":OPUS},"sidekick":{"model":HAIKU}})
         );
+    }
+
+    const TERRA: &str = "openai:gpt-6.1-terra";
+    const ASTRA: &str = "openai:gpt-6.3-astra";
+
+    fn on_plan(keys: &[ProviderId], listed: &[&str]) -> Chat {
+        use crate::access::tests::{scripted, signed_in};
+        let mut chat = Chat::new(keys);
+        chat.selection = scripted(signed_in(), keys.contains(&OpenAi), listed);
+        chat
+    }
+
+    #[tokio::test]
+    async fn openai_alone_can_save_the_suggested_pair_after_choosing_it() {
+        for (mut chat, enter) in [
+            (Chat::new(&[OpenAi]), true),
+            (Chat::new(&[OpenAi]), false),
+            (on_plan(&[], &["gpt-6.3-astra", "gpt-6.1-terra"]), true),
+        ] {
+            let models = chat
+                .run([Row(0), if enter { Row(0) } else { Esc }])
+                .await
+                .unwrap();
+            assert_eq!(models.lead.model.to_string(), ASTRA);
+            assert_eq!(models.sidekick.unwrap().to_string(), TERRA);
+            let q = &chat.io.questions[1];
+            assert_eq!(q.marked, Some(0));
+            assert_eq!(q.rows.len(), 2);
+            assert!(q.rows[0].label.starts_with("GPT-6.3 Astra ✦ GPT-6.1 Terra"));
+            assert!(q.rows[0].label.contains("$8/$40 ✦ $1/$5"));
+            assert_eq!(chat.home.path().join(SETTINGS).exists(), enter);
+            if enter {
+                assert_eq!(
+                    chat.saved(),
+                    json!({"lead":{"model":ASTRA},"sidekick":{"model":TERRA}})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_solo_answer_with_openai_alone_is_not_offered_a_pair_to_save() {
+        let mut chat = Chat::new(&[OpenAi]);
+        let models = chat.run([Row(1)]).await.unwrap();
+        assert_eq!(models.lead.model.to_string(), LUNA);
+        assert!(models.sidekick.is_none());
+        assert_eq!(chat.io.questions.len(), 1);
+        assert!(!chat.home.path().join(SETTINGS).exists());
+    }
+
+    #[tokio::test]
+    async fn a_plan_without_luna_offers_terra_and_waits_for_an_answer() {
+        const GAP: &str = "Your ChatGPT plan does not list GPT-6 Luna.";
+        for lead in [OPUS, FABLE] {
+            // A spare OpenAI key and an OpenRouter key change nothing.
+            let mut chat = on_plan(
+                &[Anthropic, OpenAi, OpenRouter],
+                &["gpt-6.3-astra", "gpt-6.1-terra"],
+            );
+            let own = (lead == FABLE).then(|| json!({"lead":{"model":lead}}));
+            if let Some(own) = &own {
+                chat.file(SETTINGS, own.clone());
+            }
+            let models = chat.run([Esc]).await.unwrap();
+            assert_eq!(models.lead.model.to_string(), lead);
+            assert!(models.sidekick.is_none() && models.scout_failure.is_some());
+            assert_eq!(chat.home.path().join(SETTINGS).exists(), own.is_some());
+            let q = &chat.io.questions[0];
+            assert_eq!(q.text[0], GAP);
+            assert_eq!(q.marked, None);
+            let name = if lead == OPUS {
+                "Opus 5.5"
+            } else {
+                "Fable 5.2"
+            };
+            assert!(
+                q.rows[0]
+                    .label
+                    .starts_with(&format!("{name} ✦ GPT-6.1 Terra"))
+            );
+            assert!(q.rows[0].label.ends_with("recommended"));
+            assert!(q.rows[1..].iter().all(|r| !r.label.contains("recommended")));
+
+            // OpenAI is a new destination here, so it is confirmed before it is saved.
+            let models = chat.run([Row(0), Row(0)]).await.unwrap();
+            assert_eq!(models.lead.model.to_string(), lead);
+            assert_eq!(models.sidekick.unwrap().to_string(), TERRA);
+            assert!(models.scout_failure.is_none());
+            assert_eq!(
+                chat.saved(),
+                json!({"lead":{"model":lead},"sidekick":{"model":TERRA}})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_without_either_sidekick_or_with_a_failed_check_keeps_opus_alone() {
+        use crate::access::tests::{failed, signed_in};
+        for check_failed in [false, true] {
+            let mut chat = on_plan(&[Anthropic, OpenAi], &["gpt-6.3-astra"]);
+            if check_failed {
+                chat.selection = failed(signed_in(), true);
+            }
+            let models = chat.run([]).await.unwrap();
+            assert_eq!(models.lead.model.to_string(), OPUS);
+            assert!(models.sidekick.is_none());
+            assert!(chat.io.questions.is_empty());
+            assert!(!chat.home.path().join(SETTINGS).exists());
+            let [line] = &chat.io.lines[..] else {
+                panic!("{:?}", chat.io.lines);
+            };
+            let why = if check_failed {
+                "Could not check the ChatGPT plan model list."
+            } else {
+                "Your ChatGPT plan does not list GPT-6 Luna."
+            };
+            assert!(line.starts_with(why), "{line}");
+            assert!(line.ends_with(" Opus 5.5 works alone."), "{line}");
+            // Nothing is said on a later chat, or about a sidekick the person turned off.
+            chat.io.lines.clear();
+            chat.first_chat = false;
+            chat.run([]).await.unwrap();
+            chat.first_chat = true;
+            chat.file(SETTINGS, json!({"sidekick":{"model":"none"}}));
+            chat.run([]).await.unwrap();
+            assert!(chat.io.lines.is_empty(), "{:?}", chat.io.lines);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_save_question_keeps_a_saved_sidekick_in_the_recommended_pair() {
+        let mut chat = Chat::new(&[OpenAi]);
+        chat.file(SETTINGS, json!({"sidekick":{"model":"luna"}}));
+        chat.run([Row(0), Esc]).await.unwrap();
+        let q = &chat.io.questions[1];
+        assert_eq!((q.marked, q.rows.len()), (Some(0), 2));
+        assert!(q.rows[0].label.starts_with("GPT-6.3 Astra ✦ GPT-6 Luna"));
+        assert!(q.rows[0].label.ends_with("recommended · in use"));
+
+        // The same holds for a plan without Luna.
+        let mut chat = on_plan(&[Anthropic], &["gpt-6.3-astra", "gpt-6.1-terra"]);
+        chat.file(SETTINGS, json!({"sidekick":{"model":ASTRA}}));
+        chat.run([Esc]).await.unwrap();
+        let q = &chat.io.questions[0];
+        assert_eq!(q.marked, Some(0));
+        assert!(q.rows[0].label.starts_with("Opus 5.5 ✦ GPT-6.3 Astra"));
+        assert!(q.rows[0].label.ends_with("recommended · in use"));
+
+        // A saved sidekick that cannot run is not recommended.
+        let mut chat = on_plan(&[], &["gpt-6.3-astra", "gpt-6.1-terra"]);
+        chat.file(SETTINGS, json!({"sidekick":{"model":LUNA}}));
+        chat.run([Row(0), Esc]).await.unwrap();
+        let q = &chat.io.questions[1];
+        assert!(q.rows[0].label.starts_with("GPT-6.3 Astra ✦ GPT-6.1 Terra"));
+    }
+
+    #[tokio::test]
+    async fn one_model_is_never_recommended_for_both_roles() {
+        for delegate in [true, false] {
+            let mut chat = on_plan(&[Anthropic], &["gpt-6.1-terra"]);
+            chat.file(SETTINGS, json!({"lead":{"model":TERRA}}));
+            chat.delegate = delegate;
+            // With no other sidekick on the plan, there is nothing new to ask about.
+            let answers = (!delegate).then_some(Esc);
+            let models = chat.run(answers).await.unwrap();
+            assert_eq!(models.lead.model.to_string(), TERRA);
+            for q in &chat.io.questions {
+                assert!(q.rows.iter().all(|r| !r.label.contains("recommended")));
+                assert!(
+                    q.rows
+                        .iter()
+                        .all(|r| !r.label.contains("Terra ✦ GPT-6.1 Terra"))
+                );
+            }
+            if delegate {
+                assert_eq!(
+                    chat.io.lines,
+                    ["Your ChatGPT plan does not list GPT-6 Luna. GPT-6.1 Terra works alone."]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_plan_check_recommends_no_pair_and_says_why() {
+        use crate::access::tests::{failed, signed_in};
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.selection = failed(signed_in(), true);
+        chat.delegate = false;
+        chat.run([Esc]).await.unwrap();
+        let q = &chat.io.questions[0];
+        assert!(q.text[0].starts_with("Could not check the ChatGPT plan model list."));
+        assert_eq!(q.rows.len(), 2);
+        assert!(q.rows[0].label.starts_with("Opus 5.5 ✦ Haiku 5.5"));
+        assert!(!q.rows[0].label.contains("recommended"));
     }
 }

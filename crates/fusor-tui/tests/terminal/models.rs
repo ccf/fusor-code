@@ -1079,7 +1079,11 @@ fn run_key_row(digit: &str, provider: &str) {
     start_key(&mut rig, digit, provider);
     rig.send("sk-FAKE-start-key\r");
     let direct = provider == "OpenAI";
-    rig.see(if direct { SOLO } else { DEFAULTS_FOOTER_2 });
+    rig.see(if direct {
+        "No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
+    } else {
+        DEFAULTS_FOOTER_2
+    });
     checked_start_key(&rig, &provider.to_lowercase(), "sk-FAKE-start-key");
     if !direct {
         assert!(others.request().starts_with("GET /v1/key "));
@@ -1090,7 +1094,8 @@ fn run_key_row(digit: &str, provider: &str) {
     rig.assert_no_chat();
     if direct {
         rig.see("With an OpenAI key alone, no default fusion can run.");
-        answer(&mut rig, "1", "❯ 1. Use GPT-6 Luna alone for this session");
+        rig.see("1. Use GPT-6.3 Astra ✦ GPT-6.1 Terra for this session");
+        answer(&mut rig, "2", "❯ 2. Use GPT-6 Luna alone for this session");
     } else {
         rig.see("❯ 1. Opus 5.5 ✦ GPT-6 Luna");
         rig.send("\r");
