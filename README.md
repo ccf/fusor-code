@@ -14,7 +14,7 @@ pass rate of the lead working alone.
 **Lead, sidekick and critic.** A frontier model from another provider reviews
 the work for mistakes the pair missed. The aim is to pass more tasks than the
 best single model on the same budget per task. It is off by default. Turn it on
-with `--critic-model auto`.
+with `/model critic` in chat, `--critic-model auto` or `critic.model` in settings.
 
 > [!NOTE]
 > Fusor is at version 0.6.0, an early release for macOS and Linux. Lines marked
@@ -217,9 +217,11 @@ Set `pairEffort` for both models or `effortLevel` for the lead alone.
 | Command | What it does |
 |---|---|
 | `/model` | choose an available lead model with a price, or type `/model NAME`. Fusor asks first for a new destination or a long conversation |
+| `/model critic` | choose the critic, `auto` or `none` from a list, or type `/model critic NAME`. It starts with the next review |
+| `/model save` | keep the models in use for new sessions, for you or for this repository |
 | `/sidekick` | bring back a dismissed ChatGPT plan prompt in a chat with plan access |
 | `/permissions` | show or switch the permission mode: `default`, `acceptEdits` or `plan` |
-| `/status` | model, context, spend, mode and where your code is sent |
+| `/status` | model, critic, context, spend, mode and where your code is sent |
 | `/cost` | what the session has spent so far, per model |
 | `/stats` | this session's usage and cost per model |
 | `/land` | list this session's landings, and why any is held |

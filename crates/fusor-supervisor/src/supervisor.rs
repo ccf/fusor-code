@@ -357,6 +357,8 @@ pub struct Supervisor {
     before_capture: Mutex<Option<IdleHook>>,
     #[cfg(feature = "test-util")]
     preview_capture_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+    #[cfg(feature = "test-util")]
+    review_input_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run between a task's move and its result reaching the lead (a Query's move to
     /// Delivered, an Edit's gates deciding, a changed patch ID's move to Review), for tests.
     pub(crate) before_delivery: Mutex<Option<IdleHook>>,
@@ -679,6 +681,8 @@ impl Supervisor {
             before_capture: Mutex::new(None),
             #[cfg(feature = "test-util")]
             preview_capture_hook: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            review_input_hook: Mutex::new(None),
             before_delivery: Mutex::new(None),
             flags_fault: Mutex::new(None),
             queue_wake: Arc::new(Notify::new()),
@@ -1095,6 +1099,12 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_before_capture(&self, hook: IdleHook) {
         *lock(&self.before_capture) = Some(hook);
+    }
+
+    /// Runs `hook` as the next critic input is built, before anything is sent.
+    #[cfg(feature = "test-util")]
+    pub fn set_review_input_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock(&self.review_input_hook) = Some(Box::new(hook));
     }
 
     /// Pause the next blocking preview worker just before and after capture.
@@ -1730,6 +1740,7 @@ impl Supervisor {
         self.append(st, &claim).map_err(|s| s.message())?;
         if brief.kind == TaskKind::Edit
             && let Some(critic) = &self.critic
+            && critic.client().is_some()
         {
             let work = fusor_protocol::critic::Work::Task(id);
             let _ = critic

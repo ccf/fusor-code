@@ -531,6 +531,150 @@ async fn held_critic_review() -> (H, Arc<HeldProvider>, String) {
     (h, critic, step)
 }
 
+fn offers_skip(h: &H) -> bool {
+    let tools = h.sup.lead_tools();
+    let delegate = tools.iter().find(|t| t.spec().name == "Delegate").unwrap();
+    delegate
+        .spec()
+        .input_schema
+        .to_string()
+        .contains("skip_critic")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_critic_chosen_while_a_task_runs_reviews_its_whole_patch() {
+    let critic = critic_provider(&[DONE_ISSUE]);
+    let h = Arc::new(H::new(Opts::default()).await);
+    assert!(!offers_skip(&h));
+    h.router.sidekick("t1", writes_done("notes"));
+    let (chosen, provider) = (h.clone(), critic.clone());
+    // The file is written before the critic exists.
+    h.router.before("t1", 2, move || {
+        assert!(chosen.task_dir(1).join("work/done.txt").exists());
+        choose_critic(&chosen, Some(provider));
+    });
+    let step = h.add_step("write").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    let event = one_event(&h).await;
+    assert!(event.contains("critic-feedback"), "{event}");
+    assert_eq!(critic.requests().len(), 1);
+    assert!(request_text(&critic.requests()[0]).contains("+done"));
+    assert!(offers_skip(&h));
+
+    // Off again, the next task is not reviewed or recorded.
+    choose_critic(&h, None);
+    h.router.sidekick("t2", writes_done("notes"));
+    let step = h.add_step("write again").await;
+    let mut brief = done_brief();
+    brief.goal = "another".into();
+    assert!(!h.start(&step, &brief).await.is_error);
+    let event = one_event(&h).await;
+    assert!(!event.contains("critic"), "{event}");
+    assert_eq!(critic.requests().len(), 1);
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    let started = |id| {
+        log.iter().any(|r| {
+            matches!(r.event, LogEvent::CriticStarted { work: Work::Task(t), .. } if t == TaskId(id))
+        })
+    };
+    assert!(started(1) && !started(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_review_already_sent_keeps_its_critic_after_another_choice() {
+    for off in [false, true] {
+        let (h, first, _) = held_critic_review().await;
+        let second = critic_provider(&[]);
+        choose_critic(
+            &h,
+            (!off).then(|| second.clone() as Arc<dyn fusor_provider::Provider>),
+        );
+        first.release_at(0);
+        let event = one_event(&h).await;
+        assert!(event.contains("critic-feedback"), "{event}");
+        assert_eq!(first.requests().len(), 1);
+        assert!(second.requests().is_empty());
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        assert_eq!(fusor_agent::critic_receipts(&log).count(), 1);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_critic_that_stops_leaves_task_reviews_on() {
+    let limit = Err(fusor_provider::ProviderError {
+        class: fusor_protocol::ErrorClass::PlanLimit,
+        status: Some(429),
+        message: "provider details".into(),
+        usage: None,
+    });
+    let first = Arc::new(
+        HeldProvider::indexed(vec![limit], vec![])
+            .with_id(ProviderId::OpenAi)
+            .on_plan(),
+    );
+    let second = critic_provider(&[DONE_ISSUE]);
+    let h = H::new(Opts {
+        critic: Some(first.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let switch = h.lead_session().critic_switch();
+    h.router.sidekick("t1", writes_done("one"));
+    let step = h.add_step("one").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    // The lead is idle while its task's review is on its way.
+    first.wait_for(0).await;
+    choose_critic(&h, Some(second.clone()));
+    assert_eq!(switch.in_flight().len(), 1);
+    first.release_at(0);
+    let event = one_event(&h).await;
+    assert!(
+        event.contains("Critic review failed (plan limit reached)"),
+        "{event}"
+    );
+    assert!(!event.contains("Critic off"), "{event}");
+    assert!(switch.in_flight().is_empty());
+    assert_eq!(switch.stopped(), None);
+    let cancel = json!({"action":"cancel","task":"t1","reason":"done"});
+    assert!(!h.tool("Delegate", cancel).await.is_error);
+
+    h.router.sidekick("t2", writes_done("two"));
+    let step = h.add_step("two").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    let event = one_event(&h).await;
+    assert!(event.contains("critic-feedback"), "{event}");
+    assert_eq!((first.requests().len(), second.requests().len()), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_made_while_a_tasks_evidence_is_collected_decides_who_gets_it() {
+    for off in [false, true] {
+        let (first, second) = (critic_provider(&[]), critic_provider(&[DONE_ISSUE]));
+        let h = Arc::new(
+            H::new(Opts {
+                critic: Some(first.clone()),
+                ..Opts::default()
+            })
+            .await,
+        );
+        let (chosen, provider) = (Arc::downgrade(&h), second.clone());
+        h.sup.set_review_input_hook(move || {
+            let provider = (!off).then_some(provider as Arc<dyn fusor_provider::Provider>);
+            choose_critic(&chosen.upgrade().unwrap(), provider);
+        });
+        h.router.sidekick("t1", writes_done("one"));
+        let step = h.add_step("one").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        let event = one_event(&h).await;
+        assert!(event.contains("+done"), "{event}");
+        assert_eq!(event.contains("critic-feedback"), !off, "{event}");
+        assert_eq!(event.contains("The critic was turned off."), off, "{event}");
+        assert!(first.requests().is_empty());
+        assert_eq!(second.requests().len(), usize::from(!off));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn superseding_during_critic_review_keeps_the_packet_but_discards_late_advice() {
     let (h, critic, step) = held_critic_review().await;

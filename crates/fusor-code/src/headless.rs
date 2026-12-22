@@ -1011,7 +1011,10 @@ pub(crate) struct DelegationIn {
     /// The session choice whose access launch checked before recovery.
     pub(crate) recorded_critic: Option<String>,
     /// Bind the same checked client before restoring any task driver.
-    pub(crate) critic: Option<(Arc<fusor_agent::critic::Client>, u8, TrustState)>,
+    pub(crate) critic: Option<Arc<fusor_agent::critic::Client>>,
+    /// A chat can choose a critic later, with these rounds and this folder trust.
+    pub(crate) critic_rounds: u8,
+    pub(crate) trust: TrustState,
     /// The rules the launch holds the folder to, for the guard's line and to mark the
     /// session started. `None` where `LoadOptions.accepted` is.
     pub(crate) accepted: Option<Arc<first_run::Accepted>>,
@@ -1225,11 +1228,11 @@ pub(crate) async fn start_delegation(
     limits.session_ceiling_cents = d
         .budget
         .and_then(|b| (b * Decimal::ONE_HUNDRED).floor().to_u32());
+    let lead = lead
+        .with_snapshots(d.paths.clone(), d.trust, d.critic.is_some())
+        .with_critic_rounds(d.critic_rounds);
     let lead = match &d.critic {
-        Some((client, rounds, trust)) => lead
-            .with_snapshots(d.paths.clone(), *trust, true)
-            .with_critic_rounds(*rounds)
-            .with_critic(client.clone()),
+        Some(client) => lead.with_critic(client.clone()),
         None => lead,
     };
     let deps = SupervisorDeps {
@@ -1417,6 +1420,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         first_run: _,
         role_lines: _,
         critic: _,
+        roles: _,
     } = launch;
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();
@@ -2947,6 +2951,8 @@ mod tests {
                 resume: None,
                 recorded_critic: None,
                 critic: None,
+                critic_rounds: 1,
+                trust: TrustState::Trusted,
                 accepted: None,
             }
         }

@@ -69,6 +69,8 @@ pub enum LiveEvent {
     SnapshotUnavailable,
     /// A recovery or logging limitation that does not end the lead session.
     CriticNotice(String),
+    /// A change or undo made the critic's model the lead, so the critic is off.
+    CriticCleared { critic: ModelRef, lead: ModelRef },
     /// An ordinary model turn finished and was charged.
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.

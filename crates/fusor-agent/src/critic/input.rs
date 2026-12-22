@@ -650,7 +650,10 @@ pub(super) fn pack(
                 "Some commands could not be matched to this task and are not included.\n",
             );
         }
-        partial |= gaps.before_resume || gaps.unmatched;
+        if gaps.critic_off {
+            notes.push_str("Commands run while the critic was off are not included.\n");
+        }
+        partial |= gaps.before_resume || gaps.unmatched || gaps.critic_off;
     }
     let mut out = Prepared {
         message: None,

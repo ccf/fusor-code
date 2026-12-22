@@ -16,6 +16,8 @@ enum AnswerReview {
     Check,
     /// The first edit could still come from fixing a failed final gate.
     Empty(Work, String),
+    /// Another choice was made before anything was sent.
+    Changed,
 }
 
 impl Session {
@@ -103,12 +105,14 @@ impl Session {
         // In unattended runs a task wake makes this progress, even after
         // review closes. Only final checks may hold it as a fallback then.
         // Chat can show a closed review's answer and wait for input at once.
-        let review = self
+        let work = self
             .changes
             .as_ref()
             .and_then(Tracker::work)
-            .zip(self.critic.clone())
-            .filter(|(work, _)| self.reviews.disabled().is_none() && self.reviews.eligible(*work));
+            .filter(|work| self.critic.is_some() && self.reviews.eligible(*work));
+        let review = work
+            .zip(self.reviews.client())
+            .filter(|_| self.reviews.disabled().is_none());
         let mut progress = false;
         if let Some(inbox) = self.inbox.clone() {
             let events = tokio::select! {
@@ -136,7 +140,13 @@ impl Session {
             && self.reviews.disabled().is_none()
         {
             let deadline = client.deadline();
-            decision = self.check_proposal(work, client, deadline, message).await;
+            let mut client = Some(client);
+            while let Some(chosen) = client.take() {
+                decision = self.check_proposal(work, chosen, deadline, message).await;
+                if matches!(decision, AnswerReview::Changed) {
+                    client = self.reviews.client();
+                }
+            }
         }
         let mut check = matches!(decision, AnswerReview::Check);
         if !progress
@@ -158,6 +168,11 @@ impl Session {
             if let AnswerReview::Empty(work, notes) = decision {
                 let _ = self.reviews.skip(work, notes);
                 self.notice("Critic review skipped. No safe changes to review.");
+            } else if !progress
+                && self.reviews.client().is_none()
+                && let Some(work) = work
+            {
+                let _ = self.reviews.skip(work, "The critic was turned off.");
             }
             self.log(&LogEvent::ReplyReleased {
                 turn,
@@ -176,11 +191,13 @@ impl Session {
         self.release_request().await;
         if self.reviews.disabled().is_some() {
             self.critic = None;
-            self.changes = None;
+            // Another choice can start reviews again.
+            self.idle_changes = self.changes.take();
             if let Some(inbox) = &self.inbox {
                 inbox.set_request_closing(false);
             }
             if !self.cfg.delegation {
+                self.review_tool = false;
                 self.specs.retain(|t| t.name != "TaskReview");
                 self.prefix_len = size::prefix_len(&self.system, &self.specs);
             }
@@ -294,6 +311,7 @@ impl Session {
         }
         let meter = self.reviews.meter(&self.meter);
         let result = Runner {
+            client: &client,
             provider: client.provider.as_ref(),
             prices: &self.switch.prices,
             meter: &meter,
@@ -318,6 +336,7 @@ impl Session {
         match result {
             Ok(Report::TimedOut) => self.notice(timeout(client.limits.timeout_seconds)),
             Ok(Report::Interrupted) => (),
+            Ok(Report::Changed) => return AnswerReview::Changed,
             Ok(Report::Budget) => self.notice(BUDGET),
             Ok(Report::Failed(reason)) => self.notice(format!(
                 "Critic review failed ({reason}). The lead will finish without a review."

@@ -113,7 +113,7 @@ fn astra_starts_a_solo_chat_by_id_or_alias() {
         rig.assert_launch_row("Critic None built-in default");
         rig.see("Delegation: Off");
         rig.send("/status\r");
-        rig.see("Critic    None      built-in default");
+        rig.see("Critic: Off");
         rig.send("hello\r");
         rig.see("from Astra");
         rig.quit();
@@ -197,6 +197,115 @@ fn a_solo_critic_reviews_the_edit_before_the_answer_reaches_chat() {
     assert_eq!(
         fs::read_to_string(rig.project.join("expiry.txt")).unwrap(),
         "fixed\n"
+    );
+    rig.quit();
+}
+
+#[test]
+fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume() {
+    let write = |id, file: &str| {
+        json!({"type":"tool_use", "id":id, "name":"Bash",
+            "input":{"command":format!("echo {file} > {file}.txt")}})
+    };
+    let home = Rig::home(
+        false,
+        vec![
+            write("one", "before"),
+            reply("No critic yet."),
+            write("two", "after"),
+            reply("Reviewed answer."),
+        ],
+    );
+    trust::commit(&home);
+    let critic = home.path().join("critic.json");
+    let clean = reply(&json!({"findings":[]}).to_string());
+    fs::write(&critic, serde_json::to_vec(&(false, vec![clean])).unwrap()).unwrap();
+    let flags = [
+        "--model",
+        "opus",
+        "--no-delegate",
+        "--permission-mode",
+        "bypassPermissions",
+    ];
+    let env = [
+        KEY,
+        ("OPENAI_API_KEY", "sk-FAKE-openai"),
+        ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
+    ];
+    let mut rig = repository_chat(&home, &flags, &env);
+    rig.assert_launch_row("Critic None built-in default");
+    rig.send("First.\r");
+    rig.see("No critic yet.");
+    rig.see(READY);
+    rig.send("/model critic\r");
+    rig.see("Select critic");
+    rig.see("None ✓");
+    rig.send("4");
+    rig.see("OpenAI API key · new destination");
+    rig.send("\r");
+    // The new destination is named before anything is sent there, with no question.
+    rig.see("openai (critic gpt-6.3-astra from session, API key)");
+    rig.see(READY);
+    rig.send("/status\r");
+    rig.see("Critic: GPT-6.3 Astra · OpenAI API key · context");
+    rig.send("Second.\r");
+    rig.see("Critic found no issues.");
+    rig.see("Reviewed answer.");
+    rig.see(READY);
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches("Critic found").count(), 1, "{history}");
+    assert!(!history.contains("Select critic"), "{history}");
+    rig.quit();
+
+    let mut rig = repository_chat(&home, &[&flags[..], &["--continue"]].concat(), &env);
+    rig.assert_launch_row("Critic GPT-6.3 Astra session OpenAI API key");
+    rig.send("/model critic none\r");
+    rig.see("Critic    None  session");
+    rig.quit();
+}
+
+#[test]
+fn a_repository_critic_can_be_replaced_on_a_narrow_screen_and_saved() {
+    let home = Rig::home(false, vec![]);
+    trust::commit(&home);
+    let dir = home.path().join("project/.fusor");
+    fs::create_dir(&dir).unwrap();
+    let shared = r#"{"critic":{"model":"astra"}}"#;
+    fs::write(dir.join("settings.json"), shared).unwrap();
+    let critic = home.path().join("critic.json");
+    fs::write(&critic, "[false, []]").unwrap();
+    let mut rig = repository_chat(
+        &home,
+        &["--model", "opus", "--no-delegate"],
+        &[
+            KEY,
+            ("OPENAI_API_KEY", "sk-FAKE-openai"),
+            ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
+        ],
+    );
+    rig.assert_launch_row("Critic GPT-6.3 Astra .fusor/settings.json OpenAI API key");
+    rig.resize(44, 14);
+    rig.send("/model critic\r");
+    rig.see("GPT-6.3 Astra ✓");
+    rig.send("3");
+    rig.see("❯   3. Fable 5.2");
+    rig.send("\r");
+    rig.see("critic claude-fable-5-2");
+    rig.resize(132, 40);
+    // Trust for this run alone offers no shared file.
+    rig.send("/model save\r");
+    rig.see("Save these models");
+    rig.see(".fusor/settings.json still sets critic.model to astra here.");
+    assert!(!rig.screen().contains("Save for this repository"));
+    rig.send(" \r");
+    rig.see("Saved ~/.fusor/settings.json.");
+    let saved = fs::read(home.path().join(".fusor/settings.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["critic"]["model"], "anthropic:claude-fable-5-2");
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-opus-5-5");
+    assert_eq!(
+        fs::read_to_string(dir.join("settings.json")).unwrap(),
+        shared
     );
     rig.quit();
 }

@@ -167,6 +167,7 @@ pub(crate) fn launch(
         cancel: CancellationToken::new(),
         sidekick: None,
         critic: crate::CriticChoice::Off("built-in default".into()),
+        roles: Arc::new(TestRoles::default()),
         profile: "generic@2/standard".into(),
         text: test_text(),
         cache_note: None,
@@ -2776,4 +2777,193 @@ async fn the_launchs_notes_open_the_chat() {
     let screen = c.screen();
     assert!(screen.find(note).unwrap() < screen.find("resumed session").unwrap());
     c.quit().await;
+}
+
+/// Launch's rules, as far as the chat's own tests need them.
+pub(crate) struct TestRoles {
+    pub fixed: Option<String>,
+    pub chosen: Option<String>,
+    /// Models that cannot be used, with their marks and reasons.
+    pub missing: Vec<(&'static str, &'static str, &'static str)>,
+    pub client: Arc<dyn Provider>,
+    pub saves: Vec<&'static str>,
+    pub saved: Arc<Mutex<Vec<String>>>,
+}
+
+impl Default for TestRoles {
+    fn default() -> Self {
+        Self {
+            fixed: None,
+            chosen: None,
+            missing: vec![],
+            client: Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi)),
+            saves: vec!["~/.fusor/settings.json"],
+            saved: Arc::default(),
+        }
+    }
+}
+
+impl crate::ModelRoles for TestRoles {
+    fn fixed(&self) -> Option<String> {
+        self.fixed.clone()
+    }
+
+    fn chosen(&self) -> Option<String> {
+        self.chosen.clone()
+    }
+
+    fn usable(&self, model: &ModelRef, _: bool) -> Result<fusor_protocol::Access, crate::Unusable> {
+        match self.missing.iter().find(|m| m.0 == model.model) {
+            Some((_, mark, why)) => Err(crate::Unusable {
+                mark,
+                why: (*why).into(),
+            }),
+            None => Ok(fusor_protocol::Access::Metered),
+        }
+    }
+
+    fn auto(&self, lead: &ModelRef, next: Option<&ModelRef>, key: bool) -> Option<ModelRef> {
+        ["openai:gpt-6.3-astra", "claude-fable-5-2"]
+            .map(|m| fusor_provider::models::parse_model_ref(m, &|_| None).unwrap())
+            .into_iter()
+            .find(|m| m != lead && Some(m) != next && self.usable(m, key).is_ok())
+    }
+
+    fn choose(
+        &self,
+        name: &str,
+        lead: &ModelRef,
+        next: Option<&ModelRef>,
+        key: Option<Arc<dyn Provider>>,
+    ) -> Result<crate::CriticPick, String> {
+        let automatic = name == "auto";
+        let model = match name {
+            "none" => None,
+            "auto" => self.auto(lead, next, key.is_some()),
+            _ => Some(
+                fusor_provider::models::parse_model_ref(name, &|_| None)
+                    .map_err(|e| e.to_string())?,
+            ),
+        };
+        if let Some(model) = &model {
+            let name = crate::model_name(model);
+            if fusor_provider::models::same_model(model, lead) {
+                return Err(format!("{name} must be different from the lead."));
+            }
+            self.usable(model, key.is_some())
+                .map_err(|no| format!("{name} {}.", no.why))?;
+        }
+        Ok(crate::CriticPick {
+            choice: match &model {
+                None => crate::CriticChoice::Off("session".into()),
+                Some(model) => crate::CriticChoice::Active(crate::CriticRole {
+                    model: model.clone(),
+                    source: "session".into(),
+                    access: key.as_ref().unwrap_or(&self.client).access(),
+                    depth: Default::default(),
+                }),
+            },
+            client: model.as_ref().map(|model| {
+                let dir = tempfile::tempdir().unwrap();
+                let ignore = fusor_git::fusorignore::SessionIgnore::load(
+                    dir.path(),
+                    &dir.path().join("fusor"),
+                    None,
+                    None,
+                )
+                .unwrap();
+                Arc::new(fusor_agent::critic::Client {
+                    depth: Default::default(),
+                    provider: key.unwrap_or_else(|| self.client.clone()),
+                    model: model.clone(),
+                    ignore: Arc::new(ignore),
+                    context_percent: 75,
+                    limits: Default::default(),
+                })
+            }),
+            note: automatic.then(|| "Chose it for a reason.".into()),
+            event: LogEvent::CriticChanged {
+                choice: if automatic {
+                    "auto".into()
+                } else {
+                    model
+                        .as_ref()
+                        .map_or_else(|| "none".into(), ToString::to_string)
+                },
+                source: "session".into(),
+                model,
+                depth: Default::default(),
+                destination: None,
+                payer: None,
+            },
+        })
+    }
+
+    fn save(&self, models: &crate::InUse) -> Vec<crate::SaveOffer> {
+        let offer = |file: &&'static str| {
+            let saved = self.saved.clone();
+            let file = (*file).to_owned();
+            let line = format!(
+                "{} / {:?} / {:?}",
+                models.lead,
+                models.sidekick.as_ref().map(ToString::to_string),
+                models.critic
+            );
+            crate::SaveOffer {
+                label: if file.starts_with('~') {
+                    "Save for me"
+                } else {
+                    "Save for this repository"
+                },
+                file: file.clone(),
+                lines: Ok(vec![line.clone()]),
+                save: Box::new(move || {
+                    saved.lock().unwrap().push(format!("{file}: {line}"));
+                    Ok(vec![format!("Saved {file}.")])
+                }),
+            }
+        };
+        self.saves.iter().map(offer).collect()
+    }
+}
+
+/// Start with this OpenAI provider as the critic, as launch does.
+pub(crate) fn with_critic(e: &Env, l: &mut TuiLaunch, provider: Arc<dyn Provider>) {
+    use fusor_config::{ConfigPaths, StdFs, TrustState};
+    let model = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6.3-astra".into(),
+    };
+    let vars = [("HOME".into(), e.base.join("home").display().to_string())].into();
+    let paths = ConfigPaths::from_env(&vars, &e.root, &StdFs::new(&vars));
+    let ignore =
+        fusor_git::fusorignore::SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None)
+            .unwrap();
+    let now = fusor_protocol::Timestamp::now();
+    let meta = l
+        .cfg
+        .meta(&e.root, &e.root, false, now, AgentRole::Lead, None);
+    l.critic = crate::CriticChoice::Active(crate::CriticRole {
+        model: model.clone(),
+        source: "session".into(),
+        access: provider.access(),
+        depth: Default::default(),
+    });
+    l.roles = Arc::new(TestRoles {
+        chosen: Some(model.to_string()),
+        ..Default::default()
+    });
+    l.deps.session = Some(
+        fusor_agent::CreatedSession::lead(&e.store, meta)
+            .unwrap()
+            .with_snapshots(paths, TrustState::Trusted, true)
+            .with_critic(fusor_agent::critic::Client {
+                depth: Default::default(),
+                provider,
+                model,
+                ignore: Arc::new(ignore),
+                context_percent: 75,
+                limits: Default::default(),
+            }),
+    );
 }

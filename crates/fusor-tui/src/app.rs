@@ -91,6 +91,8 @@ pub struct App {
     pub ctl: Option<Controls>,
     pub picker: Option<models::Picker>,
     pub warning: Option<models::Warning>,
+    /// The critic's list or the places to save to, drawn as the picker is.
+    pub menu: Option<models::Menu>,
     /// The key that opened or closed the picker or warning: its repeat within [`PAUSE`]
     /// does nothing. A held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
     /// the quit, and a doubled Enter neither chooses the row the picker opens on nor sends
@@ -177,6 +179,7 @@ impl App {
             ctl: None,
             picker: None,
             warning: None,
+            menu: None,
             closed_by: None,
             rows: u16::MAX,
             cleared: false,
@@ -203,11 +206,13 @@ impl App {
     }
 
     fn overlay_open(&self) -> bool {
-        self.picker.is_some() || self.warning.is_some()
+        self.picker.is_some() || self.warning.is_some() || self.menu.is_some()
     }
 
     pub fn overlay_rows(&self) -> Option<u16> {
-        if self.picker.is_some() {
+        if let Some(menu) = &self.menu {
+            self.ctl.as_ref().map(|ctl| menu.rows_wanted(ctl))
+        } else if self.picker.is_some() {
             self.ctl.as_ref().map(models::picker_rows)
         } else {
             self.warning.as_ref().map(|_| crate::render::LIVE_HEIGHT)
@@ -217,6 +222,7 @@ impl App {
     pub fn close_overlay(&mut self) {
         self.warning = None;
         self.picker = None;
+        self.menu = None;
     }
 
     /// Whether the warning's answer keys still wait: Enter or `c` answers it only when no
@@ -257,15 +263,24 @@ impl App {
 
     pub fn set_rows(&mut self, rows: u16) {
         self.rows = rows;
-        if self.picker.is_some() && rows < models::PICKER_FLOOR {
+        if (self.picker.is_some() || self.menu.is_some()) && rows < models::PICKER_FLOOR {
+            let critic = self.menu.is_some();
             self.close_overlay();
-            self.note_picker_floor();
+            self.note_menu_floor(if critic {
+                "/model critic NAME"
+            } else {
+                "/model NAME"
+            });
         }
     }
 
     pub fn note_picker_floor(&mut self) {
+        self.note_menu_floor("/model NAME");
+    }
+
+    pub fn note_menu_floor(&mut self, instead: &str) {
         self.transcript.aside_note(&format!(
-            "The picker needs {} rows; this terminal has {}. Use /model NAME.",
+            "The picker needs {} rows; this terminal has {}. Use {instead}.",
             models::PICKER_FLOOR,
             self.rows
         ));
@@ -771,6 +786,12 @@ impl App {
         }
     }
 
+    /// The lead has not finished the person's request. At a plan stop it is idle, but
+    /// what it sends next continues that request.
+    pub(crate) fn request_open(&self) -> bool {
+        self.busy || self.plan_prompt.lead_paused().is_some()
+    }
+
     pub fn on_live(&mut self, ev: LiveEvent) {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),
@@ -800,6 +821,9 @@ impl App {
             }
             LiveEvent::SpendChanged => {}
             LiveEvent::CriticNotice(notice) => self.transcript.aside_note(&notice),
+            LiveEvent::CriticCleared { critic, lead } => {
+                crate::commands::critic_cleared(self, &critic, &lead);
+            }
             LiveEvent::SnapshotUnavailable => {
                 self.transcript.aside_note(fusor_agent::changes::FALLBACK)
             }

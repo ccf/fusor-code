@@ -82,6 +82,13 @@ impl Rounds {
         }
     }
 
+    pub(crate) fn takeover_unseen(&self, tasks: impl Iterator<Item = TaskId>) {
+        let mut book = self.book();
+        for task in tasks {
+            book.observed.entry(task).or_default().gaps.critic_off = true;
+        }
+    }
+
     pub(crate) fn takeover_edited(&self, task: TaskId) {
         if let Some(observed) = self.book().observed.get(&task) {
             observed.edited();

@@ -184,7 +184,8 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
 - **Where your code is sent.** A trusted repository can choose a different provider
   or OpenRouter vendor without asking. Check both models and who pays in the
   opening chat or on stderr in `-p`. `/status` shows where code goes, and `/model`
-  asks before it sends the conversation somewhere new.
+  asks before it sends the conversation somewhere new. `/model critic` names the
+  destination and who pays without asking.
 - **Landings.** In a chat, accepted work lands in your tree as soon as it merges, unless
   something holds it. Only some flags hold a landing: a change to a protected file such as
   a CI workflow or a test, a removed test, a symlink, a mode change, a secret in a file's
@@ -272,8 +273,10 @@ To choose your own:
 - `--model` and `--sidekick-model` choose the lead and sidekick for one session by
   [short name or full ID](setup.md#model-names). With OpenAI access, for example,
   `fusor --model sol --sidekick-model luna` pairs GPT-6.2 Sol with GPT-6 Luna.
-- `/model` switches the lead during a chat. The sidekick stays the same for the whole
-  session.
+- `--critic-model` or `critic.model` in any of these files turns on the critic. Name a
+  model, or use `auto` to let Fusor pick a frontier model, from another provider if it can.
+- `/model` switches the lead during a chat, and `/model critic` the critic. The sidekick
+  stays the same for the whole session. `/model save` keeps the models for new sessions.
 - `--no-delegate` runs the lead alone.
 
 Each pair gets a profile. Fusor has built-in profiles for the three default pairs and a

@@ -13,7 +13,7 @@ use fusor_tools::envelope::Nonces;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
-use super::{Observations, Prepared, Report};
+use super::{Client, CriticRefused, Observations, Prepared, Report};
 
 #[derive(Default)]
 pub(crate) struct Book {
@@ -26,6 +26,10 @@ pub(crate) struct Book {
     prior_spend: Decimal,
     preloaded: Option<Preloaded>,
     pub(crate) lead: Option<fusor_protocol::ModelRef>,
+    /// The choice for the next review, shared by the lead and every task.
+    pub(crate) client: Option<Arc<Client>>,
+    /// The lead's request in progress was captured from its start.
+    covers_request: bool,
     turn: Option<CancellationToken>,
     // TaskReview returns advice inside the action result. Carry its delivery
     // metadata alongside that result, without parsing model-visible text.
@@ -62,6 +66,10 @@ enum Stage {
 }
 
 impl Book {
+    fn is_current(&self, client: &Arc<Client>) -> bool {
+        self.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, client))
+    }
+
     pub(crate) fn rebuild(log: &[LogRecord]) -> Self {
         let mut book = Self {
             prior_spend: crate::critic_costs(log).sum(),
@@ -167,9 +175,8 @@ impl Book {
         if !enabled && recovered.pending.is_empty() {
             return Ok(());
         }
-        if enabled {
-            recovered.restore_calls(store, lock.id(), &log, None);
-        }
+        // Even without a critic now, since a chat can still choose one.
+        recovered.restore_calls(store, lock.id(), &log, None);
         let model = self.lead.as_ref().unwrap_or(model);
         store.append(
             lock,
@@ -185,8 +192,15 @@ impl Book {
             log_start: (log.len(), offset),
         });
         recovered.lead = Some(model.clone());
-        *self = recovered;
+        self.restore(recovered);
         Ok(())
+    }
+
+    /// The log restores the rounds. The critic is this run's own choice.
+    fn restore(&mut self, recovered: Self) {
+        let client = self.client.take();
+        *self = recovered;
+        self.client = client;
     }
 
     pub(crate) fn preloaded_start(&self) -> Option<(usize, u64)> {
@@ -208,7 +222,7 @@ impl Book {
         // A clone may have advanced the log while we were rebuilding. Only
         // seed a freshly acquired lock from disk.
         if self.work.is_empty() {
-            *self = recovered;
+            self.restore(recovered);
         }
         self.close_interrupted(store, lock)
     }
@@ -320,12 +334,128 @@ impl Rounds {
         self.book().disabled
     }
 
-    pub(super) fn disable(&self, reason: &'static str) {
-        self.book().disabled = Some(reason);
+    /// As [`Self::disabled`], for a review that began with `client`. What stopped a
+    /// later choice does not stop it.
+    pub fn stopped(&self, client: &Arc<Client>) -> Option<&'static str> {
+        let book = self.book();
+        book.disabled.filter(|_| book.is_current(client))
     }
 
-    pub(crate) fn set_lead(&self, model: &fusor_protocol::ModelRef) {
-        self.book().lead = Some(model.clone());
+    /// Turn reviews off for this run. False once another choice has replaced `client`,
+    /// whose failure says nothing about the new one.
+    pub(super) fn disable(&self, client: &Arc<Client>, reason: &'static str) -> bool {
+        let mut book = self.book();
+        let current = book.is_current(client);
+        if current {
+            book.disabled = Some(reason);
+        }
+        current
+    }
+
+    /// The lead in use changed. Returns the critic this turned off, since a model
+    /// cannot review its own work. Recorded under the same lock as a choice, so the
+    /// last record is always the critic in use.
+    pub(crate) fn set_lead(
+        &self,
+        model: &fusor_protocol::ModelRef,
+    ) -> Result<Option<fusor_protocol::ModelRef>, StoreError> {
+        let mut book = self.book();
+        book.lead = Some(model.clone());
+        let Some(critic) = book
+            .client
+            .take_if(|c| fusor_provider::models::same_model(&c.model, model))
+        else {
+            return Ok(None);
+        };
+        let event = LogEvent::CriticChanged {
+            choice: "none".into(),
+            source: "lead change".into(),
+            model: None,
+            depth: Default::default(),
+            destination: None,
+            payer: None,
+        };
+        self.record(&mut book, event)?;
+        Ok(Some(critic.model.clone()))
+    }
+
+    /// Checked against the lead and installed under one lock, so neither a switch
+    /// nor an undo can slip in between.
+    pub(super) fn choose(
+        &self,
+        client: Option<Arc<Client>>,
+        event: LogEvent,
+    ) -> Result<(), CriticRefused> {
+        let mut book = self.book();
+        if let (Some(client), Some(lead)) = (&client, &book.lead)
+            && fusor_provider::models::same_model(&client.model, lead)
+        {
+            return Err(CriticRefused::IsLead);
+        }
+        self.record(&mut book, event)
+            .map_err(CriticRefused::Store)?;
+        book.client = client;
+        // What stopped the last critic says nothing about this one.
+        book.disabled = None;
+        Ok(())
+    }
+
+    /// Move a critic at `provider` to that client, keeping the choice. True when there
+    /// was one on other access.
+    pub(super) fn use_key(
+        &self,
+        provider: Arc<dyn fusor_provider::Provider>,
+        event: LogEvent,
+    ) -> Result<bool, StoreError> {
+        let mut book = self.book();
+        let Some(client) = book.client.clone().filter(|c| {
+            c.provider.id() == provider.id() && c.provider.access() != provider.access()
+        }) else {
+            return Ok(false);
+        };
+        self.record(&mut book, event)?;
+        book.client = Some(Arc::new(Client {
+            provider,
+            ..(*client).clone()
+        }));
+        book.disabled = None;
+        Ok(true)
+    }
+
+    pub fn client(&self) -> Option<Arc<Client>> {
+        self.book().client.clone()
+    }
+
+    pub(super) fn is_current(&self, client: &Arc<Client>) -> bool {
+        self.book().is_current(client)
+    }
+
+    /// The models of reviews already sent, including one waiting to retry.
+    pub(super) fn in_flight(&self) -> Vec<fusor_protocol::ModelRef> {
+        let mut models = Vec::new();
+        for review in self.book().work.values() {
+            if matches!(review.stage, Stage::InFlight | Stage::Retry)
+                && let Some((_, req)) = &review.last
+                && !models.contains(&req.model)
+            {
+                models.push(req.model.clone());
+            }
+        }
+        models
+    }
+
+    /// Rounds can outlive the critic that made them.
+    pub fn in_use(&self) -> bool {
+        let book = self.book();
+        book.client.is_some() || !book.work.is_empty()
+    }
+
+    pub(crate) fn cover_request(&self, covered: bool) {
+        self.book().covers_request = covered;
+    }
+
+    pub(super) fn covers_request(&self) -> bool {
+        self.book().covers_request
     }
 
     pub fn is_lead(&self, model: &fusor_protocol::ModelRef) -> bool {
@@ -545,7 +675,41 @@ impl Rounds {
         effort: Effort,
         limits: Limits,
     ) -> Result<Option<u64>, StoreError> {
+        self.claim_in(&mut self.book(), work, revision, p, access, effort, limits)
+    }
+
+    /// `None` when another choice replaced `client` first. Checked under the claim's own
+    /// lock, so a choice either comes before the send or finds it in flight.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn claim_for(
+        &self,
+        client: &Arc<Client>,
+        work: Work,
+        revision: Option<GitSha>,
+        p: &Prepared,
+        access: Access,
+        effort: Effort,
+        limits: Limits,
+    ) -> Result<Option<Option<u64>>, StoreError> {
         let mut book = self.book();
+        if !book.is_current(client) {
+            return Ok(None);
+        }
+        self.claim_in(&mut book, work, revision, p, access, effort, limits)
+            .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn claim_in(
+        &self,
+        book: &mut Book,
+        work: Work,
+        revision: Option<GitSha>,
+        p: &Prepared,
+        access: Access,
+        effort: Effort,
+        limits: Limits,
+    ) -> Result<Option<u64>, StoreError> {
         let Some(r) = book.work.get(&work) else {
             return Ok(None);
         };
@@ -560,7 +724,7 @@ impl Rounds {
         };
         let Some(message) = &p.message else {
             self.record(
-                &mut book,
+                book,
                 LogEvent::CriticSkipped {
                     work,
                     reason: p.notes.clone(),
@@ -601,7 +765,7 @@ impl Rounds {
             evidence_sha256: p.evidence_sha256.clone(),
             checks: p.checks.clone(),
         });
-        self.record(&mut book, LogEvent::CriticRequested { request })
+        self.record(book, LogEvent::CriticRequested { request })
             .map(Some)
     }
 

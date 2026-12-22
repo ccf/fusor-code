@@ -2603,6 +2603,13 @@ async fn a_crash_during_review_restores_private_history_without_releasing_or_res
 
 #[test]
 fn a_takeover_without_recoverable_observations_is_partial_even_between_requests() {
+    // Without a critic at launch, one chosen in chat still needs to know.
+    for (enabled, pending) in [(true, false), (false, false), (false, true)] {
+        check_lost_takeover_commands(enabled, pending);
+    }
+}
+
+fn check_lost_takeover_commands(enabled: bool, pending: bool) {
     use fusor_agent::critic::Client;
     use fusor_git::fusorignore::SessionIgnore;
     use fusor_protocol::journal::JournalEntry;
@@ -2637,11 +2644,30 @@ fn a_takeover_without_recoverable_observations_is_partial_even_between_requests(
             },
         )
         .unwrap();
+    if pending {
+        // A review was cut off, which the next run settles without a critic too.
+        let blob = fusor_protocol::BlobRef {
+            sha256: "0".repeat(64),
+            len: 1,
+        };
+        let request = json!({
+            "lead_session":id.to_string(), "work":{"request":{"seq":1,"block":0}}, "round":1,
+            "attempt":1, "depth":"context", "limits":fusor_protocol::critic::Limits::default(),
+            "context_percent":75, "window":1000, "effort":"high", "model":cfg().model,
+            "route":"anthropic", "access":"metered", "omissions":"", "instructions":blob,
+            "message":blob, "content_sha256":"c", "evidence_sha256":"e",
+        });
+        let event = LogEvent::CriticRequested {
+            request: serde_json::from_value(request).unwrap(),
+        };
+        e.store.append(session.lock(), &event).unwrap();
+    }
     drop(session);
-    let created = CreatedSession::reopen(&e.store, &id)
+    let mut created = CreatedSession::reopen(&e.store, &id)
         .unwrap()
-        .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, true)
-        .with_critic(Client {
+        .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, enabled);
+    if enabled {
+        created = created.with_critic(Client {
             provider: Arc::new(FakeProvider::default()),
             model: cfg().model,
             ignore: Arc::new(
@@ -2651,6 +2677,7 @@ fn a_takeover_without_recoverable_observations_is_partial_even_between_requests(
             context_percent: 75,
             limits: Default::default(),
         });
+    }
     let shared = created
         .task_critic(e.store.clone(), Arc::default(), true)
         .unwrap()
@@ -2668,7 +2695,7 @@ mod context_resume {
     use super::*;
     use fusor_agent::{
         HeldProvider, Inbox, LeadEvent, LiveEvent, Pause, SafePoint,
-        critic::{Client, Depth},
+        critic::{Client, CriticSwitch, Depth},
     };
     use fusor_git::fusorignore::SessionIgnore;
 
@@ -3024,10 +3051,11 @@ mod context_resume {
         // The message that continues the request is part of its goal, so the
         // review no longer covers the same request. That holds even when the
         // lead repeats its answer.
-        for (depth, answer) in [
-            (Depth::Context, "same answer"),
-            (Depth::Context, "another answer"),
-            (Depth::Diff, "same answer"),
+        for (depth, answer, changed) in [
+            (Depth::Context, "same answer", false),
+            (Depth::Context, "another answer", false),
+            (Depth::Context, "same answer", true),
+            (Depth::Diff, "same answer", false),
         ] {
             let e = env();
             fs::remove_dir(e.root.join(".git")).unwrap();
@@ -3050,6 +3078,11 @@ mod context_resume {
             after.live = Some(tx);
             after.inbox = next("one more thing");
             let mut resumed = Session::resume(after, cfg()).unwrap();
+            // A critic chosen in chat before the request continues.
+            let other = Arc::new(FakeProvider::new(vec![end(r#"{"findings":[]}"#)]));
+            if changed {
+                choose(&e, &resumed.critic_switch(), Some(other.clone()));
+            }
             resumed
                 .run("continue".into(), CancellationToken::new())
                 .await;
@@ -3064,8 +3097,13 @@ mod context_resume {
             let dropped = shown.iter().filter(|line| *line == DROPPED);
             assert_eq!(dropped.count(), 1, "{shown:?}");
             // The new request has its own review, unless nothing changed.
-            let sends = if depth == Depth::Diff { 1 } else { 2 };
+            let sends = if depth == Depth::Diff || changed {
+                1
+            } else {
+                2
+            };
             assert_eq!(critic.requests().len(), sends, "{shown:?}");
+            assert_eq!(other.requests().len(), usize::from(changed), "{shown:?}");
             let released = |text: &str| {
                 events(&e.store, &id)
                     .iter()
@@ -3073,6 +3111,79 @@ mod context_resume {
                     .count()
             };
             assert_eq!(released(answer), 1);
+        }
+    }
+
+    fn choose(e: &Env, switch: &CriticSwitch, provider: Option<Arc<FakeProvider>>) {
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let client = provider.map(|provider| {
+            Arc::new(Client {
+                depth: Depth::default(),
+                model: ModelRef {
+                    provider: ProviderId::Anthropic,
+                    model: "claude-fable-5-2".into(),
+                },
+                provider,
+                ignore: Arc::new(ignore),
+                context_percent: 75,
+                limits: Default::default(),
+            })
+        });
+        let event = LogEvent::CriticChanged {
+            choice: "session".into(),
+            source: "session".into(),
+            model: client.as_ref().map(|c| c.model.clone()),
+            depth: Depth::default(),
+            destination: None,
+            payer: None,
+        };
+        switch.set(client, event).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_critic_turned_off_before_a_resumed_request_later_starts_afresh() {
+        let e = env();
+        fs::remove_dir(e.root.join(".git")).unwrap();
+        let critic = Arc::new(FakeProvider::new(vec![end(r#"{"findings":[]}"#)]));
+        let created = new_review_lead(&e);
+        let id = *created.id();
+        let (before, _) = configured(&e, &critic, created, vec![]);
+        stopped_during(&e, before, vec![write_b()]).await;
+        let write_c = tool_use("c", "Write", json!({"file_path":"c.txt","content":"new\n"}));
+        let script = vec![
+            end("continued"),
+            turn(vec![write_c], StopReason::ToolUse),
+            end("reviewed"),
+        ];
+        let lead = Arc::new(HeldProvider::new(script));
+        let (mut after, _) = configured(&e, &critic, reopen(&e, &id), vec![]);
+        after.provider = lead.clone();
+        after.inbox = next("another goal");
+        let mut resumed = Session::resume(after, cfg()).unwrap();
+        choose(&e, &resumed.critic_switch(), None);
+        let switch = resumed.critic_switch();
+        let run = resumed.run("continue".into(), CancellationToken::new());
+        tokio::join!(run, async {
+            lead.wait_for(0).await;
+            choose(&e, &switch, Some(critic.clone()));
+            for _ in 0..3 {
+                lead.release();
+            }
+        });
+        assert_eq!(critic.requests().len(), 1);
+        let sent = last_sent(&critic);
+        assert!(
+            sent.contains("another goal") && sent.contains("+new"),
+            "{sent}"
+        );
+        for old in [
+            "verify",
+            "continue",
+            "b.txt",
+            "Snapshot unavailable",
+            "resume",
+        ] {
+            assert!(!sent.contains(old), "{old}: {sent}");
         }
     }
 

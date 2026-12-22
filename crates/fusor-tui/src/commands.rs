@@ -6,20 +6,21 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use fusor_agent::critic::{CriticRefused, CriticSwitch};
 use fusor_agent::{AccessSwitch, ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::critic::Depth;
 use fusor_protocol::journal::JournalEntry;
-use fusor_protocol::{Access, ModelRef, ProviderId};
-use fusor_provider::models::parse_model_ref;
+use fusor_protocol::{Access, LogEvent, ModelRef, ProviderId};
+use fusor_provider::models::{parse_model_ref, same_model};
 use fusor_provider::{Destination, Provider};
 use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::app::App;
-use crate::models::{PICKER_FLOOR, Picker, Warning};
+use crate::models::{Menu, PICKER_FLOOR, Picker, Warning};
 use crate::status::SANDBOX;
-use crate::{CriticChoice, CriticRole, OpenAiLabel, TuiText};
+use crate::{CriticChoice, CriticRole, InUse, ModelRoles, OpenAiLabel, TuiText};
 
 pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
@@ -46,6 +47,10 @@ pub struct Controls {
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
     pub critic: CriticChoice,
+    /// What was asked for, for `/model save`: a full reference, `auto` or `none`.
+    pub critic_choice: Option<String>,
+    pub critic_switch: CriticSwitch,
+    pub roles: Arc<dyn ModelRoles>,
     pub delegation_off: Option<String>,
     pub profile: String,
     pub text: TuiText,
@@ -63,6 +68,16 @@ impl Controls {
             OpenAiLabel::Key
         } else {
             self.providers.openai_label
+        }
+    }
+
+    /// Who pays for a model launch allows. The person's answer to the plan prompt
+    /// moved every direct OpenAI role.
+    pub(crate) fn access_for(&self, model: &ModelRef) -> Access {
+        if model.provider == ProviderId::OpenAi && self.openai_label() == OpenAiLabel::Plan {
+            Access::Plan
+        } else {
+            Access::Metered
         }
     }
 
@@ -121,7 +136,8 @@ pub const COMMANDS: [(&str, &str); 13] = [
     (
         "/model",
         "[name] choose the lead's model from a list, or switch to NAME: at once inside its \
-         destination, from the next turn at another",
+         destination, from the next turn at another. /model critic [name] chooses the critic, \
+         and /model save keeps your models for new sessions",
     ),
     (
         "/permissions",
@@ -129,7 +145,10 @@ pub const COMMANDS: [(&str, &str); 13] = [
     ),
     ("/cost", "what the session has spent so far, per model"),
     ("/stats", "this session's usage and cost per model"),
-    ("/status", "model, context, spend, mode and where code goes"),
+    (
+        "/status",
+        "model, critic, context, spend, mode and where code goes",
+    ),
     ("/sidekick", "bring back the ChatGPT plan prompt"),
     ("/land", "list the landings, and why any is held"),
     ("/clear", "end this session and start a new one"),
@@ -264,11 +283,23 @@ fn model(app: &mut App, arg: &str) {
         }
         return;
     }
+    let (word, rest) = arg
+        .split_once(char::is_whitespace)
+        .map_or((arg, ""), |(word, rest)| (word, rest.trim()));
+    match word {
+        "critic" => return critic(app, rest),
+        "save" if rest.is_empty() => return save(app),
+        "save" => {
+            app.notice = Some("nothing saved: type /model save, then choose where".into());
+            return;
+        }
+        _ => {}
+    }
     let parsed = parse_model_ref(arg, &|var| ctl.model_aliases.get(var).cloned());
     // A plus joins two models in a later form, unless it is in the id of a priced model.
     let priced = |m: &ModelRef| ctl.switch.prices().lookup_ref(m).is_some();
     let pair = arg.contains('+') && !parsed.as_ref().is_ok_and(priced);
-    if matches!(arg.split_whitespace().next(), Some("save" | "sidekick")) || pair {
+    if matches!(arg.split_whitespace().next(), Some("sidekick")) || pair {
         app.notice = Some("not available in this build".into());
         return;
     }
@@ -280,6 +311,178 @@ fn model(app: &mut App, arg: &str) {
         }
     };
     change_model(app, next);
+}
+
+fn open_menu(app: &mut App, menu: Menu) {
+    app.plan_prompt.leave_front();
+    app.menu = Some(menu);
+    app.wait_out_enter();
+}
+
+/// Works without delegation: the critic also reviews the lead's own work.
+fn critic(app: &mut App, name: &str) {
+    if !name.is_empty() {
+        return change_critic(app, name);
+    }
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
+    if let Some(source) = ctl.roles.fixed() {
+        return refuse_critic(app, fixed_by(&source));
+    }
+    if app.rows < PICKER_FLOOR {
+        return app.note_menu_floor("/model critic NAME");
+    }
+    let menu = Menu::critic(ctl);
+    open_menu(app, menu);
+}
+
+fn fixed_by(source: &str) -> String {
+    format!("{source} sets it for this session")
+}
+
+fn refuse_critic(app: &mut App, why: impl std::fmt::Display) {
+    let text = format!("critic not changed: {why}");
+    match &mut app.menu {
+        Some(menu) => menu.refusal = Some(text),
+        None => app.notice = Some(text),
+    }
+}
+
+/// The same change for a typed name and a pick, with no question: the rows it writes
+/// say where code goes before the next review sends any.
+pub(crate) fn change_critic(app: &mut App, name: &str) {
+    let open = app.request_open();
+    let Some(ctl) = &mut app.ctl else {
+        return no_session(app);
+    };
+    if let Some(source) = ctl.roles.fixed() {
+        return refuse_critic(app, fixed_by(&source));
+    }
+    let next = ctl.waiting();
+    let picked = ctl
+        .roles
+        .choose(name, &ctl.model, next.as_ref(), ctl.openai_key.clone());
+    let pick = match picked {
+        Ok(pick) => pick,
+        Err(why) => return refuse_critic(app, why),
+    };
+    let model = pick.choice.active().map(|c| c.model.clone());
+    if let (Some(model), Some(next)) = (&model, next)
+        && same_model(model, &next)
+    {
+        let why = format!(
+            "{} becomes the lead from the {}, and a model cannot review its own work",
+            crate::model_name(model),
+            ctl.change_time(&next)
+        );
+        return refuse_critic(app, why);
+    }
+    let LogEvent::CriticChanged { choice, .. } = &pick.event else {
+        return refuse_critic(app, "the choice could not be recorded");
+    };
+    let choice = choice.clone();
+    let before = ctl.critic_switch.model();
+    if ctl.critic_choice.as_ref() == Some(&choice)
+        && before == model
+        && ctl.critic_switch.access() == pick.choice.active().map(|c| c.access)
+        && ctl.critic_switch.stopped().is_none()
+    {
+        let now = model.as_ref().map_or("off".into(), crate::model_name);
+        app.transcript.aside_note(&format!("critic: already {now}"));
+        return app.close_overlay();
+    }
+    // Read first: from here on, a new request takes up the choice.
+    let later = ctl.reviews_later(open);
+    if let Err(refused) = ctl.critic_switch.set(pick.client, pick.event) {
+        let why = match refused {
+            CriticRefused::IsLead => format!(
+                "{} is the lead, and a model cannot review its own work",
+                model.as_ref().map_or_else(String::new, crate::model_name)
+            ),
+            CriticRefused::Store(e) => format!("the choice could not be recorded: {e}"),
+        };
+        return refuse_critic(app, why);
+    }
+    ctl.critic = pick.choice;
+    ctl.critic_choice = Some(choice);
+    let mut lines: Vec<String> = pick.note.into_iter().collect();
+    lines.push(match &ctl.critic {
+        CriticChoice::Off(source) => format!("Critic    None  {source}"),
+        CriticChoice::Active(role) => role.row(),
+    });
+    lines.push(format!("sending code to {}", ctl.destinations(&ctl.model)));
+    // A task's review can be on its way while the lead is idle.
+    for sent in ctl.critic_switch.in_flight() {
+        if Some(&sent) != model.as_ref() {
+            lines.push(format!(
+                "A review already sent finishes on {}.",
+                crate::model_name(&sent)
+            ));
+        }
+    }
+    if model.is_some() {
+        lines.extend(later.map(str::to_owned));
+    }
+    app.transcript.aside_note(&lines.join("\n"));
+    app.close_overlay();
+}
+
+/// The session found the critic's model leading, after a switch or an undo.
+pub(crate) fn critic_cleared(app: &mut App, critic: &ModelRef, lead: &ModelRef) {
+    let Some(ctl) = &mut app.ctl else { return };
+    let mut line = format!(
+        "Critic off. {} is the lead now, and a model cannot review its own work.",
+        crate::model_name(lead)
+    );
+    // Another critic may have been chosen before this was read.
+    if let Some(model) = ctl.critic_switch.model() {
+        line = format!(
+            "{} was turned off as the critic when it became the lead. The critic is {}.",
+            crate::model_name(critic),
+            crate::model_name(&model)
+        );
+    } else {
+        ctl.critic = CriticChoice::Off("lead change".into());
+        ctl.critic_choice = Some("none".into());
+        line.push_str(&match ctl.roles.fixed() {
+            Some(source) => format!(" {source} set it, so it stays off for this session."),
+            None => " Choose another with /model critic.".into(),
+        });
+    }
+    app.transcript.aside_note(&line);
+}
+
+/// Shows every change before asking where to write it.
+fn save(app: &mut App) {
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
+    if app.rows < PICKER_FLOOR {
+        return app.note_menu_floor("fusor setup or fusor init");
+    }
+    let offers = ctl.roles.save(&InUse {
+        lead: ctl.model.clone(),
+        sidekick: ctl.sidekick.clone(),
+        critic: ctl.critic_choice.clone(),
+    });
+    let mut lines = Vec::new();
+    for offer in &offers {
+        if let Ok(changes) = &offer.lines {
+            lines.push(format!("{} · {}", offer.label, offer.file));
+            lines.extend(changes.iter().map(|line| format!("  {line}")));
+        }
+    }
+    if let Some(next) = ctl.waiting() {
+        lines.push(format!(
+            "The change to {} has not happened yet, so it is not included.",
+            crate::model_name(&next)
+        ));
+    }
+    if !lines.is_empty() {
+        app.transcript.aside_note(&lines.join("\n"));
+    }
+    open_menu(app, Menu::save(offers));
 }
 
 /// Why a change was not asked for. An open picker shows it itself, on its detail line,
@@ -419,6 +622,12 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
     } else {
         format!("model: already {next}")
     };
+    let note = match ctl.critic_switch.model() {
+        Some(critic) if next != ctl.model && same_model(&critic, &next) => {
+            format!("{note} It is also your critic, so the critic turns off then.")
+        }
+        _ => note,
+    };
     app.transcript.aside_note(&note);
     app.close_overlay();
 }
@@ -520,19 +729,97 @@ fn stats(app: &mut App) {
     notes(app, &lines);
 }
 
+pub(crate) fn payer(access: Access) -> &'static str {
+    match access {
+        Access::Metered => "API key",
+        Access::Plan => "ChatGPT plan",
+    }
+}
+
 impl CriticRole {
+    /// As the opening chat's row has it.
+    fn row(&self) -> String {
+        let name = crate::model_name(&self.model);
+        let destination = crate::sent_to(&Destination::of(&self.model));
+        let payer = payer(self.access);
+        format!("Critic    {name}  {}  {destination} {payer}", self.source)
+    }
+
     fn status(&self) -> String {
         let name = crate::model_name(&self.model);
         let destination = crate::sent_to(&Destination::of(&self.model));
-        let payer = match self.access {
-            Access::Metered => "API key",
-            Access::Plan => "ChatGPT plan",
-        };
+        let payer = payer(self.access);
         let depth = match self.depth {
             Depth::Context => "context",
             Depth::Diff => "diff",
         };
         format!("Critic: {name} · {destination} {payer} · {depth}")
+    }
+}
+
+impl Controls {
+    /// The critic with the payer its next review would use.
+    fn critic_role(&self) -> Option<CriticRole> {
+        let mut role = self.critic.active()?.clone();
+        if let Some(access) = self.critic_switch.access() {
+            role.access = access;
+        }
+        Some(role)
+    }
+
+    /// Move a direct OpenAI critic to the key as well. The choice and its source stay,
+    /// so a resume or `/model save` sees no new choice. Returns a line to show when this
+    /// starts a critic that had stopped on the plan. `open` is [`App::request_open`].
+    pub(crate) fn critic_to_key(
+        &self,
+        key: Arc<dyn Provider>,
+        open: bool,
+    ) -> Result<Option<String>, String> {
+        let (Some(role), Some(choice)) = (self.critic.active(), &self.critic_choice) else {
+            return Ok(None);
+        };
+        let stopped = self.critic_switch.stopped().is_some();
+        let later = self.reviews_later(open);
+        let event = LogEvent::CriticChanged {
+            choice: choice.clone(),
+            source: role.source.clone(),
+            model: Some(role.model.clone()),
+            depth: role.depth,
+            destination: Some(crate::sent_to(&Destination::of(&role.model))),
+            payer: Some(key.access()),
+        };
+        let moved = self.critic_switch.use_key(key, event);
+        let moved = moved.map_err(|e| e.to_string())?;
+        Ok((moved && stopped).then(|| {
+            let name = crate::model_name(&role.model);
+            let mut line = format!("The critic is on again: {name} · OpenAI API key.");
+            if let Some(later) = later {
+                line.push('\n');
+                line.push_str(later);
+            }
+            line
+        }))
+    }
+
+    /// What to say when a critic turned on now cannot review the request in progress.
+    fn reviews_later(&self, open: bool) -> Option<&'static str> {
+        (open && !self.critic_switch.covers_request()).then_some(
+            "The critic reviews the lead's own work from your next request, so it sees \
+             every change.",
+        )
+    }
+
+    fn destinations(&self, lead: &ModelRef) -> String {
+        // Nothing goes to a critic that has stopped for this run.
+        let critic = self
+            .critic_role()
+            .filter(|_| self.critic_switch.stopped().is_none());
+        (self.text.destinations)(
+            lead,
+            self.sidekick.as_ref(),
+            self.openai_label(),
+            critic.as_ref(),
+        )
     }
 }
 
@@ -570,32 +857,15 @@ fn status(app: &mut App) {
     if app.panel.scouts > 0 {
         lines.push(format!("active scouts: {}", app.panel.scouts));
     }
-    let label = ctl.openai_label();
-    let critic = match &ctl.critic {
-        CriticChoice::Off(source) => {
-            lines.push(format!("Critic    None      {source}"));
-            None
-        }
-        CriticChoice::Active(role) => {
-            let mut role = role.clone();
-            // Confirming a plan-to-key switch changes every direct OpenAI role.
-            if role.model.provider == ProviderId::OpenAi {
-                role.access = match label {
-                    OpenAiLabel::Plan => Access::Plan,
-                    OpenAiLabel::Key | OpenAiLabel::Plain => Access::Metered,
-                };
-            }
-            lines.push(role.status());
-            Some(role)
-        }
-    };
+    lines.push(match (ctl.critic_role(), ctl.critic_switch.stopped()) {
+        (None, _) => "Critic: Off".into(),
+        (Some(_), Some(why)) => format!("Critic: Off ({why})"),
+        (Some(role), None) => role.status(),
+    });
     lines.push(SANDBOX.into());
-    let destinations = |lead: &ModelRef| {
-        (ctl.text.destinations)(lead, ctl.sidekick.as_ref(), label, critic.as_ref())
-    };
-    lines.push(format!("code goes to: {}", destinations(&ctl.model)));
+    lines.push(format!("code goes to: {}", ctl.destinations(&ctl.model)));
     if let Some(next) = waiting.filter(|m| Destination::of(m) != Destination::of(&ctl.model)) {
-        lines.push(format!("code will go to: {}", destinations(&next)));
+        lines.push(format!("code will go to: {}", ctl.destinations(&next)));
     }
     lines.extend(crate::plan_prompt::status_lines(app));
     notes(app, &lines);

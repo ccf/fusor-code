@@ -992,7 +992,6 @@ async fn forms_of_later_steps_answer_not_available_in_this_build() {
     c.draw().unwrap();
     let before = c.committed();
     for command in [
-        "/model save",
         "/model sidekick",
         "/model sidekick haiku",
         "/model opus+luna",
@@ -1384,7 +1383,8 @@ async fn key_help_and_completion_are_unchanged() {
         (
             "/model",
             "[name] choose the lead's model from a list, or switch to NAME: at once inside its \
-             destination, from the next turn at another",
+             destination, from the next turn at another. /model critic [name] chooses the critic, \
+             and /model save keeps your models for new sessions",
         ),
         (
             "/permissions",
@@ -1392,7 +1392,10 @@ async fn key_help_and_completion_are_unchanged() {
         ),
         ("/cost", "what the session has spent so far, per model"),
         ("/stats", "this session's usage and cost per model"),
-        ("/status", "model, context, spend, mode and where code goes"),
+        (
+            "/status",
+            "model, critic, context, spend, mode and where code goes",
+        ),
         ("/land", "list the landings, and why any is held"),
         ("/clear", "end this session and start a new one"),
         ("/resume", "end this session and pick one to continue"),
@@ -1495,10 +1498,7 @@ async fn status_names_the_critic_even_without_delegation() {
         }
         let mut c = chat(l);
         c.send("/status");
-        assert!(has(
-            &c.committed(),
-            &format!("Critic    None      {source}")
-        ));
+        assert!(c.committed().iter().any(|l| l.trim() == "Critic: Off"));
         assert!(fake.requests().is_empty());
         c.quit().await;
     }

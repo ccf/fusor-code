@@ -191,9 +191,9 @@ pub struct CreatedSession {
     /// All holders of this lock must claim from the same set of rounds.
     reviews: Arc<Mutex<crate::critic::Book>>,
     critic_choice: Option<Box<LogEvent>>,
-    critic: Option<Arc<crate::critic::Client>>,
     rounds: u8,
-    snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState)>,
+    /// Where to capture from, and whether to from the first request.
+    snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState, bool)>,
     skills: Option<fusor_config::skills::SkillCatalog>,
     id: SessionId,
     lock: Arc<LiveLock>,
@@ -213,7 +213,6 @@ impl CreatedSession {
             snapshots: None,
             reviews: Arc::default(),
             critic_choice: None,
-            critic: None,
             rounds: 1,
         })
     }
@@ -234,7 +233,6 @@ impl CreatedSession {
             snapshots: None,
             reviews: Arc::default(),
             critic_choice: None,
-            critic: None,
             rounds: 1,
         })
     }
@@ -258,28 +256,27 @@ impl CreatedSession {
             snapshots: None,
             reviews: Arc::default(),
             critic_choice: None,
-            critic: None,
             rounds: 1,
         })
     }
 
-    /// Snapshot discovery is lazy and independent of the delegation decision.
+    /// Snapshot discovery is lazy and independent of the delegation decision. Unless
+    /// `selected`, nothing is captured until a chat chooses a critic.
     pub fn with_snapshots(
         mut self,
         paths: fusor_config::ConfigPaths,
         trust: fusor_config::TrustState,
         selected: bool,
     ) -> Self {
-        self.snapshots =
-            (selected && self.meta.parent.is_none() && self.meta.role == AgentRole::Lead)
-                .then_some((paths, trust));
+        self.snapshots = (self.meta.parent.is_none() && self.meta.role == AgentRole::Lead)
+            .then_some((paths, trust, selected));
         self
     }
 
     /// Attach the checked review client to a lead with request snapshots.
-    pub fn with_critic(mut self, client: impl Into<Arc<crate::critic::Client>>) -> Self {
+    pub fn with_critic(self, client: impl Into<Arc<crate::critic::Client>>) -> Self {
         if self.snapshots.is_some() {
-            self.critic = Some(client.into());
+            guard(&self.reviews).client = Some(client.into());
         }
         self
     }
@@ -305,16 +302,13 @@ impl CreatedSession {
         resuming: bool,
     ) -> Result<Option<crate::critic::TaskCritic>, StoreError> {
         if resuming {
-            guard(&self.reviews).preload(
-                &store,
-                &self.lock,
-                &self.meta.model,
-                self.critic.is_some(),
-            )?;
+            let mut book = guard(&self.reviews);
+            let enabled = book.client.is_some();
+            book.preload(&store, &self.lock, &self.meta.model, enabled)?;
         }
-        let Some(client) = &self.critic else {
+        if self.snapshots.is_none() {
             return Ok(None);
-        };
+        }
         let rounds = Arc::new(crate::critic::Rounds::new(
             store,
             self.lock.clone(),
@@ -324,7 +318,6 @@ impl CreatedSession {
             vec![],
         ));
         Ok(Some(crate::critic::TaskCritic {
-            client: client.clone(),
             rounds,
             allowance: self.rounds,
         }))
@@ -650,9 +643,17 @@ pub struct Session {
     held_answer: Option<(u64, String)>,
     /// What the current tool call did, for the log and a later resume.
     called: Option<Call>,
+    /// The current command started with no critic, so nothing recorded it.
+    unseen: bool,
+    /// The critic when the request in progress began. Its answer is held for review,
+    /// which reads the choice again.
     critic: Option<Arc<crate::critic::Client>>,
     rounds: u8,
+    /// Whether the lead's tools offer the review actions.
+    review_tool: bool,
     changes: Option<Tracker>,
+    /// Waits here while there is no critic, for a choice made in chat.
+    idle_changes: Option<Tracker>,
     skills: Option<LeadSkills>,
     provider: Arc<dyn Provider>,
     access: AccessSwitch,
@@ -801,7 +802,6 @@ impl Session {
             skills: catalog,
             snapshots,
             critic_choice,
-            critic,
             rounds,
             reviews,
             ..
@@ -902,7 +902,7 @@ impl Session {
             None
         };
         let (resumed, mut replay) = (resumed.is_some(), resumed.unwrap_or_default());
-        let interrupted = {
+        let (interrupted, critic) = {
             let mut book = guard(&reviews);
             if !resumed || book.preloaded_start().is_none() {
                 deps.store.append(&lock, &start)?;
@@ -915,7 +915,8 @@ impl Session {
             if let Some(event) = critic_choice {
                 deps.store.append(&lock, &event)?;
             }
-            interrupted
+            book.lead = Some(cfg.model.clone());
+            (interrupted, book.client.clone())
         };
         let unanswered = replay.unanswered();
         let mut system = deps
@@ -935,9 +936,30 @@ impl Session {
         if resumed {
             replay.restore_skill_prefix(&mut system);
         }
+        let capture = snapshots
+            .as_ref()
+            .is_some_and(|(_, _, selected)| *selected || critic.is_some());
+        let tracker = snapshots
+            .filter(|_| cfg.role == AgentRole::Lead)
+            .map(|(paths, trust, _)| {
+                Tracker::new(
+                    paths,
+                    trust,
+                    lock.id().to_string(),
+                    scanner.clone(),
+                    // A critic chosen later starts afresh.
+                    replay.active.filter(|_| capture),
+                )
+            });
+        let (changes, idle_changes) = if capture {
+            (tracker, None)
+        } else {
+            (None, tracker)
+        };
         let mut session = Self {
             held_answer: None,
             called: None,
+            unseen: false,
             reviews: Arc::new(crate::critic::Rounds::new(
                 deps.store.clone(),
                 lock.clone(),
@@ -946,19 +968,11 @@ impl Session {
                 nonces,
                 interrupted,
             )),
+            review_tool: critic.is_some(),
             critic,
             rounds,
-            changes: snapshots
-                .filter(|_| cfg.role == AgentRole::Lead)
-                .map(|(paths, trust)| {
-                    Tracker::new(
-                        paths,
-                        trust,
-                        lock.id().to_string(),
-                        scanner.clone(),
-                        replay.active,
-                    )
-                }),
+            changes,
+            idle_changes,
             skills,
             prefix_len: size::prefix_len(&system, &specs),
             system,
@@ -1153,6 +1167,11 @@ impl Session {
         self.access.clone()
     }
 
+    /// A handle for changing this session's critic while it runs.
+    pub fn critic_switch(&self) -> crate::critic::CriticSwitch {
+        crate::critic::CriticSwitch(self.reviews.clone())
+    }
+
     /// Reads the directory the tools resolve relative paths against while the session runs.
     pub fn tool_cwd(&self) -> Arc<dyn Fn() -> PathBuf + Send + Sync> {
         let cwd = self.ctx.cwd.clone();
@@ -1342,9 +1361,7 @@ impl Session {
         undone: Option<ErrorClass>,
     ) -> Result<(), StoreError> {
         let from = std::mem::replace(&mut self.cfg.model, request.model);
-        if self.critic.is_some() {
-            self.reviews.set_lead(&self.cfg.model);
-        }
+        let conflict = self.reviews.set_lead(&self.cfg.model)?;
         self.background.destination += 1;
         let old_provider = self.switch_provider(request.provider);
         self.discard_stale()?;
@@ -1383,6 +1400,12 @@ impl Session {
             to: self.cfg.model.clone(),
             undone,
         });
+        if let Some(critic) = conflict {
+            self.show(LiveEvent::CriticCleared {
+                critic,
+                lead: self.cfg.model.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -1508,7 +1531,56 @@ impl Session {
         });
     }
 
+    /// Take up a choice made in chat, before this request's starting point is captured.
+    /// One made later waits for the next request, so a review never misses earlier work.
+    fn adopt_critic(&mut self) {
+        let chosen = self
+            .reviews
+            .client()
+            .filter(|_| self.reviews.disabled().is_none());
+        if chosen.is_some() {
+            if self.changes.is_none() {
+                self.changes = self.idle_changes.take();
+            }
+            self.offer_review_tool();
+        } else if self.critic.is_some() {
+            self.idle_changes = self.changes.take();
+            if let Some(changes) = &mut self.idle_changes {
+                changes.forget_recovery();
+            }
+        }
+        self.reviews
+            .cover_request(chosen.is_some() && self.changes.is_some());
+        self.critic = chosen;
+    }
+
+    /// A takeover's review can use a critic chosen during this request, so its commands
+    /// are recorded from then on.
+    fn reviewer(&self) -> Option<Arc<crate::critic::Client>> {
+        self.critic.clone().or_else(|| self.reviews.client())
+    }
+
+    /// The tools stay as they are when the critic goes off, to keep the cached prefix.
+    fn offer_review_tool(&mut self) {
+        if std::mem::replace(&mut self.review_tool, true) {
+            return;
+        }
+        let mut fresh = self.tools.specs();
+        for spec in &mut self.specs {
+            if let Some(i) = fresh.iter().position(|s| s.name == spec.name) {
+                *spec = fresh.swap_remove(i);
+            }
+        }
+        if let Some(tool) = self.specs.iter_mut().find(|s| s.name == "TaskReview") {
+            crate::prompt::extend_review_tool(tool, self.rounds);
+        } else {
+            self.specs.push(crate::prompt::review_tool(self.rounds));
+        }
+        self.prefix_len = size::prefix_len(&self.system, &self.specs);
+    }
+
     async fn begin_request(&mut self) -> Option<&'static str> {
+        self.adopt_critic();
         if let Some(changes) = &mut self.changes
             && changes
                 .start(
@@ -1532,6 +1604,7 @@ impl Session {
         if let Some(changes) = &mut self.changes {
             changes.release(&mut self.ctx).await;
         }
+        self.reviews.cover_request(false);
     }
 
     async fn drive(
@@ -2129,10 +2202,7 @@ impl Session {
             None => cancel.child_token(),
         };
         self.ctx.cancel = self.turn.clone();
-        if self.critic.is_some() {
-            self.reviews.set_turn(self.turn.clone());
-            self.reviews.set_lead(&self.cfg.model);
-        }
+        self.reviews.set_turn(self.turn.clone());
     }
 
     /// Adds `events` to the next user message, after its tool results.
@@ -2389,15 +2459,13 @@ impl Session {
             let skill_activation = self.save_skill_activation(first_pending)?;
             // Without a record, a resume reports that a command is missing. An
             // interrupted command leaves its own record once it has started.
-            let call = self.called.take().or_else(|| {
-                (name == "Bash" && (!interrupted || self.changes.is_some()))
-                    .then_some(Call::Unrelated)
-            });
+            let unseen = std::mem::take(&mut self.unseen);
+            let call = self
+                .called
+                .take()
+                .or_else(|| (name == "Bash" && !unseen).then_some(Call::Unrelated));
             if let Some(call) = call
-                && self
-                    .critic
-                    .as_ref()
-                    .is_some_and(|c| c.depth == Depth::Context)
+                && self.reviewer().is_some_and(|c| c.depth == Depth::Context)
             {
                 self.log(&LogEvent::CriticCall {
                     id: id.clone(),
@@ -2596,7 +2664,7 @@ impl Session {
             return Ok(Some(self.finish_tool(name, out, false)?));
         }
         if name == "TaskReview"
-            && self.critic.is_some()
+            && self.review_tool
             && input.get("task").is_none()
             && matches!(input["action"].as_str(), Some("skip_critic" | "fixed"))
         {
@@ -2639,13 +2707,21 @@ impl Session {
         let envelopes = cfg!(debug_assertions) && self.envelopes(name, input);
         // A policy or the file itself can change during an approval wait.
         // Arm only this call. Bash samples its inputs just before spawning.
-        if name == "Bash" && self.changes.is_some() {
-            self.ctx
-                .record_bash(self.overlay.apply(&self.policy, self.task));
+        if name == "Bash" {
+            self.unseen = self.changes.is_none() && self.reviewer().is_none();
+            if self.unseen {
+                let roots = takeover_roots(&policy);
+                self.reviews
+                    .takeover_unseen(roots.iter().filter_map(|r| task_of(r)));
+            } else {
+                self.ctx
+                    .record_bash(self.overlay.apply(&self.policy, self.task));
+            }
         }
         let landed = self.inbox.as_ref().and_then(|i| i.landed_through());
-        let takeover =
-            self.critic.is_some() && name == "TaskReview" && input["action"] == "finish_takeover";
+        let takeover = name == "TaskReview"
+            && input["action"] == "finish_takeover"
+            && self.reviewer().is_some();
         let out = if takeover {
             // The runner must settle a cancelled attempt, including any
             // terminal usage ready in the same poll, before we drop it.
@@ -2691,9 +2767,9 @@ impl Session {
     /// it belongs to. `called` holds the same facts for the log.
     fn observe(&mut self, edit: Option<PathBuf>, landed: Option<LandingMark>, policy: &Policy) {
         let command = self.ctx.take_bash();
-        let Some(changes) = &mut self.changes else {
+        if self.changes.is_none() && self.idle_changes.is_none() {
             return;
-        };
+        }
         if let Some(record) = command {
             let run = &record.invocation;
             // A path with a marker in it names no directory. A later review
@@ -2710,7 +2786,11 @@ impl Session {
             self.reviews.observe_unmatched(&ran.unmatched);
             match ran.task {
                 Some(task) => self.reviews.observe_command(task, record, &ran),
-                None => changes.record_command(record, &ran),
+                None => {
+                    if let Some(changes) = &mut self.changes {
+                        changes.record_command(record, &ran);
+                    }
+                }
             }
             self.called = Some(Call::Command(ran));
         } else if let Some(path) = edit {
@@ -2724,7 +2804,9 @@ impl Session {
                 .relative(&path)
                 .is_some()
             {
-                changes.mark_edited();
+                if let Some(changes) = &self.changes {
+                    changes.mark_edited();
+                }
                 Call::Edited(None)
             } else {
                 Call::Unrelated

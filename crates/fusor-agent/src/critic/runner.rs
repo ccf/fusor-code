@@ -1,6 +1,7 @@
 //! One deadline covers evidence collection, both sends and any wait.
 //! Only a synced request in the lead log authorises an attempt.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use fusor_protocol::critic::{Finding, Limits, ReplyLimits, Severity, Work};
@@ -19,7 +20,7 @@ use rust_decimal::Decimal;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use super::{Prepared, Rounds, encode_instructions};
+use super::{Client, Prepared, Rounds, encode_instructions};
 use crate::SpendMeter;
 use crate::session::{LeadConfig, charge_attempt, stream_turn};
 
@@ -39,7 +40,12 @@ pub fn instructions(reply: ReplyLimits) -> Vec<SystemBlock> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Report {
     Skipped,
-    Reviewed { major: usize, minor: usize },
+    /// Another choice was made before anything was sent or recorded.
+    Changed,
+    Reviewed {
+        major: usize,
+        minor: usize,
+    },
     Failed(&'static str),
     Disabled(&'static str),
     Interrupted,
@@ -102,12 +108,16 @@ impl Report {
             Self::Interrupted => "interrupted",
             Self::TimedOut => "timed out",
             Self::Budget => "budget exhausted",
-            Self::Skipped | Self::Reviewed { .. } => unreachable!("only failures carry a reason"),
+            Self::Skipped | Self::Changed | Self::Reviewed { .. } => {
+                unreachable!("only failures carry a reason")
+            }
         }
     }
 }
 
 pub struct Runner<'a> {
+    /// The choice this review began with, which it keeps once anything is sent.
+    pub client: &'a Arc<Client>,
     pub provider: &'a dyn Provider,
     pub prices: &'a PriceTable,
     /// Shared by this run's critic attempts and chained to the session ceiling.
@@ -131,7 +141,7 @@ impl Runner<'_> {
 
     fn before_send(&self) -> Option<Report> {
         self.stopped()
-            .or_else(|| self.rounds.disabled().map(Report::Disabled))
+            .or_else(|| self.rounds.stopped(self.client).map(Report::Disabled))
             .or_else(|| self.meter.exhausted().then_some(Report::Budget))
     }
 
@@ -146,6 +156,9 @@ impl Runner<'_> {
         revision: Option<GitSha>,
         p: &Prepared,
     ) -> Result<Report, StoreError> {
+        if !self.rounds.is_current(self.client) {
+            return Ok(Report::Changed);
+        }
         let Some(price) = self.prices.lookup_ref(&p.model) else {
             return self.skip(work, Report::Failed("missing model price"));
         };
@@ -165,11 +178,13 @@ impl Runner<'_> {
         let mut limits = self.limits;
         limits.max_tokens = (access == Access::Metered).then(|| output_limit(p));
         let effort = Effort::High;
-        let Some(mut id) = self
-            .rounds
-            .claim(work, revision, p, access, effort, limits)?
-        else {
-            return Ok(Report::Skipped);
+        let claimed =
+            self.rounds
+                .claim_for(self.client, work, revision, p, access, effort, limits)?;
+        let mut id = match claimed {
+            Some(Some(id)) => id,
+            Some(None) => return Ok(Report::Skipped),
+            None => return Ok(Report::Changed),
         };
         let request = ModelRequest {
             system,
@@ -208,7 +223,7 @@ impl Runner<'_> {
             let (cost, _) = charge_attempt(access, price, usage.as_ref(), &mut spend, self.meter);
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mut wait = None;
-            let report = match (self.stopped(), sent) {
+            let mut report = match (self.stopped(), sent) {
                 (Some(stop), _) => stop,
                 (_, None) => Report::TimedOut,
                 (_, Some(Ok((StopReason::EndTurn, _, message)))) => {
@@ -238,8 +253,10 @@ impl Runner<'_> {
                     }
                 }
             };
-            if let Report::Disabled(reason) = report {
-                self.rounds.disable(reason);
+            if let Report::Disabled(reason) = report
+                && !self.rounds.disable(self.client, reason)
+            {
+                report = Report::Failed(reason);
             }
             self.rounds
                 .fail(id, report.reason(), usage, cost, elapsed, wait.is_some())?;

@@ -5,19 +5,16 @@ use fusor_config::{ConfigPaths, TrustState};
 
 use super::Choice;
 
-/// Bind the folder at launch. Opening it waits for a request with review enabled.
+/// Bind the folder at launch. Opening it waits for a request with review enabled,
+/// which a chat can also do later.
 pub(crate) fn bind(
     lead: CreatedSession,
     paths: &ConfigPaths,
     trust: TrustState,
     critic: &Choice,
 ) -> CreatedSession {
-    if critic.selected.is_some() {
-        lead.with_snapshots(paths.clone(), trust, true)
-            .with_critic_rounds(critic.controls.rounds)
-    } else {
-        lead.with_snapshots(paths.clone(), trust, false)
-    }
+    lead.with_snapshots(paths.clone(), trust, critic.selected.is_some())
+        .with_critic_rounds(critic.controls.rounds)
 }
 
 #[cfg(test)]

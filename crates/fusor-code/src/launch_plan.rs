@@ -271,6 +271,16 @@ pub(crate) fn check_candidate(
     Ok(())
 }
 
+/// Needs the plan's own list, which launch has read by now.
+pub(crate) fn check_plan(selection: &Selection, model: &ModelRef) -> Result<(), String> {
+    if selection.plan_omits(model) {
+        return Err("is absent from your plan".into());
+    }
+    selection
+        .check_role("model", model)
+        .map_err(|reason| format!("cannot run: {}", reason.trim_end_matches('.')))
+}
+
 /// The terminal and provider operations that tests script.
 pub(crate) trait Prompts {
     async fn question(&mut self, question: Question) -> Answer;
@@ -786,12 +796,7 @@ impl Interactive<'_> {
         available: &BTreeSet<ProviderId>,
     ) -> Result<(), String> {
         check_candidate(model, self.prices, available)?;
-        if self.selection.plan_omits(model) {
-            return Err("is absent from your plan".into());
-        }
-        self.selection
-            .check_role("model", model)
-            .map_err(|reason| format!("cannot run: {}", reason.trim_end_matches('.')))
+        check_plan(self.selection, model)
     }
 
     /// Offer a session replacement for this role alone, leaving the confirmed

@@ -211,15 +211,7 @@ fn share(
             return Ok(exit::UNTRUSTED);
         }
     };
-    let lookup = store.lookup(&paths.project_root);
-    let trusted = if let Some(accepted) = lookup.rules() {
-        repo_settings::check_targets(paths)?;
-        let now = fusor_config::folder_rules(paths, &launch.fs).counted();
-        first_run::gained(&now, accepted).is_empty()
-    } else {
-        lookup.is_tree()
-    };
-    if !trusted {
+    if !repo_settings::trusted(&store, paths, &launch.fs)? {
         eprintln!(
             "fusor: Folder trust changed. Nothing was written. Review the folder and run `fusor trust`."
         );

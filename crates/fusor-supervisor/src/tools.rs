@@ -44,7 +44,7 @@ pub(crate) fn lead_tools(sup: &Arc<Supervisor>) -> Vec<Box<dyn Tool>> {
 
 fn task_schema(sup: &Supervisor) -> Value {
     let mut schema = brief_schema();
-    if sup.critic.is_none()
+    if sup.critic.as_ref().is_none_or(|c| c.client().is_none())
         && let Some(fields) = schema["properties"].as_object_mut()
     {
         // Preserve every other field's position in the cached prefix.
@@ -579,6 +579,7 @@ impl TaskReviewTool {
         let sup = &self.0;
         if input["action"] == "fixed"
             && let Some(critic) = &sup.critic
+            && critic.rounds.in_use()
         {
             let (_, m) = fields("TaskReview", input, &["fixed"], &["task", "findings"])?;
             let id = task_id("TaskReview", need_str("TaskReview", "fixed", m, "task")?)?;

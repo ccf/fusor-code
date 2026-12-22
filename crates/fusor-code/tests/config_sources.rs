@@ -3,7 +3,7 @@ mod common;
 
 use std::fs;
 
-use common::{Env, OPENAI_TEST_KEY, TEST_KEY, end_turn, usage};
+use common::{Env, OPENAI_TEST_KEY, TEST_KEY, end_turn, openai_end_turn, openai_usage, usage};
 use serde_json::{Value, json};
 
 fn report(env: &Env, args: &[&str]) -> Value {
@@ -643,9 +643,18 @@ fn each_critic_control_has_its_own_source_and_never_turns_the_critic_on() {
 
 #[test]
 fn critic_choices_skips_and_reasons_agree_with_launch() {
+    const CLEAN: &str = r#"{"findings":[]}"#;
     let env = Env::git(&[]);
     trust(&env);
-    env.respond(end_turn("done", usage(10, 0, 0, 5)));
+    let reply = |text| vec![end_turn(text, usage(10, 0, 0, 5)).into()];
+    env.script(vec![
+        ("claude-opus-5-5", reply("done")),
+        ("claude-fable-5-2", reply(CLEAN)),
+    ]);
+    env.script_openai(vec![
+        openai_end_turn(CLEAN, openai_usage(10, 0, 5, 0)).into(),
+    ]);
+    let contacted = || (env.requests().len(), env.openai_requests().len());
     let root = env.repo_path();
     fs::create_dir(root.join(".fusor")).unwrap();
     let named = |name: &str| (!name.is_empty()).then(|| json!({"critic":{"model":name}}));
@@ -754,7 +763,7 @@ fn critic_choices_skips_and_reasons_agree_with_launch() {
             )
             .unwrap();
         }
-        let mut args = vec!["--model", "opus", "--no-delegate", "--critic-depth", "diff"];
+        let mut args = vec!["--model", "opus", "--no-delegate"];
         if !extra.is_empty() {
             args.extend(["--settings", "extra.json"]);
         }
@@ -773,7 +782,11 @@ fn critic_choices_skips_and_reasons_agree_with_launch() {
                 String::from_utf8(out.stderr).unwrap(),
             )
         };
+        let before = contacted();
         let doc: Value = serde_json::from_str(&run(&["config", "--json"]).0).unwrap();
+        let (text, _) = run(&["config"]);
+        // A report asks no provider anything.
+        assert_eq!(contacted(), before, "{names:?}");
         let entry = &doc["effective"]["critic.model"];
         assert_eq!(entry["value"], value, "{names:?}: {entry}");
         assert!(
@@ -782,6 +795,14 @@ fn critic_choices_skips_and_reasons_agree_with_launch() {
         );
         assert!(entry.get("error").is_none(), "{names:?}: {entry}");
         let launched = run(&["-p", "hello"]).1;
+        // One answer, then one review of it by the critic that was reported.
+        let reviews = match value.split_once(':') {
+            Some(("openai", _)) => (1, 1),
+            Some(_) => (2, 0),
+            None => (1, 0),
+        };
+        let sent = (before.0 + reviews.0, before.1 + reviews.1);
+        assert_eq!(contacted(), sent, "{names:?}: {launched}");
         let line = launched
             .lines()
             .find_map(|l| l.strip_prefix("fusor: Critic "))
@@ -803,7 +824,6 @@ fn critic_choices_skips_and_reasons_agree_with_launch() {
         );
         let skipped = doc["skipped_models"].as_array().unwrap();
         assert_eq!(skipped.len(), skips, "{names:?}: {skipped:#?}");
-        let (text, _) = run(&["config"]);
         for skip in skipped {
             assert_eq!(skip["role"], "critic");
             assert_eq!(skip["using"], *entry);
@@ -817,8 +837,6 @@ fn critic_choices_skips_and_reasons_agree_with_launch() {
         assert_eq!(text.contains("Skipped critic choice"), skips > 0, "{text}");
         assert_eq!(text.contains("Nothing was skipped."), skips == 0, "{text}");
     }
-    // Reports and an unchanged checkout ask no critic anything.
-    assert!(env.openai_requests().is_empty());
 }
 
 #[test]

@@ -3215,17 +3215,16 @@ async fn the_destinations_line_names_the_access() {
                 ))
             })),
         ));
-        l.critic = crate::CriticChoice::Active(crate::CriticRole {
-            model: model(OpenAi, "gpt-6.3-astra"),
-            source: "--critic-model".into(),
-            access: fusor_protocol::Access::Plan,
-            depth: fusor_protocol::critic::Depth::Context,
+        l.roles = Arc::new(crate::tests::TestRoles {
+            client: Arc::new(FakeProvider::default().with_id(OpenAi).on_plan()),
+            ..Default::default()
         });
         l.text.destinations = |lead, _, label, critic| {
             let access = critic.unwrap().access;
             format!("{lead} via {label:?}, critic via {access:?}")
         };
         let mut c = answered(l).await;
+        c.send("/model critic astra");
         if paid {
             c.app.on_plan_stops(fusor_supervisor::PlanStops {
                 seq: 1,

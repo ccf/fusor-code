@@ -939,6 +939,12 @@ impl Proposal {
         self.blocked.get(model_alias(name)?).cloned()
     }
 
+    /// [`Self::refused_alias`] for a chat, which outlives the proposal.
+    pub fn refusals(&self) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
+        let blocked = self.blocked.clone();
+        move |name| blocked.get(model_alias(name)?).cloned()
+    }
+
     /// Check the name that actually wins for each active role. A higher
     /// choice, a skipped repository model, or a literal ID can make a
     /// refused override irrelevant to this launch.
@@ -1364,7 +1370,7 @@ impl Proposal {
     }
 }
 
-fn error(e: NotSaved) -> String {
+pub(crate) fn error(e: NotSaved) -> String {
     match e {
         NotSaved::NotAnObject(p) => format!("{} is not a JSON object", p.display()),
         NotSaved::KeyNotAnObject(p, k) => format!("{k} in {} is not an object", p.display()),

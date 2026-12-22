@@ -140,6 +140,22 @@ fn names_target(path: &Path, target: &Path, remaining: usize) -> bool {
             .is_some_and(|(a, b)| names_target(a, b, remaining - 1))
 }
 
+/// Whether the person has trusted this folder as it is now. Read a fresh store for
+/// each decision.
+pub(crate) fn trusted(
+    store: &fusor_config::TrustStore,
+    paths: &ConfigPaths,
+    fs: &dyn fusor_config::ReadFs,
+) -> Result<bool, String> {
+    let lookup = store.lookup(&paths.project_root);
+    let Some(accepted) = lookup.rules() else {
+        return Ok(lookup.is_tree());
+    };
+    check_targets(paths)?;
+    let now = fusor_config::folder_rules(paths, fs).counted();
+    Ok(crate::first_run::gained(&now, accepted).is_empty())
+}
+
 fn read_shared(paths: &ConfigPaths) -> Result<Map<String, Value>, String> {
     check_targets(paths)?;
     let root = open(&paths.project_root, directory_flags(), Mode::empty()).map_err(failed)?;
@@ -173,6 +189,19 @@ fn kept_choice<'a>(
 }
 
 impl Choices {
+    /// The models a chat is using, which the person chose to share as they are.
+    pub fn in_use(lead: String, sidekick: Option<String>, critic: Option<String>) -> Self {
+        Self {
+            lead: Some(lead),
+            sidekick,
+            critic,
+            local: BTreeSet::new(),
+            kept: Vec::new(),
+            pair_effort: None,
+            level: None,
+        }
+    }
+
     /// Keep the winning source for each role. A rejected local choice can
     /// fall through to a working shared choice, but a rejected shared choice
     /// must never be replaced with a personal fallback.
