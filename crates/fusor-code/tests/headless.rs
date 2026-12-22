@@ -3990,31 +3990,70 @@ for f in big1 big2 big3; do printf '%40000s\n' x > "$f"; done"#;
         }
     }
 
+    /// Run until a round lasts long enough to send its review. Its limit also covers local
+    /// work, whose flushes to a busy disk can take seconds. Only a run that says it ran out
+    /// of time there gets a longer limit. Its answer must be released too.
+    fn time_out_a_sent_review(
+        command: impl Fn(&Env) -> std::process::Command,
+    ) -> (Env, std::process::Output) {
+        for seconds in [5, 10, 20, 40] {
+            let env = silent_critic();
+            let out = command(&env)
+                .args(["--critic-timeout-seconds", &seconds.to_string()])
+                .output()
+                .unwrap();
+            let err = stderr_of(&out);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(json_out(&out.stdout)["result"], DRAFT);
+            let expired = err.contains(&format!("Critic timed out after {seconds} seconds."));
+            if env.requests().len() == 3 {
+                assert!(expired, "{err}");
+                return (env, out);
+            }
+            assert_eq!(env.requests().len(), 2, "{err}");
+            assert!(
+                expired || err.contains("Critic review skipped. There was no snapshot"),
+                "the review was skipped for another reason: {err}"
+            );
+        }
+        panic!("no round lasted long enough to send its review");
+    }
+
+    /// The critic answers long after any limit above.
+    fn silent_critic() -> Env {
+        let env = Env::git(&[("expiry.txt", "old\n")]);
+        let late = delayed(
+            end_turn(r#"{"findings":[]}"#, usage(1, 0, 0, 1)),
+            Duration::from_secs(120),
+        );
+        env.script(vec![(LEAD, draft()), ("claude-fable-5-2", vec![late])]);
+        env
+    }
+
     #[test]
     fn a_timeout_releases_the_answer_but_an_interrupt_never_does() {
         for (interrupt, depth) in [(false, "diff"), (true, "diff"), (true, "context")] {
-            let env = Env::git(&[("expiry.txt", "old\n")]);
-            let late = delayed(
-                end_turn(r#"{"findings":[]}"#, usage(1, 0, 0, 1)),
-                Duration::from_secs(30),
-            );
-            env.script(vec![(LEAD, draft()), ("claude-fable-5-2", vec![late])]);
-            let mut cmd = env.fusor_std();
-            cmd.args(FLAGS).args([
-                "--critic-model",
-                "fable",
-                "--critic-depth",
-                depth,
-                "--output-format",
-                "json",
-            ]);
-            let out = if interrupt {
-                let mut child = cmd
+            let command = |env: &Env| {
+                let mut cmd = env.fusor_std();
+                cmd.args(FLAGS).args([
+                    "--critic-model",
+                    "fable",
+                    "--critic-depth",
+                    depth,
+                    "--output-format",
+                    "json",
+                ]);
+                cmd
+            };
+            let (env, out) = if interrupt {
+                let env = silent_critic();
+                let mut child = command(&env)
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
                     .spawn()
                     .unwrap();
-                let deadline = Instant::now() + Duration::from_secs(15);
+                // Only a guard against a hang. The round itself lasts five minutes.
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while env.requests().len() < 3 {
                     if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
                         let _ = child.kill();
@@ -4023,13 +4062,10 @@ for f in big1 big2 big3; do printf '%40000s\n' x > "$f"; done"#;
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 send("INT", child.id());
-                child.wait_with_output().unwrap()
+                let out = child.wait_with_output().unwrap();
+                (env, out)
             } else {
-                // Leave time for both Git walks on a busy runner. The
-                // provider stays silent for much longer than this round.
-                cmd.args(["--critic-timeout-seconds", "5"])
-                    .output()
-                    .unwrap()
+                time_out_a_sent_review(command)
             };
             assert_eq!(
                 fs::read_to_string(env.repo_path().join("expiry.txt")).unwrap(),
@@ -4053,9 +4089,7 @@ for f in big1 big2 big3; do printf '%40000s\n' x > "$f"; done"#;
                 assert!(!v.to_string().contains(DRAFT));
                 assert!(events(&env.log(), "reply_released").is_empty());
             } else {
-                assert!(out.status.success(), "{out:?}");
-                assert!(stderr_of(&out).contains("Critic timed out after 5 seconds."));
-                assert_eq!(v["result"], DRAFT);
+                assert_eq!(events(&env.log(), "critic_requested").len(), 1);
                 assert_eq!(
                     v["fusor"]["critic"]["failure_reasons"],
                     json!(["timed out"])

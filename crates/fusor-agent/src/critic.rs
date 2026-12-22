@@ -167,7 +167,15 @@ impl Review<'_> {
             .items
             .retain(|file| !landed.contains(std::path::Path::new(&file.path)));
         let mut input = input::pack(self, window, goal, label, files, context, gaps, &access)?;
-        input.partial |= matches!(revision, Revision::Recorded { .. });
+        if matches!(revision, Revision::Recorded { .. }) {
+            input.partial = true;
+            // A sent message already carries the label. A skip must not read
+            // as if every change had been seen.
+            if input.message.is_none() {
+                input.notes.push('\n');
+                input.notes.push_str(label);
+            }
+        }
         Ok(input)
     }
 }

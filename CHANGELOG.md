@@ -26,6 +26,12 @@ Entries are written for people who use Fusor or script against it.
   vendor on OpenRouter, cannot be resumed. That includes a session you moved
   there with `/model`.
 
+### Fixed
+
+- When Fusor could not take a snapshot and no file edits were recorded, a skipped
+  critic review said there were no safe changes to review. It now says that there
+  was no snapshot and that command changes may be missing.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
