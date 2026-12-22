@@ -1,16 +1,16 @@
 //! Resolve a new session without prompting, importing settings or contacting providers.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use fusor_config::{MergedSettings, ReadFs, TrustState, folder_settings_not_plain};
 use fusor_policy::PermissionMode;
-use fusor_protocol::{AgentRole, ProviderId};
+use fusor_protocol::{AgentRole, ModelRef, ProviderId};
 use fusor_secrets::Scanner;
 use fusor_supervisor::profile::LevelName;
 use rust_decimal::Decimal;
 
 use crate::headless::{self, EffortArg, ModelChoices, ModelSource, ResolvedModel, Skipped};
-use crate::{Launch, access, carry, launch_plan, stats};
+use crate::{Launch, access, carry, critic, launch_plan, stats};
 
 pub(super) const PLAN_UNCHECKED: &str = "not checked: depends on your plan's model list";
 
@@ -63,6 +63,8 @@ pub(crate) struct Role {
     pub check: Option<&'static str>,
     pub error: Option<String>,
     pub unavailable: Option<&'static str>,
+    /// What `auto` picked and why. `None` for a named model or `none`.
+    pub automatic: Option<String>,
 }
 
 impl Role {
@@ -89,7 +91,10 @@ pub(crate) struct Resolution {
     pub import_diagnostics: carry::ImportDiagnostics,
     pub lead: Result<Role, String>,
     pub sidekick: Result<Role, String>,
+    /// Independent of delegation, but always compared with the lead.
+    pub critic: Result<Role, String>,
     pub skipped: Skipped,
+    pub skipped_critic: Vec<String>,
     pub available: BTreeSet<ProviderId>,
     pub auth: Result<Option<access::Access>, String>,
 }
@@ -142,7 +147,7 @@ impl Resolution {
             .map(|s| s.available(keys))
             .unwrap_or_default();
         let prices = stats::prices(&launch.paths.fusor_dir);
-        let check = |model: &fusor_protocol::ModelRef| {
+        let check = |model: &ModelRef| {
             launch_plan::check_candidate(model, &prices, &available)?;
             selection
                 .as_ref()
@@ -167,6 +172,7 @@ impl Resolution {
         };
         let model_flags = (flags.model.as_deref(), flags.sidekick_model.as_deref());
         let mut sidekick_alias_error = None;
+        let mut refused_critics = BTreeMap::new();
         let proposal = import
             .propose_with_diagnostics(&settings, &available, false, check)
             .and_then(|proposal| {
@@ -185,6 +191,11 @@ impl Resolution {
                     // trial settings for the lead and the full warning in diagnostics.
                     sidekick_alias_error = Some(format!("cannot use alias {}", error.alias));
                 }
+                refused_critics = flags
+                    .critic
+                    .choices(proposal.settings(), None)
+                    .filter_map(|(name, _)| Some((name.to_owned(), proposal.refused_alias(name)?)))
+                    .collect();
                 Ok(proposal.into_preview())
             });
         let (settings, pending, import_diagnostics, import_error) = match proposal {
@@ -235,6 +246,7 @@ impl Resolution {
                 check: note,
                 error,
                 unavailable: None,
+                automatic: None,
             })
         };
         let mut skipped = Skipped::default();
@@ -250,11 +262,47 @@ impl Resolution {
                 check: None,
                 error: None,
                 unavailable,
+                automatic: None,
             })
         } else if let Some(reason) = sidekick_alias_error {
             Err(reason)
         } else {
             resolve(AgentRole::Sidekick, &mut skipped.sidekick)
+        };
+        let mut skipped_critic = Vec::new();
+        let critic = {
+            let mut names = flags.critic.choices(&settings, None).peekable();
+            let off = match names.peek() {
+                None => Some(ModelSource::Default),
+                Some(("none", source)) => Some(source.clone()),
+                Some(_) => None,
+            };
+            match (off, &lead, &selection) {
+                (Some(source), ..) => Ok(Role {
+                    model: None,
+                    source,
+                    check: None,
+                    error: None,
+                    unavailable: None,
+                    automatic: None,
+                }),
+                (None, Ok(lead), Ok(selection)) => resolve_critic(
+                    &choices,
+                    lead,
+                    names,
+                    selection,
+                    // Describe a stopped plan as launch does.
+                    |model| {
+                        launch_plan::check_candidate(model, &prices, &available)?;
+                        selection
+                            .check_role_offline(model, scanner)
+                            .map_err(|why| format!("cannot run: {}", why.trim_end_matches('.')))
+                    },
+                    &refused_critics,
+                    &mut skipped_critic,
+                ),
+                _ => Err("cannot be checked until the lead is resolved".into()),
+            }
         };
         Self {
             settings,
@@ -263,11 +311,54 @@ impl Resolution {
             import_diagnostics,
             lead,
             sidekick,
+            critic,
             skipped,
+            skipped_critic,
             available,
             auth: selection.map(|s| s.access),
         }
     }
+}
+
+/// Choose as launch does. Only the plan's own model list is missing here.
+fn resolve_critic<'a>(
+    choices: &ModelChoices<'_>,
+    lead: &Role,
+    names: impl Iterator<Item = (&'a str, ModelSource)>,
+    selection: &access::Selection,
+    check: impl Fn(&ModelRef) -> Result<(), String>,
+    refused: &BTreeMap<String, String>,
+    skipped: &mut Vec<String>,
+) -> Result<Role, String> {
+    let lead_model = &lead
+        .model
+        .as_ref()
+        .expect("a lead always has a model")
+        .model;
+    let refused_alias = |name: &str| refused.get(name).cloned();
+    let choice = choices.choose_critic(lead_model, names, check, refused_alias, skipped);
+    let (model, source, automatic, error) = match choice {
+        Ok((choice, automatic)) => (choice.model, choice.source, automatic, None),
+        Err(critic::Refused { source, model, why }) => (model, source, false, Some(why)),
+    };
+    if model.is_none()
+        && let Some(why) = error
+    {
+        return Err(why);
+    }
+    // A plan that omits a repository's lead changes the model the critic must differ from.
+    let unchecked = model
+        .as_ref()
+        .is_some_and(|m| selection.uses_plan(m.model.provider))
+        || (lead.check.is_some() && lead.source.folder().is_some());
+    Ok(Role {
+        check: (unchecked && error.is_none()).then_some(PLAN_UNCHECKED),
+        automatic: automatic.then(|| critic::explain(lead_model, model.as_ref().map(|m| &m.model))),
+        model,
+        source,
+        error,
+        unavailable: None,
+    })
 }
 
 #[cfg(test)]
@@ -316,6 +407,15 @@ mod tests {
         }
     }
 
+    fn critic_flags(args: &[&str]) -> headless::CriticArgs<true> {
+        use clap::Parser;
+        let args = ["fusor", "config"].iter().chain(args);
+        match crate::Cli::parse_from(args).command {
+            Some(crate::Command::Config { options, .. }) => options.critic,
+            _ => unreachable!(),
+        }
+    }
+
     #[test]
     fn managed_leaves_and_rules_name_the_policy_file_even_with_flags() {
         let (_dir, mut paths, fs) = project();
@@ -324,7 +424,7 @@ mod tests {
         fs::create_dir_all(&drop_ins).unwrap();
         let base = dir.join("managed-settings.json");
         let extra = drop_ins.join("20-more.json");
-        fs::write(&base, r#"{"lead":{"model":"sonnet"},"pairEffort":"high","maxBudgetUsd":5,"permissions":{"deny":["Write"]}}"#).unwrap();
+        fs::write(&base, r#"{"lead":{"model":"sonnet"},"critic":{"model":"fable","rounds":2},"pairEffort":"high","maxBudgetUsd":5,"permissions":{"deny":["Write"]}}"#).unwrap();
         fs::write(
             &extra,
             r#"{"profile":{"level":"max"},"permissions":{"deny":["Edit"]}}"#,
@@ -337,6 +437,7 @@ mod tests {
             effort: Some(EffortArg::Low),
             level: Some(LevelName::Standard),
             max_budget_usd: Some(Decimal::TEN),
+            critic: critic_flags(&["--critic-model", "none", "--critic-rounds", "1"]),
             ..Default::default()
         };
         let launch = Launch {
@@ -358,6 +459,8 @@ mod tests {
             super::super::effective::settings(&launch, &roles.settings, &flags, &roles, &[]);
         for (key, expected, file) in [
             ("lead.model", json!("anthropic:claude-sonnet-5-5"), &base),
+            ("critic.model", json!("anthropic:claude-fable-5-2"), &base),
+            ("critic.rounds", json!(2), &base),
             ("lead.effort", json!("high"), &base),
             ("profile.level", json!("max"), &extra),
             ("maxBudgetUsd", json!(5), &base),

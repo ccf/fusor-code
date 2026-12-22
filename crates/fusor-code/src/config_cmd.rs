@@ -329,6 +329,7 @@ pub fn run(mut flags: Options) -> u8 {
                 .as_array()
                 .is_none_or(Vec::is_empty)
             && choices.skipped.reasons().next().is_none()
+            && choices.skipped_critic.is_empty()
             && choices.import_error.is_none()
             && choices.import_diagnostics.lines().next().is_none()
         {
@@ -350,23 +351,37 @@ fn skipped_models(
 ) -> Value {
     use fusor_protocol::AgentRole;
     let mut skipped_models = Vec::new();
-    for (role, reasons) in [
-        (AgentRole::Lead, &choices.skipped.lead),
-        (AgentRole::Sidekick, &choices.skipped.sidekick),
+    let lead = settings.model_choices(AgentRole::Lead);
+    let sidekick = settings.model_choices(AgentRole::Sidekick);
+    for (role, key, names, reasons) in [
+        (
+            "lead",
+            "lead.model",
+            lead.collect::<Vec<_>>(),
+            &choices.skipped.lead,
+        ),
+        (
+            "sidekick",
+            "sidekick.model",
+            sidekick.collect(),
+            &choices.skipped.sidekick,
+        ),
+        (
+            "critic",
+            "critic.model",
+            settings.critic_choices().collect(),
+            &choices.skipped_critic,
+        ),
     ] {
-        for (setting, reason) in settings.model_choices(role).zip(reasons) {
+        for (setting, reason) in names.into_iter().zip(reasons) {
             // Older reports only checked the lead. Keep that contract and
-            // explain sidekick fallbacks in skipped_models alone.
-            if role == AgentRole::Lead {
+            // explain the other fallbacks in skipped_models alone.
+            if role == "lead" {
                 report.refused_repo_keys.push(KeyRef {
                     file: setting.file.into(),
                     pointer: setting.pointer.into(),
                 });
             }
-            let key = match role {
-                AgentRole::Lead => "lead.model",
-                AgentRole::Sidekick => "sidekick.model",
-            };
             // Never reproduce a terminal escape sequence embedded in a rejected ID.
             let (value, reason) = if setting.value.chars().any(char::is_control) {
                 (

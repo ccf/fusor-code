@@ -16,8 +16,8 @@ The order below is approximate.
 The [critic (B6)][b6] works in chat and `-p` and is off by default. It reviews the
 goal, the redacted diff with surrounding code, the commands and the lead's draft,
 with or without a sidekick. The lead decides what to fix. Choosing a critic
-disables [the result check (B5)][b5]. Choosing it in `/model` and saving it with
-`fusor init` come next.
+disables [the result check (B5)][b5]. `fusor init` can
+share the choice. Choosing it in `/model` comes next.
 
 ### The sidekick works everywhere
 

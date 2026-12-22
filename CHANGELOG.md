@@ -24,6 +24,9 @@ Entries are written for people who use Fusor or script against it.
   keeps unused instructions out of requests. Run `fusor config` to see which
   skills are available and where they came from. Shell substitutions and
   direct slash commands are still unavailable.
+- `fusor config` shows the critic, its limits and any skipped choice with
+  their sources. `fusor init` can share your critic choice, including `auto`
+  or `none`, and keeps your personal limits out of the file.
 
 ### Changed
 

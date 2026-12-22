@@ -231,6 +231,14 @@ pub(crate) fn choose_from<'a, E: Display>(
     resolve(None, ModelSource::Default).map_err(|e| (ModelSource::Default, e))
 }
 
+/// A bare Claude alias can have requested [1m] before the settings reader
+/// inferred OpenRouter. The saved reference already has its route. Return it
+/// without the suffix, which only a direct Anthropic name accepts.
+pub(crate) fn routed_one_m(name: &str) -> Option<&str> {
+    name.strip_suffix("[1m]")
+        .filter(|name| name.starts_with("openrouter:anthropic/"))
+}
+
 impl ModelChoices<'_> {
     /// A single named model, without any pairing defaults.
     pub(crate) fn named(
@@ -243,12 +251,9 @@ impl ModelChoices<'_> {
                 .user_env(var)
                 .or_else(|| self.env.get(var).cloned())
         };
-        // A bare Claude alias can have requested [1m] before the settings
-        // reader inferred OpenRouter. The saved reference already has its route.
-        let routed = ((source.file().is_some() || matches!(source, ModelSource::Session))
-            && name.starts_with("openrouter:anthropic/"))
-        .then(|| name.strip_suffix("[1m]"))
-        .flatten();
+        let routed = (source.file().is_some() || matches!(source, ModelSource::Session))
+            .then(|| routed_one_m(name))
+            .flatten();
         let Chosen::Model { mut model, one_m } = choose_ref(routed.unwrap_or(name), &lookup)?
         else {
             return Err(ModelRefError::Bare { name: name.into() });
@@ -626,6 +631,42 @@ impl<const GLOBAL: bool> CriticArgs<GLOBAL> {
                 .unwrap_or(defaults.max_problem_chars),
             },
         }
+    }
+
+    /// Each control's setting, its flag and whether the flag was passed.
+    pub fn control_flags(&self) -> [(&'static str, &'static str, bool); 6] {
+        [
+            (
+                "/critic/depth",
+                "--critic-depth",
+                self.critic_depth.is_some(),
+            ),
+            (
+                "/critic/timeoutSeconds",
+                "--critic-timeout-seconds",
+                self.critic_timeout_seconds.is_some(),
+            ),
+            (
+                "/critic/contextPercent",
+                "--critic-context-percent",
+                self.critic_context_percent.is_some(),
+            ),
+            (
+                "/critic/rounds",
+                "--critic-rounds",
+                self.critic_rounds.is_some(),
+            ),
+            (
+                "/critic/maxFindings",
+                "--critic-max-findings",
+                self.critic_max_findings.is_some(),
+            ),
+            (
+                "/critic/maxProblemChars",
+                "--critic-max-problem-chars",
+                self.critic_max_problem_chars.is_some(),
+            ),
+        ]
     }
 
     pub fn choices<'a>(

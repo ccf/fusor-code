@@ -1,5 +1,5 @@
-//! Saving a pair for a trusted repository. Preview without a lock, then merge again
-//! under the lock when the user answers. Only these four fields can be shared.
+//! Saving models for a trusted repository. Preview without a lock, then merge again
+//! under the lock when the user answers. Only these five fields can be shared.
 
 mod lossless;
 
@@ -11,16 +11,18 @@ use std::path::Path;
 use std::process::Command;
 
 use fusor_config::{
-    ConfigPaths, FOLDER_SETTINGS_CAP, MergedSettings, NotBounded, Scope, lock_settings_exclusive,
+    ConfigPaths, FOLDER_SETTINGS_CAP, MergedSettings, NotBounded, Scope, Setting,
+    lock_settings_exclusive,
 };
 use fusor_protocol::{AgentRole, Effort};
+use fusor_provider::models::{parse_model_ref, same_model};
 use fusor_secrets::Scanner;
 use fusor_supervisor::profile::LevelName;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, renameat, unlinkat};
 use rustix::io::Errno;
 use serde_json::{Map, Value, json};
 
-use crate::headless::{ModelSource, Skipped};
+use crate::headless::{ModelSource, Skipped, routed_one_m};
 
 const SETTINGS: &str = ".fusor/settings.json";
 pub(crate) const LOCAL: &str = ".fusor/settings.local.json";
@@ -31,6 +33,8 @@ pub(crate) struct Choices {
     lead: Option<String>,
     /// "none" only for deliberate solo use. Never save a forced solo run.
     sidekick: Option<String>,
+    /// A full reference, or a deliberate "auto" or "none". An unset critic stays unset.
+    critic: Option<String>,
     /// Local values may fill a missing field but never replace a shared choice.
     local: BTreeSet<&'static str>,
     /// A rejected shared choice stays in the checkout. Its fallback is personal.
@@ -152,6 +156,22 @@ pub(crate) fn check_settings(paths: &ConfigPaths) -> Result<(), String> {
     read_shared(paths).map(drop)
 }
 
+fn shared_model<'a>(doc: &'a Map<String, Value>, role: &str) -> Option<&'a str> {
+    doc.get(role)?.get("model")?.as_str()
+}
+
+/// Explain a shared choice that was skipped. It stays in the file as written.
+fn kept_choice<'a>(
+    choices: impl Iterator<Item = Setting<'a, &'a str>>,
+    reasons: &[String],
+) -> Option<String> {
+    let (choice, reason) = choices
+        .zip(reasons)
+        .find(|(s, _)| s.scope == Scope::FusorProject)?;
+    let key = choice.pointer.trim_start_matches('/').replace('/', ".");
+    Some(format!("{key} unchanged ({}). {reason}", choice.value))
+}
+
 impl Choices {
     /// Keep the winning source for each role. A rejected local choice can
     /// fall through to a working shared choice, but a rejected shared choice
@@ -163,33 +183,30 @@ impl Choices {
         sidekick: Result<(String, ModelSource), String>,
         pair_effort: Option<Effort>,
         level: Option<LevelName>,
+        critic: (&[String], Result<(String, ModelSource), String>),
     ) -> Result<Self, String> {
         let mut kept = Vec::new();
         let mut local = BTreeSet::new();
-        let mut select =
-            |role, reasons: &[String], selected: Result<(String, ModelSource), String>| {
-                if let Some((choice, reason)) = settings
-                    .model_choices(role)
-                    .zip(reasons)
-                    .find(|(s, _)| s.scope == Scope::FusorProject)
-                {
-                    let key = choice.pointer.trim_start_matches('/').replace('/', ".");
-                    kept.push(format!("{key} unchanged ({}). {reason}", choice.value));
-                    Ok(None)
-                } else {
-                    selected.map(|(model, source)| {
-                        if matches!(source, ModelSource::File(Scope::FusorLocal, _)) {
-                            local.insert(match role {
-                                AgentRole::Lead => "lead.model",
-                                AgentRole::Sidekick => "sidekick.model",
-                            });
-                        }
-                        Some(model)
-                    })
-                }
-            };
-        let lead = select(AgentRole::Lead, &skipped.lead, lead)?;
-        let sidekick = select(AgentRole::Sidekick, &skipped.sidekick, sidekick)?;
+        let is_local =
+            |source: &ModelSource| matches!(source, ModelSource::File(Scope::FusorLocal, _));
+        let mut pair = |role, key, reasons: &[String], selected: Result<_, String>| {
+            if let Some(line) = kept_choice(settings.model_choices(role), reasons) {
+                kept.push(line);
+                return Ok::<_, String>(None);
+            }
+            let (model, source) = selected?;
+            if is_local(&source) {
+                local.insert(key);
+            }
+            Ok(Some(model))
+        };
+        let lead = pair(AgentRole::Lead, "lead.model", &skipped.lead, lead)?;
+        let sidekick = pair(
+            AgentRole::Sidekick,
+            "sidekick.model",
+            &skipped.sidekick,
+            sidekick,
+        )?;
         // Don't turn the built-in level into the only change after both roles fell back.
         let level = level.filter(|&l| {
             l != LevelName::default() || kept.len() < 2 || settings.level_choice().is_some()
@@ -205,9 +222,30 @@ impl Choices {
         }) {
             local.insert("profile.level");
         }
+        let (reasons, selected) = critic;
+        let critic = match (kept_choice(settings.critic_choices(), reasons), selected) {
+            (Some(line), _) => {
+                kept.push(line);
+                None
+            }
+            // Leave an inherited critic unset for the next person to choose.
+            (None, Ok((_, ModelSource::Default))) => None,
+            (None, Ok((choice, source))) => {
+                if is_local(&source) {
+                    local.insert("critic.model");
+                }
+                Some(choice)
+            }
+            // The critic is optional, so its failure never blocks the pair.
+            (None, Err(reason)) => {
+                kept.push(format!("critic.model not saved. {reason}"));
+                None
+            }
+        };
         Ok(Self {
             lead,
             sidekick,
+            critic,
             local,
             kept,
             pair_effort,
@@ -216,7 +254,7 @@ impl Choices {
     }
 
     pub fn preview(mut self, paths: &ConfigPaths, scanner: &Scanner) -> Result<Preview, String> {
-        if [&self.lead, &self.sidekick]
+        if [&self.lead, &self.sidekick, &self.critic]
             .into_iter()
             .flatten()
             .any(|id| !scanner.scan(id).is_empty())
@@ -226,7 +264,26 @@ impl Choices {
         let mut doc = read_shared(paths)?;
         // Keep the original choices for the concurrency check. Redact for the
         // preview before escaping quotes and control characters.
-        let previous = self.merge(&mut doc).map_err(failed)?;
+        let original = doc.clone();
+        let mut previous = self.merge(&mut doc).map_err(failed)?;
+        if let Some(name) = Self::critic_matching_lead(&doc) {
+            // Leave a critic already in the file as written.
+            let shared = shared_model(&original, "critic").is_some();
+            // A skipped shared critic has already been explained.
+            let mut kept = self.kept.iter();
+            if !kept.any(|l| l.starts_with("critic.model unchanged")) {
+                let outcome = if shared { "unchanged" } else { "not saved" };
+                self.kept.push(format!(
+                    "critic.model {outcome}. {name} must be different from the shared lead."
+                ));
+            }
+            // Keep a local override to explain that it stays local.
+            if !shared || !self.local.contains("critic.model") {
+                self.critic = None;
+                doc = original;
+                previous = self.merge(&mut doc).map_err(failed)?;
+            }
+        }
         for line in &mut self.kept {
             *line = scanner.redact(line).text;
         }
@@ -250,6 +307,17 @@ impl Choices {
             lines,
             sharing,
         })
+    }
+
+    /// A local choice or a skipped shared one can differ from the file, so
+    /// launch's comparison does not cover the next person's lead and critic.
+    fn critic_matching_lead(doc: &Map<String, Value>) -> Option<String> {
+        let critic = shared_model(doc, "critic")?;
+        let lead = shared_model(doc, "lead").or_else(|| doc.get("model")?.as_str())?;
+        let [critic, lead] = [critic, lead]
+            .map(|name| parse_model_ref(routed_one_m(name).unwrap_or(name), &|_| None).ok());
+        let critic = critic?;
+        same_model(&critic, &lead?).then(|| fusor_tui::model_name(&critic))
     }
 
     /// Return exactly the selected fields, with both old and proposed values.
@@ -277,6 +345,7 @@ impl Choices {
         for (key, value) in [
             ("lead.model", self.lead.as_ref().map(|m| json!(m))),
             ("sidekick.model", self.sidekick.as_ref().map(|m| json!(m))),
+            ("critic.model", self.critic.as_ref().map(|m| json!(m))),
             ("pairEffort", self.pair_effort.map(|e| json!(e))),
             (
                 "profile.level",
@@ -646,6 +715,7 @@ mod tests {
         Choices {
             lead: Some("anthropic:claude-opus-5-5[1m]".into()),
             sidekick: Some("none".into()),
+            critic: None,
             local: BTreeSet::new(),
             kept: Vec::new(),
             pair_effort: Some(Effort::High),
@@ -755,6 +825,28 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("changed since the preview"));
         assert_eq!(fs::read_to_string(shared).unwrap(), concurrent);
+    }
+
+    #[test]
+    fn a_shared_critic_changed_since_the_preview_is_not_overwritten() {
+        let (_dir, paths, _) = project();
+        let root = &paths.project_root;
+        let shared = root.join(SETTINGS);
+        fs::create_dir(root.join(".fusor")).unwrap();
+        for before in ["{}", r#"{"critic":{"model":"astra"}}"#] {
+            fs::write(&shared, before).unwrap();
+            let auto = Choices {
+                critic: Some("auto".into()),
+                ..choices()
+            };
+            let preview = auto.preview(&paths, &Scanner::empty()).unwrap();
+            for now in [r#"{"critic":{"model":"none"}}"#, r#"{"critic":"none"}"#] {
+                fs::write(&shared, now).unwrap();
+                preview.save(&paths).unwrap_err();
+                assert_eq!(fs::read_to_string(&shared).unwrap(), now);
+                assert!(!root.join(".gitignore").exists());
+            }
+        }
     }
 
     #[test]
