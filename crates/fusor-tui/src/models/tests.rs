@@ -2768,6 +2768,18 @@ const WARNING: [&str; 10] = [
     "enter change · c compact first, then change · esc keep Opus 5.5",
 ];
 
+/// The question when it asks about the lead alone.
+impl WarningFacts<'_> {
+    fn layout(&self, width: u16, height: u16) -> super::WarningLayout {
+        super::layout(&[self.part()], width, height)
+    }
+
+    fn rows(&self) -> Vec<String> {
+        let rows = self.part().rows.into_iter();
+        rows.map(|(_, text)| text).collect()
+    }
+}
+
 fn warning_rows(facts: &WarningFacts<'_>, width: u16, height: u16) -> Vec<String> {
     let layout = facts.layout(width, height);
     assert!(layout.lines.len() <= usize::from(height));
@@ -3225,6 +3237,7 @@ async fn the_destinations_line_names_the_access() {
         };
         let mut c = answered(l).await;
         c.send("/model critic astra");
+        confirm(&mut c);
         if paid {
             c.app.on_plan_stops(fusor_supervisor::PlanStops {
                 seq: 1,

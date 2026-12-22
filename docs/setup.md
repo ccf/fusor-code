@@ -334,16 +334,26 @@ the lead for this session.
 Type `/model critic` to choose who reviews finished work, with or without a
 sidekick. The list has None, Auto and the lead-tier models other than your
 lead. You can also type a name, `auto` or `none`, as in `/model critic astra`.
-Fusor shows where your code goes and who pays, then uses your choice for the
-next review. A review already sent finishes on its own critic. If you turn a
-critic on while the lead is working, it reviews the lead's own work from your
-next request, so it sees every change. If the lead is finishing a task in the
-sidekick's place, that review can use the critic at once, and tells the lead
-that commands run while the critic was off are missing. A task never gets an
-extra review because you changed critics.
+If the critic would send code somewhere new, Fusor first asks. It compares the
+destination with the critic in use, or with the lead when there is none. Your
+sidekick's destination does not count, because a sidekick gets only task briefs
+and the files they name. The question names the model, where code goes, who pays
+and what the critic will see. Press Enter to change, or Esc to keep the critic
+you have. Nothing changes and nothing is sent until you answer. If the window is
+too small to show all of that, make it larger. A critic from a trusted
+repository's settings starts without a question. The opening chat names it.
+
+Fusor uses your choice for the next review. A review already sent finishes on
+its own critic. If you turn a critic on while the lead is working, it reviews
+the lead's own work from your next request, so it sees every change. If the
+lead is finishing a task in the sidekick's place, that review can use the
+critic at once, and tells the lead that commands run while the critic was off
+are missing. A task never gets an extra review because you changed critics.
 
 By default a review has `context` depth: the goal, the changes with
-surrounding code, the commands and the lead's draft answer. Start Fusor with
+surrounding code, the commands with their results, and the lead's draft answer.
+Results can include text from files the commands read, even ones that did not
+change. [How Fusor works](how-it-works.md) says which output is sent. Start Fusor with
 `--critic-depth diff`, or set `critic.depth` to `"diff"`, to send only the goal
 and the changes. A critic you choose in chat uses the same depth and limits as
 one chosen at launch.

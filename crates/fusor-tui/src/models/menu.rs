@@ -6,7 +6,6 @@ use fusor_provider::models::same_model;
 
 use super::*;
 use crate::SaveOffer;
-use crate::commands::payer;
 
 /// Rows around the list: the title, how long a choice lasts and the keys.
 const FRAME: usize = 3;
@@ -41,14 +40,12 @@ fn critics(ctl: &Controls) -> Vec<Item> {
     let key = ctl.openai_key.is_some();
     let current = ctl.critic.active().map(|c| &c.model);
     let auto = ctl.critic_choice.as_deref() == Some("auto") && current.is_some();
-    let mut known = vec![Destination::of(&ctl.model)];
-    known.extend(ctl.sidekick.iter().chain(current).map(Destination::of));
     let sent = |model: &ModelRef, access| {
         let destination = Destination::of(model);
-        let new = if known.contains(&destination) {
-            ""
-        } else {
+        let new = if ctl.critic_moves(model) {
             " · new destination"
+        } else {
+            ""
         };
         format!("{} {}{new}", sent_to(&destination), payer(access))
     };
@@ -291,7 +288,7 @@ impl Menu {
 }
 
 /// Breaks between words, and inside one only when it is wider than the screen.
-fn words(text: &str, width: usize) -> Vec<String> {
+pub(super) fn words(text: &str, width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match rows.last_mut() {

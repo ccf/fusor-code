@@ -38,6 +38,14 @@ fn press(c: &mut Chat<TestBackend>, code: KeyCode) {
     c.draw().unwrap();
 }
 
+/// Answers the question on screen once its keys are alive.
+fn confirm(c: &mut Chat<TestBackend>) {
+    assert!(c.app.warning.is_some());
+    c.app.pause();
+    press(c, KeyCode::Enter);
+    assert!(c.app.warning.is_none(), "{}", shown(c));
+}
+
 fn shown(c: &mut Chat<TestBackend>) -> String {
     let rows = c.live_region();
     rows.lines()
@@ -55,6 +63,29 @@ fn transcript(c: &mut Chat<TestBackend>) -> String {
 
 fn squeezed(text: &str) -> String {
     text.split_whitespace().collect()
+}
+
+/// A turn that writes a file, so there is work to review.
+fn writes(e: &Env) -> Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError> {
+    crate::tests::turn(
+        vec![fusor_protocol::ContentBlock::ToolUse {
+            id: "w".into(),
+            name: "Write".into(),
+            input: serde_json::json!({"file_path": e.root.join("new.txt"), "content": "new\n"}),
+            extra: Default::default(),
+        }],
+        fusor_protocol::StopReason::ToolUse,
+    )
+}
+
+fn accept_edits(e: &Env, l: &mut TuiLaunch) {
+    l.deps.policy = fusor_policy::Policy::new(
+        fusor_policy::PermissionMode::AcceptEdits,
+        false,
+        &e.root,
+        &e.base.join("home"),
+        &e.base.join("fusor"),
+    );
 }
 
 /// Every critic choice in the log, as recorded.
@@ -133,13 +164,14 @@ The lead answers without an extra review.
 }
 
 #[tokio::test]
-async fn a_pick_takes_effect_with_its_rows_and_no_question() {
+async fn a_pick_takes_effect_with_its_rows() {
     let e = env();
     let mut c = open(&e, TestRoles::default());
     c.send("/model critic");
     press(&mut c, KeyCode::Char('4'));
     press(&mut c, KeyCode::Enter);
-    assert!(c.app.menu.is_none() && c.app.warning.is_none());
+    confirm(&mut c);
+    assert!(c.app.menu.is_none());
     assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
     let said = c.committed().join("\n");
     assert!(
@@ -209,6 +241,7 @@ async fn typed_names_auto_and_none_use_the_same_rules() {
     );
     assert!(recorded(&c, &e).is_empty());
     c.send("/model critic auto");
+    confirm(&mut c);
     assert_eq!(c.app.notice, None);
     assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
     assert!(c.committed().join("\n").contains("Chose it for a reason."));
@@ -221,6 +254,7 @@ async fn typed_names_auto_and_none_use_the_same_rules() {
     );
     c.send("/model critic astra");
     c.send("/model critic fable");
+    confirm(&mut c);
     assert_eq!(critic(&c).as_deref(), Some("claude-fable-5-2"));
     assert_eq!(
         recorded(&c, &e),
@@ -363,6 +397,7 @@ async fn a_choice_during_a_request_says_when_it_starts() {
     c.send("go");
     lead.wait_for(0).await;
     c.send("/model critic astra");
+    confirm(&mut c);
     let said = c.committed().join("\n");
     assert!(
         said.contains(
@@ -444,6 +479,7 @@ async fn an_older_event_does_not_hide_a_newer_choice() {
     let e = env();
     let mut c = open(&e, TestRoles::default());
     c.send("/model critic astra");
+    confirm(&mut c);
     let fable = ModelRef {
         provider: ProviderId::Anthropic,
         model: "claude-fable-5-2".into(),
@@ -475,6 +511,7 @@ async fn save_shows_the_models_in_use_then_writes_only_the_chosen_place() {
         },
     );
     c.send("/model critic auto");
+    confirm(&mut c);
     // A change that waits is left out.
     c.send("/model fable");
     c.send("/model save");
@@ -524,24 +561,9 @@ async fn a_review_already_sent_is_named_even_while_the_lead_is_idle() {
         let sent = Arc::new(
             HeldProvider::new(vec![end(r#"{"findings":[]}"#)]).with_id(ProviderId::OpenAi),
         );
-        let write = crate::tests::turn(
-            vec![fusor_protocol::ContentBlock::ToolUse {
-                id: "w".into(),
-                name: "Write".into(),
-                input: serde_json::json!({"file_path": e.root.join("new.txt"), "content": "new\n"}),
-                extra: Default::default(),
-            }],
-            fusor_protocol::StopReason::ToolUse,
-        );
-        let lead = Arc::new(FakeProvider::new(vec![write, end("answer")]));
+        let lead = Arc::new(FakeProvider::new(vec![writes(&e), end("answer")]));
         let mut l = start(&e, lead, TestRoles::default());
-        l.deps.policy = fusor_policy::Policy::new(
-            fusor_policy::PermissionMode::AcceptEdits,
-            false,
-            &e.root,
-            &e.base.join("home"),
-            &e.base.join("fusor"),
-        );
+        accept_edits(&e, &mut l);
         crate::tests::with_critic(&e, &mut l, sent.clone());
         let mut c = chat_sized(l, 100, 40);
         c.send("go");
@@ -582,5 +604,524 @@ async fn auto_leaves_out_a_lead_change_that_waits() {
     press(&mut c, KeyCode::Enter);
     assert_eq!(critic(&c).as_deref(), Some("claude-fable-5-2"));
     assert_eq!(c.app.notice, None);
+    c.quit().await;
+}
+
+const ASTRA_QUESTION: &str = "\
+Change the critic to GPT-6.3 Astra?
+  Sent to    OpenAI, using your API key
+  It sees    your goal, the redacted changes with surrounding code, commands with their results,
+             including text from files they read, and the draft answer
+Enter change · Esc keep None";
+
+fn waits(c: &mut Chat<TestBackend>) -> String {
+    let rows = shown(c);
+    assert!(rows.contains("keys active in a moment"), "{rows}");
+    c.app.pause();
+    c.draw().unwrap();
+    shown(c)
+}
+
+#[tokio::test]
+async fn a_critic_at_a_new_destination_is_asked_about_typed_or_picked() {
+    // `None` picks the row from the list.
+    for typed in [Some("astra"), Some("auto"), None] {
+        let e = env();
+        let mut c = open(&e, TestRoles::default());
+        // A sidekick sees briefs and the files they name, so its destination is not known.
+        c.app.ctl.as_mut().unwrap().sidekick = Some(ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        });
+        if let Some(name) = typed {
+            c.send(&format!("/model critic {name}"));
+        } else {
+            c.send("/model critic");
+            press(&mut c, KeyCode::Char('4'));
+            let list = shown(&mut c);
+            assert!(list.contains("OpenAI API key · new destination"), "{list}");
+            press(&mut c, KeyCode::Enter);
+        }
+        assert_eq!(waits(&mut c), ASTRA_QUESTION);
+        assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
+        // There is no conversation to compact.
+        press(&mut c, KeyCode::Char('c'));
+        assert!(c.app.warning.is_some() && critic(&c).is_none());
+        confirm(&mut c);
+        assert!(c.app.menu.is_none());
+        assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
+        let choice = typed.filter(|t| *t == "auto");
+        assert_eq!(recorded(&c, &e), [choice.unwrap_or("openai:gpt-6.3-astra")]);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn the_critic_question_names_what_its_depth_sends() {
+    use fusor_protocol::critic::Depth;
+    for (depth, plan, rows) in [
+        (
+            Depth::Context,
+            false,
+            [
+                "Sent to OpenAI, using your API key",
+                "It sees your goal, the redacted changes with surrounding code, commands with their results, including text from files they read, and the draft answer",
+            ],
+        ),
+        (
+            Depth::Diff,
+            true,
+            [
+                "Sent to OpenAI, using your ChatGPT plan",
+                "It sees your goal and the redacted changes",
+            ],
+        ),
+    ] {
+        let e = env();
+        let client = FakeProvider::default().with_id(ProviderId::OpenAi);
+        let roles = TestRoles {
+            depth,
+            client: Arc::new(if plan { client.on_plan() } else { client }),
+            ..Default::default()
+        };
+        let mut c = open(&e, roles);
+        c.send("/model critic astra");
+        let question = squeezed(&shown(&mut c));
+        for row in rows {
+            assert!(question.contains(&squeezed(row)), "{question}");
+        }
+        if depth == Depth::Diff {
+            for unsent in ["surrounding", "commands", "draft"] {
+                assert!(!question.contains(unsent), "{question}");
+            }
+        }
+        press(&mut c, KeyCode::Esc);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn the_critic_question_names_the_command_output_a_review_sends() {
+    let e = env();
+    std::fs::remove_dir(e.root.join(".git")).unwrap();
+    std::fs::write(e.root.join("billing.txt"), "an unchanged ledger\n").unwrap();
+    let review = vec![end(r#"{"findings":[]}"#)];
+    let astra = Arc::new(FakeProvider::new(review).with_id(ProviderId::OpenAi));
+    let reads = crate::tests::turn(
+        vec![fusor_protocol::ContentBlock::ToolUse {
+            id: "r".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "cat billing.txt"}),
+            extra: Default::default(),
+        }],
+        fusor_protocol::StopReason::ToolUse,
+    );
+    let lead = Arc::new(FakeProvider::new(vec![
+        reads,
+        writes(&e),
+        end("answer"),
+        end("checked"),
+    ]));
+    let roles = TestRoles {
+        client: astra.clone(),
+        ignore: Some(crate::tests::ignore_in(&e.root, &e.base.join("fusor"))),
+        ..Default::default()
+    };
+    let mut l = start(&e, lead, roles);
+    accept_edits(&e, &mut l);
+    crate::tests::with_snapshots(&e, &mut l);
+    let mut c = chat_sized(l, 100, 40);
+    c.send("/model critic astra");
+    let question = squeezed(&shown(&mut c));
+    confirm(&mut c);
+    c.send("go");
+    c.idle().await;
+    let sent = astra.requests();
+    assert_eq!(sent.len(), 1);
+    let sent = serde_json::to_string(&sent[0].messages).unwrap();
+    assert!(
+        sent.contains("/commands/1") && sent.contains("an unchanged ledger"),
+        "{sent}"
+    );
+    let named = "commands with their results, including text from files they read";
+    assert!(question.contains(&squeezed(named)), "{question}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn declining_the_critic_question_keeps_the_critic_and_sends_nothing() {
+    let ctrl_c = || Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    for ctrl in [false, true] {
+        let e = env();
+        std::fs::remove_dir(e.root.join(".git")).unwrap();
+        let astra = Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi));
+        let lead = Arc::new(FakeProvider::new(vec![writes(&e), end("answer")]));
+        let roles = TestRoles {
+            client: astra.clone(),
+            ..Default::default()
+        };
+        let mut l = start(&e, lead, roles);
+        accept_edits(&e, &mut l);
+        crate::tests::with_snapshots(&e, &mut l);
+        let mut c = chat_sized(l, 100, 40);
+        c.send("/model critic astra");
+        if ctrl {
+            c.on_event(ctrl_c());
+        } else {
+            press(&mut c, KeyCode::Esc);
+        }
+        assert!(c.app.warning.is_none() && c.app.menu.is_none());
+        assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
+
+        // Esc over the list goes back to it.
+        c.app.pause();
+        c.send("/model critic");
+        press(&mut c, KeyCode::Char('4'));
+        press(&mut c, KeyCode::Enter);
+        assert!(c.app.warning.is_some());
+        press(&mut c, KeyCode::Esc);
+        assert!(shown(&mut c).contains("❯   4. GPT-6.3 Astra"));
+        c.app.pause();
+        press(&mut c, KeyCode::Esc);
+        assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
+
+        c.app.pause();
+        c.send("go");
+        c.idle().await;
+        assert!(astra.requests().is_empty());
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_critic_question_that_cannot_be_shown_takes_no_answer() {
+    let e = env();
+    for (width, height) in [(100, 4), (100, 2), (30, 6)] {
+        let l = start(&e, Arc::new(FakeProvider::default()), TestRoles::default());
+        let mut c = chat_sized(l, width, height);
+        c.send("/model critic astra");
+        for _ in 0..2 {
+            c.app.pause();
+            press(&mut c, KeyCode::Enter);
+        }
+        let rows = shown(&mut c);
+        assert!(rows.contains("too small"), "{width}x{height}: {rows}");
+        assert!(!rows.contains("Enter"), "{rows}");
+        assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
+        // A window large enough to show both rows takes the answer.
+        c.term.backend_mut().resize(100, 5);
+        c.on_event(Event::Resize(100, 5));
+        c.draw().unwrap();
+        assert!(squeezed(&shown(&mut c)).contains(&squeezed("Sent to OpenAI, using your API key")));
+        confirm(&mut c);
+        assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_critic_question_takes_an_answer_only_with_the_whole_title_on_screen() {
+    let needed = [
+        "Change the critic to GPT-6.3 Astra?",
+        "Sent to OpenAI, using your API key",
+        "It sees your goal and the redacted changes",
+    ];
+    let mut answered = 0;
+    for height in 2..=10 {
+        let e = env();
+        let roles = TestRoles {
+            depth: fusor_protocol::critic::Depth::Diff,
+            ..Default::default()
+        };
+        let l = start(&e, Arc::new(FakeProvider::default()), roles);
+        let mut c = chat_sized(l, 24, height);
+        c.send("/model critic astra");
+        c.app.pause();
+        c.draw().unwrap();
+        let rows = shown(&mut c);
+        let seen = needed
+            .iter()
+            .all(|row| squeezed(&rows).contains(&squeezed(row)));
+        press(&mut c, KeyCode::Enter);
+        assert_eq!(critic(&c).is_some(), seen, "24x{height}: {rows}");
+        answered += u32::from(seen);
+        press(&mut c, KeyCode::Esc);
+        c.quit().await;
+    }
+    assert!(answered > 0);
+}
+
+#[tokio::test]
+async fn the_wait_line_is_never_cut() {
+    for width in [24, 30, 40, 46, 60, 100] {
+        let e = env();
+        let roles = TestRoles {
+            depth: fusor_protocol::critic::Depth::Diff,
+            ..Default::default()
+        };
+        let l = start(&e, Arc::new(FakeProvider::default()), roles);
+        let mut c = chat_sized(l, width, 40);
+        let ctl = c.app.ctl.as_ref().unwrap();
+        let pick = ctl.roles.choose("astra", &ctl.model, None, None).unwrap();
+        crate::commands::use_critic(&mut c.app, pick).unwrap();
+        c.send("/model critic fable");
+        c.draw().unwrap();
+        let waiting = shown(&mut c);
+        let whole = [
+            "keys active in a moment · Esc keep GPT-6.3 Astra",
+            "wait · esc",
+        ];
+        assert!(
+            whole
+                .iter()
+                .any(|w| squeezed(&waiting).ends_with(&squeezed(w))),
+            "{width}: {waiting}"
+        );
+        c.app.pause();
+        c.draw().unwrap();
+        // Nothing moves when the keys come alive.
+        let title = |rows: &str| rows.lines().next().unwrap().to_owned();
+        assert_eq!(title(&waiting), title(&shown(&mut c)), "{width}");
+        press(&mut c, KeyCode::Esc);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_critic_at_the_same_destination_changes_without_a_question() {
+    let e = env();
+    let mut c = open(&e, TestRoles::default());
+    // The lead's destination, with no critic in use.
+    c.send("/model critic fable");
+    assert!(c.app.warning.is_none());
+    assert_eq!(critic(&c).as_deref(), Some("claude-fable-5-2"));
+    c.send("/model critic astra");
+    assert!(waits(&mut c).contains("Esc keep Fable 5.2"));
+    confirm(&mut c);
+    // The critic's own destination.
+    c.send("/model critic sol");
+    assert!(c.app.warning.is_none());
+    assert_eq!(critic(&c).as_deref(), Some("gpt-6.2-sol"));
+    // Turning it off sends nothing anywhere.
+    c.send("/model critic none");
+    assert!(c.app.warning.is_none() && critic(&c).is_none());
+    // Then only the lead's destination is known.
+    c.send("/model critic sol");
+    assert!(c.app.warning.is_some() && critic(&c).is_none());
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_critic_is_resolved_again_at_the_answer() {
+    let e = env();
+    let plan = FakeProvider::default()
+        .with_id(ProviderId::OpenAi)
+        .on_plan();
+    let roles = TestRoles {
+        client: Arc::new(plan),
+        ..Default::default()
+    };
+    let mut c = open(&e, roles);
+    c.send("/model critic astra");
+    assert!(shown(&mut c).contains("using your ChatGPT plan"));
+    // OpenAI moves to the API key behind the question, so another payer is asked about.
+    let key = FakeProvider::default().with_id(ProviderId::OpenAi);
+    c.app.ctl.as_mut().unwrap().openai_key = Some(Arc::new(key));
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
+    assert_eq!(waits(&mut c), ASTRA_QUESTION);
+    // A model that can no longer run is refused.
+    let gone = ("gpt-6.3-astra", "no key", "cannot run any more");
+    let without = Arc::new(TestRoles {
+        missing: vec![gone],
+        ..Default::default()
+    });
+    let roles = std::mem::replace(&mut c.app.ctl.as_mut().unwrap().roles, without);
+    confirm(&mut c);
+    assert_eq!(
+        c.app.notice.as_deref(),
+        Some("critic not changed: GPT-6.3 Astra cannot run any more.")
+    );
+    assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
+
+    // `auto` picks another model by then, which is asked about in turn.
+    c.app.ctl.as_mut().unwrap().roles = roles;
+    c.send("/model critic auto");
+    assert!(shown(&mut c).contains("Change the critic to GPT-6.3 Astra?"));
+    c.app.ctl.as_mut().unwrap().roles = Arc::new(TestRoles {
+        missing: vec![gone],
+        ..Default::default()
+    });
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(shown(&mut c).contains("Change the critic to Fable 5.2?"));
+    assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
+    confirm(&mut c);
+    assert_eq!(critic(&c).as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(recorded(&c, &e), ["auto"]);
+
+    // It picks none by then, which is not what the question named.
+    c.app.ctl.as_mut().unwrap().roles = Arc::new(TestRoles::default());
+    c.send("/model critic auto");
+    assert!(shown(&mut c).contains("Change the critic to GPT-6.3 Astra?"));
+    c.app.ctl.as_mut().unwrap().roles = Arc::new(TestRoles {
+        missing: vec![gone, ("claude-fable-5-2", "no key", "cannot run any more")],
+        ..Default::default()
+    });
+    confirm(&mut c);
+    assert_eq!(
+        c.app.notice.as_deref(),
+        Some("critic not changed: no model can be the critic now")
+    );
+    assert_eq!(critic(&c).as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(recorded(&c, &e), ["auto"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_repository_critic_still_starts_without_a_question() {
+    let e = env();
+    std::fs::remove_dir(e.root.join(".git")).unwrap();
+    let astra = FakeProvider::new(vec![end(r#"{"findings":[]}"#)]).with_id(ProviderId::OpenAi);
+    let astra = Arc::new(astra);
+    let lead = Arc::new(FakeProvider::new(vec![writes(&e), end("answer")]));
+    let mut l = start(&e, lead, TestRoles::default());
+    accept_edits(&e, &mut l);
+    crate::tests::with_critic(&e, &mut l, astra.clone());
+    if let crate::CriticChoice::Active(role) = &mut l.critic {
+        role.source = ".fusor/settings.json".into();
+    }
+    let mut c = chat_sized(l, 100, 40);
+    c.draw().unwrap();
+    assert!(c.app.warning.is_none());
+    assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
+    c.send("go");
+    c.idle().await;
+    assert!(c.app.warning.is_none());
+    assert_eq!(astra.requests().len(), 1);
+    c.quit().await;
+}
+
+/// A question about Luna as the lead and Astra as the critic, at two new destinations.
+fn ask_both(c: &mut Chat<TestBackend>) {
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let pick = ctl.roles.choose("astra", &ctl.model, None, None).unwrap();
+    c.app.warning = Some(crate::models::Warning::new(crate::models::RoleChanges {
+        lead: Some(ModelRef {
+            provider: ProviderId::OpenRouter,
+            model: "openai/gpt-6-luna".into(),
+        }),
+        critic: Some(crate::models::CriticChange {
+            choice: "astra".into(),
+            role: pick.choice.active().unwrap().clone(),
+        }),
+    }));
+    c.draw().unwrap();
+}
+
+fn both(e: &Env) -> TuiLaunch {
+    let mut l = start(e, Arc::new(FakeProvider::default()), TestRoles::default());
+    let routed = FakeProvider::default().with_id(ProviderId::OpenRouter);
+    l.providers.add_fake(Arc::new(routed));
+    l
+}
+
+#[tokio::test]
+async fn a_question_for_two_roles_shows_both_destinations_before_it_can_be_answered() {
+    let needed = [
+        "Change the lead to GPT-6 Luna?",
+        "Sent to OpenAI through OpenRouter as well, from the next turn",
+        "Change the critic to GPT-6.3 Astra?",
+        "Sent to OpenAI, using your API key",
+        "It sees your goal, the redacted changes with surrounding code, commands with their results, including text from files they read, and the draft answer",
+    ];
+    let mut answered = 0;
+    for width in [24, 40, 60, 80, 100] {
+        for height in 2..=20 {
+            let e = env();
+            let mut c = chat_sized(both(&e), width, height);
+            ask_both(&mut c);
+            c.app.pause();
+            c.draw().unwrap();
+            let rows = shown(&mut c);
+            let seen = needed
+                .iter()
+                .all(|row| squeezed(&rows).contains(&squeezed(row)));
+            let drawn = c.app.warning.as_ref().unwrap().drawn;
+            assert_eq!(drawn, seen, "{width}x{height}: {rows}");
+            press(&mut c, KeyCode::Enter);
+            let ctl = c.app.ctl.as_ref().unwrap();
+            assert_eq!(ctl.waiting().is_some(), drawn, "{width}x{height}");
+            assert_eq!(critic(&c).is_some(), drawn, "{width}x{height}");
+            answered += u32::from(drawn);
+            press(&mut c, KeyCode::Esc);
+            c.quit().await;
+        }
+    }
+    assert!(answered > 0);
+
+    // Esc leaves both.
+    let e = env();
+    let mut c = chat_sized(both(&e), 100, 40);
+    ask_both(&mut c);
+    assert!(waits(&mut c).ends_with("then change · esc change nothing"));
+    press(&mut c, KeyCode::Esc);
+    let ctl = c.app.ctl.as_ref().unwrap();
+    assert!(ctl.waiting().is_none() && critic(&c).is_none() && c.app.warning.is_none());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_refusal_stops_a_question_for_two_roles_and_says_what_changed() {
+    let e = env();
+    // The critic is applied first, and the lead's client is gone by then.
+    let mut c = open(&e, TestRoles::default());
+    ask_both(&mut c);
+    confirm(&mut c);
+    assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
+    assert!(c.app.ctl.as_ref().unwrap().waiting().is_none());
+    let notice = c.app.notice.clone().unwrap();
+    assert!(
+        notice.starts_with("not switched: ")
+            && notice.ends_with(". The critic did change, to GPT-6.3 Astra"),
+        "{notice}"
+    );
+    c.quit().await;
+
+    let e = env();
+    let mut c = chat_sized(both(&e), 100, 40);
+    ask_both(&mut c);
+    c.app.ctl.as_mut().unwrap().roles = Arc::new(TestRoles {
+        missing: vec![("gpt-6.3-astra", "no key", "cannot run any more")],
+        ..Default::default()
+    });
+    confirm(&mut c);
+    assert!(critic(&c).is_none() && c.app.ctl.as_ref().unwrap().waiting().is_none());
+    let notice = c.app.notice.as_deref().unwrap();
+    assert!(notice.starts_with("critic not changed: "), "{notice}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_lead_that_arrives_leaves_the_question_about_the_critic() {
+    let e = env();
+    let mut c = chat_sized(both(&e), 100, 40);
+    ask_both(&mut c);
+    c.app.ctl.as_mut().unwrap().model = ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: "openai/gpt-6-luna".into(),
+    };
+    crate::models::close_answered(&mut c.app);
+    c.draw().unwrap();
+    let rows = shown(&mut c);
+    assert!(
+        rows.starts_with("Change the critic to GPT-6.3 Astra?"),
+        "{rows}"
+    );
+    assert_eq!(waits(&mut c), ASTRA_QUESTION);
+    press(&mut c, KeyCode::Esc);
+    assert!(critic(&c).is_none());
     c.quit().await;
 }
