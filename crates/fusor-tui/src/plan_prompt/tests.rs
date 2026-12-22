@@ -910,9 +910,17 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
             .filter(|s| !s.split(';').next().unwrap().contains(".get("))
             .count()
     };
-    assert_eq!(supervisor.matches(locks).count(), 4);
+    assert_eq!(supervisor.matches(locks).count(), 5);
     assert_eq!(writes(&supervisor), 1);
-    assert_eq!(writes(change), 1);
+    let sidekick = &files["fusor-supervisor/src/sidekick.rs"];
+    assert_eq!(writes(body(sidekick, "fn install_provider(")), 1);
+    // The definition, the confirmed answer, and a change of the sidekick, which installs a
+    // client only where none is held, so it never replaces the plan's.
+    assert_eq!(supervisor.matches("install_provider").count(), 3);
+    assert!(change.contains("self.install_provider(provider)"));
+    let sidekick_change = body(sidekick, "fn change_sidekick(");
+    assert!(sidekick_change.contains("self.install_provider(inner)"));
+    assert!(sidekick_change.contains("_ if held => None"));
 
     let tui = sources("fusor-tui/");
     // The picker's no-key detail uses only the error and cannot install a client.

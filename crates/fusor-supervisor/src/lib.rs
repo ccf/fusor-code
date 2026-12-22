@@ -37,6 +37,7 @@ mod redact;
 mod review;
 pub mod router;
 mod scout_git;
+mod sidekick;
 mod supervisor;
 mod takeover;
 mod task;
@@ -47,6 +48,7 @@ pub use approvals::{ModeSwitch, mode_is_stricter};
 pub use end_run::{RunEnd, RunReport};
 pub use limits::Limits;
 pub use plan_access::{PlanStopReport, PlanStops};
+pub use sidekick::{ChangeRefused, SidekickChange, TaskCount, TaskCounts};
 pub use supervisor::{
     IdleHook, PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps,
     SupervisorError, TaskRow, result_cap,

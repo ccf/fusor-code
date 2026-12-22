@@ -1821,6 +1821,64 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_task_panel_shows_each_tasks_own_model() {
+    let fx = fixture();
+    let mut lead = delegate(&brief(TaskKind::Query, "first", &[]));
+    lead.extend([end("t1 is looking"), end("t1 is paused")]);
+    let second = serde_json::to_value(brief(TaskKind::Query, "second", &[])).unwrap();
+    lead.extend([
+        call(
+            "p2",
+            "Plan",
+            json!({"action": "add", "text": "another step"}),
+        ),
+        call(
+            "d2",
+            "Delegate",
+            json!({"action": "start", "step": "s2", "brief": second}),
+        ),
+        end("t2 is looking"),
+    ]);
+    let paused = Err(ProviderError {
+        class: fusor_protocol::ErrorClass::CreditsExhausted,
+        status: None,
+        message: "no credits".into(),
+        usage: None,
+    });
+    let sidekick = Arc::new(HeldProvider::new(vec![
+        paused,
+        call("k1", "Report", report("found")),
+    ]));
+    let (l, sup) = delegating(&fx, Arc::new(FakeProvider::new(lead)), sidekick, None).await;
+    let mut c = chat(l);
+    c.send("look");
+    c.pump_until(|c| {
+        panel_row(c, "t1").is_some_and(|r| r.contains("paused"))
+            && has(&c.committed(), "t1 is paused")
+            && !c.app.busy
+    })
+    .await;
+    sup.change_sidekick(fusor_supervisor::SidekickChange {
+        model: model(LEAD),
+        provider: None,
+        effort: Effort::Medium,
+        cache_intent: CacheIntent::Long,
+        fusion: None,
+        profile: None,
+        confirmed: false,
+    })
+    .unwrap();
+    c.send("look again");
+    c.pump_until(|c| panel_row(c, "t2").is_some_and(|r| r.contains("Running")))
+        .await;
+    let row = panel_row(&mut c, "t1").unwrap();
+    assert!(row.contains("Sidekick: Haiku 5.5"), "{row}");
+    let row = panel_row(&mut c, "t2").unwrap();
+    assert!(row.contains("Sidekick: Opus 5.5"), "{row}");
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_scout_shows_the_source_and_checked_quotes_again_on_resume() {
     let fx = fixture();
     fs::write(fx.user.join("live.log"), "ready at noon\nmore\n").unwrap();

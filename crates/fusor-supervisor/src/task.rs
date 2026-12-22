@@ -72,8 +72,9 @@ pub(crate) struct Task {
     pub resume: Option<String>,
     /// The task's last sidekick session, whose transcript a retry's notes point at.
     pub session: Option<SessionId>,
-    /// The last child session's model, or the configured one before the first attempt.
-    pub model: ModelRef,
+    /// The latest attempt's model, set as its session is marked live; `None` before the
+    /// first attempt.
+    pub model: Option<ModelRef>,
     /// Every sidekick session the task ran, in order, whose transcripts a takeover stores
     /// for the lead (Ruling 42).
     pub sessions: Vec<SessionId>,
@@ -164,7 +165,7 @@ impl Task {
     pub fn record_session(&mut self, session: SessionId, model: ModelRef) {
         self.sessions.push(session);
         self.session = Some(session);
-        self.model = model;
+        self.model = Some(model);
     }
 
     /// Whether the runtime advances the task without the lead (Ruling 51).

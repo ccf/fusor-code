@@ -64,6 +64,7 @@ use crate::gates::{
 use crate::limits::Limits;
 use crate::machine::{self, Counters, Cx, Event, Invalid};
 use crate::packet::{self, PacketError};
+use crate::sidekick::Choice;
 use crate::task::{StepState, Task, TaskInbox, render_brief};
 
 #[path = "critic.rs"]
@@ -276,7 +277,7 @@ pub struct TaskRow {
     /// The first line of the brief's goal.
     pub title: String,
     pub state: TaskState,
-    /// The latest sidekick session's model, or the configured model before it starts.
+    /// The latest attempt's model, or the sidekick in use before the first.
     pub model: ModelRef,
     /// What the task's step has spent, every attempt included.
     pub spent: Decimal,
@@ -330,7 +331,11 @@ pub struct Supervisor {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
     pub(crate) attribution: Attribution,
-    pub(crate) sidekick: SidekickConfig,
+    /// What the next attempt runs on. Take this lock after state and before providers, never
+    /// across an await.
+    pub(crate) sidekick: Mutex<Choice>,
+    /// `sidekick.keepRemoteCredentials` (Ruling 16), fixed for this launch.
+    pub(crate) keep_remote: bool,
     pub(crate) attended: bool,
     /// `--approve-exec-config` (Ruling 68), which only an unattended session has.
     pub(crate) approve_exec_config: bool,
@@ -632,7 +637,12 @@ impl Supervisor {
             clock: deps.clock,
             limits: deps.limits,
             attribution: deps.attribution,
-            sidekick: deps.sidekick,
+            keep_remote: deps.sidekick.keep_remote,
+            sidekick: Mutex::new(Choice {
+                model: deps.sidekick.model,
+                effort: deps.sidekick.effort,
+                cache_intent: deps.sidekick.cache_intent,
+            }),
             attended: deps.attended,
             approve_exec_config: deps.approve_exec_config,
             nonces: deps.nonces,
@@ -1822,7 +1832,7 @@ impl Supervisor {
                 waiting: false,
                 resume: None,
                 session: None,
-                model: self.sidekick.model.clone(),
+                model: None,
                 sessions: Vec::new(),
                 taken_over: false,
                 takeover_captures: 0,
@@ -2139,6 +2149,14 @@ impl Supervisor {
             let outcome = self.run_sidekick(id, &note).await;
             if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                 t.session_live = false;
+                // Recorded with the end of the session, not once its processes are reaped: a
+                // change of the sidekick in between must find the task paused.
+                if let Ok(TurnOutcome::Paused { class }) = &outcome
+                    && t.state == TaskState::Running
+                    && !t.cancel.is_cancelled()
+                {
+                    t.paused = Some(class.clone());
+                }
             }
             let outcome = match outcome {
                 Ok(o) => o,
@@ -2366,15 +2384,19 @@ impl Supervisor {
             overlay.set_parent(Some(self.lead_overlay.clone()));
         }
         overlay.set_keep_remote_credentials(self.lead_overlay.keep_remote_credentials());
-        let policy = {
+        // What the attempt runs on is taken once, with the mark that it runs: a change of the
+        // sidekick finds the task in progress on this model, or is what it runs on.
+        let (policy, choice) = {
             let mut st = lock(&self.state);
             st.tasks.get_mut(&id).ok_or("the task is gone")?.scout_git = scout_git;
             let p = self.worker_policy_on(&st, &lock(&self.base_policy), id)?;
+            let choice = lock(&self.sidekick).clone();
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.overlay = Some(overlay.clone());
                 t.session_live = true;
+                t.model = Some(choice.model.clone());
             }
-            p
+            (p, choice)
         };
         let mut sk_paths = self.paths.clone();
         let (instructions, on_demand, base_fs, env, tools) =
@@ -2390,19 +2412,14 @@ impl Supervisor {
                 let (instructions, _) =
                     load_launch_instructions(&sk_paths, &fs, &|_| TrustState::Trusted);
                 let on_demand = OnDemand::for_trust(&sk_paths, &instructions, &fs, true);
-                let env = sidekick_env(
-                    &self.parent_env,
-                    &dir,
-                    mark.mark(),
-                    self.sidekick.keep_remote,
-                );
+                let env = sidekick_env(&self.parent_env, &dir, mark.mark(), self.keep_remote);
                 let fs: Arc<dyn fusor_config::ReadFs + Send + Sync> = Arc::new(fs);
                 (
                     instructions,
                     Some(on_demand),
                     Some(fs),
                     env,
-                    ToolRegistry::sidekick_for(&self.sidekick.model),
+                    ToolRegistry::sidekick_for(&choice.model),
                 )
             } else {
                 // Do not import live files implicitly. Each scout read goes through
@@ -2430,10 +2447,10 @@ impl Supervisor {
             &self.attribution,
         );
         let cfg = LeadConfig {
-            model: self.sidekick.model.clone(),
-            effort: self.sidekick.effort,
+            model: choice.model.clone(),
+            effort: choice.effort,
             max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-            cache_intent: self.sidekick.cache_intent,
+            cache_intent: choice.cache_intent,
             max_turns: None,
             budget_usd: None,
             // Hand rate limits to the inbox immediately so the wait releases the slot
@@ -2468,11 +2485,12 @@ impl Supervisor {
         );
         let created = CreatedSession::child(&self.store, self.lead.lock(), meta)
             .map_err(|e| format!("creating the sidekick session: {e}"))?;
-        // Order session starts with a change of provider under the state lock.
+        // Order session starts with a change of provider under the state lock. The client is
+        // the snapshot's, whatever the sidekick is now: none is ever removed.
         let provider = {
             let mut st = lock(&self.state);
             let provider = lock(&self.providers)
-                .get(self.sidekick.model.provider)
+                .get(choice.model.provider)
                 .map_err(|e| e.to_string())?;
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.on_plan = provider.access() == Access::Plan;
@@ -2564,7 +2582,6 @@ impl Supervisor {
                 if let Ok(state) = self.move_locked(&mut st, id, event) {
                     let mut note = "";
                     if let Some(t) = st.tasks.get_mut(&id) {
-                        t.paused = class.clone();
                         t.busy = false;
                         if t.on_plan
                             && let Some(cause) = class.as_ref().and_then(PlanCause::of)
@@ -2577,7 +2594,7 @@ impl Supervisor {
                             if self.append(&mut st, &entry).is_err() {
                                 return Next::Done;
                             }
-                            if closed {
+                            if closed && self.plan_refusal(&st).is_err() {
                                 note = ". New tasks are refused until the person acts: Delegate start, \
                                         and TaskReview rebrief and split. You may cancel this task \
                                         and do the work yourself.";
@@ -3448,7 +3465,7 @@ impl Supervisor {
             n,
             mark: mark.clone(),
             parent_env: self.parent_env.clone(),
-            keep_remote: self.sidekick.keep_remote,
+            keep_remote: self.keep_remote,
             root: self.private().root.clone(),
             run_dir: gates_dir.join(n.to_string()),
             pin: format!("refs/fusor/gate/{}/{n}", self.session),
@@ -4086,6 +4103,7 @@ impl Supervisor {
     /// state as `Delegate status`, since the journal carries no per-task model or spend.
     pub fn task_rows(&self) -> Vec<TaskRow> {
         let st = lock(&self.state);
+        let next = self.sidekick_model();
         st.tasks
             .values()
             .map(|t| {
@@ -4100,7 +4118,7 @@ impl Supervisor {
                     id: t.id,
                     title: t.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
                     state: t.state,
-                    model: t.model.clone(),
+                    model: t.model.clone().unwrap_or_else(|| next.clone()),
                     on_plan,
                     spent,
                     usage,

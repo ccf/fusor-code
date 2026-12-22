@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use fusor_agent::{LeadEvent, ScanningProvider};
+use fusor_agent::LeadEvent;
 use fusor_protocol::ProviderId;
 use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
 use fusor_protocol::task::TaskId;
@@ -95,7 +95,7 @@ impl Supervisor {
     /// Whether delegation is open for this session, before any per-task checks.
     pub fn accepting_tasks(&self) -> bool {
         let st = lock(&self.state);
-        st.stopped.is_none() && st.plan_access.closed.is_empty() && !st.policy_blocked
+        st.stopped.is_none() && self.plan_refusal(&st).is_ok() && !st.policy_blocked
     }
 
     pub fn plan_stops(&self) -> PlanStops {
@@ -104,8 +104,9 @@ impl Supervisor {
 
     /// Check before admission and again under the lock that claims the task.
     pub(crate) fn plan_refusal(&self, st: &State) -> Result<(), String> {
+        let provider = self.sidekick_model().provider;
         let provider = lock(&self.providers)
-            .get(self.sidekick.model.provider)
+            .get(provider)
             .map_err(|e| e.to_string())?;
         let why = match st.plan_access.refuses(provider.access()) {
             None => return Ok(()),
@@ -148,7 +149,9 @@ impl Supervisor {
         let mut st = lock(&self.state);
         self.append(&mut st, &JournalEntry::PlanAccessAnswer { cause, answer })
             .map_err(|s| s.message())?;
-        if st.plan_access.reopen(cause) {
+        // A change of the sidekick may have opened it already.
+        let was_closed = self.plan_refusal(&st).is_err();
+        if st.plan_access.reopen(cause) && was_closed {
             self.delegation_open(&mut st, "");
         }
         Ok(())
@@ -165,8 +168,9 @@ impl Supervisor {
         if provider.id() != ProviderId::OpenAi || provider.access() != Access::Metered {
             return Err("expected a metered OpenAI provider".into());
         }
-        let model = &self.sidekick.model;
-        if model.provider == ProviderId::OpenAi && self.prices.lookup_ref(model).is_none() {
+        let mut st = lock(&self.state);
+        let model = self.sidekick_model();
+        if model.provider == ProviderId::OpenAi && self.prices.lookup_ref(&model).is_none() {
             return Err("no price for the OpenAI sidekick model".into());
         }
         // There must be a plan to leave. No entry is a plan lead whose sidekicks
@@ -175,7 +179,6 @@ impl Supervisor {
         if current.is_ok_and(|p| p.access() == Access::Metered) {
             return Err("OpenAI requests already use an API key".into());
         }
-        let mut st = lock(&self.state);
         self.append(
             &mut st,
             &JournalEntry::PlanAccessAnswer {
@@ -184,32 +187,29 @@ impl Supervisor {
             },
         )
         .map_err(|_| "the journal write failed and the supervisor stopped".to_owned())?;
-        let scanned = Arc::new(ScanningProvider {
-            inner: provider,
-            scanner: self.scanner.clone(),
-        });
-        {
-            let mut providers = lock(&self.providers);
-            *providers = std::mem::take(&mut *providers).with(scanned);
-        }
-        if st.plan_access.key_chosen() {
-            let paused = st
-                .tasks
-                .values()
-                .any(|t| t.live() && t.paused.as_ref().and_then(PlanCause::of).is_some());
-            let note = if paused {
-                ", on the person's API key. A paused task stays paused; cancel it and delegate again to redo its work."
-            } else {
-                ", on the person's API key."
-            };
-            self.delegation_open(&mut st, note);
+        let was_closed = self.plan_refusal(&st).is_err();
+        self.install_provider(provider);
+        if st.plan_access.key_chosen() && was_closed {
+            self.delegation_open(&mut st, ", on the person's API key.");
         }
         Ok(())
     }
 
-    fn delegation_open(&self, st: &mut State, note: &str) {
+    /// Tells the lead that new tasks are accepted again. `on` says what they run on, as a
+    /// clause that ends the sentence, and is empty when that has not changed.
+    pub(crate) fn delegation_open(&self, st: &mut State, on: &str) {
+        let paused = !on.is_empty()
+            && st
+                .tasks
+                .values()
+                .any(|t| t.live() && t.paused.as_ref().and_then(PlanCause::of).is_some());
+        let note = if paused {
+            " A paused task stays paused; cancel it and delegate again to redo its work."
+        } else {
+            ""
+        };
         self.queue(st, LeadEvent::runtime(format!(
-            "<fusor_event kind=\"delegation\" status=\"open\">\nthe person acted: new tasks are accepted again{note}\n</fusor_event>"
+            "<fusor_event kind=\"delegation\" status=\"open\">\nthe person acted: new tasks are accepted again{on}{note}\n</fusor_event>"
         )));
     }
 }
