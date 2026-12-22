@@ -279,6 +279,9 @@ impl Replay {
             }
         }
         replay.active = crate::changes::Recovery::from_log(&log[after_answer..]);
+        replay
+            .reviews
+            .restore_calls(store, id, &log, replay.active.as_mut());
         // The lead can resume alone when delegation is off or its journal
         // unreadable. In the latter case no supervisor pointer grants access.
         for record in store.read_journal(id).unwrap_or_default() {

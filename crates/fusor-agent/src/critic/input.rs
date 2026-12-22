@@ -2,7 +2,7 @@
 //! overhead. Fit a deterministic prefix of the ordered evidence, charging the
 //! resulting coverage report to the same budget.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -11,9 +11,9 @@ use fusor_protocol::{ContentBlock, Message, Role};
 use fusor_secrets::Scanner;
 use fusor_store::SessionStore;
 
-use super::access::{Access, CommandEvidence};
+use super::access::Access;
 use super::files::{File, Files, Line};
-use super::{Context, Depth, Hidden, Prepared, Review, wrap};
+use super::{CommandStatus, Context, Depth, Gaps, Hidden, Prepared, Review, wrap};
 use crate::{scanning, size};
 
 fn message(text: String) -> Message {
@@ -104,8 +104,8 @@ fn display_line(text: &str) -> String {
 
 /// Scan the complete item first. A PEM block can span many lines and must
 /// never leave its interior behind or move a subsequent citation.
-fn numbered(scanner: &Scanner, hidden: &Hidden, path: String, original: &str) -> Option<File> {
-    if original.trim().is_empty() || hidden.scrub(original) != original {
+fn numbered(scanner: &Scanner, path: String, original: &str) -> Option<File> {
+    if original.trim().is_empty() {
         return None;
     }
     let redacted = scanner.redact(original);
@@ -117,23 +117,26 @@ fn numbered(scanner: &Scanner, hidden: &Hidden, path: String, original: &str) ->
     {
         return None;
     }
-    let mut lines = Vec::new();
-    for (i, line) in original.split_terminator('\n').enumerate() {
-        let text = scanner.redact(line).text;
-        if text.contains('\n') {
+    // Text blocks in an answer are separated by LF for the lead's
+    // numbering. A boundary must not split a secret into visible pieces.
+    if path == "/draft" && redacted.text.contains('\n') {
+        let joined = redacted.text.replace('\n', "");
+        if !scanner.scan(&joined).is_empty() {
             return None;
         }
+    }
+    let mut lines = Vec::new();
+    for (i, text) in redacted.text.split_terminator('\n').enumerate() {
         lines.push(Line {
             old: None,
             new: Some(u32::try_from(i + 1).ok()?),
-            text: display_line(&text),
+            text: display_line(text),
         });
     }
     Some(File {
-        path,
         bytes: redacted.text.len(),
-        fact: String::new(),
         hunks: vec![lines],
+        ..File::new(path)
     })
 }
 
@@ -160,60 +163,110 @@ fn extra(
     files: &Files,
     notes: &mut String,
     access: &Access<'_>,
-) -> (Vec<File>, Vec<File>) {
+) -> (Vec<File>, Vec<File>, bool) {
     let hidden = &files.hidden;
     let (mut draft, mut commands) = (Vec::new(), Vec::new());
-    if review.depth == Depth::Context {
-        if !context.draft.trim().is_empty() {
-            if let Some(item) = numbered(review.scanner, hidden, "/draft".into(), context.draft) {
-                draft.push(item);
-            } else {
-                notes.push_str("Draft withheld.\n");
+    let mut partial = false;
+    if review.depth == Depth::Diff {
+        return (draft, commands, partial);
+    }
+    if !context.draft.trim().is_empty() {
+        if let Some(mut item) = numbered(review.scanner, "/draft".into(), context.draft) {
+            if scrub(hidden, &mut item.hunks[0]) {
+                item.note_withheld(notes);
             }
-        }
-        let mut withheld = 0;
-        for (i, c) in context.commands.iter().enumerate() {
-            let path = format!("/commands/{}", i + 1);
-            let evidence = if hidden.scrub(c.command) != c.command {
-                CommandEvidence::SensitivePath
-            } else {
-                access.command(c, &files.excluded)
-            };
-            let show_output = matches!(evidence, CommandEvidence::WithOutput);
-            let item = match evidence {
-                CommandEvidence::WithOutput => numbered(
-                    review.scanner,
-                    hidden,
-                    path,
-                    &format!("{}\n{}", c.command, c.output),
-                ),
-                CommandEvidence::CommandOnly => numbered(review.scanner, hidden, path, c.command),
-                CommandEvidence::SensitivePath => Some(File {
-                    path,
-                    bytes: 0,
-                    fact: command_summary(review.scanner, hidden, c.command),
-                    hunks: Vec::new(),
-                }),
-            };
-            let Some(mut item) = item else {
-                withheld += 1;
-                continue;
-            };
-            // Status and omission notices are metadata. They cannot create
-            // citable output lines or renumber a later command.
-            let _ = writeln!(item.fact, "{}", c.status);
-            if !show_output {
-                withheld += 1;
-                item.fact
-                    .push_str("Output withheld: not a read-only command.\n");
-            }
-            commands.push(item);
-        }
-        if withheld > 0 {
-            let _ = writeln!(notes, "{withheld} command results withheld.");
+            draft.push(item);
+        } else {
+            partial = true;
+            notes.push_str("Draft withheld.\n");
         }
     }
-    (draft, commands)
+    let mut withheld = 0;
+    for (i, c) in context.commands.iter().enumerate() {
+        let path = format!("/commands/{}", i + 1);
+        let count = c.command.split('\n').count();
+        let mut changed = false;
+        let mut read = |text: &str| {
+            let mut item = numbered(review.scanner, path.clone(), text)?;
+            let rows = &mut item.hunks[0];
+            let end = count.min(rows.len());
+            changed = access.hide_names(c, files, &mut rows[..end])?;
+            Some(item)
+        };
+        // Scan the command and result together before any cuts. If the
+        // output cannot be numbered safely, keep the command and status.
+        let complete = access
+            .shows_output(c, files)
+            .then(|| read(&format!("{}\n{}", c.command, c.output)))
+            .flatten();
+        let mut item = if let Some(mut item) = complete {
+            let mut output = item.hunks[0].split_off(count);
+            if let Some(run) = c.invocation.filter(|run| run.output_cut()) {
+                partial = true;
+                let _ = writeln!(notes, "{path} output was cut by the tool.");
+                if let Some(n) = run.cut_after() {
+                    // The tool pointer occupies one row in the lead's
+                    // excerpt. It is neither output nor a citation.
+                    let gap = count + n as usize + 1;
+                    output.retain(|l| l.new.map(|i| i as usize) != Some(gap));
+                }
+            }
+            changed |= scrub(hidden, &mut output);
+            if !output.is_empty() {
+                item.hunks.push(output);
+            }
+            item
+        } else {
+            withheld += 1;
+            let mut item = read(c.command).unwrap_or_else(|| File {
+                fact: command_summary(review.scanner, hidden, c.command),
+                ..File::new(path.clone())
+            });
+            item.fact.push_str("Output withheld.\n");
+            item
+        };
+        if changed {
+            item.note_withheld(notes);
+        }
+        let _ = writeln!(item.fact, "{}", c.status);
+        if c.invocation.is_some_and(|run| run.predates_edits()) {
+            item.fact.push_str("This result predates later edits.\n");
+        }
+        commands.push(item);
+    }
+    if withheld > 0 {
+        let noun = if withheld == 1 { "result" } else { "results" };
+        let _ = writeln!(notes, "{withheld} command {noun} withheld.");
+    }
+    (draft, commands, partial)
+}
+
+impl File {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            bytes: 0,
+            version: None,
+            fact: String::new(),
+            hunks: Vec::new(),
+            gaps: Vec::new(),
+        }
+    }
+
+    fn note_withheld(&self, notes: &mut String) {
+        let _ = writeln!(notes, "Some text in {} was withheld.", self.path);
+    }
+}
+
+/// Replace names on their own lines, so that every line keeps its number.
+fn scrub(hidden: &Hidden, lines: &mut [Line]) -> bool {
+    let mut changed = false;
+    for line in lines {
+        let clean = hidden.scrub(&line.text);
+        changed |= clean != line.text;
+        line.text = clean;
+    }
+    changed
 }
 
 fn header(file: &File) -> String {
@@ -228,16 +281,14 @@ fn row(line: &Line) -> String {
     format!("{} {}\n", line.new.or(line.old).unwrap(), line.text)
 }
 
+fn hunk_cost(lines: &[Line]) -> usize {
+    cost("@@\n") + lines.iter().map(|line| cost(&row(line))).sum::<usize>()
+}
+
 fn full_cost(files: &[File]) -> usize {
     files
         .iter()
-        .map(|f| {
-            cost(&header(f))
-                + f.hunks
-                    .iter()
-                    .map(|h| cost("@@\n") + h.iter().map(|l| cost(&row(l))).sum::<usize>())
-                    .sum::<usize>()
-        })
+        .map(|f| cost(&header(f)) + f.hunks.iter().map(|h| hunk_cost(h)).sum::<usize>())
         .sum()
 }
 
@@ -245,6 +296,9 @@ fn full_cost(files: &[File]) -> usize {
 struct Packed {
     body: String,
     sent: SentLines,
+    // The two sides of a diff number their lines separately.
+    removed: BTreeSet<(String, u32)>,
+    current: BTreeSet<(String, u32)>,
     missing: Vec<String>,
     partial: Vec<String>,
 }
@@ -272,6 +326,131 @@ impl Packed {
             self.sent.command_line(command, n);
         } else {
             self.sent.file_line(path, line.old, line.new);
+            let side = match line.new {
+                Some(_) => &mut self.current,
+                None => &mut self.removed,
+            };
+            side.insert((path.to_owned(), n));
+        }
+    }
+
+    fn omitted_context(&mut self, path: &str, first: u32, last: u32) {
+        if first <= last {
+            self.partial
+                .push(format!("{path} (surrounding new {first}-{last})"));
+        }
+    }
+
+    // Once the diff, draft and commands fit, take one more row from each
+    // hunk edge in turn. Neighbouring hunks share a double-ended iterator
+    // over their gap, so the expansions meet without duplicating a line.
+    fn expand(&mut self, files: &[File], mut spare: usize) {
+        struct Expansion<'a> {
+            path: &'a str,
+            numbers: std::ops::RangeInclusive<u32>,
+            rows: std::str::SplitInclusive<'a, char>,
+            prefix: String,
+            suffix: Vec<String>,
+        }
+        let mut gaps = Vec::new();
+        let mut edges = VecDeque::new();
+        for file in files {
+            for (index, gap) in file.gaps.iter().enumerate() {
+                if index > 0 {
+                    edges.push_back((gaps.len(), false));
+                }
+                if index < file.hunks.len() {
+                    edges.push_back((gaps.len(), true));
+                }
+                gaps.push(Expansion {
+                    path: &file.path,
+                    numbers: gap.first..=gap.last,
+                    rows: gap.text.split_inclusive('\n'),
+                    prefix: String::new(),
+                    suffix: Vec::new(),
+                });
+            }
+        }
+        while let Some((i, reverse)) = edges.pop_front() {
+            let gap = &mut gaps[i];
+            if gap.numbers.is_empty() {
+                continue;
+            }
+            let (number, raw) = if reverse {
+                (*gap.numbers.end(), gap.rows.clone().next_back())
+            } else {
+                (*gap.numbers.start(), gap.rows.clone().next())
+            };
+            let Some(raw) = raw else { continue };
+            let text = raw.strip_suffix('\n').unwrap_or(raw);
+            let line = format!("{number}  {}\n", display_line(text));
+            let Some(left) = spare.checked_sub(cost(&line)) else {
+                continue;
+            };
+            spare = left;
+            self.sent.file_line(gap.path, None, Some(number));
+            self.current.insert((gap.path.to_owned(), number));
+            if reverse {
+                gap.rows.next_back();
+                gap.numbers.next_back();
+                gap.suffix.push(line);
+            } else {
+                gap.rows.next();
+                gap.numbers.next();
+                gap.prefix.push_str(&line);
+            }
+            edges.push_back((i, reverse));
+        }
+
+        let mut selected = gaps.into_iter();
+        for file in files {
+            if file.gaps.is_empty() {
+                self.group(std::slice::from_ref(file), usize::MAX);
+                continue;
+            }
+            self.body.push_str(&header(file));
+            self.body.push_str("@@\n");
+            for (index, gap) in selected.by_ref().take(file.gaps.len()).enumerate() {
+                self.body.push_str(&gap.prefix);
+                if !gap.numbers.is_empty() {
+                    self.omitted_context(&file.path, *gap.numbers.start(), *gap.numbers.end());
+                    if index > 0 && index < file.hunks.len() {
+                        self.body.push_str("@@\n");
+                    }
+                }
+                for row in gap.suffix.into_iter().rev() {
+                    self.body.push_str(&row);
+                }
+                if let Some(hunk) = file.hunks.get(index) {
+                    for line in hunk {
+                        self.body.push_str(&row(line));
+                        self.register(&file.path, line);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep each command beside its result, but charge all the command
+    // lines and outcomes first. No large stdout can displace a later check.
+    fn commands(&mut self, commands: &[File], mut left: usize) {
+        let minimum = |c: &File| cost(&header(c)) + c.hunks.first().map_or(0, |h| hunk_cost(h));
+        let mut reserved: usize = commands.iter().map(minimum).sum();
+        for (i, command) in commands.iter().enumerate() {
+            let required = minimum(command);
+            // If the command lines alone overflow, give each remaining
+            // command a share. Reuse space that shorter commands won't need.
+            let room = if reserved > left {
+                required.min(
+                    (left / (commands.len() - i)).max(left.saturating_sub(reserved - required)),
+                )
+            } else {
+                left - (reserved - required)
+            };
+            reserved -= required;
+            let before = self.body.len();
+            self.group(std::slice::from_ref(command), room);
+            left -= cost(&self.body[before..]);
         }
     }
 
@@ -288,14 +467,13 @@ impl Packed {
             for (i, hunk) in item.hunks.iter().enumerate() {
                 // Keep complete hunks where possible. Otherwise start with
                 // a changed line so context alone never fills the window.
-                let start =
-                    if cost("@@\n") + hunk.iter().map(|l| cost(&row(l))).sum::<usize>() <= room {
-                        0
-                    } else {
-                        hunk.iter()
-                            .take_while(|l| l.old.is_some() && l.new.is_some())
-                            .count()
-                    };
+                let start = if hunk_cost(hunk) <= room {
+                    0
+                } else {
+                    hunk.iter()
+                        .take_while(|l| l.old.is_some() && l.text.starts_with(' '))
+                        .count()
+                };
                 if start > 0 {
                     skipped.push(ranges(hunk[..start].iter()));
                 }
@@ -313,7 +491,7 @@ impl Packed {
                     cut = true;
                     let label = format!("{mark}{} ", line.new.or(line.old).unwrap());
                     let suffix = " [excerpt]\n";
-                    let excerpt = if part.is_empty() {
+                    let excerpt = if part.is_empty() || (item.path.starts_with('/') && j == start) {
                         prefix(&line.text, room.saturating_sub(cost(&label) + cost(suffix)))
                     } else {
                         ""
@@ -348,6 +526,9 @@ impl Packed {
             }
             self.body.push_str(&title);
             self.body.push_str(&part);
+            for gap in &item.gaps {
+                self.omitted_context(&item.path, gap.first, gap.last);
+            }
             left -= cost(&title) + cost(&part);
             if cut {
                 self.missing
@@ -382,6 +563,51 @@ impl Packed {
     }
 }
 
+// Compare complete evidence before ordering or cuts. A fresh invocation or a
+// changed ability to show output is not a fix.
+fn context_digests(
+    files: &[File],
+    context: Context<'_>,
+    scanner: &Scanner,
+) -> (String, BTreeSet<String>) {
+    let mut checks = BTreeMap::<String, BTreeSet<String>>::new();
+    for cmd in context.commands {
+        if matches!(cmd.status, CommandStatus::Gate(_)) {
+            continue;
+        }
+        let statuses = checks.entry(scanner.redact(cmd.command).text).or_default();
+        statuses.insert(cmd.status.to_string());
+    }
+    // A successful inspection alone is not new work. Retain a pass when
+    // this same check also failed, independent of the order of the calls.
+    checks.retain(|command, statuses| {
+        !(statuses.len() == 1
+            && statuses.contains("exit 0")
+            && fusor_policy::split_commands(command).is_ok_and(|commands| {
+                commands.iter().all(|simple| {
+                    fusor_policy::is_read_only(simple) || super::reader::inputs(simple).is_some()
+                })
+            }))
+    });
+    let capture: BTreeMap<_, _> = files
+        .iter()
+        .map(|file| (&file.path, &file.version))
+        .collect();
+    let checks = checks
+        .iter()
+        .flat_map(|(command, statuses)| statuses.iter().map(move |s| digest(&(command, s))))
+        .collect();
+    (
+        digest(&(capture, scanner.redact(context.draft).text)),
+        checks,
+    )
+}
+
+fn digest(value: &impl serde::Serialize) -> String {
+    SessionStore::content_digest(&serde_json::to_vec(value).expect("strings serialize"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pack(
     review: &Review<'_>,
     window: Option<u64>,
@@ -389,6 +615,7 @@ pub(super) fn pack(
     label: &str,
     mut files: Files,
     context: Context<'_>,
+    gaps: Gaps,
     access: &Access<'_>,
 ) -> Result<Prepared, &'static str> {
     let mut notes = String::new();
@@ -413,10 +640,23 @@ pub(super) fn pack(
     if let Some(limit) = files.limit {
         let _ = writeln!(notes, "{}", limit.description());
     }
-    let (draft, commands) = extra(review, context, &files, &mut notes, access);
+    let (draft, commands, mut partial) = extra(review, context, &files, &mut notes, access);
+    if review.depth == Depth::Context {
+        if gaps.before_resume {
+            notes.push_str("Commands run before this resume are not included.\n");
+        }
+        if gaps.unmatched {
+            notes.push_str(
+                "Some commands could not be matched to this task and are not included.\n",
+            );
+        }
+        partial |= gaps.before_resume || gaps.unmatched;
+    }
     let mut out = Prepared {
         message: None,
-        partial: files.withheld + files.capture + files.oversize > 0 || files.limit.is_some(),
+        partial: partial
+            || files.withheld + files.capture + files.oversize > 0
+            || files.limit.is_some(),
         files: files.items.len(),
         missed: 0,
         notes,
@@ -428,7 +668,10 @@ pub(super) fn pack(
         instructions: super::encode_instructions(review.instructions)?,
         content_sha256: String::new(),
         evidence_sha256: String::new(),
+        checks: BTreeSet::new(),
+        checks_missing: gaps.before_resume,
         sent: SentLines::default(),
+        ambiguous: BTreeSet::new(),
         hidden: files.hidden,
         scanner: review.scanner.clone(),
     };
@@ -444,6 +687,13 @@ pub(super) fn pack(
             // a deletion can begin with the exact name of a withheld file.
             let (sign, text) = line.text.split_at(1);
             line.text = format!("{sign}{}", display_line(&out.hidden.scrub(text)));
+        }
+        for gap in &mut file.gaps {
+            gap.text = gap
+                .text
+                .split_inclusive('\n')
+                .map(|row| out.hidden.scrub(row))
+                .collect();
         }
     }
     let limit = window.saturating_mul(u64::from(review.context_percent)) / 100;
@@ -471,9 +721,14 @@ pub(super) fn pack(
         d = need[1].min(space - f - c);
         c = need[2].min(space - f - d);
         let mut packed = Packed::default();
-        packed.group(&files.items, f);
+        if let Some(spare) = space.checked_sub(need.iter().sum()) {
+            packed.expand(&files.items, spare);
+        } else {
+            packed.group(&files.items, f);
+        }
+        out.missed = packed.missing.len();
         packed.group(&draft, d);
-        packed.group(&commands, c);
+        packed.commands(&commands, c);
         if packed.body.is_empty() {
             break;
         }
@@ -488,7 +743,6 @@ pub(super) fn pack(
             continue;
         }
         out.partial |= !report.is_empty();
-        out.missed = packed.missing.len();
         out.notes.push_str(&report);
         let body = format!("Goal\n{shown}\n{label}\n{}{}", packed.body, out.notes);
         let msg = message(wrap(review.nonces, "critic", &body)?);
@@ -505,12 +759,27 @@ pub(super) fn pack(
         if out.tokens > limit {
             return Err("critic input exceeds its window share");
         }
-        // A fresh nonce must not change either comparison. Include goal
-        // and coverage in the delivery check but not in proof of a fix.
-        out.content_sha256 = SessionStore::content_digest(body.as_bytes());
-        out.evidence_sha256 = SessionStore::content_digest(packed.body.as_bytes());
+        // A fresh nonce must not change either comparison. Include the goal
+        // in the delivery check but not in proof of a fix. A context review
+        // compares what each round recorded, because a resume has no output.
+        match review.depth {
+            Depth::Context => {
+                let gates: Vec<_> = (context.commands.iter())
+                    .filter(|c| matches!(c.status, CommandStatus::Gate(_)))
+                    .map(|c| (c.command, c.status))
+                    .collect();
+                out.content_sha256 = digest(&(&goal, label, gates));
+                (out.evidence_sha256, out.checks) =
+                    context_digests(&files.items, context, review.scanner);
+            }
+            Depth::Diff => {
+                out.content_sha256 = SessionStore::content_digest(body.as_bytes());
+                out.evidence_sha256 = SessionStore::content_digest(packed.body.as_bytes());
+            }
+        }
         out.message = Some(msg);
         out.sent = packed.sent;
+        out.ambiguous = &packed.removed & &packed.current;
         return Ok(out);
     }
     out.notes

@@ -1103,11 +1103,16 @@ impl Supervisor {
         *lock(&self.preview_capture_hook) = Some(Box::new(hook));
     }
 
-    /// Answers a parked task as the review queue will (M2's `UserAnswered`, dormant in plan
-    /// 1), for tests; returns the state it returns to.
+    /// Moves a task on `events` under one lock, for tests, so no driver acts in between.
+    /// They include the ones the review queue will send (M2's `UserAnswered`). Returns the
+    /// last state.
     #[doc(hidden)]
-    pub fn user_answered_for_tests(&self, task: TaskId) -> Option<TaskState> {
-        self.move_task(task, Event::UserAnswered).ok()
+    pub fn move_for_tests(&self, task: TaskId, events: &[Event]) -> Option<TaskState> {
+        let mut st = lock(&self.state);
+        for ev in events {
+            self.move_locked(&mut st, task, *ev).ok()?;
+        }
+        Some(st.tasks.get(&task)?.state)
     }
 
     /// The dollars a task's step's takeover meter has spent, if it has one, for tests.
@@ -1438,6 +1443,9 @@ impl Supervisor {
         let t = st.tasks.get_mut(&task).ok_or(MoveError::NoTask)?;
         t.state = s.to;
         t.counters = c.task;
+        if let Some(critic) = &self.critic {
+            critic.rounds.task_moved(task, s.to);
+        }
         // The circuit breaker counts each task taken over once, however it entered
         // Takeover and however many cycles it runs (Ruling 62).
         let taken = s.to == TaskState::Takeover && !t.taken_over;

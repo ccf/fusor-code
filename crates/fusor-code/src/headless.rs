@@ -559,7 +559,7 @@ pub(crate) struct CriticArgs<const GLOBAL: bool = false> {
     /// Choose a critic by alias, provider:model, auto or none (default).
     #[arg(long, global = GLOBAL, value_name = "ID")]
     critic_model: Option<String>,
-    /// Use diff to review the goal and redacted diff. The default context depth is not available yet.
+    /// Use diff to review only the goal and redacted diff. The default context depth adds surrounding code, commands, eligible output and the draft.
     #[arg(long, global = GLOBAL, value_enum)]
     critic_depth: Option<CriticDepth>,
     /// Seconds per round, including any retry.

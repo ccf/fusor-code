@@ -2884,18 +2884,34 @@ fusor: Sidekick  Haiku 5.5      --sidekick-model      Anthropic API key
 fusor: Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key
 fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)";
 
+// Compare the full scripted requests, allowing only the fresh envelope.
+fn comparable_review(request: &Value) -> String {
+    let text = request["input"][0]["content"][0]["text"].as_str().unwrap();
+    let nonce = text
+        .strip_prefix("<untrusted-data id=\"")
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    request.to_string().replace(nonce, "<nonce>")
+}
+
 #[test]
-fn trusted_astra_with_a_sidekick_still_refuses_context_before_any_request() {
-    let env = trusted_critic();
-    for flags in [&[][..], &["--critic-depth", "context"]] {
-        let out = reviewed_edit(&env, flags);
-        let err = stderr(&out);
-        assert!(err.contains(REVIEW_ROLES), "{err}");
-        assert!(err.contains("Context review is not available yet. Use --critic-depth diff."));
-        assert!(!err.contains("Delegated review is not available"));
-        assert_eq!(out.status.code(), Some(2));
-        assert!(out.stdout.is_empty() && env.sessions().is_empty());
-        assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+fn default_and_explicit_context_include_the_passing_gates_but_no_gate_output() {
+    for git in [true, false] {
+        let [default, explicit] = [&[][..], &["--critic-depth", "context"]].map(|flags| {
+            let env = trusted_critic();
+            if !git {
+                fs::remove_dir_all(env.repo_path().join(".git")).unwrap();
+            }
+            fs::write(
+                env.repo_path().join("check.sh"),
+                "echo gate-only-output\ngrep -q fixed a.txt\n",
+            )
+            .unwrap();
+            check_delegated_advice(env, "text", flags)
+        });
+        assert_eq!(default, explicit);
     }
 }
 
@@ -3028,13 +3044,13 @@ fn check_skipped_progress(flags: &[&str], kind: &str, result: &str) {
 
 #[test]
 fn p_delivers_delegated_advice_before_explicit_acceptance_and_prints_one_answer() {
-    check_delegated_advice(trusted_critic(), "text");
+    check_delegated_advice(trusted_critic(), "text", &["--critic-depth", "diff"]);
     let env = trusted_critic();
     fs::remove_dir_all(env.repo_path().join(".git")).unwrap();
-    check_delegated_advice(env, "json");
+    check_delegated_advice(env, "json", &["--critic-depth", "diff"]);
 }
 
-fn check_delegated_advice(env: Env, format: &str) {
+fn check_delegated_advice(env: Env, format: &str, depth: &[&str]) -> String {
     let mut lead = lead_delegates(&brief(&["a.txt"], &[CHECK], false));
     lead.insert(
         4,
@@ -3054,7 +3070,7 @@ fn check_delegated_advice(env: Env, format: &str) {
     env.script_openai(vec![
         common::openai_end_turn(finding, openai_usage(5000, 0, 0, 0)).into(),
     ]);
-    let out = reviewed_edit(&env, &["--critic-depth", "diff", "--output-format", format]);
+    let out = reviewed_edit(&env, &[depth, &["--output-format", format]].concat());
     assert!(out.status.success(), "{}", trace(&env, &out));
     if format == "text" {
         assert_eq!(out.stdout, b"done\n");
@@ -3084,7 +3100,16 @@ fn check_delegated_advice(env: Env, format: &str) {
         input.contains("make the change") && input.contains("+fixed"),
         "{input}"
     );
-    assert!(!input.contains(PROMPT) && !input.contains(CHECK));
+    assert!(
+        !input.contains(PROMPT) && !input.contains("/draft") && !input.contains("gate-only-output")
+    );
+    for item in [CHECK, "/commands/1", "Output withheld", "exit 0"] {
+        assert_eq!(
+            input.contains(item),
+            !depth.contains(&"diff"),
+            "{item}: {input}"
+        );
+    }
     let requests = env.requests_for(LEAD);
     assert_eq!(
         tool_names(&requests[0])
@@ -3122,11 +3147,29 @@ fn check_delegated_advice(env: Env, format: &str) {
         1
     );
     assert_eq!(entries(&journal(&env), "landed").len(), 1);
+    comparable_review(&request)
 }
 
 #[test]
 fn p_returns_takeover_advice_before_gates_and_lands_only_after_the_lead_finishes_again() {
-    let env = trusted_critic();
+    check_takeover_advice(trusted_critic(), &["--critic-depth", "diff"]);
+}
+
+#[test]
+fn context_reviews_the_takeover_then_the_leads_draft_separately() {
+    for git in [true, false] {
+        let [default, explicit] = [&[][..], &["--critic-depth", "context"]].map(|flags| {
+            let env = trusted_critic();
+            if !git {
+                fs::remove_dir_all(env.repo_path().join(".git")).unwrap();
+            }
+            check_takeover_advice(env, flags)
+        });
+        assert_eq!(default, explicit);
+    }
+}
+
+fn check_takeover_advice(env: Env, depth: &[&str]) -> Vec<String> {
     // The sidekick has edited the file but cannot decide whether to keep it.
     // Its blocked report leaves the task's critic round for the takeover.
     let mut worker = sidekick(&[("a.txt", "fixed\n")], &[]);
@@ -3162,18 +3205,32 @@ fn p_returns_takeover_advice_before_gates_and_lands_only_after_the_lead_finishes
     let finding = r#"{"findings":[{"path":"a.txt","line":1,"severity":"minor","problem":"Check the wording."}]}"#;
     env.script_openai(vec![
         common::openai_end_turn(finding, openai_usage(5000, 0, 0, 0)).into(),
+        common::openai_end_turn(r#"{"findings":[]}"#, openai_usage(10, 0, 5, 0)).into(),
     ]);
-    let out = reviewed_edit(&env, &["--critic-depth", "diff"]);
+    let diff = depth.contains(&"diff");
+    let out = reviewed_edit(&env, depth);
     assert!(out.status.success(), "{}", trace(&env, &out));
     assert_eq!(out.stdout, b"The edit is correct.\n");
     let requests = env.openai_requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), if diff { 1 } else { 2 });
+    if !diff {
+        let direct = body(&requests[1])["input"].to_string();
+        assert!(
+            direct.contains("/draft") && direct.contains("The edit is correct."),
+            "{direct}"
+        );
+        assert!(
+            direct.contains(PROMPT) && !direct.contains("+fixed"),
+            "{direct}"
+        );
+    }
     let input = body(&requests[0])["input"].to_string();
     assert!(
         input.contains("make the change") && input.contains("+fixed"),
         "{input}"
     );
     assert!(!input.contains("Keep the edit?") && !input.contains(PROMPT));
+    assert!(!input.contains("/draft") && !input.contains(CHECK));
     let results = tool_results(&env);
     let result = |id: &str| {
         results
@@ -3198,7 +3255,7 @@ fn p_returns_takeover_advice_before_gates_and_lands_only_after_the_lead_finishes
     assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
     let log = read_log(&env.lead_dir());
     let calls = events(&log, "critic_requested");
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), requests.len());
     assert_eq!(calls[0]["work"], json!({"task":"t1"}));
     assert_eq!(calls[0]["round"], 1);
     let deliveries: Vec<_> = events(&log, "history_message")
@@ -3211,6 +3268,10 @@ fn p_returns_takeover_advice_before_gates_and_lands_only_after_the_lead_finishes
             .to_string()
             .contains("Check the wording.")
     );
+    requests
+        .iter()
+        .map(|req| comparable_review(&body(req)))
+        .collect()
 }
 
 #[test]

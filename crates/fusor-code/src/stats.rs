@@ -2028,10 +2028,12 @@ pub(crate) mod tests {
             route: "openai".into(),
             access,
             omissions: "One file did not fit.".into(),
+            partial: false,
             instructions: blob.clone(),
             message: blob.clone(),
             content_sha256: blob.sha256.clone(),
             evidence_sha256: blob.sha256,
+            checks: Default::default(),
         }
     }
 

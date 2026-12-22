@@ -309,6 +309,10 @@ Opening the store upgrades it to schema 7 for folder identities and critic recor
 Older versions refuse the upgraded store. Log and journal lines keep the
 earliest schema that can read them.
 
+With a critic at the default `context` depth, `stream-json` also has a `critic_call`
+record before the `tool_result` of a command or a direct edit. It holds how the
+command ended and where it ran, never its output.
+
 In `stream-json`, a `compaction_started` record gives the model, access
 (`metered` or `plan`), reason and message count. Its `seq` identifies the
 attempt in this session. When an uncapped `-p` run starts preparing a summary

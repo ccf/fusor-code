@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fusor_agent::critic::{Command, CommandStatus};
 use fusor_git::task_fs::{self, TasksRoot};
 use fusor_git::{CheckoutFactory, GitError, HARNESS_IDENT, HarnessRepo, diff};
 use fusor_protocol::BlobRef;
@@ -258,6 +259,32 @@ pub struct GateReport {
     /// (Pass or Flaky) too.
     pub flags: Vec<Flag>,
     pub verdict: GateVerdict,
+}
+
+/// Match the lead's check numbers, including on recovery from a pending
+/// result. Only the recorded outcomes at this head count. Never read logs,
+/// reuse a baseline or reconstruct a Bash invocation for a gate.
+pub(crate) fn review_checks<'a>(
+    root: &'a Path,
+    acceptance: &'a [AcceptanceCommand],
+    checks: &'a BTreeMap<String, CheckOutcome>,
+) -> Vec<Command<'a>> {
+    let mut seen = BTreeSet::new();
+    acceptance
+        .iter()
+        .map(|c| &c.command)
+        .chain(checks.keys())
+        .filter(|command| seen.insert(*command))
+        .filter_map(|command| {
+            Some(Command {
+                cwd: root,
+                command,
+                status: CommandStatus::Gate(*checks.get(command)?),
+                output: "",
+                invocation: None,
+            })
+        })
+        .collect()
 }
 
 /// The commit gates run at, held by a temporary ref until [`GateCommit::release`], so it

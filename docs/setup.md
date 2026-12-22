@@ -365,7 +365,8 @@ If the settings and ignore rule are already in place, repeating a
 successful save also succeeds.
 
 Here is an example with comments. Fusor writes ordinary JSON without comments.
-The `critic` role is planned. Omit that line in this version, as `fusor init` does.
+The critic is off unless you name a model or `auto`. `fusor init` does not write this
+role yet, so add it by hand.
 
 ```jsonc
 {

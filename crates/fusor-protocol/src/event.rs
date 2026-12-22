@@ -352,6 +352,12 @@ pub enum LogEvent {
         request: u64,
         findings: Vec<usize>,
     },
+    /// What a resumed context review needs to know about a finished tool call.
+    /// Written before its result.
+    CriticCall {
+        id: String,
+        call: critic::Call,
+    },
     HistoryMessage {
         message: Message,
         /// Sequence of the critic request whose feedback this message delivers.

@@ -2652,10 +2652,18 @@ fn saved_or_settings_file_sidekick_failures_leave_only_the_lead_in_a_repository(
     }
 }
 
-const CONTEXT_UNAVAILABLE: &str = "Context review is not available yet. Use --critic-depth diff.";
+const CLEAN_REVIEW: &str = r#"{"findings":[]}"#;
+
+fn script_answer_and_review(env: &Env, critic: &str) {
+    let reply = |text| vec![end_turn(text, usage(10, 0, 0, 5)).into()];
+    env.script(vec![
+        ("claude-opus-5-5", reply("answer")),
+        (critic, reply(CLEAN_REVIEW)),
+    ]);
+}
 
 #[test]
-fn context_review_stops_a_solo_launch_even_when_the_depth_is_omitted() {
+fn context_reviews_an_answer_alone_from_each_critic_source() {
     for source in ["flag", "settings", "local", "shared", "personal"] {
         let env = Env::new();
         let mut cmd = env.fusor();
@@ -2679,14 +2687,24 @@ fn context_review_stops_a_solo_launch_even_when_the_depth_is_omitted() {
                 fs::write(env.repo_path().join(file), settings.to_string()).unwrap();
             }
         }
+        fs::remove_dir(env.repo_path().join(".git")).unwrap();
+        script_answer_and_review(&env, "claude-fable-5-2");
         let out = cmd.output().unwrap();
-        assert_eq!(out.status.code(), Some(2), "{source}: {out:?}");
+        assert!(out.status.success(), "{source}: {out:?}");
+        assert_eq!(out.stdout, b"answer\n");
+        let requests = env.requests();
+        assert_eq!(requests.len(), 2);
+        let review = body(&requests[1]);
+        assert_eq!(review["model"], "claude-fable-5-2");
+        let evidence = review["messages"].to_string();
         assert!(
-            stderr_of(&out).contains(CONTEXT_UNAVAILABLE),
-            "{source}: {out:?}"
+            evidence.contains("/draft") && evidence.contains("answer"),
+            "{evidence}"
         );
-        assert!(out.stdout.is_empty());
-        assert!(env.requests().is_empty());
+        assert_eq!(
+            events(&env.log(), "critic_requested")[0]["depth"],
+            "context"
+        );
     }
 }
 
@@ -2828,7 +2846,7 @@ fn critic_auto_explains_both_passes_before_a_solo_review() {
 
 #[test]
 fn critic_folder_fallback_is_independent_of_the_pair_and_its_effort() {
-    let env = Env::new();
+    let env = Env::git(&[]);
     let dir = env.repo_path().join(".fusor");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -2841,7 +2859,7 @@ fn critic_folder_fallback_is_independent_of_the_pair_and_its_effort() {
         r#"{"critic":{"model":"claude-unpriced"},"pairEffort":"low"}"#,
     )
     .unwrap();
-    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    script_answer_and_review(&env, "claude-haiku-5-5");
     let run = || {
         env.fusor()
             .args([
@@ -2872,8 +2890,11 @@ fn critic_folder_fallback_is_independent_of_the_pair_and_its_effort() {
 
     env.write_fusor_settings(json!({"critic":{"model":"haiku"}}));
     let out = run();
-    assert!(stderr_of(&out).contains(CONTEXT_UNAVAILABLE), "{out:?}");
-    assert_eq!(env.requests().len(), 1);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.requests().len(), 3);
+    let review = &env.requests_for("claude-haiku-5-5")[0];
+    assert!(review["messages"].to_string().contains("/draft"));
+    assert_eq!(body(&env.requests()[1])["output_config"]["effort"], "low");
 }
 
 #[test]
@@ -2898,10 +2919,7 @@ fn an_unusable_personal_or_fixed_critic_stops_print_instead_of_replacing_it() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         let err = stderr_of(&out);
-        assert!(
-            err.contains(reason) && !err.contains(CONTEXT_UNAVAILABLE),
-            "{err}"
-        );
+        assert!(err.contains(reason), "{err}");
         let (roles, _) = err.split_once("fusor: Critic from ").unwrap();
         assert!(roles.contains("fusor: Lead      Opus 5.5"), "{err}");
         assert!(roles.contains("fusor: Sidekick  None"), "{err}");
@@ -2931,10 +2949,7 @@ fn a_critic_alias_cannot_borrow_another_providers_price() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let err = stderr_of(&out);
-    assert!(
-        err.contains("has no price") && !err.contains(CONTEXT_UNAVAILABLE),
-        "{err}"
-    );
+    assert!(err.contains("has no price"), "{err}");
     assert!(out.stdout.is_empty());
     assert!(env.requests().is_empty() && env.openai_requests().is_empty());
 }
@@ -2961,18 +2976,22 @@ fn critic_never_reinterprets_a_refused_alias_as_the_builtin_model() {
     let out = run("fable[1M]");
     let err = stderr_of(&out);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(
-        err.contains("cannot use alias fable") && !err.contains(CONTEXT_UNAVAILABLE),
-        "{err}"
-    );
-    let out = run("anthropic:claude-fable-5-2");
-    assert!(stderr_of(&out).contains(CONTEXT_UNAVAILABLE), "{out:?}");
+    assert!(err.contains("cannot use alias fable"), "{err}");
     assert!(env.requests().is_empty());
+    fs::remove_dir(env.repo_path().join(".git")).unwrap();
+    script_answer_and_review(&env, "claude-fable-5-2");
+    let out = run("anthropic:claude-fable-5-2");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.requests_for("claude-fable-5-2").len(), 1);
 }
 
 #[test]
-fn trusted_astra_disclosure_precedes_the_context_error() {
-    let env = Env::new();
+fn trusted_astra_disclosure_precedes_the_review() {
+    let env = Env::git(&[]);
+    env.respond(end_turn("answer", usage(10, 0, 0, 5)));
+    env.script_openai(vec![
+        openai_end_turn(CLEAN_REVIEW, openai_usage(10, 0, 5, 0)).into(),
+    ]);
     let dir = env.repo_path().join(".fusor");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
@@ -2988,17 +3007,21 @@ fusor: Sidekick  None           --no-delegate
 fusor: Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key
 fusor: sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)";
     assert!(err.contains(block), "{err}");
-    assert!(err.find(block).unwrap() < err.find(CONTEXT_UNAVAILABLE).unwrap());
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
-    assert!(
-        env.requests().is_empty() && env.openai_requests().is_empty() && env.sessions().is_empty()
-    );
+    assert!(out.status.success(), "{err}");
+    assert!(err.find(block).unwrap() < err.find("Critic found no issues.").unwrap());
+    assert_eq!(out.stdout, b"answer\n");
+    assert_eq!(env.requests().len(), 1);
+    assert_eq!(env.openai_requests().len(), 1);
 }
 
 #[test]
 fn two_routed_vendors_are_named_in_the_critic_preview() {
-    let env = Env::new();
+    let env = Env::git(&[]);
+    let reply = |text| vec![openrouter_end_turn(text, openrouter_usage(10, 0, 0, 5, 0)).into()];
+    env.script_openrouter(vec![
+        ("anthropic/claude-opus-5.5", reply("answer")),
+        ("openai/gpt-6-luna", reply(CLEAN_REVIEW)),
+    ]);
     let out = env
         .fusor()
         .env("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY)
@@ -3015,7 +3038,7 @@ fn two_routed_vendors_are_named_in_the_critic_preview() {
         .output()
         .unwrap();
     let err = stderr_of(&out);
-    assert!(err.contains(CONTEXT_UNAVAILABLE), "{err}");
+    assert!(out.status.success(), "{err}");
     assert!(
         line_starting(&err, "fusor: Lead ").contains("Anthropic through OpenRouter API key"),
         "{err}"
@@ -3025,7 +3048,12 @@ fn two_routed_vendors_are_named_in_the_critic_preview() {
         "{err}"
     );
     assert!(err.contains("openrouter (lead anthropic/claude-opus-5.5, critic openai/gpt-6-luna from --critic-model, API key)"), "{err}");
-    assert!(env.openrouter_requests().is_empty() && env.sessions().is_empty());
+    assert_eq!(env.openrouter_requests().len(), 2);
+    assert!(
+        body(&env.openrouter_requests()[1])["messages"]
+            .to_string()
+            .contains("/draft")
+    );
 }
 
 #[test]
@@ -3099,10 +3127,12 @@ fn check_interrupted_stream(roles: &[&str]) {
             route: "openai".into(),
             access: Access::Metered,
             omissions: String::new(),
+            partial: false,
             instructions: blob.clone(),
             message: blob.clone(),
             content_sha256: blob.sha256.clone(),
             evidence_sha256: blob.sha256.clone(),
+            checks: Default::default(),
         };
         store
             .append(
@@ -3237,8 +3267,6 @@ mod solo_critic {
         "opus",
         "--no-delegate",
         "--trust",
-        "--critic-depth",
-        "diff",
         "--permission-mode",
         "bypassPermissions",
     ];
@@ -3286,10 +3314,145 @@ mod solo_critic {
         env.fusor()
             .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
             .args(FLAGS)
-            .args(["--output-format", format])
+            .args(["--critic-depth", "diff", "--output-format", format])
             .args(extra)
             .output()
             .unwrap()
+    }
+
+    fn review_text(request: &Value) -> &str {
+        request["input"][0]["content"][0]["text"].as_str().unwrap()
+    }
+
+    #[test]
+    fn default_and_explicit_context_match_but_diff_omits_draft_and_commands() {
+        for git in [true, false] {
+            let mut default = None;
+            for depth in [None, Some("context"), Some("diff")] {
+                let mut lead = draft();
+                lead.push(end_turn(FINAL, usage(10, 0, 0, 5)).into());
+                let env = astra(lead);
+                if !git {
+                    fs::remove_dir_all(env.repo_path().join(".git")).unwrap();
+                }
+                let mut cmd = env.fusor();
+                cmd.env("OPENAI_API_KEY", OPENAI_TEST_KEY).args(FLAGS);
+                if let Some(depth) = depth {
+                    cmd.args(["--critic-depth", depth]);
+                }
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(out.stdout, format!("{FINAL}\n").as_bytes());
+                assert!(!stderr_of(&out).contains(DRAFT));
+                let requests = env.openai_requests();
+                assert_eq!(requests.len(), 1);
+                let request = body(&requests[0]);
+                let text = review_text(&request);
+                assert!(text.contains(GOAL) && text.contains("+expired"), "{text}");
+                for item in [
+                    "/draft",
+                    DRAFT,
+                    "/commands/1",
+                    "echo expired",
+                    "exit 0",
+                    "Output withheld",
+                ] {
+                    assert_eq!(text.contains(item), depth != Some("diff"), "{item}: {text}");
+                }
+                // Only the random envelope should differ between the two context requests.
+                let nonce = text.split('"').nth(1).unwrap();
+                let normalized = request.to_string().replace(nonce, "<nonce>");
+                match depth {
+                    None => default = Some(normalized),
+                    Some("context") => assert_eq!(Some(normalized), default),
+                    _ => {}
+                }
+                let log = env.log();
+                assert_eq!(
+                    events(&log, "critic_requested")[0]["depth"],
+                    depth.unwrap_or("context")
+                );
+                assert_eq!(events(&log, "reply_released").len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_context_checks_a_command_only_change_and_a_corrected_answer() {
+        for git in [true, false] {
+            for diff in [false, true] {
+                let env = Env::git(&[("before", "before change\n"), ("after", "after change\n")]);
+                if !git {
+                    fs::remove_dir_all(env.repo_path().join(".git")).unwrap();
+                }
+                use std::os::unix::fs::PermissionsExt;
+                let file = env.repo_path().join("before");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+                let u = usage(10, 0, 0, 5);
+                let command =
+                    |id, command: &str| tool_call(id, "Bash", json!({"command":command}), u).into();
+                let lead = vec![
+                    command("change", "chmod 600 before"),
+                    command("check", "cat before"),
+                    command("compare", "diff before after"),
+                    end_turn(DRAFT, u).into(),
+                    tool_call(
+                        "fix",
+                        "TaskReview",
+                        json!({"action":"fixed","findings":[1,2]}),
+                        u,
+                    )
+                    .into(),
+                    end_turn(FINAL, u).into(),
+                ];
+                env.script(vec![(LEAD, lead)]);
+                let findings = json!({"findings":[
+                    {"path":"/commands/3","line":2,"severity":"major","problem":"The files still differ."},
+                    {"path":"/draft","line":1,"severity":"minor","problem":"State what changed."}
+                ]});
+                let reply = |text: &str| openai_end_turn(text, openai_usage(10, 0, 5, 0)).into();
+                env.script_openai(vec![reply(&findings.to_string()), reply(CLEAN_REVIEW)]);
+                let mut cmd = env.fusor();
+                cmd.env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+                    .args(FLAGS)
+                    .args(["--critic-model", "astra", "--critic-rounds", "2"]);
+                if diff {
+                    cmd.args(["--critic-depth", "diff"]);
+                }
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(
+                    fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                let requests = env.openai_requests();
+                if diff {
+                    assert!(requests.is_empty());
+                    assert_eq!(out.stdout, format!("{DRAFT}\n").as_bytes());
+                    continue;
+                }
+                assert_eq!(out.stdout, format!("{FINAL}\n").as_bytes(), "{out:?}");
+                assert_eq!(requests.len(), 2, "{out:?}");
+                let first = body(&requests[0]);
+                let text = review_text(&first);
+                for item in [
+                    DRAFT,
+                    "chmod 600 before",
+                    "Output withheld",
+                    "diff before after",
+                    "exit 1",
+                    "after change",
+                ] {
+                    assert!(text.contains(item), "{item}: {text}");
+                }
+                let last = body(&requests[1]);
+                assert!(review_text(&last).contains(FINAL));
+                assert!(!review_text(&last).contains(DRAFT));
+                let log = env.log();
+                assert_eq!(events(&log, "reply_released").len(), 1);
+                assert_eq!(events(&log, "critic_finished").len(), 2);
+            }
+        }
     }
 
     #[test]
@@ -3686,6 +3849,43 @@ for f in big1 big2 big3; do printf '%40000s\n' x > "$f"; done"#;
     }
 
     #[test]
+    fn resuming_with_a_new_prompt_says_that_an_earlier_review_was_not_delivered() {
+        const DROPPED: &str = "An earlier critic review was not delivered because the work changed. This answer was not reviewed.";
+        for format in ["text", "stream-json"] {
+            let mut lead = draft();
+            for text in [FINAL, "Next answer.", "Last answer."] {
+                lead.push(end_turn(text, usage(10, 0, 0, 5)).into());
+            }
+            let env = astra(lead);
+            let first = run(&env, "json", &[]);
+            assert!(first.status.success(), "{first:?}");
+            let result = json_out(&first.stdout);
+            let id = result["session_id"].as_str().unwrap();
+            // Fusor stopped after the review and before the lead saw it.
+            let path = env.sessions()[0].join("log.jsonl");
+            let log = fs::read_to_string(&path).unwrap();
+            let finished = r#""type":"critic_finished""#;
+            let end = log.find(finished).unwrap();
+            let end = end + log[end..].find('\n').unwrap() + 1;
+            fs::write(&path, &log[..end]).unwrap();
+
+            let next = run(&env, format, &["--resume", id]);
+            let err = stderr_of(&next);
+            assert!(next.status.success(), "{err}");
+            assert_eq!(err.matches(DROPPED).count(), 1, "{err}");
+            assert!(err.contains(&format!("fusor: {DROPPED}")), "{err}");
+            let out = String::from_utf8(next.stdout).unwrap();
+            assert!(out.contains("Next answer.") && !out.contains("Expired entry."));
+            let last = run(&env, format, &["--resume", id]);
+            assert!(last.status.success(), "{last:?}");
+            assert!(!stderr_of(&last).contains(DROPPED));
+            let lead = body(env.requests().last().unwrap())["messages"].to_string();
+            assert_eq!(lead.matches(DROPPED).count(), 1, "{lead}");
+            assert_eq!(env.openai_requests().len(), 1);
+        }
+    }
+
+    #[test]
     fn a_zero_ceiling_sends_neither_the_lead_nor_the_critic() {
         for flag in [true, false] {
             let env = astra(draft());
@@ -3734,7 +3934,7 @@ for f in big1 big2 big3; do printf '%40000s\n' x > "$f"; done"#;
 
     #[test]
     fn a_timeout_releases_the_answer_but_an_interrupt_never_does() {
-        for interrupt in [false, true] {
+        for (interrupt, depth) in [(false, "diff"), (true, "diff"), (true, "context")] {
             let env = Env::git(&[("expiry.txt", "old\n")]);
             let late = delayed(
                 end_turn(r#"{"findings":[]}"#, usage(1, 0, 0, 1)),
@@ -3742,8 +3942,14 @@ for f in big1 big2 big3; do printf '%40000s\n' x > "$f"; done"#;
             );
             env.script(vec![(LEAD, draft()), ("claude-fable-5-2", vec![late])]);
             let mut cmd = env.fusor_std();
-            cmd.args(FLAGS)
-                .args(["--critic-model", "fable", "--output-format", "json"]);
+            cmd.args(FLAGS).args([
+                "--critic-model",
+                "fable",
+                "--critic-depth",
+                depth,
+                "--output-format",
+                "json",
+            ]);
             let out = if interrupt {
                 let mut child = cmd
                     .stdout(std::process::Stdio::piped())

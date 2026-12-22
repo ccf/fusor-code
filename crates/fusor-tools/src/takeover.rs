@@ -139,7 +139,12 @@ pub(crate) fn wrap(
 /// Past a page, the output is stored as a blob labelled `task_command`, so ReadStored reads
 /// the rest only inside envelopes, and the first page comes back with a trusted note naming
 /// the pointer and where to continue. Cap first, then wrap (Ruling 69).
-pub(crate) fn command_output(ctx: &ToolCtx, mut captured: Captured, is_error: bool) -> ToolOutput {
+pub(crate) fn command_output(
+    ctx: &ToolCtx,
+    mut captured: Captured,
+    is_error: bool,
+    review: Option<&mut crate::review::RecordedCommand>,
+) -> ToolOutput {
     let failed =
         |e: std::io::Error| ToolOutput::error(format!("reading the command's output failed: {e}"));
     // What the redactor still holds back is the output's end: keep it before measuring or
@@ -157,8 +162,17 @@ pub(crate) fn command_output(ctx: &ToolCtx, mut captured: Captured, is_error: bo
     let text = String::from_utf8_lossy(&head).replace('\0', "\u{fffd}");
     let p = page(&text, Cursor { line: 1, column: 0 }, budget);
     let whole = p.next.is_none() && head.len() as u64 == len;
+    let wrapped = |notes: &[String]| {
+        let out = wrap(ctx, COMMAND, p.text, notes, is_error);
+        if out.untrusted.is_some()
+            && let Some(record) = review
+        {
+            record.excerpt(p.text, "", !whole);
+        }
+        out
+    };
     if whole {
-        return wrap(ctx, COMMAND, p.text, &[], is_error);
+        return wrapped(&[]);
     }
     let lines = p
         .text
@@ -189,7 +203,7 @@ pub(crate) fn command_output(ctx: &ToolCtx, mut captured: Captured, is_error: bo
             );
             return ToolOutput {
                 pointer: Some(r),
-                ..wrap(ctx, COMMAND, p.text, &[note], is_error)
+                ..wrapped(&[note])
             };
         }
         Err(e) => format!(
@@ -197,5 +211,5 @@ pub(crate) fn command_output(ctx: &ToolCtx, mut captured: Captured, is_error: bo
              failed: {e}]"
         ),
     };
-    wrap(ctx, COMMAND, p.text, &[note], is_error)
+    wrapped(&[note])
 }

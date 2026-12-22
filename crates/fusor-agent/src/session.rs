@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
 use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
+use fusor_protocol::critic::{Call, Depth, LandingMark, Ran};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
@@ -44,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
 use crate::changes::{self, Tracker};
 use crate::compact::{CONTINUE, Compactor, instruction};
+use crate::critic::task_of;
 use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
 use crate::live::{ContextReading, LiveEvent, SwitchDrop};
 use crate::meter::SpendMeter;
@@ -646,6 +648,8 @@ pub struct Session {
     /// The latest answer awaiting a lead check, independent of compaction.
     /// Its original turn has already been charged.
     held_answer: Option<(u64, String)>,
+    /// What the current tool call did, for the log and a later resume.
+    called: Option<Call>,
     critic: Option<Arc<crate::critic::Client>>,
     rounds: u8,
     changes: Option<Tracker>,
@@ -933,6 +937,7 @@ impl Session {
         }
         let mut session = Self {
             held_answer: None,
+            called: None,
             reviews: Arc::new(crate::critic::Rounds::new(
                 deps.store.clone(),
                 lock.clone(),
@@ -2382,6 +2387,23 @@ impl Session {
                 ..out
             };
             let skill_activation = self.save_skill_activation(first_pending)?;
+            // Without a record, a resume reports that a command is missing. An
+            // interrupted command leaves its own record once it has started.
+            let call = self.called.take().or_else(|| {
+                (name == "Bash" && (!interrupted || self.changes.is_some()))
+                    .then_some(Call::Unrelated)
+            });
+            if let Some(call) = call
+                && self
+                    .critic
+                    .as_ref()
+                    .is_some_and(|c| c.depth == Depth::Context)
+            {
+                self.log(&LogEvent::CriticCall {
+                    id: id.clone(),
+                    call,
+                })?;
+            }
             self.log(&LogEvent::ToolResult {
                 id: id.clone(),
                 content: out.content.clone(),
@@ -2621,6 +2643,7 @@ impl Session {
             self.ctx
                 .record_bash(self.overlay.apply(&self.policy, self.task));
         }
+        let landed = self.inbox.as_ref().and_then(|i| i.landed_through());
         let takeover =
             self.critic.is_some() && name == "TaskReview" && input["action"] == "finish_takeover";
         let out = if takeover {
@@ -2647,12 +2670,66 @@ impl Session {
                 out = tool.call(input.clone(), &self.ctx) => Some(out),
             }
         };
-        let recorded = self.ctx.take_bash();
-        let Some(out) = out else { return Ok(None) };
-        if let (Some(changes), Some(record)) = (&mut self.changes, recorded) {
-            changes.record_command(record);
-        }
+        let Some(out) = out else {
+            // The command may have edited files before it was stopped.
+            self.observe(None, landed, &policy);
+            return Ok(None);
+        };
+        let edit = (!out.is_error && matches!(name, "Write" | "Edit" | "apply_patch"))
+            .then(|| {
+                ["file_path", "path"]
+                    .iter()
+                    .find_map(|k| input[*k].as_str())
+            })
+            .flatten()
+            .map(|path| cwd.join(path));
+        self.observe(edit, landed, &policy);
         self.finish_tool(name, out, envelopes).map(Some)
+    }
+
+    /// Give the command that just ran, or the file just edited, to the work
+    /// it belongs to. `called` holds the same facts for the log.
+    fn observe(&mut self, edit: Option<PathBuf>, landed: Option<LandingMark>, policy: &Policy) {
+        let command = self.ctx.take_bash();
+        let Some(changes) = &mut self.changes else {
+            return;
+        };
+        if let Some(record) = command {
+            let run = &record.invocation;
+            // A path with a marker in it names no directory. A later review
+            // then keeps only the program and its status.
+            let cwd = self.scanner.redact(&run.cwd().to_string_lossy()).text;
+            let ran = Ran {
+                status: record.status,
+                cwd: cwd.into(),
+                task: run.takeover_root().and_then(task_of),
+                unmatched: run.unmatched().iter().filter_map(|r| task_of(r)).collect(),
+                writes: run.writes_files(),
+                landed,
+            };
+            self.reviews.observe_unmatched(&ran.unmatched);
+            match ran.task {
+                Some(task) => self.reviews.observe_command(task, record, &ran),
+                None => changes.record_command(record, &ran),
+            }
+            self.called = Some(Call::Command(ran));
+        } else if let Some(path) = edit {
+            let path = fusor_tools::review::normalize(&path);
+            let roots = takeover_roots(policy);
+            let task = roots.iter().find(|root| path.starts_with(root));
+            self.called = Some(if let Some(task) = task.and_then(|root| task_of(root)) {
+                self.reviews.takeover_edited(task);
+                Call::Edited(Some(task))
+            } else if fusor_tools::review::PathChecks::new(policy)
+                .relative(&path)
+                .is_some()
+            {
+                changes.mark_edited();
+                Call::Edited(None)
+            } else {
+                Call::Unrelated
+            });
+        }
     }
 
     fn finish_tool(

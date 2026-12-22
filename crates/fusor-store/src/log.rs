@@ -42,6 +42,7 @@ impl Record for LogRecord {
             | LogEvent::CriticFinished { .. }
             | LogEvent::CriticSkipped { .. }
             | LogEvent::CriticFixed { .. }
+            | LogEvent::CriticCall { .. }
             | LogEvent::HistoryMessage {
                 review: Some(_), ..
             } => 7,

@@ -418,6 +418,7 @@ async fn a_preloaded_critic_does_not_hide_the_previous_lead_destination() {
         .unwrap()
         .with_snapshots(paths, TrustState::Trusted, true)
         .with_critic(fusor_agent::critic::Client {
+            depth: fusor_protocol::critic::Depth::Diff,
             provider: Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi)),
             model: fusor_provider::models::parse_model_ref(LUNA, &|_| None).unwrap(),
             ignore: Arc::new(ignore),
@@ -1650,6 +1651,7 @@ fn reviewed_chat(
             .unwrap()
             .with_snapshots(paths, TrustState::Trusted, true)
             .with_critic(fusor_agent::critic::Client {
+                depth: fusor_protocol::critic::Depth::Diff,
                 provider: critic,
                 model,
                 ignore: Arc::new(ignore),

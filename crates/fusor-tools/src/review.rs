@@ -7,35 +7,17 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use fusor_git::{fusorignore::SessionIgnore, secret};
 use fusor_policy::{PermissionMode, Policy, ToolCall, evaluate, path_operands};
 use fusor_protocol::Decision;
+pub use fusor_protocol::critic::CommandStatus;
 use serde_json::json;
 
+pub use crate::bash::normalize;
 use crate::{ToolCtx, lock};
-
-/// Recorded independently of output. Never infer an outcome from text
-/// supplied by a program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommandStatus {
-    Exit(i32),
-    Signal(i32),
-    TimedOut,
-    Interrupted,
-}
-
-impl std::fmt::Display for CommandStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Exit(code) => write!(f, "exit {code}"),
-            Self::Signal(signal) => write!(f, "signal {signal}"),
-            Self::TimedOut => f.write_str("timed out"),
-            Self::Interrupted => f.write_str("interrupted"),
-        }
-    }
-}
 
 /// Shared policy checks at invocation and review. Absence is permitted
 /// here for diffs of deleted files. Command inputs also require an identity.
@@ -96,6 +78,14 @@ impl<'a> PathChecks<'a> {
                 && (dir.as_os_str().is_empty() || self.allowed_at(&base.join(dir), &full))
         };
         allowed(written) && (written == root || allowed(root))
+    }
+
+    /// Whether a path lies in the private checkouts of tasks.
+    pub fn in_tasks(&self, path: &Path) -> bool {
+        self.read
+            .tasks_dir
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir))
     }
 
     fn allowed_at(&self, cwd: &Path, full: &Path) -> bool {
@@ -159,33 +149,86 @@ impl Identity {
     }
 }
 
-struct Operand {
-    identity: Identity,
-    allowed: bool,
-}
-
-/// Literal paths as Bash saw them before it started. Missing or unreadable
-/// operands cannot qualify later, even if a file appears at the same path.
+/// Literal paths as Bash saw them before it started. Missing, unreadable or
+/// withheld operands cannot qualify later, even if a file appears at the
+/// same path or a rule changes.
+#[derive(Default)]
 pub struct BashInvocation {
     command: String,
     cwd: PathBuf,
-    operands: BTreeMap<PathBuf, Operand>,
+    operands: BTreeMap<PathBuf, Identity>,
+    takeover_root: Option<PathBuf>,
+    unmatched: Vec<PathBuf>,
+    predates_edits: AtomicBool,
+    writes_files: bool,
+    output_cut: bool,
+    cut_after: Option<u32>,
 }
 
 impl BashInvocation {
+    /// Only the command itself can be recovered. Never resample a file's
+    /// identity after the original process has already run.
+    pub fn recovered(command: String, cwd: PathBuf) -> Self {
+        Self {
+            command,
+            cwd,
+            ..Self::default()
+        }
+    }
+
     /// Capture before executing, with the effective policy for this call.
     /// Never reconstruct an invocation from the filesystem at review time.
     pub fn capture(command: &str, cwd: &Path, policy: &Policy) -> Self {
-        let mut run = Self {
-            command: command.to_owned(),
-            cwd: cwd.to_owned(),
-            operands: BTreeMap::new(),
+        let mut run = Self::recovered(command.to_owned(), cwd.to_owned());
+        let active = || {
+            policy.extra_write_roots.iter().filter(|root| {
+                policy
+                    .tasks_dir
+                    .as_ref()
+                    .is_none_or(|d| root.starts_with(d))
+            })
         };
-        let checks = PathChecks::new(policy);
-        let (Some(root), Some(dir), Ok(paths)) = (
+        let Ok(paths) = path_operands(command, cwd, &policy.home) else {
+            // The words cannot be read, but where the shell stands is known.
+            run.takeover_root = active()
+                .find(|root| {
+                    cwd.starts_with(root)
+                        || root.canonicalize().is_ok_and(|root| cwd.starts_with(root))
+                })
+                .cloned();
+            if run.takeover_root.is_none() {
+                run.unmatched = active().cloned().collect();
+            }
+            return run;
+        };
+        // A lead normally starts Bash in the project and names its takeover
+        // by an absolute operand or a cd. Never guess a task from the time
+        // of the call or from text a program printed.
+        let mut roots: Vec<_> = active()
+            .filter(|root| {
+                paths
+                    .cwds
+                    .iter()
+                    .chain(paths.paths.iter().map(|op| &op.path))
+                    .any(|p| p.starts_with(root))
+            })
+            .cloned()
+            .collect();
+        if roots.len() > 1 {
+            run.unmatched = roots;
+            return run;
+        }
+        run.takeover_root = roots.pop();
+        let lead = PathChecks::new(policy);
+        let takeover = run.takeover_root.as_ref().map(|work| Policy {
+            project_root: work.clone(),
+            ..policy.clone()
+        });
+        let task = takeover.as_ref().map(PathChecks::new);
+        let checks = task.as_ref().unwrap_or(&lead);
+        let (Some(root), Some(dir)) = (
             checks.root(),
-            checks.relative(cwd),
-            path_operands(command, cwd, &policy.home),
+            checks.relative(cwd).or_else(|| lead.relative(cwd)),
         ) else {
             return run;
         };
@@ -193,23 +236,29 @@ impl BashInvocation {
         // decision now and also honor exclusions on disk at the time of use.
         let ignore = SessionIgnore::load(&policy.project_root, &policy.fusor_dir, None, None).ok();
         for op in paths.paths {
-            if !op.literal || run.operands.contains_key(&op.path) {
+            // Redirects such as 2>/dev/null, and writes outside this
+            // checkout, cannot date checks of the reviewed files.
+            if !op.literal || checks.relative(&normalize(&op.path)).is_none() {
                 continue;
             }
+            run.writes_files |= op.access == fusor_policy::Access::Write;
             let Some(relative) = checks.relative(&op.path) else {
                 continue;
             };
-            let Some(identity) = Identity::read(&op.path, &root.join(relative)) else {
-                continue;
-            };
-            let allowed = identity.kind.is_file()
-                && !identity.was_link
-                && !secret::is_secret_name(relative)
+            let allowed = !secret::is_secret_name(relative)
                 && ignore.as_ref().is_some_and(|i| {
                     !i.matches_as_written(relative, false) && !i.matches_as_written(relative, true)
                 })
-                && checks.allows(relative, dir);
-            run.operands.insert(op.path, Operand { identity, allowed });
+                && checks.allows(relative, dir)
+                && (task.is_none()
+                    || (lead.allows(relative, dir) && lead.allowed_at(cwd, &op.path)));
+            if allowed
+                && let Some(identity) = Identity::read(&op.path, &root.join(relative))
+                && identity.kind.is_file()
+                && !identity.was_link
+            {
+                run.operands.entry(op.path).or_insert(identity);
+            }
         }
         run
     }
@@ -222,14 +271,51 @@ impl BashInvocation {
         &self.cwd
     }
 
+    /// Active checkouts this command may belong to, when it cannot be given
+    /// to just one. Their reviews must say that a command is missing.
+    pub fn unmatched(&self) -> &[PathBuf] {
+        &self.unmatched
+    }
+
+    /// The unique active checkout this invocation named, if any.
+    pub fn takeover_root(&self) -> Option<&Path> {
+        self.takeover_root.as_deref()
+    }
+
+    /// Whether the policy identified a write operand. A program can still
+    /// make other changes that only a snapshot will see.
+    pub fn writes_files(&self) -> bool {
+        self.writes_files
+    }
+
+    pub fn mark_predates_edits(&self) {
+        self.predates_edits.store(true, Ordering::Relaxed);
+    }
+
+    pub fn predates_edits(&self) -> bool {
+        self.predates_edits.load(Ordering::Relaxed)
+    }
+
+    /// The lead was shown only part of the output.
+    pub fn output_cut(&self) -> bool {
+        self.output_cut
+    }
+
+    /// For a retained tail, the number of output rows before the tool's
+    /// truncation notice. The following row is a non-citable blank in the
+    /// recording so later numbers agree with the lead's copy.
+    pub fn cut_after(&self) -> Option<u32> {
+        self.cut_after
+    }
+
     /// The caller must independently check the current read and edit policy.
     pub fn matches(&self, command: &str, cwd: &Path, path: &Path) -> bool {
         self.command == command
             && self.cwd == cwd
-            && self.operands.get(path).is_some_and(|op| {
-                op.allowed
-                    && Identity::read(path, &op.identity.canonical).as_ref() == Some(&op.identity)
-            })
+            && self
+                .operands
+                .get(path)
+                .is_some_and(|id| Identity::read(path, &id.canonical).as_ref() == Some(id))
     }
 }
 
@@ -240,6 +326,20 @@ pub struct RecordedCommand {
     pub output: String,
 }
 
+impl RecordedCommand {
+    /// Record the same excerpt the lead receives at the point where its
+    /// boundaries are known. Never parse tool markers out of program text.
+    pub(crate) fn excerpt(&mut self, head: &str, tail: &str, cut: bool) {
+        self.output.push_str(head);
+        self.invocation.output_cut = cut;
+        if !tail.is_empty() {
+            self.invocation.cut_after = Some(head.split('\n').count() as u32);
+            self.output.push_str("\n\n");
+            self.output.push_str(tail);
+        }
+    }
+}
+
 pub(crate) struct BashRecording {
     pub(crate) policy: Policy,
     pub(crate) completed: Mutex<Option<RecordedCommand>>,
@@ -247,7 +347,8 @@ pub(crate) struct BashRecording {
 
 impl ToolCtx {
     /// Arm recording for one Bash call. A new call never inherits evidence
-    /// from a previous failed or interrupted invocation.
+    /// from a previous failed or interrupted invocation. A call dropped after
+    /// its command started leaves an interrupted record without output.
     pub fn record_bash(&mut self, policy: Policy) {
         self.bash_recording = Some(Box::new(BashRecording {
             policy,

@@ -1261,20 +1261,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_shows_the_plan_critic_before_refusing_the_default_depth() {
-        if let Some((_, err)) = first_output() {
-            let (before, _) = err
-                .split_once("Context review is not available yet. Use --critic-depth diff.")
-                .unwrap_or_else(|| panic!("{err}"));
-            assert!(before.contains("Lead      Opus 5.5"), "{err}");
-            assert!(before.contains("Sidekick  None"), "{err}");
-            assert!(before.contains("Critic    GPT-6 Luna"), "{err}");
-            assert!(before.contains("sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6-luna from --critic-model, ChatGPT plan)"), "{err}");
-            return;
-        }
+    async fn chat_shows_the_plan_critic_at_the_default_depth() {
         let b = Local::new().await;
         let flags = ["--model", "opus", "--no-delegate", "--critic-model", "luna"];
-        assert_eq!(b.run(&flags, None).await.err(), Some(2));
+        let (run, source) = b.run(&flags, None).await.unwrap();
+        let roles = &run.role_lines;
+        assert!(roles.contains("Lead      Opus 5.5"), "{roles}");
+        assert!(roles.contains("Sidekick  None"), "{roles}");
+        assert!(roles.contains("Critic    GPT-6 Luna"), "{roles}");
+        assert!(roles.contains("sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6-luna from --critic-model, ChatGPT plan)"), "{roles}");
+        assert_eq!(
+            run.critic.active().unwrap().depth,
+            fusor_protocol::critic::Depth::Context
+        );
+        run.cancel.cancel();
+        assert!(source.unwrap().drain(WAIT).await);
         sent(&b.responses, &[OLD_ACCESS]).await;
         // The only request was the plan list.
         assert_eq!(b.responses.bodies().await, [Vec::<u8>::new()]);

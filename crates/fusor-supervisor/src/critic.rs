@@ -4,8 +4,11 @@
 
 use super::*;
 use fusor_agent::changes::Revision;
-use fusor_agent::critic::{Context, Depth, Report, Review, Runner, TaskCritic, instructions};
+use fusor_agent::critic::{
+    Command, Context, Depth, Report, Review, Runner, TaskCritic, instructions,
+};
 use fusor_protocol::critic::Work;
+use fusor_protocol::task::CheckOutcome;
 use tokio::time::Instant;
 
 const PARTIAL: &str =
@@ -117,6 +120,7 @@ impl Supervisor {
                         base,
                         head,
                         &result.flags,
+                        Some(&result.checks),
                         critic.client.deadline(),
                         ReviewSource::Recovery,
                     )
@@ -215,6 +219,7 @@ impl Supervisor {
                 base,
                 head,
                 &result.flags,
+                Some(&result.checks),
                 deadline,
                 ReviewSource::Edit,
             )
@@ -232,6 +237,7 @@ impl Supervisor {
         base: &GitSha,
         head: &GitSha,
         flags: &[Flag],
+        checks: Option<&BTreeMap<String, CheckOutcome>>,
         deadline: Instant,
         source: ReviewSource,
     ) -> Advice {
@@ -302,6 +308,13 @@ impl Supervisor {
             let (base, head, flags) = (base.clone(), head.clone(), flags.to_vec());
             let prices = self.prices.clone();
             let config = client.clone();
+            let checks = checks.filter(|_| config.depth == Depth::Context).cloned();
+            let (takeover, gaps) = if config.depth == Depth::Context && state == TaskState::Takeover
+            {
+                rounds.takeover_commands(id)
+            } else {
+                Default::default()
+            };
             blocking(move || {
                 // The input builder can still be reading blobs after interruption.
                 let _reader = match source {
@@ -323,18 +336,24 @@ impl Supervisor {
                         })
                     })
                     .collect();
+                let commands = match &checks {
+                    Some(checks) => {
+                        crate::gates::review_checks(&worker.project_root, &brief.acceptance, checks)
+                    }
+                    None => takeover.iter().map(|c| Command::from(c.as_ref())).collect(),
+                };
                 Review {
                     model: &config.model,
                     prices: &prices,
                     instructions: &instructions(config.limits.reply),
                     context_percent: config.context_percent,
-                    depth: Depth::Diff,
+                    depth: config.depth,
                     policy: &lead,
                     ignore: &config.ignore,
                     scanner: &scanner,
                     nonces: &nonces,
                 }
-                .prepare(
+                .prepare_excluding(
                     &brief.goal,
                     Revision::Task {
                         repo: &repo,
@@ -344,7 +363,12 @@ impl Supervisor {
                         head_flags: &flags,
                         policy: &worker,
                     },
-                    Context::default(),
+                    Context {
+                        draft: "",
+                        commands: &commands,
+                    },
+                    gaps,
+                    &Default::default(),
                 )
             })
             .await
@@ -368,6 +392,16 @@ impl Supervisor {
         };
         if !current_head {
             return skip("The task changed.");
+        }
+        let what = match state {
+            TaskState::Takeover => "takeover",
+            _ => "edit",
+        };
+        if let Some(line) = rounds.drop_stale(work, &input, what) {
+            return Advice {
+                notice: Some(format!("{id} · {line}")),
+                feedback: None,
+            };
         }
         if rounds.unchanged_fix(work, &input) {
             return skip("The reviewed evidence is unchanged.");
@@ -430,6 +464,8 @@ impl Supervisor {
                 }
                 if empty {
                     PARTIAL.into()
+                } else if rounds.partial(work) {
+                    format!("Critic feedback restored. {PARTIAL}")
                 } else {
                     "Critic feedback restored.".into()
                 }
@@ -592,6 +628,7 @@ impl Supervisor {
                     &base,
                     &head,
                     &flags,
+                    None,
                     deadline,
                     ReviewSource::Preview(pin.clone()),
                 )

@@ -635,6 +635,8 @@ pub mod sup {
         pub approver: Option<Arc<Scripted>>,
         pub lead: Vec<Result<ScriptedTurn, ProviderError>>,
         pub critic: Option<Arc<dyn Provider>>,
+        pub critic_depth: fusor_protocol::critic::Depth,
+        pub critic_context_percent: u8,
         pub critic_rounds: u8,
         pub critic_limits: fusor_protocol::critic::Limits,
         pub session_budget: Option<Decimal>,
@@ -688,6 +690,8 @@ pub mod sup {
                 approver: None,
                 lead: Vec::new(),
                 critic: None,
+                critic_depth: fusor_protocol::critic::Depth::Diff,
+                critic_context_percent: 75,
                 critic_rounds: 1,
                 critic_limits: Default::default(),
                 session_budget: None,
@@ -974,7 +978,8 @@ pub mod sup {
                         model: LUNA.into(),
                     },
                     ignore: d.fusorignore.clone(),
-                    context_percent: 75,
+                    context_percent: o.critic_context_percent,
+                    depth: o.critic_depth,
                     limits: o.critic_limits,
                 })
                 .with_critic_rounds(o.critic_rounds);

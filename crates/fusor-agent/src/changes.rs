@@ -10,8 +10,9 @@ use fusor_config::{ConfigPaths, TrustState};
 use fusor_git::snapshot::{LiveSnapshot, SnapshotChanges, SnapshotSource};
 use fusor_git::{Caps, CaptureError, HarnessRepo};
 use fusor_policy::Policy;
-use fusor_protocol::critic::Work;
-use fusor_protocol::journal::{FileChange, LandingId};
+pub use fusor_protocol::critic::LandingMark;
+use fusor_protocol::critic::{Ran, Work};
+use fusor_protocol::journal::FileChange;
 use fusor_protocol::task::{Flag, GitSha};
 use fusor_protocol::{BlobRef, ContentBlock, LogEvent};
 use fusor_secrets::Scanner;
@@ -22,7 +23,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::Inbox;
-use crate::critic::Command;
+use crate::critic::{Command, Gaps, Observations};
 
 pub const REQUEST_LABEL: &str = "These files changed during the request. Some changes may be the user’s. Check the goal before attributing a change to the lead.";
 pub const FALLBACK: &str =
@@ -113,6 +114,7 @@ pub struct Proposal<'a> {
     /// A subset of the snapshot diff. Exclude only after the builder has
     /// checked both versions and any copies for withheld content.
     pub(crate) landed: &'a BTreeSet<PathBuf>,
+    pub(crate) gaps: Gaps,
     /// Ordered local records, checked against the current files by Review.
     pub commands: &'a [Command<'a>],
     /// Current lead policy including session overrides as of this answer.
@@ -127,10 +129,6 @@ pub struct ReviewedLanding {
     pub head: GitSha,
     pub written: Vec<FileChange>,
 }
-
-/// Last landing and number of writes already present at request start.
-/// Landings run in order. Only the last can still have writes outstanding.
-pub type LandingMark = (LandingId, usize);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Checkpoint {
@@ -218,7 +216,8 @@ pub(crate) fn deadline(seconds: u64) -> Instant {
 /// Rebuild the goal from the original typed blocks, even if compaction
 /// removed them from the live conversation.
 pub(crate) struct Recovery {
-    work: Work,
+    pub(crate) work: Work,
+    pub(crate) observations: Observations,
     goal: String,
     baseline: Option<GitSha>,
     checkpoint: Option<BlobRef>,
@@ -268,6 +267,7 @@ impl Recovery {
         Some(Self {
             work: *work,
             goal: goal.join("\n"),
+            observations: Observations::default(),
             baseline: baseline.clone(),
             checkpoint: checkpoint.clone(),
         })
@@ -317,7 +317,7 @@ struct History {
     repo: Option<Arc<HarnessRepo>>,
     before: Result<LiveSnapshot, Option<CaptureLimit>>,
     answers: Vec<String>,
-    commands: Vec<RecordedCommand>,
+    observations: Observations,
     prepare: Option<Prepare>,
 }
 
@@ -328,13 +328,13 @@ impl History {
             repo: None,
             before: Err(None),
             answers: Vec::new(),
-            commands: Vec::new(),
+            observations: Observations::default(),
             prepare,
         }
     }
 
     fn release(&mut self) {
-        self.commands.clear();
+        self.observations = Observations::default();
         let before = std::mem::replace(&mut self.before, Err(None));
         if let Some(repo) = self.repo.take() {
             for pin in self
@@ -472,10 +472,16 @@ impl History {
         };
         // Neither evidence packing nor an observer needs the source lock.
         drop(state);
-        let commands: Vec<_> = self.commands.iter().map(Command::from).collect();
+        let commands: Vec<_> = self
+            .observations
+            .commands
+            .iter()
+            .map(|c| Command::from(c.as_ref()))
+            .collect();
         let proposal = Proposal {
             commands: &commands,
             landed: &landed,
+            gaps: self.observations.gaps,
             work,
             goal,
             revision,
@@ -568,8 +574,12 @@ impl Tracker {
         self.history.prepare = Some(prepare);
     }
 
-    pub(crate) fn record_command(&mut self, record: RecordedCommand) {
-        self.history.commands.push(record);
+    pub(crate) fn record_command(&mut self, record: RecordedCommand, ran: &Ran) {
+        self.history.observations.command(record, ran);
+    }
+
+    pub(crate) fn mark_edited(&self) {
+        self.history.observations.edited();
     }
 
     pub(crate) fn typed(&mut self, seq: u64, block: usize, text: &str) {
@@ -629,6 +639,7 @@ impl Tracker {
             ctx.record_edits(true);
             self.work = Some(active.work);
             self.goal = active.goal;
+            self.history.observations = active.observations;
             let saved = active
                 .checkpoint
                 .and_then(|blob| store.get_blob(lock.id(), &blob, None).ok())
@@ -678,6 +689,9 @@ impl Tracker {
         let landings = inbox
             .map(|i| i.reviewed_landings(self.landed_through))
             .unwrap_or_default();
+        self.history
+            .observations
+            .landed(inbox.and_then(Inbox::landed_through));
         let resumed = self.resumed;
         let (failed, input) = self
             .capture(&ctx.cancel, deadline, move |h, cancel| {

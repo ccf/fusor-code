@@ -565,8 +565,10 @@ fn golden_session_start_and_metadata() {
 fn log_events_match_golden_lines() {
     use fusor_protocol::Access;
     use fusor_protocol::critic::{
-        Depth, Finding, Limits, Outcome, Request, RoundKey, Severity, Work,
+        Call, CommandStatus, Depth, Finding, Limits, Outcome, Ran, Request, RoundKey, Severity,
+        Work,
     };
+    use fusor_protocol::journal::LandingId;
     use fusor_protocol::task::GitSha;
 
     let model = ModelRef {
@@ -801,6 +803,7 @@ fn log_events_match_golden_lines() {
                 route: "openai".into(),
                 access: Access::Metered,
                 omissions: "1 file withheld.".into(),
+                partial: true,
                 instructions: BlobRef {
                     sha256: "22bb".into(),
                     len: 30,
@@ -811,6 +814,7 @@ fn log_events_match_golden_lines() {
                 },
                 content_sha256: "44dd".into(),
                 evidence_sha256: "55ee".into(),
+                checks: ["66ff".to_owned()].into(),
             }),
         },
         LogEvent::CriticFinished {
@@ -847,6 +851,21 @@ fn log_events_match_golden_lines() {
         LogEvent::CriticFixed {
             request: 15,
             findings: vec![1],
+        },
+        LogEvent::CriticCall {
+            id: "toolu_1".into(),
+            call: Call::Command(Ran {
+                status: CommandStatus::Exit(1),
+                cwd: "/work/project".into(),
+                task: Some(TaskId(1)),
+                unmatched: vec![TaskId(2)],
+                writes: true,
+                landed: Some((LandingId(1), 2)),
+            }),
+        },
+        LogEvent::CriticCall {
+            id: "toolu_2".into(),
+            call: Call::Edited(None),
         },
         LogEvent::CriticSkipped {
             work: Work::Task(TaskId(2)),

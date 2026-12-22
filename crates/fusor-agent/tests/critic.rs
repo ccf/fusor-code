@@ -524,7 +524,9 @@ fn withheld_references_are_removed_from_deletions_commands_and_findings() {
     let f = Fixture::new();
     fs::write(f.root().join(".fusorignore"), "unmodified.txt\n").unwrap();
     f.scanner.learn("SECRET", "hidden-name");
-    fs::write(f.root().join("public.txt"), "public").unwrap();
+    for name in ["public.txt", "unmodified.txt", ".env"] {
+        fs::write(f.root().join(name), "public").unwrap();
+    }
     let edits = Edits::from([
         (
             "safe.rs".into(),
@@ -590,10 +592,11 @@ fn withheld_references_are_removed_from_deletions_commands_and_findings() {
         .feedback(&reply, ReplyLimits::default(), &f.nonces)
         .unwrap();
     assert!(!feedback.contains("private.txt"));
+    // The command line was sent. Its output was not.
     assert!(
         input
             .findings(
-                &finding("/commands/1", 1, "not sent"),
+                &finding("/commands/1", 2, "not sent"),
                 ReplyLimits::default()
             )
             .is_err()
@@ -795,6 +798,9 @@ fn command_evidence_requires_a_resolved_operand_even_for_a_dirty_git_diff() {
             }],
         );
         assert!(!text(&input).contains("policy withheld edit"), "{command}");
+        // The path in a revision is no operand, so the line stays as it is.
+        let named = command.contains("private");
+        assert_eq!(text(&input).contains("private"), named, "{command}");
         assert!(input.notes.contains("withheld"), "{command}");
         assert!(
             input
@@ -877,7 +883,7 @@ fn command_evidence_uses_the_cwd_at_each_call_and_keeps_original_numbers() {
 }
 
 #[test]
-fn multiline_redaction_withholds_the_entire_draft_or_command_instead_of_shifting_lines() {
+fn multiline_redaction_withholds_the_draft_and_output_but_keeps_the_command_and_status() {
     let f = Fixture::new();
     let example = format!(
         "-----BEGIN PRIVATE {}-----\n{}-----END PRIVATE {}-----\nafter block",
@@ -908,7 +914,9 @@ fn multiline_redaction_withholds_the_entire_draft_or_command_instead_of_shifting
         .unwrap();
     assert!(body(&input).contains("useful work"));
     assert!(!text(&input).contains("after block"));
-    assert!(!text(&input).contains("/draft") && !text(&input).contains("/commands/1"));
+    assert!(!text(&input).contains("/draft"));
+    assert!(body(&input).contains("/commands/1") && body(&input).contains("cat sample.txt"));
+    assert!(body(&input).contains("exit 0") && body(&input).contains("Output withheld"));
     assert!(input.notes.contains("Draft withheld") && input.notes.contains("command"));
     for (path, line) in [
         ("/draft", 2),
@@ -1085,4 +1093,428 @@ fn command_rules_relative_to_the_invocation_directory_still_apply() {
         assert!(!text(&input).contains("sensitive"), "{rule}");
         assert!(input.notes.contains("withheld"));
     }
+}
+
+#[test]
+fn context_expands_from_the_pinned_versions_and_merges_overlaps() {
+    let f = Fixture::new();
+    let mut source = f.source("context");
+    let path = f.root().join("logic.rs");
+    let old = (1..=45)
+        .map(|n| format!("unique row {n}\n"))
+        .collect::<String>();
+    fs::write(&path, &old).unwrap();
+    let before = source.take(Caps::default(), |_| true).unwrap();
+    let new = old
+        .replace("unique row 10\n", "")
+        .replace("unique row 25\n", "");
+    fs::write(&path, &new).unwrap();
+    let after = source.take(Caps::default(), |_| true).unwrap();
+    let delta = source.changes(&before, &after).unwrap();
+    fs::write(&path, "live replacement").unwrap();
+    let revision = Revision::Snapshots {
+        repo: source.repo().unwrap(),
+        before: &before,
+        after: &after,
+        delta: &delta,
+    };
+    let mut review = f.review();
+    let wide = review
+        .prepare("remove", revision, Context::default())
+        .unwrap();
+    review.depth = Depth::Diff;
+    let narrow = review
+        .prepare("remove", revision, Context::default())
+        .unwrap();
+    assert!(!text(&wide).contains("live replacement"));
+    assert!(body(&wide).contains("10 -unique row 10"));
+    assert!(body(&wide).contains("25 -unique row 25"));
+    assert_eq!(body(&wide).matches("unique row 18\n").count(), 1);
+    assert!(body(&wide).contains("17  unique row 18"), "{}", body(&wide));
+    assert!(
+        wide.findings(
+            &finding("logic.rs", 17, "current context"),
+            ReplyLimits::default()
+        )
+        .is_ok()
+    );
+    assert!(!body(&narrow).contains("unique row 18\n"));
+}
+
+#[test]
+fn command_lines_and_outcomes_take_priority_over_output_in_a_small_window() {
+    let mut f = Fixture::new();
+    f.window(Some(750));
+    let long = "a long output line\n".repeat(1000);
+    fs::write(f.root().join("logs"), &long).unwrap();
+    let invocation = f.invocation("cat logs", f.root());
+    let first = Command {
+        invocation: Some(&invocation),
+        cwd: f.root(),
+        command: "cat logs",
+        status: CommandStatus::Exit(0),
+        output: &long,
+    };
+    let input = command_review(
+        &f,
+        &[
+            first,
+            Command {
+                invocation: None,
+                command: "build",
+                status: CommandStatus::TimedOut,
+                ..first
+            },
+            Command {
+                invocation: None,
+                command: "deploy",
+                status: CommandStatus::Signal(9),
+                ..first
+            },
+        ],
+    );
+    let shown = body(&input);
+    for item in [
+        "cat logs",
+        "build",
+        "timed out",
+        "deploy",
+        "signal 9",
+        "a long output line",
+        "Output withheld",
+    ] {
+        assert!(shown.contains(item), "{item} missing in {shown}");
+    }
+    assert!(input.tokens <= 750 * 75 / 100);
+    assert!(input.notes.contains("/commands/1") && input.notes.contains("1001"));
+    assert!(
+        input
+            .feedback(r#"{"findings":[]}"#, ReplyLimits::default(), &f.nonces)
+            .unwrap()
+            .contains(&input.notes)
+    );
+    for (command, line, sent) in [(1, 2, true), (1, 1001, false), (3, 1, true), (3, 2, false)] {
+        assert_eq!(
+            input
+                .findings(
+                    &finding(&format!("/commands/{command}"), line, "claim"),
+                    ReplyLimits::default()
+                )
+                .is_ok(),
+            sent
+        );
+    }
+}
+
+#[test]
+fn expansion_uses_only_spare_space_and_reports_uncited_ranges_to_both_models() {
+    let mut f = Fixture::new();
+    f.window(Some(850));
+    let old = (1..=500)
+        .map(|n| format!("spare context {n}\n"))
+        .collect::<String>();
+    let new = old.replace("spare context 250\n", "new statement\n");
+    let edits = Edits::from([(
+        "source".into(),
+        RecordedEdit {
+            before: Some(Arc::from(old.as_bytes())),
+            after: Some(Arc::from(new.as_bytes())),
+        },
+    )]);
+    let input = f
+        .review()
+        .prepare(
+            "fix",
+            recorded(&edits),
+            Context {
+                draft: "keep the draft",
+                commands: &[],
+            },
+        )
+        .unwrap();
+    let shown = body(&input);
+    assert!(input.tokens <= 850 * 75 / 100);
+    assert!(shown.contains("keep the draft") && shown.contains("250 +new statement"));
+    assert!(
+        shown.contains("spare context 244") && shown.contains("spare context 256"),
+        "{shown}"
+    );
+    assert!(!shown.contains("spare context 500"));
+    assert!(
+        input.notes.contains("source") && input.notes.contains("500"),
+        "{}",
+        input.notes
+    );
+    assert!(shown.contains(&input.notes));
+    assert!(
+        input
+            .feedback(r#"{"findings":[]}"#, ReplyLimits::default(), &f.nonces)
+            .unwrap()
+            .contains(&input.notes)
+    );
+    for (n, sent) in [(1, false), (244, true), (256, true), (500, false)] {
+        assert_eq!(
+            input
+                .findings(&finding("source", n, "check this"), ReplyLimits::default())
+                .is_ok(),
+            sent
+        );
+    }
+}
+
+#[test]
+fn an_asymmetric_expansion_can_use_the_other_sides_unused_space() {
+    let mut f = Fixture::new();
+    f.window(Some(1_200));
+    let old = (1..=100).map(|n| format!("row {n}\n")).collect::<String>();
+    let new = old.replace("row 96\n", "new statement\n");
+    let edits = Edits::from([(
+        "source".into(),
+        RecordedEdit {
+            before: Some(Arc::from(old.as_bytes())),
+            after: Some(Arc::from(new.as_bytes())),
+        },
+    )]);
+    let input = f
+        .review()
+        .prepare("fix", recorded(&edits), Context::default())
+        .unwrap();
+    assert!(
+        body(&input).contains("1  row 1\n") && body(&input).contains("100  row 100"),
+        "{}",
+        body(&input)
+    );
+    assert!(!input.notes.contains("fit"), "{}", input.notes);
+    let draft = "word ".repeat(5000);
+    let tight = f
+        .review()
+        .prepare(
+            "fix",
+            recorded(&edits),
+            Context {
+                draft: &draft,
+                commands: &[],
+            },
+        )
+        .unwrap();
+    assert!(
+        tight.notes.contains("source")
+            && tight.notes.contains("1-92")
+            && tight.notes.contains("/draft"),
+        "{}",
+        tight.notes
+    );
+}
+
+#[test]
+fn a_draft_cannot_show_a_secret_split_between_blocks() {
+    let f = Fixture::new();
+    f.scanner.learn("SAMPLE", "split-across-blocks");
+    let edits = Edits::from([("keep".into(), added("safe"))]);
+    let input = f
+        .review()
+        .prepare(
+            "check",
+            recorded(&edits),
+            Context {
+                draft: "split-across-\nblocks",
+                commands: &[],
+            },
+        )
+        .unwrap();
+    assert!(!body(&input).contains("split-across"), "{}", body(&input));
+    assert!(input.notes.contains("Draft withheld."));
+}
+
+#[test]
+fn a_withheld_name_is_replaced_on_its_own_line_in_every_kind_of_evidence() {
+    let f = Fixture::new();
+    fs::write(f.root().join("list"), "credentials.json\nother\n").unwrap();
+    let rows = "row\n".repeat(9);
+    let old = format!("see credentials.json\n{rows}old\n");
+    let edits = Edits::from([
+        ("credentials.json".into(), added("private\n")),
+        (
+            "code".into(),
+            RecordedEdit {
+                before: Some(Arc::from(old.as_bytes())),
+                after: Some(Arc::from(old.replace("old", "new").as_bytes())),
+            },
+        ),
+    ]);
+    let invocation = f.invocation("cat list", f.root());
+    let echo = Command {
+        cwd: f.root(),
+        command: "echo first\necho 'read credentials.json'\necho last",
+        status: CommandStatus::Exit(0),
+        output: "",
+        invocation: None,
+    };
+    let input = f
+        .review()
+        .prepare(
+            "fix credentials.json",
+            recorded(&edits),
+            Context {
+                draft: "first\nsee credentials.json for details\nlast",
+                commands: &[
+                    echo,
+                    Command {
+                        command: "cat list",
+                        output: "credentials.json\nother\n",
+                        invocation: Some(&invocation),
+                        ..echo
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    let shown = body(&input);
+    for part in [
+        "fix [withheld]\n",
+        "1  see [withheld]\n",
+        "11 +new",
+        "2 see [withheld] for details\n3 last",
+        "1 echo first\n2 echo 'read [withheld]'\n3 echo last",
+        "1 cat list\n@@\n2 [withheld]\n3 other",
+    ] {
+        assert!(shown.contains(part), "{part:?} missing in {shown}");
+    }
+    assert!(!shown.contains("credentials.json"), "{shown}");
+    for item in ["/draft", "/commands/1", "/commands/2"] {
+        let note = format!("Some text in {item} was withheld.");
+        assert!(input.notes.contains(&note), "{}", input.notes);
+    }
+    assert!(
+        input
+            .findings(&finding("/draft", 3, "check"), ReplyLimits::default())
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_command_that_reads_a_withheld_file_keeps_its_line_status_and_a_note() {
+    let f = Fixture::new();
+    fs::write(f.root().join(".fusorignore"), "private.txt\nsub/\n").unwrap();
+    fs::create_dir(f.root().join("sub")).unwrap();
+    for name in ["private.txt", "sub/file"] {
+        fs::write(f.root().join(name), "text of the file").unwrap();
+    }
+    let full = format!("grep -n x {}/private.txt open", f.root().display());
+    for (command, shown) in [
+        ("cat private.txt", "1 cat [withheld]\n"),
+        ("cat ./private.txt | wc -l", "1 cat [withheld] | wc -l\n"),
+        ("cat 'private.txt' > copy", "1 cat '[withheld]' > copy\n"),
+        (
+            "echo one\ncat private.txt",
+            "1 echo one\n2 cat [withheld]\n",
+        ),
+        ("cat sub/file", "1 cat [withheld]\n"),
+        (&full, "1 grep -n x [withheld] open\n"),
+        // The name is spelled in a way that cannot be replaced.
+        ("cat pri\"vate\".txt", "cat [arguments withheld]\n"),
+    ] {
+        let input = command_review(
+            &f,
+            &[Command {
+                invocation: Some(&f.invocation(command, f.root())),
+                cwd: f.root(),
+                command,
+                status: CommandStatus::Exit(3),
+                output: "text of the file",
+            }],
+        );
+        let sent = body(&input);
+        assert!(sent.contains(shown), "{command}: {sent}");
+        assert!(
+            sent.contains("Output withheld.\nexit 3\n"),
+            "{command}: {sent}"
+        );
+        assert!(!sent.contains("text of the file"), "{command}: {sent}");
+        assert!(input.notes.contains("1 command result withheld."));
+    }
+}
+
+#[test]
+fn a_huge_command_does_not_displace_later_commands_and_statuses() {
+    let mut f = Fixture::new();
+    f.window(Some(750));
+    let long = format!("echo {}", "x".repeat(5000));
+    let first = Command {
+        command: &long,
+        cwd: f.root(),
+        invocation: None,
+        status: CommandStatus::Exit(1),
+        output: "",
+    };
+    let input = command_review(
+        &f,
+        &[
+            first,
+            Command {
+                command: "make check",
+                status: CommandStatus::TimedOut,
+                ..first
+            },
+            Command {
+                command: "last",
+                status: CommandStatus::Signal(9),
+                ..first
+            },
+        ],
+    );
+    let shown = body(&input);
+    for item in [
+        "echo ",
+        "exit 1",
+        "[excerpt]",
+        "make check",
+        "timed out",
+        "last",
+        "signal 9",
+    ] {
+        assert!(shown.contains(item), "{item} missing in {shown}");
+    }
+    assert!(input.notes.contains("/commands/1") && input.tokens <= 750 * 75 / 100);
+}
+
+#[test]
+fn an_early_deletion_and_later_edit_number_all_kept_lines_from_the_new_version() {
+    let f = Fixture::new();
+    let old = (1..=60).map(|i| format!("line {i}\n")).collect::<String>();
+    let new = old
+        .replace("line 3\n", "")
+        .replace("line 55\n", "correction\n");
+    let edits = Edits::from([(
+        "mixed".into(),
+        RecordedEdit {
+            before: Some(Arc::from(old.as_bytes())),
+            after: Some(Arc::from(new.as_bytes())),
+        },
+    )]);
+    let input = f
+        .review()
+        .prepare("review", recorded(&edits), Context::default())
+        .unwrap();
+    let shown = body(&input);
+    for (i, row) in new.lines().enumerate() {
+        let n = i + 1;
+        let sign = if row == "correction" { '+' } else { ' ' };
+        assert_eq!(
+            shown.matches(&format!("\n{n} {sign}{row}\n")).count(),
+            1,
+            "{shown}"
+        );
+        assert!(
+            input
+                .findings(&finding("mixed", n as u32, "check"), ReplyLimits::default())
+                .is_ok()
+        );
+    }
+    assert!(shown.contains("3 -line 3\n") && shown.contains("55 -line 55\n"));
+    assert!(
+        input
+            .findings(&finding("mixed", 60, "invented"), ReplyLimits::default())
+            .is_err()
+    );
 }
