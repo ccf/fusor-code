@@ -1675,8 +1675,17 @@ pub(crate) mod tests {
             Some(total)
         );
         let reopened = CreatedSession::reopen(&store, &id).unwrap();
-        let resumed = Session::resume(deps(Some(reopened)), cfg).unwrap();
-        assert_eq!(resumed.spend_usd(), total);
+        let last = fusor_tui::resume::last_lead(&log).unwrap().clone();
+        assert_eq!(
+            last,
+            if refused.is_some() {
+                opus
+            } else {
+                luna.clone()
+            }
+        );
+        let resumed = Session::resume(deps(Some(reopened)), LeadConfig { model: last, ..cfg });
+        assert_eq!(resumed.unwrap().spend_usd(), total);
         assert_eq!(old.requests().len(), 1 + usize::from(refused.is_some()));
         assert_eq!(new.requests().len(), 1);
         assert_eq!(new.requests()[0].model, luna.model);

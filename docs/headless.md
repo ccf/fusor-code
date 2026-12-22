@@ -18,6 +18,8 @@ branch. The lead's own edits go straight into your working tree.
 
 - Use `fusor -p PROMPT --resume ID` to continue a session in the same project.
   The session keeps its history and earlier spend counts toward its budget.
+  It starts on the [last lead it used](setup.md#what-runs) and stops if that
+  model cannot run.
   `stream-json` emits only new log events before the result. The session
   picker and `--continue` remain interactive.
 - `--land in-place` runs the final gates on the merged work, then writes it

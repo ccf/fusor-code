@@ -12,6 +12,19 @@ Entries are written for people who use Fusor or script against it.
   what the critic will see. Press Esc to keep the critic you have. A critic at the
   destination already in use changes at once, and a trusted repository's critic
   still starts without a question.
+- `--continue`, `--resume` and `/resume` start on the last lead the session
+  used, including one you chose with `/model`. They used to go back to its
+  first lead, which could send the conversation back to an earlier provider.
+  `--model` still overrides the last lead. If that lead has lost its key,
+  price or place on your plan, chat asks what to run and `-p` stops.
+- A resume with `--model` is refused if it would send the conversation to a
+  provider, or an upstream vendor on OpenRouter, other than the last one. The
+  session's first provider used to be allowed, and so was any vendor on
+  OpenRouter. Resume without `--model` and use `/model`, which asks first.
+- A lead set by managed policy now applies on resume too, ahead of `--model`.
+  While it does, a session last on another provider, or another upstream
+  vendor on OpenRouter, cannot be resumed. That includes a session you moved
+  there with `/model`.
 
 ## [0.7.0] - 2026-12-22
 

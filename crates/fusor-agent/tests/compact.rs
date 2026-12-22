@@ -673,12 +673,19 @@ fn refusal(class: ErrorClass, status: u16) -> Result<ScriptedTurn, ProviderError
     })
 }
 
+/// Continue on the last lead, as a launch does.
 fn resume(e: &Env, s: Session, fake: Arc<FakeProvider>) -> Session {
     let id = *s.id();
     drop(s);
+    let mut cfg = cfg(Some(AT));
+    for ev in events(&e.store, &id) {
+        if let LogEvent::ModelSwitch { to, .. } = ev {
+            cfg.model = to;
+        }
+    }
     let mut deps = session_deps(e, fake, Opts::default());
     deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &id).unwrap());
-    Session::resume(deps, cfg(Some(AT))).unwrap()
+    Session::resume(deps, cfg).unwrap()
 }
 
 /// One successful turn, a refused first request at OpenAI, and a resend at Anthropic.

@@ -848,6 +848,12 @@ impl MergedSettings {
         self.model_choices(AgentRole::Lead).next()
     }
 
+    /// Whether managed policy names the lead. Then nothing else does, a resume included.
+    pub fn managed_lead(&self) -> bool {
+        self.lead_choice()
+            .is_some_and(|s| s.scope == Scope::Managed)
+    }
+
     /// A value of `none` asks for a solo run.
     pub fn sidekick_choice(&self) -> Option<Setting<'_, &str>> {
         self.model_choices(AgentRole::Sidekick).next()

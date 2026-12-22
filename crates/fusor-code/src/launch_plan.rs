@@ -179,6 +179,7 @@ fn plan_roles(
         } else if let Err(e) = selection.check_role(role, model) {
             if !selection.plan_omits(model)
                 || !(matches!(source, ModelSource::File(Scope::FusorUser | Scope::User, _))
+                    || (which == Which::Lead && ctx.draws && ctx.recorded == Some(model))
                     || (which == Which::Sidekick && ctx.draws))
             {
                 return Err(e);
@@ -548,11 +549,12 @@ async fn settle(
     // The sidekick of an earlier answer that this launch cannot reuse as it stands.
     let mut preferred = None;
     // A previous answer cannot overrule policy or a file selected by
-    // --settings on a later /clear or /resume.
+    // --settings on a later /clear or /resume. The session's own lead
+    // comes before that file, but not before policy.
     let lead = ctx
         .settings
         .lead_choice()
-        .filter(|_| ctx.recorded.is_none());
+        .filter(|s| ctx.recorded.is_none() || s.scope == Scope::Managed);
     let fixed = ctx.sidekick_refusal.is_some()
         || [lead, ctx.settings.sidekick_choice()]
             .into_iter()
@@ -584,7 +586,11 @@ async fn settle(
                 exit::USAGE
             })
         };
-        if same_place {
+        // The question below offers another model if the plan dropped the session's lead.
+        let dropped = ctx.draws
+            && ctx.recorded == Some(&restored.lead)
+            && ctx.selection.plan_omits(&restored.lead);
+        if same_place && !dropped {
             check("lead", &restored.lead)?;
         }
         if ctx.may_delegate
@@ -1098,7 +1104,13 @@ fn launch_question(
                 sidekick: None,
             });
         }
-    } else if available.len() == 1 && available.contains(&ProviderId::OpenAi) {
+    } else if available.contains(&ProviderId::OpenAi)
+        && (available.len() == 1
+            || ctx
+                .recorded
+                .is_some_and(|m| m.provider == ProviderId::OpenAi))
+    {
+        // No pair leads from OpenAI, and a resumed history there cannot leave it.
         offer(Answered {
             lead: solo_model(),
             sidekick: None,
@@ -2470,6 +2482,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_last_lead_the_plan_dropped_asks_in_chat_and_stops_in_print() {
+        const ASTRA: &str = "openai:gpt-6.3-astra";
+        // An earlier answer in this chat does not take the question away.
+        for (draws, answered) in [(true, false), (true, true), (false, false)] {
+            let mut chat = on_plan(&[Anthropic], signed_in(), &[SIDEKICK]);
+            chat.delegate = false;
+            chat.draws = draws;
+            chat.lead = Some(ASTRA);
+            chat.recorded = Some(ModelRef {
+                provider: OpenAi,
+                model: "gpt-6.3-astra".into(),
+            });
+            chat.io.models = answered.then(|| Answered {
+                lead: luna(),
+                sidekick: None,
+            });
+            chat.io.answer = Some(Answer::Row(0));
+            let result = chat.run().await;
+            if !draws {
+                assert_eq!(result.err(), Some(2));
+                assert!(chat.io.questions.is_empty());
+                continue;
+            }
+            let q = &chat.io.questions[0];
+            assert_eq!(
+                q.text,
+                [
+                    "This session's lead is GPT-6.3 Astra (openai:gpt-6.3-astra), but your ChatGPT plan does not list it."
+                ]
+            );
+            // Anthropic has a key, but the history has never been there.
+            let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
+            assert_eq!(labels, ["Use GPT-6 Luna alone for this session", "Quit"]);
+            assert_eq!(result.unwrap().0.lead.model, luna());
+        }
+    }
+
+    #[tokio::test]
     async fn the_launch_question_omits_unlisted_plan_models() {
         for listed in [true, false] {
             let mut chat = on_plan(
@@ -2953,7 +3003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_managed_lead_ignored_on_resume_does_not_discard_a_solo_answer() {
+    async fn a_managed_lead_replaces_the_last_lead_and_an_earlier_answer() {
         let mut chat = answered(1).await;
         chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
         chat.file("managed/managed-settings.json", json!({"model":"sonnet"}));
@@ -2963,8 +3013,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
         });
         let (models, _) = chat.run().await.unwrap();
-        assert_eq!(models.lead.model.model, "claude-opus-5-5");
-        assert!(models.sidekick.is_none());
+        assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
         assert_eq!(chat.io.questions.len(), 1);
     }
 

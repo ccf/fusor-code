@@ -1932,6 +1932,64 @@ fn no_key_is_reported_as_no_key_even_when_a_lead_is_named() {
     assert!(env.requests().is_empty() && env.sessions().is_empty());
 }
 
+#[test]
+fn print_stops_when_the_last_lead_lost_its_key_or_price() {
+    use fusor_protocol::{AgentRole, LogEvent, ModelRef, ProviderId};
+
+    for (to, key, remedy) in [
+        ("gpt-6-luna", false, "set OPENAI_API_KEY"),
+        ("gpt-unpriced", true, "no price"),
+    ] {
+        let env = Env::git(&[]);
+        env.script(vec![(
+            "claude-opus-5-5",
+            vec![end_turn("one", usage(10, 0, 0, 5)).into()],
+        )]);
+        let out = env
+            .fusor()
+            .args(["-p", "first", "--trust", "--no-delegate"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let store = fusor_store::SessionStore::open(&env.fusor_dir()).unwrap();
+        let id = store.sessions().unwrap().sessions[0].0;
+        store
+            .append(
+                &store.lock_session(&id).unwrap().unwrap(),
+                &LogEvent::ModelSwitch {
+                    role: AgentRole::Lead,
+                    from: None,
+                    to: ModelRef {
+                        provider: ProviderId::OpenAi,
+                        model: to.into(),
+                    },
+                    fusion: None,
+                    profile: None,
+                    prompt_tokens: 0,
+                    estimate_usd: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+        let (log, sent) = (env.log(), env.requests().len());
+        let mut cmd = env.fusor();
+        if key {
+            cmd.env("OPENAI_API_KEY", OPENAI_TEST_KEY);
+        }
+        let out = cmd
+            .args(["-p", "second", "--trust", "--no-delegate", "--resume"])
+            .arg(id.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = stderr_of(&out);
+        let said = format!("fusor: this session's lead, openai:{to}, cannot run: ");
+        let line = err.lines().find(|l| l.starts_with(&said));
+        assert!(line.is_some_and(|l| l.contains(remedy)), "{err}");
+        assert_eq!((env.log(), env.requests().len()), (log, sent));
+    }
+}
+
 const NO_KEY: &str = "fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
                       OPENROUTER_API_KEY, or run fusor setup.";
 

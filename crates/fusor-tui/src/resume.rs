@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_protocol::task::TaskState;
-use fusor_protocol::{AgentRole, ContentBlock, LogEvent, ModelRef, ProviderId, Role, Timestamp};
+use fusor_protocol::{AgentRole, ContentBlock, LogEvent, ModelRef, Role, Timestamp};
 use fusor_provider::Destination;
 use fusor_provider::pricing::PriceTable;
 use fusor_secrets::Scanner;
@@ -65,9 +65,10 @@ pub fn cwd_system_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<Stri
     Some(format!("{escaped}{entities}"))
 }
 
-/// Compare the launch model with the last lead the replay would find before this resume.
-pub fn moved_note(records: &[LogRecord], model: &ModelRef) -> Option<String> {
-    let last = records.iter().rev().find_map(|r| match &r.event {
+/// The last lead that was in effect, as the replay finds it. An undone change logged the
+/// way back too, and one that never took effect logged nothing.
+pub fn last_lead(records: &[LogRecord]) -> Option<&ModelRef> {
+    records.iter().rev().find_map(|r| match &r.event {
         LogEvent::SessionStarted { meta } => Some(&meta.model),
         LogEvent::SessionResumed { model, .. }
         | LogEvent::ModelSwitch {
@@ -76,16 +77,7 @@ pub fn moved_note(records: &[LogRecord], model: &ModelRef) -> Option<String> {
             ..
         } => Some(model),
         _ => None,
-    })?;
-    let destination = Destination::of(model);
-    if destination == Destination::of(last) {
-        return None;
-    }
-    let sent = crate::models::sent_to(&destination);
-    Some(format!(
-        "this session was last on {last}. It resumes on {model}, so this conversation is now \
-         sent to {sent}. The first request there may re-read the whole conversation."
-    ))
+    })
 }
 
 /// The transcript of a session's log, as the chat showed it, cut to its last
@@ -290,7 +282,7 @@ pub struct Choice {
     pub spend: Option<Decimal>,
     /// Label the figure when the lead's log or a sidekick's contains work covered by a plan.
     pub metered: bool,
-    /// How to resume this session when `--model` names a different provider.
+    /// Why this launch cannot resume the session, such as a lead at another destination.
     pub notice: Option<String>,
 }
 
@@ -413,16 +405,24 @@ pub fn folder_files_notice(store: &SessionStore, id: &SessionId, loaded: bool) -
     }
 }
 
+/// A lead that this launch sets whatever the session last used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedLead {
+    pub destination: Destination,
+    /// Set by managed policy. Otherwise `--model` names it.
+    pub managed: bool,
+}
+
 /// The lead sessions started in the project at `root`, newest first, each with its first
 /// prompt, when it was last active and what the lead spent. Sessions whose log cannot be
-/// read, or that never got a prompt, are left out. Only an explicit `--model` restricts
-/// the provider the picker can resume.
+/// read, or that never got a prompt, are left out. A session last sent to another
+/// destination than the `fixed` lead's is refused.
 pub fn choices(
     store: &SessionStore,
     root: &Path,
     scanner: &Scanner,
     prices: &PriceTable,
-    model_provider: Option<ProviderId>,
+    fixed: Option<&FixedLead>,
     loaded: bool,
 ) -> Vec<Choice> {
     let root = canonical(root);
@@ -456,15 +456,17 @@ pub fn choices(
                 });
             let last = log.last().map_or(meta.created_at, |r| r.ts);
             let notice = folder_files_notice(store, id, loaded).or_else(|| {
-                model_provider
-                    .filter(|&p| p != meta.model.provider)
-                    .map(|_| {
-                        format!(
-                            "(started on {}; resume with --model {})",
-                            meta.model.provider,
-                            crate::shown_safely(&scanner.redact(&meta.model.to_string()).text)
-                        )
-                    })
+                let lead = last_lead(&log).unwrap_or(&meta.model);
+                let fixed = fixed.filter(|f| f.destination != Destination::of(lead))?;
+                let why = if fixed.managed {
+                    "managed policy sets a lead that sends requests elsewhere"
+                } else {
+                    "start fusor without --model to resume it"
+                };
+                Some(format!(
+                    "(last on {}; {why})",
+                    crate::shown_safely(&scanner.redact(&lead.to_string()).text)
+                ))
             });
             Some(Choice {
                 id: *id,
