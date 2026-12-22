@@ -1591,6 +1591,63 @@ async fn cancel_kills_tools_and_returns_interrupted() {
     );
 }
 
+/// An interrupted call is answered once its command has ended, not after the kill's grace
+/// period of 2 seconds. Each try has a process of its own, since only the first dropped
+/// command of a process finds tokio's handler for exited children not yet installed. A slow
+/// machine needs one fast try in five; a wait for the grace period makes every one slow.
+#[test]
+fn an_interrupt_does_not_wait_out_the_grace_period() {
+    const FAST: Duration = Duration::from_millis(1500);
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "interrupt_helper", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}");
+        let ms = text
+            .lines()
+            .find_map(|l| l.split_once("answered after ms: "))
+            .expect("the helper prints its time");
+        took.push(Duration::from_millis(ms.1.trim().parse().unwrap()));
+        if took.last() < Some(&FAST) {
+            return;
+        }
+    }
+    panic!("every interrupt was slow: {took:?}");
+}
+
+/// Prints how long an interrupted Bash call took to end the turn.
+#[tokio::test]
+#[ignore = "a helper this binary runs"]
+async fn interrupt_helper() {
+    let e = env();
+    let script = vec![
+        turn(
+            vec![tool_use("b", "Bash", json!({"command": "sleep 60"}))],
+            StopReason::ToolUse,
+        ),
+        end("never"),
+    ];
+    let mode = policy(&e, PermissionMode::BypassPermissions, false);
+    let (mut s, b) = session_with(&e, script, cfg(), mode);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let cancelled = tokio::spawn(async move {
+        while b.groups.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Nothing else happens while the command runs, as in a session that waits on it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+        Instant::now()
+    });
+    assert_eq!(s.run("go".into(), cancel).await, TurnOutcome::Interrupted);
+    let took = cancelled.await.unwrap().elapsed();
+    println!("answered after ms: {}", took.as_millis());
+}
+
 /// Session end closes the lead's process groups (Ruling S32): a command whose group registers
 /// after the session has ended is killed at once and refused.
 #[tokio::test]

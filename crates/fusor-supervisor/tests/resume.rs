@@ -1656,8 +1656,7 @@ mod resume {
                 tokio_util::sync::CancellationToken::new(),
             )
             .await;
-            assert_eq!(critic.requests().len(), 1);
-            let sent = request_text(&critic.requests()[0]);
+            let sent = only_request(&h, &critic, "after the finish");
             for required in [
                 "/commands/1",
                 "/commands/2",
@@ -1750,8 +1749,7 @@ mod resume {
             tokio_util::sync::CancellationToken::new(),
         )
         .await;
-        assert_eq!(critic.requests().len(), 1);
-        let sent = request_text(&critic.requests()[0]);
+        let sent = only_request(&h, &critic, "after the finish");
         let (early, late) = sent.split_once("/commands/2").unwrap();
         let label = "This result predates later edits.";
         assert!(early.contains("exit 17") && early.contains(label), "{sent}");
@@ -1798,6 +1796,25 @@ mod resume {
             end("done"),
         ]);
         script
+    }
+
+    /// What the critic was sent, when it was asked once. A failure shows what the lead was
+    /// told, which holds the critic's notices, and the end of the journal.
+    fn only_request(h: &H, critic: &fusor_agent::FakeProvider, what: &str) -> String {
+        let requests = critic.requests();
+        if let [sent] = &requests[..] {
+            return request_text(sent);
+        }
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        let journal = h.repo.store.read_journal(h.lead.id()).unwrap();
+        let tail =
+            |mut lines: Vec<String>| lines.split_off(lines.len().saturating_sub(20)).join("\n");
+        panic!(
+            "{what}: the critic got {} requests\n--- log\n{}\n--- journal\n{}",
+            requests.len(),
+            tail(log.iter().map(|r| format!("{:?}", r.event)).collect()),
+            tail(journal.iter().map(|r| format!("{:?}", r.entry)).collect()),
+        );
     }
 
     async fn go_on(mut lead: Session) {
@@ -1860,7 +1877,7 @@ mod resume {
                 });
             drop(lead);
             assert_eq!(outcome == TurnOutcome::Interrupted, resumed, "{outcome:?}");
-            let _h = if resumed {
+            let h = if resumed {
                 assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
                 let h = resume_with_opts(h, true, |_| {}, context_options(&critic)).await;
                 h.router.lead_script(rest);
@@ -1869,8 +1886,7 @@ mod resume {
             } else {
                 h
             };
-            assert_eq!(critic.requests().len(), 1);
-            let sent = request_text(&critic.requests()[0]);
+            let sent = only_request(&h, &critic, &format!("resumed: {resumed}"));
             assert!(sent.contains("+partial"), "{sent}");
             let (early, rest) = sent.split_once("/commands/2").unwrap();
             let (edit, late) = rest.split_once("/commands/3").unwrap();
@@ -1929,8 +1945,7 @@ mod resume {
         fs::write(h.task_dir(1).join("work/done.txt"), "done\n").unwrap();
         h.router.lead_script(finish_script("t1", None));
         go_on(Session::resume(h.lead_deps(None), lead_cfg()).unwrap()).await;
-        assert_eq!(critic.requests().len(), 1);
-        let sent = request_text(&critic.requests()[0]);
+        let sent = only_request(&h, &critic, "after the finish");
         assert!(sent.contains("+done"), "{sent}");
         assert!(!sent.contains("are not included"), "{sent}");
         assert!(!sent.contains("example.invalid"), "{sent}");
@@ -2036,8 +2051,7 @@ mod resume {
                 } else if state != S::Takeover {
                     continue;
                 }
-                assert_eq!(critic.requests().len(), 1, "{what}");
-                let sent = request_text(&critic.requests()[0]);
+                let sent = only_request(&h, &critic, &what);
                 for exit in both {
                     assert_eq!(sent.contains(exit), kept.contains(exit), "{what}: {sent}");
                 }

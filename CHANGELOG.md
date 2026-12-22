@@ -36,6 +36,9 @@ Entries are written for people who use Fusor or script against it.
 
 ### Fixed
 
+- On macOS, interrupting a command could leave a process it had just started
+  running. That process also made Fusor refuse to finish a takeover until it
+  ended. Fusor now keeps killing the command's processes until none is left.
 - If Fusor is killed while it prepares a private copy or a sidekick's
   checkout, the resumed session clears the unfinished setup and starts it
   again. A sidekick no longer runs in a checkout that was cut off partway,

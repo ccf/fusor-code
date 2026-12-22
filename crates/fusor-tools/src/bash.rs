@@ -761,7 +761,7 @@ async fn run(
         .bash_recording
         .as_ref()
         .map(|recording| BashInvocation::capture(command, &cwd, &recording.policy));
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
     // The caller can drop this call at any await below. The command has
     // already started then and may have changed files.
     if let Some((recording, invocation)) = ctx.bash_recording.as_ref().zip(invocation) {
@@ -778,12 +778,11 @@ async fn run(
         .id()
         .and_then(|id| Pid::from_raw(id as i32))
         .ok_or_else(|| io::Error::other("the shell has no process id"))?;
-    let group = match Running::new(&ctx.groups, pgid) {
+    let mut group = match Running::new(&ctx.groups, pgid, child).await {
         Ok(g) => g,
         // The session closed while the command was being spawned: its group has been killed
-        // (Ruling S32). Reap the shell before reporting.
+        // (Ruling S32) and the shell reaped.
         Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-            let _ = child.wait().await;
             notes.push("[command cancelled; its processes were killed]".into());
             return Ok(ToolOutput::error(String::new()));
         }
@@ -819,7 +818,7 @@ async fn run(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             },
-            s = child.wait(), if status.is_none() => {
+            s = group.child().wait(), if status.is_none() => {
                 status = Some(s?);
                 if !eof {
                     linger = Some(Box::pin(sleep(LINGER)));
@@ -832,14 +831,14 @@ async fn run(
     // background commands, and a group must not outlive its registration.
     let left_running = end == End::Lingering || (end == End::Finished && alive(pgid));
     if end != End::Finished || left_running {
-        group.kill(&mut child).await;
+        group.kill().await;
         if !eof {
             drain(&mut rx, &mut buf, &mut captured).await?;
         }
     }
     let status = match status {
         Some(s) => Some(s),
-        None => child.try_wait()?,
+        None => group.child().try_wait()?,
     };
     group.done();
     carry_cwd(ctx, &root, &cwd_file.0, notes, enveloped);
