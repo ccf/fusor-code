@@ -159,7 +159,20 @@ impl Supervisor {
         if valid.contains(&d.name()) {
             return Ok(t.step);
         }
-        Err(not_valid(d.name(), task, t.state, &valid))
+        let mut why = not_valid(d.name(), task, t.state, &valid);
+        if t.cx.setup_failed() {
+            match (d, t.state) {
+                (Decision::TakeOver, TaskState::LeadDecision) => why.push_str(
+                    ". Its checkout was never set up, so there is nothing to take over; answer \
+                     to set it up again, or rebrief",
+                ),
+                (Decision::FinishTakeover, TaskState::Takeover) => {
+                    why.push_str(&format!(". {NOT_SET_UP}"));
+                }
+                _ => {}
+            }
+        }
+        Err(why)
     }
 
     /// The error for a move the machine refused.
@@ -1081,6 +1094,10 @@ fn starts_driver(d: &Decision) -> bool {
 pub(crate) fn in_flight(t: &crate::task::Task) -> bool {
     t.busy && !t.waiting
 }
+
+/// Why a takeover that an earlier version allowed after a failed setup cannot finish.
+pub(crate) const NOT_SET_UP: &str = "Its checkout was never set up, so files could be missing \
+    from it; copy out any edits you need, then give_up and start the step again";
 
 /// The error for `action` on `task` in `state`, naming the valid actions.
 fn not_valid(action: &str, task: TaskId, state: TaskState, valid: &[&str]) -> String {

@@ -382,10 +382,12 @@ impl History {
         };
         w.directory(root, Path::new(""), 0)?;
         let counts = w.counts;
-        w.stream
-            .private_commit("fusor: folder snapshot\n", w.request.base, &w.files, || {
-                counts.report(w.request.progress)
-            })?;
+        w.stream.private_commit(
+            crate::snapshot::FOLDER_MESSAGE,
+            w.request.base,
+            &w.files,
+            || counts.report(w.request.progress),
+        )?;
         w.stream.out.flush()?;
         drop(w);
         spool.rewind()?;

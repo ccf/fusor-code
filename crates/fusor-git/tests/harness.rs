@@ -945,6 +945,28 @@ fn borrower_refuses_a_tree_with_an_hfs_git_name() {
 }
 
 #[test]
+fn recovery_does_not_follow_a_symbolic_pin_or_remove_a_pin_that_moved() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let first = fx.head(&repo);
+    let second = fx.commit(&repo, "next.txt", "next\n");
+    let (_, h) = fed_harness(&fx, &repo);
+    let other = "refs/fusor/base/s2/t1";
+    assert_eq!(h.direct_ref(BASE_PIN).unwrap(), None);
+    h.pin(other, &first).unwrap();
+    fx.git_dir(h.path(), &["symbolic-ref", BASE_PIN, other]);
+    assert!(h.direct_ref(BASE_PIN).is_err());
+    assert!(h.unpin_if(BASE_PIN, &first).is_err());
+    assert_eq!(h.direct_ref(other).unwrap(), Some(first.clone()));
+    h.update_ref(other, &second, Some(&first)).unwrap();
+    assert!(h.unpin_if(other, &first).is_err());
+    assert_eq!(h.direct_ref(other).unwrap(), Some(second.clone()));
+    h.unpin_if(other, &second).unwrap();
+    assert!(h.direct_ref(BASE_PIN).is_err(), "dangling symbolic ref");
+    assert_eq!(h.direct_ref(other).unwrap(), None);
+}
+
+#[test]
 fn a_pin_in_use_is_never_replaced_or_removed() {
     let fx = Fixture::new();
     let repo = fx.user_repo("u");

@@ -53,6 +53,7 @@ const ATTRIBUTES_CAP: u64 = 1 << 20;
 
 /// The author and committer of every commit the harness writes.
 pub const HARNESS_IDENT: (&str, &str) = ("Fusor", "fusor@localhost");
+const FILTERED_MESSAGE: &str = "fusor: filtered checkout\n";
 
 /// A change between two trees, from `diff-tree --raw`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,7 +386,7 @@ impl HarnessRepo {
             .resolve(&format!("{base}^{{tree}}"))?
             .ok_or_else(|| GitError::Refused(format!("{base} is not a commit")))?;
         let (name, email) = HARNESS_IDENT;
-        let message = "fusor: filtered checkout\n";
+        let message = FILTERED_MESSAGE;
         let mut s = format!(
             "commit {pin}\ncommitter {name} <{email}> 0 +0000\ndata {}\n{message}\
              M 040000 {tree} \"\"\n",
@@ -410,6 +411,24 @@ impl HarnessRepo {
         }
     }
 
+    /// Check the fixed identity, timestamp and lack of parents used by
+    /// `filtered_commit` before recovering an unfinished checkout.
+    pub fn is_filtered_checkout(&self, commit: &GitSha) -> Result<bool, GitError> {
+        let (name, email) = HARNESS_IDENT;
+        let actual = self.git.run_str(&[
+            "log",
+            "-1",
+            "--format=%H%n%P%n%ct%n%cn%n%ce%n%B",
+            commit.as_str(),
+            "--",
+        ])?;
+        Ok(actual
+            == format!(
+                "{commit}\n\n0\n{name}\n{email}\n{}",
+                FILTERED_MESSAGE.trim_end()
+            ))
+    }
+
     /// Deletes a checkout's pin `name` and the pin of the filtered commit it was built from
     /// ([`crate::fusorignore::filtered_pin`]), if there is one: a task's and a gate run's
     /// cleanup.
@@ -429,6 +448,45 @@ impl HarnessRepo {
         Ok(())
     }
 
+    /// Remove the lock a killed Fusor left on one of its own refs. Only a
+    /// folder's private history has them: Fusor writes those refs itself.
+    pub fn clear_stale_lock(&self, name: &str) -> Result<(), GitError> {
+        if self.git.pinned.is_none() {
+            return Ok(());
+        }
+        self.clear_private_lock(name)
+    }
+
+    /// Recovery must never mistake an alias (even a dangling one) for a
+    /// session's own pin. Match the full name, without revision shorthand.
+    pub fn direct_ref(&self, name: &str) -> Result<Option<GitSha>, GitError> {
+        crate::capture::check_capture_ref(name)?;
+        let args = ["symbolic-ref", "-q", "--no-recurse", "--", name].map(OsStr::new);
+        let out = self.git.output(&args, None)?;
+        if out.status.code() != Some(1) {
+            return Err(GitError::Refused(format!(
+                "cannot verify direct ref {name}"
+            )));
+        }
+        Ok(self
+            .for_each_ref(name)?
+            .into_iter()
+            .find_map(|(r, sha)| (r == name).then_some(sha)))
+    }
+
+    /// Remove a verified setup pin only if it still has the expected value.
+    pub fn unpin_if(&self, name: &str, expected: &GitSha) -> Result<(), GitError> {
+        if self.direct_ref(name)?.as_ref() != Some(expected) {
+            return Err(GitError::Refused(format!("ref {name} changed")));
+        }
+        if self.git.pinned.is_some() {
+            return self.private_ref(name, None, Some(expected));
+        }
+        self.git
+            .run_str(&["update-ref", "--no-deref", "-d", name, expected.as_str()])?;
+        Ok(())
+    }
+
     /// Points the harness ref `name` (under `refs/fusor/`) at `new`, only if it is now at
     /// `old`, or, with `old` `None`, only if it does not exist yet. An `Err` means the ref was
     /// elsewhere and nothing changed.
@@ -444,7 +502,8 @@ impl HarnessRepo {
         }
         let absent = "0".repeat(new.as_str().len());
         let old = old.map_or(absent.as_str(), GitSha::as_str);
-        self.git.run_str(&["update-ref", name, new.as_str(), old])?;
+        self.git
+            .run_str(&["update-ref", "--no-deref", name, new.as_str(), old])?;
         Ok(())
     }
 

@@ -27,6 +27,28 @@ pub use source::{LiveSnapshot, Omission, Progress, SnapshotChanges, SnapshotSour
 /// Anchored at the root, where [`crate::land::stage_dir`] puts them.
 pub const STAGE_PATTERN: &str = "/.fusor-*.stage/";
 
+const TREE_MESSAGE: &str = "fusor: snapshot of the user's tree\n";
+pub(crate) const FOLDER_MESSAGE: &str = "fusor: folder snapshot\n";
+
+/// An extra check before discarding an unjournalled first snapshot. A pair
+/// of matching refs alone must not turn a task or merge into a snapshot.
+pub fn is_snapshot(h: &HarnessRepo, commit: &GitSha) -> Result<bool, GitError> {
+    let message = if h.git().pinned.is_some() {
+        FOLDER_MESSAGE
+    } else {
+        TREE_MESSAGE
+    };
+    let (name, email) = crate::HARNESS_IDENT;
+    let actual = h.git().run_str(&[
+        "log",
+        "-1",
+        "--format=%H%n%cn%n%ce%n%B",
+        commit.as_str(),
+        "--",
+    ])?;
+    Ok(actual == format!("{commit}\n{name}\n{email}\n{}", message.trim_end()))
+}
+
 /// The most root entries listed for its attributes files: past the capture's entry cap the
 /// walk fails anyway.
 fn max_entries(caps: Caps) -> usize {
@@ -225,7 +247,7 @@ fn take_capture(
         &src,
         &keep_base,
         caps,
-        "fusor: snapshot of the user's tree\n",
+        TREE_MESSAGE,
         &mut |p| attrs.check(p),
         &redefined,
         &Listed {

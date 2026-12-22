@@ -185,7 +185,7 @@ pub struct Cx {
     /// Whether the task was parked by [`Event::Hazard`].
     pub parked_by_hazard: bool,
     /// The event that put the task into Lead decision. The Lead-decision rows that depend
-    /// on how the task got there key on it.
+    /// on how the task got there key on it. Cleared when the task runs again.
     pub entered_by: Option<Event>,
 }
 
@@ -207,6 +207,16 @@ impl Cx {
         {
             self.entered_by = event;
         }
+        // A task runs only in a finished checkout, so an earlier failed setup is over.
+        if to == TaskState::Running {
+            self.entered_by = None;
+        }
+    }
+
+    /// Whether the task's last setup failed and it has not run since. Its `work/` can be
+    /// missing or cut off partway, so a capture would read the missing files as deletions.
+    pub(crate) fn setup_failed(&self) -> bool {
+        self.entered_by == Some(Event::SetupFailed)
     }
 
     /// An attended task of `kind` with nothing saved.
@@ -361,6 +371,8 @@ fn transition(
             decide(n, l)?;
             go(if cx.unattended { S::Parked } else { to })
         }
+        // There is no complete checkout to edit after a failed setup.
+        (S::LeadDecision, E::TakeOver) if cx.setup_failed() => return Err(Why::NoRow),
         (S::LeadDecision | S::Review, E::TakeOver) => take_over(n, l, false),
         (S::LeadDecision, E::GiveUp) => go(S::Abandoned),
 
@@ -388,6 +400,8 @@ fn transition(
         (S::Queued | S::Running, E::Superseded) => go(S::Cancelled),
         (S::Gates | S::Review | S::MergeQueue, E::Superseded) => go(S::LeadDecision),
 
+        // Earlier versions allowed a takeover after a failed setup.
+        (S::Takeover, E::TakeoverDone) if cx.setup_failed() => return Err(Why::NoRow),
         (S::Takeover, E::TakeoverDone) => go(S::TakeoverGates),
         (S::Takeover, E::TakeoverCannot) => go(S::Abandoned),
         // The takeover budget spent while its gates ran (PRRT_kwDOVnmkic63JT0s).
@@ -476,7 +490,7 @@ fn decide(n: &mut Counters, l: &Limits) -> Result<(), Why> {
 /// Where an answer or a budget raise sends the task: back to Running, or, after a failed
 /// setup, back to Queued so setup runs again.
 fn after_lead(cx: &Cx) -> TaskState {
-    if cx.entered_by == Some(Event::SetupFailed) {
+    if cx.setup_failed() {
         TaskState::Queued
     } else {
         TaskState::Running
