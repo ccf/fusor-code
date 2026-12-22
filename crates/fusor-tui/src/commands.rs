@@ -18,9 +18,12 @@ use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::app::App;
-use crate::models::{CriticChange, Menu, PICKER_FLOOR, Picker, RoleChanges, Warning};
+use crate::models::sidekick_stays;
+use crate::models::{Board, CriticChange, Menu, PICKER_FLOOR, Role, RoleChanges, Warning};
 use crate::status::SANDBOX;
-use crate::{CriticChoice, CriticPick, CriticRole, InUse, ModelRoles, OpenAiLabel, TuiText};
+use crate::{
+    CriticChoice, CriticPick, CriticRole, FixedRoles, InUse, ModelRoles, OpenAiLabel, TuiText,
+};
 
 pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
@@ -51,6 +54,7 @@ pub struct Controls {
     pub critic_choice: Option<String>,
     pub critic_switch: CriticSwitch,
     pub roles: Arc<dyn ModelRoles>,
+    pub fixed: FixedRoles,
     pub delegation_off: Option<String>,
     pub profile: String,
     pub text: TuiText,
@@ -110,9 +114,8 @@ impl Controls {
         self.switch.waiting().filter(|w| *w != self.model)
     }
 
-    /// Only for listing the choices. Launch's builder decides whether a change can run.
-    pub fn usable(&self, provider: ProviderId) -> bool {
-        provider == self.model.provider || self.providers.keyed.contains(&provider)
+    pub(crate) fn priced(&self, model: &ModelRef) -> bool {
+        self.switch.prices().lookup_ref(model).is_some()
     }
 
     pub fn change_time(&self, model: &ModelRef) -> &'static str {
@@ -135,9 +138,10 @@ pub const COMMANDS: [(&str, &str); 13] = [
     ("/help", "list the commands"),
     (
         "/model",
-        "[name] choose the lead's model from a list, or switch to NAME: at once inside its \
-         destination, from the next turn at another. /model critic [name] chooses the critic, \
-         and /model save keeps your models for new sessions",
+        "[name] choose the lead and critic on one screen, or switch the lead to NAME: at once \
+         inside its destination, from the next turn at another. /model critic [name] chooses \
+         the critic, /model sidekick shows the sidekick, and /model save keeps your models \
+         for new sessions",
     ),
     (
         "/permissions",
@@ -274,20 +278,19 @@ fn model(app: &mut App, arg: &str) {
         return;
     }
     if arg.is_empty() {
-        if app.rows < PICKER_FLOOR {
-            app.note_picker_floor();
-        } else {
-            app.plan_prompt.leave_front();
-            app.picker = Some(Picker::open(ctl));
-            app.wait_out_enter();
-        }
-        return;
+        return open_board(app, Role::Lead);
     }
     let (word, rest) = arg
         .split_once(char::is_whitespace)
         .map_or((arg, ""), |(word, rest)| (word, rest.trim()));
     match word {
-        "critic" => return critic(app, rest),
+        "critic" if rest.is_empty() => return open_board(app, Role::Critic),
+        "critic" => return change(app, None, Some(rest.to_owned())),
+        "sidekick" if rest.is_empty() => return open_board(app, Role::Sidekick),
+        "sidekick" => {
+            app.notice = Some(sidekick_stays(ctl));
+            return;
+        }
         "save" if rest.is_empty() => return save(app),
         "save" => {
             app.notice = Some("nothing saved: type /model save, then choose where".into());
@@ -297,9 +300,9 @@ fn model(app: &mut App, arg: &str) {
     }
     let parsed = parse_model_ref(arg, &|var| ctl.model_aliases.get(var).cloned());
     // A plus joins two models in a later form, unless it is in the id of a priced model.
-    let priced = |m: &ModelRef| ctl.switch.prices().lookup_ref(m).is_some();
+    let priced = |m: &ModelRef| ctl.priced(m);
     let pair = arg.contains('+') && !parsed.as_ref().is_ok_and(priced);
-    if matches!(arg.split_whitespace().next(), Some("sidekick")) || pair {
+    if pair {
         app.notice = Some("not available in this build".into());
         return;
     }
@@ -310,72 +313,68 @@ fn model(app: &mut App, arg: &str) {
             return;
         }
     };
-    change_model(app, next);
+    change(app, Some(next), None);
 }
 
-fn open_menu(app: &mut App, menu: Menu) {
+/// Opens the model screen on this column, or says what to type in a window too short for it.
+fn open_board(app: &mut App, focus: Role) {
+    if app.rows < PICKER_FLOOR {
+        return app.note_board_floor(focus);
+    }
     app.plan_prompt.leave_front();
-    app.menu = Some(menu);
+    app.picker = Some(Board::open(focus));
     app.wait_out_enter();
 }
 
-/// Works without delegation: the critic also reviews the lead's own work.
-fn critic(app: &mut App, name: &str) {
-    if !name.is_empty() {
-        return change_critic(app, name);
-    }
-    let Some(ctl) = &app.ctl else {
-        return no_session(app);
-    };
-    if let Some(source) = ctl.roles.fixed() {
-        return refuse_critic(app, fixed_by(&source));
-    }
-    if app.rows < PICKER_FLOOR {
-        return app.note_menu_floor("/model critic NAME");
-    }
-    let menu = Menu::critic(ctl);
-    open_menu(app, menu);
-}
-
-fn fixed_by(source: &str) -> String {
+pub(crate) fn fixed_by(source: &str) -> String {
     format!("{source} sets it for this session")
 }
 
 fn refuse_critic(app: &mut App, why: impl std::fmt::Display) {
     let text = format!("critic not changed: {why}");
-    match &mut app.menu {
-        Some(menu) => menu.refusal = Some(text),
+    show_refusal(app, text);
+}
+
+/// An open screen shows it itself, on its detail line, and the chat's notice stays the
+/// session's. A typed command has only the notice.
+fn show_refusal(app: &mut App, text: String) {
+    match &mut app.picker {
+        Some(board) => board.refusal = Some(text),
         None => app.notice = Some(text),
     }
 }
 
-/// The same change for a typed name and a pick. One that would send code somewhere new
-/// is asked about first.
-pub(crate) fn change_critic(app: &mut App, name: &str) {
+/// The same change for typed names and for picks. A refusal leaves the screen open and
+/// changes nothing. When one role has to be asked about, the question holds them all, so
+/// one answer decides.
+///
+/// Every producer of a change request goes through here: this is where a change to
+/// another destination is asked about, and the session drops one that was not.
+pub(crate) fn change(app: &mut App, lead: Option<ModelRef>, critic: Option<String>) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
-    let pick = match ctl.pick_critic(name, None) {
-        Ok(pick) => pick,
-        Err(why) => return refuse_critic(app, why),
-    };
-    if let Some(role) = pick.choice.active()
-        && ctl.critic_moves(&role.model)
-    {
-        let critic = CriticChange {
-            choice: name.to_owned(),
-            role: role.clone(),
-        };
-        return ask(
-            app,
-            RoleChanges {
-                critic: Some(critic),
-                ..Default::default()
-            },
-        );
+    let mut asks = false;
+    if let Some(next) = &lead {
+        match lead_asks(app, ctl, next) {
+            Ok(ask) => asks = ask,
+            Err(why) => return refuse(app, why),
+        }
     }
-    if let Err(why) = use_critic(app, pick) {
-        refuse_critic(app, why);
+    let critic = match critic.map(|choice| (ctl.pick_critic(&choice, lead.as_ref()), choice)) {
+        None => None,
+        Some((Err(why), _)) => return refuse_critic(app, why),
+        Some((Ok(pick), choice)) => {
+            let role = pick.choice.active().cloned();
+            asks |= role.as_ref().is_some_and(|r| ctl.critic_moves(&r.model));
+            Some(CriticChange { choice, role })
+        }
+    };
+    let changes = RoleChanges { lead, critic };
+    if asks {
+        ask(app, changes);
+    } else {
+        answer(app, changes, Change::Skipped);
     }
 }
 
@@ -385,7 +384,7 @@ fn ask(app: &mut App, changes: RoleChanges) {
     app.wait_out_enter();
 }
 
-/// Applies the changes a question asked about, the critic's before the lead's. A refusal
+/// Applies the changes, asked about where they had to be, the critic's before the lead's. A refusal
 /// stops there and says what did change.
 pub(crate) fn answer(app: &mut App, mut changes: RoleChanges, answer: Change) {
     let mut done = String::new();
@@ -401,18 +400,19 @@ pub(crate) fn answer(app: &mut App, mut changes: RoleChanges, answer: Change) {
                 return refuse_critic(app, why);
             }
         };
-        let Some(role) = pick.choice.active() else {
+        let role = pick.choice.active();
+        if role.is_none() && asked.role.is_some() {
             // `auto` found one when it was asked about, and none now.
             app.warning = None;
             return refuse_critic(app, "no model can be the critic now");
-        };
-        let now = (&role.model, role.access, role.depth);
-        if now != (&asked.role.model, asked.role.access, asked.role.depth) {
+        }
+        let facts = |role: &CriticRole| (role.model.clone(), role.access, role.depth);
+        if role.map(facts) != asked.role.as_ref().map(facts) {
             // The answer was to another question.
-            asked.role = role.clone();
+            asked.role = role.cloned();
             return ask(app, changes);
         }
-        let critic = crate::model_name(&role.model);
+        let critic = role.map_or("None".into(), |role| crate::model_name(&role.model));
         if let Err(why) = use_critic(app, pick) {
             app.warning = None;
             return refuse_critic(app, why);
@@ -507,13 +507,16 @@ pub(crate) fn critic_cleared(app: &mut App, critic: &ModelRef, lead: &ModelRef) 
     app.transcript.aside_note(&line);
 }
 
+/// What saves models without the list, for a window too short to show it.
+pub(crate) const SAVE_ELSEWHERE: &str = "fusor setup or fusor init";
+
 /// Shows every change before asking where to write it.
 fn save(app: &mut App) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
     if app.rows < PICKER_FLOOR {
-        return app.note_menu_floor("fusor setup or fusor init");
+        return app.note_menu_floor(SAVE_ELSEWHERE);
     }
     let offers = ctl.roles.save(&InUse {
         lead: ctl.model.clone(),
@@ -536,62 +539,44 @@ fn save(app: &mut App) {
     if !lines.is_empty() {
         app.transcript.aside_note(&lines.join("\n"));
     }
-    open_menu(app, Menu::save(offers));
+    app.plan_prompt.leave_front();
+    app.menu = Some(Menu::save(offers));
+    app.wait_out_enter();
 }
 
-/// Why a change was not asked for. An open picker shows it itself, on its detail line,
-/// and the chat's notice stays the session's; a typed command has only the notice.
 fn refuse(app: &mut App, why: impl std::fmt::Display) {
-    let text = format!("not switched: {why}");
-    match &mut app.picker {
-        Some(picker) => picker.refusal = Some(text),
-        None => app.notice = Some(text),
-    }
+    show_refusal(app, format!("not switched: {why}"));
 }
 
-/// Apply the same session change for a typed name and a pick. A refusal leaves the
-/// picker open. Only a successful request writes a note and closes it.
-///
-/// Every producer of a change request goes through here: this is where a change to
-/// another destination is asked about, and the session drops one that was not.
-pub(crate) fn change_model(app: &mut App, next: ModelRef) {
-    let Some(ctl) = &app.ctl else {
-        return no_session(app);
-    };
-    if next == ctl.model {
-        return request_change(app, next, Change::Skipped);
+/// Whether a change of the lead is asked about first, or why it is refused.
+fn lead_asks(app: &App, ctl: &Controls, next: &ModelRef) -> Result<bool, String> {
+    if let Some(source) = &ctl.fixed.lead {
+        return Err(fixed_by(source));
+    }
+    if *next == ctl.model {
+        return Ok(false);
     }
     if next.provider == ProviderId::Local {
-        let e = fusor_provider::MissingProvider {
-            provider: next.provider,
-        };
-        return refuse(app, e);
+        let provider = next.provider;
+        return Err(fusor_provider::MissingProvider { provider }.to_string());
     }
     if next.provider == ProviderId::OpenAi
         && !app.plan_prompt.key_chosen()
         && let Some(check) = &ctl.providers.check_model
-        && let Err(why) = check(&next)
     {
-        return refuse(app, why);
+        check(next)?;
     }
-    if ctl.switch.prices().lookup_ref(&next).is_none() {
-        return request_change(app, next, Change::Skipped);
+    // The session refuses a model without a price.
+    if !ctl.priced(next) {
+        return Ok(false);
     }
-    let crosses = Destination::of(&next) != Destination::of(&ctl.model);
+    let crosses = Destination::of(next) != Destination::of(&ctl.model);
     if crosses || (app.has_answered && ctl.switch.size() >= 20_000) {
         // Refuse before asking. Launch retains the client for the answer.
-        if let Err(e) = ctl.lead_provider(next.provider) {
-            return refuse(app, e);
-        }
-        return ask(
-            app,
-            RoleChanges {
-                lead: Some(next),
-                ..Default::default()
-            },
-        );
+        ctl.lead_provider(next.provider)?;
+        return Ok(true);
     }
-    request_change(app, next, Change::Skipped);
+    Ok(false)
 }
 
 pub(crate) enum Change {
@@ -600,16 +585,10 @@ pub(crate) enum Change {
     Compact,
 }
 
-fn request_change(app: &mut App, next: ModelRef, answer: Change) {
-    if let Err(why) = try_change(app, next, answer) {
-        refuse(app, why);
-    }
-}
-
 fn try_change(app: &mut App, next: ModelRef, answer: Change) -> Result<(), String> {
     let ctl = app.ctl.as_mut().ok_or("the session has not started")?;
     // Only an unpriced request, which the handle refuses, goes without a client.
-    let provider = if ctl.switch.prices().lookup_ref(&next).is_none() {
+    let provider = if !ctl.priced(&next) {
         None
     } else {
         match ctl.lead_provider(next.provider) {

@@ -176,14 +176,15 @@ pub fn render(app: &App, frame: &mut Frame) {
 }
 
 /// Draws the live region, and returns the row where the frame places the cursor: in the
-/// editor, in a prompt's comment or in the picker's filter.
+/// editor or in a prompt's comment.
 pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let area = frame.area();
     if area.height < 2 || area.width < 4 {
         return None;
     }
     if app.approvals.current().is_none() && app.overlay_rows().is_some() {
-        return crate::models::render(app, frame);
+        crate::models::render(app, frame);
+        return None;
     }
     let draft = app.editor.display();
     let text_lines: Vec<&str> = draft.text().split('\n').collect();

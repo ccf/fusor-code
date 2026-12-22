@@ -1125,7 +1125,6 @@ mod tests {
         b.r.write(&without_plan());
         let (blocked, source) = b.run(&["--no-delegate"], None).await.unwrap();
         assert!(source.is_none() && blocked.openai_key.is_none());
-        assert!(!blocked.providers.keyed.contains(&OpenAi));
         assert_eq!(
             (blocked.providers.build)(OpenAi).err().unwrap(),
             access::stop_text(access::Stop::NoUsage, true)
@@ -1703,7 +1702,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 scanner,
                 b.scanner.lock().unwrap().as_ref().unwrap()
             ));
-            assert!(run.openai_key.is_some() && run.providers.keyed.contains(&ProviderId::OpenAi));
+            assert!(run.openai_key.is_some());
             for client in [
                 run.deps.provider.clone(),
                 (run.providers.build)(ProviderId::OpenAi).unwrap(),

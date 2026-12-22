@@ -260,6 +260,14 @@ impl PlanPrompt {
         self.focus != Focus::Out
     }
 
+    /// As Tab does.
+    pub fn come_front(&mut self) {
+        self.leave_front();
+        if self.pending().is_some() {
+            self.focus = Focus::Row;
+        }
+    }
+
     pub fn leave_front(&mut self) {
         self.focus = Focus::Out;
         self.confirm_drawn = false;

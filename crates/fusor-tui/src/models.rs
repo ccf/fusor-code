@@ -1,14 +1,15 @@
-//! Friendly model names and the lead model picker.
+//! Friendly model names, the model screen's rows and the question before a change.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
 use fusor_protocol::critic::Depth;
-use fusor_protocol::{CacheTier, ModelRef, ProviderId};
-use fusor_provider::pricing::{ModelPrice, PriceTable};
-use fusor_provider::{Destination, catalogue};
+use fusor_protocol::{Access, CacheTier, ModelRef, ProviderId};
+use fusor_provider::Destination;
+use fusor_provider::catalogue::{self, MODELS, Tier};
+use fusor_provider::models::same_model;
+use fusor_provider::pricing::ModelPrice;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
@@ -21,9 +22,12 @@ use crate::CriticRole;
 use crate::app::App;
 use crate::banner;
 use crate::commands::{self, Change, Controls, change_time, payer};
-use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
+use crate::render::{draw_lines, wrap};
 
+mod board;
 mod menu;
+use board::{Act, Choice, Column, Columns, IN_USE, Row};
+pub(crate) use board::{Board, Role};
 pub(crate) use menu::Menu;
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
@@ -32,14 +36,11 @@ pub(crate) const PICKER_FLOOR: u16 = 10;
 pub(crate) const PICKER_CAP: u16 = 14;
 const MAX_WIDTH: u16 = 96;
 
-fn label(model: &ModelRef) -> (&str, &'static str) {
+pub fn name(model: &ModelRef) -> String {
     catalogue::names()
         .find(|row| row.provider == model.provider && row.id == model.model)
-        .map_or((&model.model, ""), |row| (row.name, row.description))
-}
-
-pub fn name(model: &ModelRef) -> String {
-    label(model).0.to_owned()
+        .map_or(model.model.as_str(), |row| row.name)
+        .to_owned()
 }
 
 fn provider_name(provider: ProviderId) -> &'static str {
@@ -48,16 +49,6 @@ fn provider_name(provider: ProviderId) -> &'static str {
         OpenAi => "OpenAI",
         OpenRouter => "OpenRouter",
         Local => "Local",
-    }
-}
-
-const PROVIDERS: [ProviderId; 4] = [Anthropic, OpenAi, OpenRouter, Local];
-
-fn models_text(count: usize) -> String {
-    if count == 1 {
-        "1 model".to_owned()
-    } else {
-        format!("{count} models")
     }
 }
 
@@ -75,223 +66,6 @@ pub fn sent_to(destination: &Destination) -> String {
     } else {
         format!("{} through OpenRouter", vendor_name(&destination.vendor))
     }
-}
-
-struct Group {
-    provider: ProviderId,
-    no_key: bool,
-    models: Vec<ModelRef>,
-}
-
-/// Names first, including ones without a price. Sort the remaining ids after removing
-/// the provider prefix, so a bare Anthropic key and a qualified one count only once.
-///
-/// A superseded model is listed only when it is the lead or the change that waits, so
-/// the check mark and the arrow always have a row.
-fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> Vec<Group> {
-    let mut priced = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
-    for key in prices.models.keys() {
-        // A colon in a bare id is part of the id: only a provider's name is a prefix.
-        let (prefix, id) = key
-            .split_once(':')
-            .filter(|(prefix, _)| PROVIDERS.iter().any(|p| p.as_str() == *prefix))
-            .unwrap_or((Anthropic.as_str(), key));
-        priced.entry(prefix).or_default().insert(id);
-    }
-    let mut groups = Vec::new();
-    for provider in [Anthropic, OpenAi, OpenRouter] {
-        let Some(mut extra) = priced.remove(provider.as_str()) else {
-            continue;
-        };
-        let mut models = Vec::new();
-        for row in catalogue::names().filter(|row| row.provider == provider) {
-            extra.remove(row.id);
-            let matches = |m: &ModelRef| m.provider == provider && m.model == row.id;
-            if !row.superseded || matches(lead) || waiting.is_some_and(matches) {
-                models.push(row.id);
-            }
-        }
-        models.extend(extra);
-        let models = models
-            .into_iter()
-            .map(|id| ModelRef {
-                provider,
-                model: id.to_owned(),
-            })
-            .collect();
-        groups.push(Group {
-            provider,
-            models,
-            no_key: false,
-        });
-    }
-    groups
-}
-
-/// The groups the picker lists for this session, with the waiting change read once for
-/// the draw or key that lists them.
-fn listed(ctl: &Controls, waiting: Option<&ModelRef>) -> Vec<Group> {
-    let mut groups = groups(ctl.switch.prices(), &ctl.model, waiting);
-    for group in &mut groups {
-        group.no_key = !ctl.usable(group.provider);
-    }
-    groups
-}
-
-fn expanded_height(groups: &[Group]) -> u16 {
-    let count = groups
-        .iter()
-        .map(|g| if g.no_key { 1 } else { 1 + g.models.len() })
-        .sum::<usize>();
-    let height = count + groups.len().saturating_sub(1) + 7;
-    u16::try_from(height)
-        .unwrap_or(PICKER_CAP)
-        .clamp(PICKER_FLOOR, PICKER_CAP)
-}
-
-/// The chat sizes its area from this before the draw, with its own read of the waiting
-/// change: one that changes in between leaves the area a row off for that frame, and
-/// [`render`] fits the picker to the area it is given.
-pub(crate) fn picker_rows(ctl: &Controls) -> u16 {
-    expanded_height(&listed(ctl, ctl.waiting().as_ref()))
-}
-
-enum Cursor {
-    Provider(ProviderId),
-    Model(ModelRef),
-}
-
-pub(crate) struct Picker {
-    cursor: Cursor,
-    folded: HashSet<ProviderId>,
-    filter: String,
-    filter_open: bool,
-    /// Why the last choice made here was refused, shown on the detail line until the
-    /// next key. The chat's notice is the session's, and the picker leaves it alone.
-    pub(crate) refusal: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-enum Row<'a> {
-    Provider(&'a Group),
-    Model(usize, &'a ModelRef),
-}
-
-impl Row<'_> {
-    fn cursor(self) -> Cursor {
-        match self {
-            Self::Provider(group) => Cursor::Provider(group.provider),
-            Self::Model(_, model) => Cursor::Model(model.clone()),
-        }
-    }
-}
-
-impl Picker {
-    pub(crate) fn open(ctl: &Controls) -> Self {
-        let groups = listed(ctl, ctl.waiting().as_ref());
-        let mut models = groups.iter().flat_map(|g| &g.models);
-        let current = models
-            .clone()
-            .find(|m| **m == ctl.model)
-            .or_else(|| models.next());
-        Self {
-            cursor: current.map_or(Cursor::Provider(ctl.model.provider), |m| {
-                Cursor::Model(m.clone())
-            }),
-            folded: HashSet::new(),
-            filter: String::new(),
-            filter_open: false,
-            refusal: None,
-        }
-    }
-
-    /// Filtering and folding leave the area at the height of the full list.
-    fn visible_groups(&self, ctl: &Controls, waiting: Option<&ModelRef>) -> (Vec<Group>, u16) {
-        let mut groups = listed(ctl, waiting);
-        let height = expanded_height(&groups);
-        if !self.filter.is_empty() {
-            let text = self.filter.to_lowercase();
-            for group in &mut groups {
-                group.models.retain(|model| {
-                    label(model).0.to_lowercase().contains(&text)
-                        || model.model.to_lowercase().contains(&text)
-                });
-            }
-            groups.retain(|g| !g.models.is_empty());
-        }
-        (groups, height)
-    }
-
-    fn folded(&self, group: &Group) -> bool {
-        group.no_key || (self.filter.is_empty() && self.folded.contains(&group.provider))
-    }
-
-    /// Keep the new selection if a later edit brings the old row back.
-    fn refilter(&mut self, ctl: &Controls) {
-        let (groups, _) = self.visible_groups(ctl, ctl.waiting().as_ref());
-        let rows = self.rows(&groups);
-        if let Some(row) = rows.get(self.position(&rows, &ctl.model)) {
-            self.cursor = row.cursor();
-        }
-    }
-
-    /// A copied id often comes with a space or a newline around it.
-    pub(crate) fn paste(&mut self, ctl: &Controls, text: &str) {
-        if self.filter_open {
-            let text: String = text.chars().filter(|&c| filter_text(c)).collect();
-            self.filter.push_str(text.trim());
-            self.refilter(ctl);
-        }
-    }
-
-    /// The keys and the screen use the same rows. Blank lines are never stops.
-    fn rows<'a>(&self, groups: &'a [Group]) -> Vec<Row<'a>> {
-        let mut rows = Vec::new();
-        let mut number = 0;
-        for group in groups {
-            rows.push(Row::Provider(group));
-            if !self.folded(group) {
-                for model in &group.models {
-                    number += 1;
-                    rows.push(Row::Model(number, model));
-                }
-            }
-        }
-        rows
-    }
-
-    /// A superseded row can go when it stops being in use or waiting. The cursor goes to the
-    /// model in use, where Enter changes nothing, or else to the first model.
-    fn position(&self, rows: &[Row<'_>], lead: &ModelRef) -> usize {
-        let model = |wanted: &ModelRef| {
-            rows.iter()
-                .position(|row| matches!(row, Row::Model(_, m) if *m == wanted))
-        };
-        rows.iter()
-            .position(|row| match (&self.cursor, row) {
-                (Cursor::Provider(p), Row::Provider(g)) => *p == g.provider,
-                (Cursor::Model(m), Row::Model(_, reference)) => m == *reference,
-                _ => false,
-            })
-            .or_else(|| model(lead))
-            .or_else(|| rows.iter().position(|row| matches!(row, Row::Model(..))))
-            .unwrap_or(0)
-    }
-}
-
-/// Not control characters, nor the zero-width and bidirectional format characters, which
-/// would give "No match" for a filter that looks right.
-fn filter_text(c: char) -> bool {
-    !c.is_control()
-        && !matches!(
-            c,
-            '\u{ad}'
-                | '\u{61c}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{feff}'
-        )
 }
 
 /// `quiet` is whether no key came within the pause before this one: only then can it
@@ -335,111 +109,35 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
     if app.menu.is_some() {
         return menu::on_key(app, key);
     }
-    let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
+    let (Some(board), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
     };
-    picker.refusal = None;
-    if key.code == KeyCode::Esc {
-        if picker.filter_open || !picker.filter.is_empty() {
-            picker.filter_open = false;
-            picker.filter.clear();
-            picker.refilter(ctl);
-        } else {
-            app.close_overlay_by(key);
-        }
-        return;
-    }
-    if picker.filter_open
-        && let KeyCode::Char(c) = key.code
-    {
-        if (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) && filter_text(c) {
-            picker.filter.push(c);
-            picker.refilter(ctl);
-        }
-        return;
-    }
-    if !key.modifiers.is_empty() {
-        return;
-    }
-    if picker.filter_open {
-        match key.code {
-            KeyCode::Up | KeyCode::Down => {}
-            KeyCode::Enter => {
-                picker.filter_open = false;
-                // Its repeat would choose the highlighted row.
-                app.wait_out_enter();
-                return;
-            }
-            KeyCode::Backspace => {
-                picker.filter.pop();
-                picker.refilter(ctl);
-                return;
-            }
-            _ => return,
-        }
-    } else if key.code == KeyCode::Char('/') {
-        picker.filter_open = true;
-        return;
-    }
-    let (groups, _) = picker.visible_groups(ctl, ctl.waiting().as_ref());
-    let rows = picker.rows(&groups);
-    if rows.is_empty() {
-        return;
-    }
-    let i = picker.position(&rows, &ctl.model);
-    match (key.code, rows[i]) {
-        (KeyCode::Up, _) if i > 0 => picker.cursor = rows[i - 1].cursor(),
-        (KeyCode::Down, _) if i + 1 < rows.len() => picker.cursor = rows[i + 1].cursor(),
-        (KeyCode::Char(digit @ '1'..='9'), _) => {
-            let target = digit as usize - '0' as usize;
-            if let Some(row) = rows
-                .iter()
-                .find(|r| matches!(r, Row::Model(n, _) if *n == target))
-            {
-                picker.cursor = row.cursor();
-            }
-        }
-        (KeyCode::Left, Row::Model(_, model)) if picker.filter.is_empty() => {
-            picker.folded.insert(model.provider);
-            picker.cursor = Cursor::Provider(model.provider);
-        }
-        (KeyCode::Left | KeyCode::Right | KeyCode::Enter, Row::Provider(group))
-            if !group.no_key && picker.filter.is_empty() =>
-        {
-            let provider = group.provider;
-            if key.code == KeyCode::Left
-                || (key.code == KeyCode::Enter && !picker.folded.contains(&provider))
-            {
-                picker.folded.insert(provider);
-            } else {
-                picker.folded.remove(&provider);
-            }
-        }
-        (KeyCode::Enter, Row::Model(_, model))
-            if ctl.switch.prices().lookup_ref(model).is_some() =>
-        {
+    let columns = columns(ctl, board, ctl.waiting().as_ref());
+    match board.on_key(key, &columns) {
+        Act::Stay => {}
+        Act::Close => app.close_overlay_by(key),
+        Act::Apply => {
             // As the typed command does before it runs.
             app.notice = None;
-            commands::change_model(app, model.clone());
+            let [lead, _, critic] = columns;
+            let lead = match lead.change() {
+                Some(Choice::Model(model)) => Some(model.clone()),
+                _ => None,
+            };
+            let critic = critic.change().map(Choice::typed);
+            commands::change(app, lead, critic);
             if app.picker.is_none() {
                 app.close_overlay_by(key);
             }
         }
-        _ => {}
     }
 }
 
-/// Read a consistent set of marks and history size for just this draw.
+/// Read a consistent waiting change and history size for just this draw.
 struct Facts<'a> {
     ctl: &'a Controls,
     waiting: Option<ModelRef>,
     size: u64,
-}
-
-struct Columns {
-    name: usize,
-    description: bool,
-    price: bool,
 }
 
 impl<'a> Facts<'a> {
@@ -449,16 +147,6 @@ impl<'a> Facts<'a> {
             ctl,
             waiting,
             size: ctl.switch.size(),
-        }
-    }
-
-    fn mark(&self, model: &ModelRef) -> &'static str {
-        if *model == self.ctl.model {
-            " ✓"
-        } else if Some(model) == self.waiting.as_ref() {
-            " →"
-        } else {
-            ""
         }
     }
 
@@ -475,146 +163,327 @@ impl<'a> Facts<'a> {
             .or(price.context_window)
             .filter(|&limit| self.size >= limit)
     }
+}
 
-    fn detail(&self, model: &ModelRef) -> String {
-        self.detail_with(model, |price| {
-            price.context_window.map_or_else(
-                || "window unknown".to_owned(),
-                |n| format!("{}k window", separated(n / 1_000)),
-            )
+/// The screen's columns for this chat. `waiting` is read once for the draw or key.
+fn columns(ctl: &Controls, board: &Board, waiting: Option<&ModelRef>) -> Columns {
+    let lead = lead_column(ctl, board.pick(Role::Lead), waiting);
+    let next = match &lead.mark {
+        Choice::Model(model) if *model != ctl.model => Some(model),
+        _ => None,
+    };
+    let critic = critic_column(ctl, board.pick(Role::Critic), next, waiting);
+    [lead, sidekick_column(ctl), critic]
+}
+
+/// A row for each model of the tier, by the route in use or else the first that works.
+/// Models in use from outside the tier, or by another route, come first.
+fn tier_models(ctl: &Controls, tier: Tier, in_use: &[&ModelRef]) -> Vec<ModelRef> {
+    let key = ctl.openai_key.is_some();
+    let mut models: Vec<_> = MODELS
+        .iter()
+        .filter(|row| row.tier == tier)
+        .map(|row| {
+            let routes: Vec<_> = row
+                .references()
+                .map(|(provider, id)| ModelRef {
+                    provider,
+                    model: id.to_owned(),
+                })
+                .collect();
+            let route = in_use
+                .iter()
+                .copied()
+                .find(|m| routes.contains(m))
+                .or_else(|| routes.iter().find(|m| ctl.roles.usable(m, key).is_ok()));
+            route.unwrap_or(&routes[0]).clone()
         })
-    }
-
-    fn detail_with(&self, model: &ModelRef, info: fn(&ModelPrice) -> String) -> String {
-        let id = &model.model;
-        let Some(price) = self.price(model) else {
-            return format!("{id} · no price · add it to ~/.fusor/prices.json");
-        };
-        // What Enter does, or what already waits, comes straight after the id: the line is
-        // cut from the right when it does not fit.
-        let waits = (Some(model) == self.waiting.as_ref()).then(|| self.ctl.change_time(model));
-        if let Some(limit) = self.too_large(model, price) {
-            let large = format!(
-                "too large ({} of {} tokens)",
-                separated(self.size),
-                separated(limit)
-            );
-            // A waiting change was asked for with its compaction, so Enter adds nothing.
-            return if let Some(when) = waits {
-                format!("{id} · waits for the {when} · {large}")
-            } else {
-                format!("{id} · {large} · compacted first")
-            };
-        }
-        let info = info(price);
-        let dest = Destination::of(model);
-        let destination = sent_to(&dest);
-        // Where and when come before the window or the rates: a line too long for a
-        // narrow picker is cut in those.
-        if let Some(when) = waits {
-            format!("{id} · waits for the {when} · sent to {destination} · {info}")
-        } else if dest != Destination::of(&self.ctl.model) {
-            format!("{id} · sent to {destination}, from the next turn · {info}")
-        } else {
-            format!("{id} · sent to {destination}, as now · {info}")
+        .collect();
+    for model in in_use.iter().rev() {
+        if !models.contains(model) {
+            models.insert(0, (*model).clone());
         }
     }
+    models
+}
 
-    fn price_text(&self, model: &ModelRef, show_rates: bool) -> String {
-        let Some(price) = self.price(model) else {
-            return "no price".to_owned();
-        };
-        let mut text = if show_rates {
-            rates(price)
-        } else {
-            String::new()
-        };
-        if self.too_large(model, price).is_some() {
-            if show_rates {
-                text.push_str("  ");
-            }
-            text.push_str("too large");
-        }
-        text
-    }
+fn list_price(ctl: &Controls, model: &ModelRef) -> String {
+    let price = ctl.switch.prices().lookup_ref(model);
+    price.map_or_else(String::new, |p| {
+        format!("{}/{}", rate(p.base.input), rate(p.base.output))
+    })
+}
 
-    /// Measure the whole list, including rows outside the scrolling window and rows the
-    /// filter hides, so the columns stay where they are while a filter is typed. The
-    /// name column already includes its gap before the next column.
-    fn columns(&self, width: usize) -> Columns {
-        let mut name = 18;
-        let mut with_description = 0;
-        let mut price = 0;
-        for group in groups(
-            self.ctl.switch.prices(),
-            &self.ctl.model,
-            self.waiting.as_ref(),
-        ) {
-            for model in &group.models {
-                let (text, description) = label(model);
-                name = name.max(text.width() + self.mark(model).width() + 2);
-                let suffix = self.price_text(model, true).width();
-                with_description = with_description.max(description.width() + 2 + suffix);
-                price = price.max(suffix);
-            }
-        }
-        let name = name.min(32);
-        let room = width.saturating_sub(7 + name);
-        Columns {
-            name,
-            description: with_description <= room,
-            price: price <= room,
-        }
-    }
+fn sent_and_paid(model: &ModelRef, access: Access) -> String {
+    let destination = sent_to(&Destination::of(model));
+    format!("{destination}, your {}", payer(access))
+}
 
-    fn model_line(
-        &self,
-        cursor: Span<'static>,
-        number: usize,
-        model: &ModelRef,
-        columns: &Columns,
-        width: usize,
-    ) -> Line<'static> {
-        let prefix = if number <= 9 {
-            format!("   {number}. ")
-        } else {
-            "      ".to_owned()
-        };
-        let (name, description) = label(model);
-        let mark = self.mark(model);
-        let suffix = self.price_text(model, columns.price);
-        // Even when rates go, leave room for the reason at the right.
-        let gap = if suffix.is_empty() { 0 } else { 2 };
-        let column = columns
-            .name
-            .min(width.saturating_sub(7 + suffix.width() + gap));
-        let mut text = shorten(name, column.saturating_sub(mark.width()));
-        text.push_str(mark);
-        let mut line = Line::from(vec![cursor, Span::raw(prefix)]);
-        if columns.description {
-            text.push_str(&" ".repeat(column.saturating_sub(text.width())));
-            line.push_span(text);
-            line.push_span(Span::raw(description).dim());
-        } else {
-            line.push_span(text);
-        }
-        if !suffix.is_empty() {
-            right(&mut line, Span::raw(suffix), width);
-        }
-        if self.price(model).is_none() {
-            line.dim()
-        } else {
-            line
-        }
+/// Why a role cannot be changed in this chat, as its detail line says it.
+fn kept(role: Role, model: Option<&ModelRef>, source: &str) -> String {
+    let fixed = commands::fixed_by(source);
+    match model {
+        Some(model) => format!("This chat keeps {}: {fixed}.", name(model)),
+        None => format!("This chat has no {}: {fixed}.", role.title().to_lowercase()),
     }
 }
 
-fn rates(price: &ModelPrice) -> String {
-    format!(
-        "{} in / {} out",
-        rate(price.base.input),
-        rate(price.base.output)
-    )
+/// A column to read: the one in use stands out, and every row says why it stays.
+fn read_only(mut rows: Vec<Row>, now: Choice, why: &str) -> Column {
+    for row in &mut rows {
+        row.usable = false;
+        row.dim = row.choice != now;
+        row.detail = why.to_owned();
+    }
+    Column::new(rows, now, None)
+}
+
+fn lead_column(ctl: &Controls, pick: Option<&Choice>, waiting: Option<&ModelRef>) -> Column {
+    let facts = Facts::new(ctl, waiting.cloned());
+    let key = ctl.openai_key.is_some();
+    let critic = ctl.critic.active().map(|c| &c.model);
+    let in_use: Vec<_> = std::iter::once(&ctl.model).chain(waiting).collect();
+    let models = tier_models(ctl, Tier::Lead, &in_use).into_iter();
+    let rows = models.map(|model| {
+        // What runs now, or was already asked for, needs no check to stay.
+        let access = if in_use.contains(&&model) {
+            Ok(ctl.access_for(&model))
+        } else {
+            ctl.roles.usable(&model, key)
+        };
+        let (reason, detail, usable) = match access {
+            Err(no) => (no.mark, format!("{} {}.", name(&model), no.why), false),
+            Ok(access) => {
+                let mut detail = format!("{model} · {}", sent_and_paid(&model, access));
+                if Some(&model) == waiting {
+                    detail.push_str(&format!(" · waits for the {}", ctl.change_time(&model)));
+                } else if model == ctl.model && waiting.is_some() {
+                    detail.push_str(" · in use now");
+                } else if Destination::of(&model) != Destination::of(&ctl.model) {
+                    detail.push_str(" · new destination, from the next turn");
+                }
+                let price = facts.price(&model);
+                let limit = price.and_then(|p| facts.too_large(&model, p));
+                if let Some(limit) = limit {
+                    detail.push_str(&format!(
+                        " · too large ({} of {} tokens)",
+                        separated(facts.size),
+                        separated(limit)
+                    ));
+                    // A waiting change was asked for with its compaction.
+                    if Some(&model) != waiting {
+                        detail.push_str(", compacted first");
+                    }
+                }
+                if model != ctl.model && critic.is_some_and(|c| same_model(c, &model)) {
+                    detail.push_str(" · your critic turns off when it leads");
+                }
+                let reason = match limit {
+                    Some(_) => "too large",
+                    None if model == ctl.model && waiting.is_some() => IN_USE,
+                    None => "",
+                };
+                (reason, detail, true)
+            }
+        };
+        Row {
+            name: name(&model),
+            price: list_price(ctl, &model),
+            choice: Choice::Model(model),
+            reason,
+            detail,
+            usable,
+            dim: !usable,
+        }
+    });
+    let rows = rows.collect();
+    let now = Choice::Model(waiting.unwrap_or(&ctl.model).clone());
+    match &ctl.fixed.lead {
+        Some(source) => read_only(rows, now, &kept(Role::Lead, Some(&ctl.model), source)),
+        None => Column {
+            waits: waiting.map(|next| ctl.change_time(next)),
+            ..Column::new(rows, now, pick)
+        },
+    }
+}
+
+/// Why the sidekick stays, for its column and for a typed name.
+pub(crate) fn sidekick_stays(ctl: &Controls) -> String {
+    let sidekick = ctl.sidekick.as_ref();
+    match (&ctl.fixed.sidekick, sidekick, &ctl.delegation_off) {
+        (Some(source), ..) => kept(Role::Sidekick, sidekick, source),
+        (None, Some(model), _) => format!(
+            "This chat keeps {}. For another, start with --sidekick-model or set sidekick.model.",
+            name(model)
+        ),
+        (None, None, Some(why)) => format!(
+            "This chat has no sidekick. Delegation is off: {}.",
+            why.trim_end_matches('.')
+        ),
+        (None, None, None) => "This chat has no sidekick. Delegation is off.".to_owned(),
+    }
+}
+
+fn sidekick_column(ctl: &Controls) -> Column {
+    let key = ctl.openai_key.is_some();
+    let in_use: Vec<_> = ctl.sidekick.iter().collect();
+    let models = tier_models(ctl, Tier::Sidekick, &in_use).into_iter();
+    let mut rows: Vec<_> = models
+        .map(|model| {
+            let reason = match ctl.roles.usable(&model, key) {
+                Err(no) if !in_use.contains(&&model) => no.mark,
+                _ => "",
+            };
+            Row {
+                name: name(&model),
+                price: list_price(ctl, &model),
+                reason,
+                choice: Choice::Model(model),
+                detail: String::new(),
+                usable: true,
+                dim: false,
+            }
+        })
+        .collect();
+    rows.push(plain_row(Choice::None, "None", String::new(), true));
+    let now = ctl.sidekick.clone().map_or(Choice::None, Choice::Model);
+    read_only(rows, now, &sidekick_stays(ctl))
+}
+
+fn plain_row(choice: Choice, name: &str, detail: String, usable: bool) -> Row {
+    Row {
+        choice,
+        name: name.to_owned(),
+        price: String::new(),
+        reason: "",
+        detail,
+        usable,
+        dim: !usable,
+    }
+}
+
+/// `next` is the lead picked beside it, or the one that waits.
+fn critic_column(
+    ctl: &Controls,
+    pick: Option<&Choice>,
+    next: Option<&ModelRef>,
+    waiting: Option<&ModelRef>,
+) -> Column {
+    let key = ctl.openai_key.is_some();
+    let current = ctl.critic.active().map(|c| &c.model);
+    let sent = |model: &ModelRef, access| {
+        let new = if ctl.critic_moves(model) {
+            " · new destination"
+        } else {
+            ""
+        };
+        format!("{}{new}", sent_and_paid(model, access))
+    };
+    let stopped = ctl.critic_switch.stopped();
+    // A critic that has stopped reviews nothing, and one that becomes the lead turns off.
+    let runs = |c: &&ModelRef| stopped.is_none() && !next.is_some_and(|next| same_model(c, next));
+    let now = match current.filter(runs) {
+        None => Choice::None,
+        Some(_) if ctl.critic_choice.as_deref() == Some("auto") => Choice::Auto,
+        Some(model) => Choice::Model(model.clone()),
+    };
+    let auto = ctl.roles.auto(&ctl.model, next, key);
+    // Neither a new lead nor a new key chooses again. Only a pick does.
+    let again = match pick {
+        Some(Choice::Auto) => now == Choice::Auto && auto.is_some() && auto.as_ref() != current,
+        Some(Choice::None) => now == Choice::None && current.is_some(),
+        _ => false,
+    };
+    let would = auto.as_ref().map(|model| {
+        let access = ctl.roles.usable(model, key);
+        let access = access.unwrap_or(ctl.access_for(model));
+        (name(model), sent(model, access))
+    });
+    // The critic `auto` chose, unless Enter would replace it.
+    let chose = ctl.critic_role().filter(|_| now == Choice::Auto && !again);
+    let picks = match (&chose, would) {
+        (Some(role), would) => {
+            let at = sent_and_paid(&role.model, role.access);
+            let mut text = format!("Auto chose {} · {at}", name(&role.model));
+            if let Some((other, sent)) = would.filter(|_| auto.as_ref() != current) {
+                text.push_str(&format!(" · pick Auto again for {other} · {sent}"));
+            }
+            text
+        }
+        (None, Some((model, sent))) => format!("Picks {model} now · {sent}"),
+        (None, None) => "No other lead-tier model is available.".to_owned(),
+    };
+    let chosen = match (&chose, pick) {
+        (Some(role), _) => Some(&role.model),
+        (None, Some(Choice::Auto)) => auto.as_ref(),
+        _ => None,
+    };
+    let auto_name = chosen.map_or("Auto".to_owned(), |model| format!("Auto ({})", name(model)));
+    let mut off = "The lead answers without an extra review.".to_owned();
+    if let Some(model) = current.filter(|_| now == Choice::None && !again) {
+        let model = name(model);
+        off = match stopped {
+            Some(_) => format!("{model} has stopped. Pick None to remove it."),
+            None => format!("{model} reviews until it leads. Pick None to turn it off now."),
+        };
+    }
+    let models = tier_models(ctl, Tier::Lead, current.as_slice());
+    let listed = MODELS.iter().filter(|m| m.tier == Tier::Lead).count();
+    let outside = models.len() - listed;
+    let mut rows: Vec<_> = models
+        .into_iter()
+        .map(|model| {
+            let text = name(&model);
+            let leads = if same_model(&model, &ctl.model) {
+                Some("is the lead".to_owned())
+            } else if next.is_some_and(|next| same_model(&model, next)) {
+                Some(if next == waiting {
+                    format!("becomes the lead from the {}", ctl.change_time(&model))
+                } else {
+                    "is your pick for the lead".to_owned()
+                })
+            } else {
+                None
+            };
+            let (reason, detail, usable) = match (leads, ctl.roles.usable(&model, key)) {
+                (Some(leads), _) => {
+                    let mut why =
+                        format!("{text} {leads}, and a model cannot review its own work.");
+                    if stopped.is_none() && current.is_some_and(|c| same_model(c, &model)) {
+                        why.push_str(" It is your critic until then.");
+                    }
+                    ("lead", why, false)
+                }
+                (None, Ok(access)) => {
+                    let stopped = stopped.filter(|_| Some(&model) == current);
+                    let stopped = stopped
+                        .map_or_else(String::new, |why| format!(" · your critic, stopped: {why}"));
+                    let sent = sent(&model, access);
+                    ("", format!("{model} · {sent}{stopped}"), true)
+                }
+                (None, Err(no)) => (no.mark, format!("{text} {}.", no.why), false),
+            };
+            Row {
+                name: text,
+                price: list_price(ctl, &model),
+                choice: Choice::Model(model),
+                reason,
+                detail,
+                usable,
+                dim: !usable,
+            }
+        })
+        .collect();
+    let usable = auto.is_some();
+    rows.insert(outside, plain_row(Choice::Auto, &auto_name, picks, usable));
+    rows.insert(outside, plain_row(Choice::None, "None", off, true));
+    match ctl.roles.fixed() {
+        Some(source) => read_only(rows, now, &kept(Role::Critic, current, &source)),
+        None => Column {
+            again,
+            ..Column::new(rows, now, pick)
+        },
+    }
 }
 
 fn rate(value: Decimal) -> String {
@@ -696,195 +565,6 @@ fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
     line.push_span(suffix);
 }
 
-impl Picker {
-    fn subtitle(&self, width: usize) -> String {
-        if self.filter_open {
-            // Keep the slash and the cursor's cell, scrolling the text from the left.
-            let mut skip = (self.filter.width() + 2).saturating_sub(width);
-            let mut start = 0;
-            let span = Span::raw(&self.filter);
-            for grapheme in span.styled_graphemes(Style::new()) {
-                if skip == 0 {
-                    break;
-                }
-                skip = skip.saturating_sub(grapheme.symbol.width());
-                start += grapheme.symbol.len();
-            }
-            format!("/{}", &self.filter[start..])
-        } else if !self.filter.is_empty() {
-            shorten(&format!("Filter: {}", self.filter), width)
-        } else if width < 80 {
-            shorten("enter: this session", width)
-        } else {
-            "Enter uses your pick for this session only.".to_owned()
-        }
-    }
-
-    fn footer(&self, hint: &str, width: usize) -> String {
-        let (enter, esc) = if self.filter_open {
-            // Enter keeps the filter with no match too.
-            ("enter keep · ", "esc clear")
-        } else if self.filter.is_empty() {
-            (hint, "esc close")
-        } else {
-            (hint, "esc clear filter")
-        };
-        let Some(mut room) = width.checked_sub(enter.width() + esc.width()) else {
-            return match width {
-                _ if enter.is_empty() => "esc",
-                11.. => "enter · esc",
-                9.. => "enter esc",
-                5.. => "↵ esc",
-                _ => "↵esc",
-            }
-            .to_owned();
-        };
-        // Reserve hints in order of importance, then print them in keyboard order.
-        let mut fit = |text: &'static str| {
-            if let Some(left) = room.checked_sub(text.width()) {
-                room = left;
-                text
-            } else {
-                ""
-            }
-        };
-        let arrows = fit("↑↓ move · ");
-        if self.filter_open {
-            let typing = fit("type to filter · ");
-            return format!("{typing}{arrows}{enter}{esc}");
-        }
-        let fold = if self.filter.is_empty() {
-            fit("←→ fold · ")
-        } else {
-            ""
-        };
-        let filter = fit("/ filter · ");
-        let jump = fit("1-9 jump · ");
-        format!("{arrows}{fold}{jump}{filter}{enter}{esc}")
-    }
-
-    /// `groups` and `facts` come from the same read of the waiting change.
-    fn lines(
-        &self,
-        groups: &[Group],
-        facts: &Facts<'_>,
-        width: u16,
-        height: u16,
-        style: Style,
-    ) -> Vec<Line<'static>> {
-        let width = usize::from(width.min(MAX_WIDTH));
-        let rows = self.rows(groups);
-        let index = self.position(&rows, &facts.ctl.model);
-        let columns = facts.columns(width);
-
-        let roomy = rows.len() + groups.len().saturating_sub(1) + 7 <= usize::from(height);
-        let capacity = usize::from(height.saturating_sub(4));
-        let first = (index + 1).saturating_sub(capacity);
-        let last = (first + capacity).min(rows.len());
-        let mut title = Line::from(Span::raw("Select lead").bold());
-        if self.filter_open || !self.filter.is_empty() {
-            let n = groups
-                .iter()
-                .filter(|g| !g.no_key)
-                .map(|g| g.models.len())
-                .sum::<usize>();
-            let count = if n == 1 {
-                "1 match".to_owned()
-            } else {
-                format!("{n} matches")
-            };
-            counted(&mut title, count, width);
-        } else if rows.len() > capacity {
-            let count = format!("{}-{last} of {}", first + 1, rows.len());
-            counted(&mut title, count, width);
-        }
-        let mut lines = vec![title, Line::from(self.subtitle(width)).dim()];
-        if roomy {
-            lines.push(Line::default());
-        }
-        if rows.is_empty() {
-            lines.push(Line::from("No match").dim());
-        }
-        for (i, row) in rows.iter().enumerate().take(last).skip(first) {
-            let cursor = if i == index {
-                Span::styled("❯", style)
-            } else {
-                Span::raw(" ")
-            };
-            match row {
-                Row::Provider(group) => {
-                    if roomy && i != 0 {
-                        lines.push(Line::default());
-                    }
-                    let name = provider_name(group.provider);
-                    let text = if self.folded(group) {
-                        format!(" ▸ {name} ({})", models_text(group.models.len()))
-                    } else {
-                        format!(" ▾ {name}")
-                    };
-                    let mut line = Line::from(vec![cursor, Span::raw(text)]);
-                    if group.no_key {
-                        right(&mut line, Span::raw("no key"), width);
-                        line = line.dim();
-                    }
-                    lines.push(line);
-                }
-                Row::Model(n, model) => {
-                    lines.push(facts.model_line(cursor, *n, model, &columns, width))
-                }
-            }
-        }
-        let (detail, hint) = match rows.get(index) {
-            None => (String::new(), ""),
-            Some(Row::Provider(group)) if group.no_key => {
-                let name = provider_name(group.provider);
-                let reason = (facts.ctl.providers.build)(group.provider)
-                    .err()
-                    .unwrap_or_default();
-                (format!("{name} · no key · {reason}"), "")
-            }
-            Some(Row::Provider(group)) => {
-                let name = provider_name(group.provider);
-                let hint = if !self.filter.is_empty() {
-                    ""
-                } else if self.folded(group) {
-                    "enter open · "
-                } else {
-                    "enter fold · "
-                };
-                (
-                    format!("{name} · {}", models_text(group.models.len())),
-                    hint,
-                )
-            }
-            Some(Row::Model(_, model)) => {
-                let hint = if facts.price(model).is_some() {
-                    "enter use this session · "
-                } else {
-                    ""
-                };
-                let detail = if columns.price {
-                    facts.detail(model)
-                } else {
-                    facts.detail_with(model, rates)
-                };
-                (detail, hint)
-            }
-        };
-        if roomy {
-            lines.push(Line::default());
-        }
-        let detail = self.refusal.as_deref().unwrap_or(&detail);
-        lines.push(Line::from(shorten(detail, width)));
-        if roomy {
-            lines.push(Line::default());
-        }
-        lines.push(Line::from(self.footer(hint, width)).dim());
-        // Never cut silently: a line that does not fit ends in `…`.
-        lines.into_iter().map(|line| fit(line, width)).collect()
-    }
-}
-
 /// What one question asks about: at most one change for each role.
 #[derive(Clone, Default)]
 pub(crate) struct RoleChanges {
@@ -895,9 +575,10 @@ pub(crate) struct RoleChanges {
 /// A critic as the question shows it. The answer resolves `choice` again.
 #[derive(Clone)]
 pub(crate) struct CriticChange {
-    /// The name asked for, which can be `auto`.
+    /// The name asked for, which can be `auto` or `none`.
     pub(crate) choice: String,
-    pub(crate) role: CriticRole,
+    /// `None` turns the critic off.
+    pub(crate) role: Option<CriticRole>,
 }
 
 /// The list stays in place behind a warning opened from it.
@@ -951,6 +632,8 @@ struct WarningFacts<'a> {
     waiting: Option<ModelRef>,
     /// The answer keys wait for a pause, and the answer row says so.
     waits: bool,
+    /// The target is the critic in use, which turns off when it leads.
+    reviews: bool,
 }
 
 impl Warning {
@@ -1004,6 +687,11 @@ impl Warning {
             limit: price.and_then(|p| facts.too_large(target, p)),
             waiting: facts.waiting,
             waits: false,
+            reviews: self.changes.critic.is_none()
+                && ctl
+                    .critic_switch
+                    .model()
+                    .is_some_and(|critic| same_model(&critic, target)),
         })
     }
 
@@ -1012,7 +700,7 @@ impl Warning {
         let critic = self.changes.critic.as_ref();
         lead.map(WarningFacts::part)
             .into_iter()
-            .chain(critic.map(|c| critic_part(&c.role, ctl.critic_role().as_ref(), waits)))
+            .chain(critic.map(|c| critic_part(c.role.as_ref(), ctl.critic_role().as_ref(), waits)))
             .collect()
     }
 }
@@ -1028,6 +716,7 @@ enum RowName {
     SentTo,
     Sees,
     Kept,
+    Critic,
 }
 
 /// One role's share of the question.
@@ -1083,7 +772,22 @@ fn hang(text: &str, width: usize) -> Vec<String> {
 
 /// What the person reads before a critic sends code somewhere new. `now` is the critic
 /// in use.
-fn critic_part(role: &CriticRole, now: Option<&CriticRole>, waits: bool) -> Part {
+fn critic_part(role: Option<&CriticRole>, now: Option<&CriticRole>, waits: bool) -> Part {
+    let keep = format!(
+        "Esc keep {}",
+        now.map_or("None".to_owned(), |c| name(&c.model))
+    );
+    let (keys, short) = ("Enter change · ", "Enter · Esc");
+    let Some(role) = role else {
+        return Part {
+            rows: vec![(RowName::Title, "Turn the critic off?".to_owned())],
+            needs: &[],
+            keys,
+            short,
+            keep,
+            waits,
+        };
+    };
     let sees = match role.depth {
         Depth::Context => {
             "your goal, the redacted changes with surrounding code, commands with their \
@@ -1092,7 +796,6 @@ fn critic_part(role: &CriticRole, now: Option<&CriticRole>, waits: bool) -> Part
         Depth::Diff => "your goal and the redacted changes",
     };
     let sent = sent_to(&Destination::of(&role.model));
-    let now = now.map_or("None".to_owned(), |c| name(&c.model));
     Part {
         rows: vec![
             (
@@ -1106,9 +809,9 @@ fn critic_part(role: &CriticRole, now: Option<&CriticRole>, waits: bool) -> Part
             (RowName::Sees, format!("  It sees    {sees}")),
         ],
         needs: &[RowName::SentTo, RowName::Sees],
-        keys: "Enter change · ",
-        short: "Enter · Esc",
-        keep: format!("Esc keep {now}"),
+        keys,
+        short,
+        keep,
         waits,
     }
 }
@@ -1209,18 +912,23 @@ impl WarningFacts<'_> {
             sent.push_str(", as now");
             format!("at the {time}")
         };
+        let mut rows = vec![
+            (RowName::Title, format!("Change the lead to {target}?")),
+            (RowName::Subtitle, subtitle),
+            (RowName::Blank, String::new()),
+            (RowName::History, format!("  History    {history}")),
+            (RowName::Estimate, format!("  Estimate   {cost}")),
+            (RowName::When, format!("  When       {when}")),
+            (RowName::SentTo, format!("  Sent to    {sent}")),
+            (RowName::Kept, "  Kept       for this session only".into()),
+        ];
+        if self.reviews {
+            let off = "  Critic     turns off then, as a model cannot review its own work";
+            rows.push((RowName::Critic, off.into()));
+        }
+        rows.push((RowName::Blank, String::new()));
         Part {
-            rows: vec![
-                (RowName::Title, format!("Change the lead to {target}?")),
-                (RowName::Subtitle, subtitle),
-                (RowName::Blank, String::new()),
-                (RowName::History, format!("  History    {history}")),
-                (RowName::Estimate, format!("  Estimate   {cost}")),
-                (RowName::When, format!("  When       {when}")),
-                (RowName::SentTo, format!("  Sent to    {sent}")),
-                (RowName::Kept, "  Kept       for this session only".into()),
-                (RowName::Blank, String::new()),
-            ],
+            rows,
             needs: if crosses { &[RowName::SentTo] } else { &[] },
             keys,
             short,
@@ -1283,9 +991,10 @@ fn layout(parts: &[Part], width: u16, height: u16) -> WarningLayout {
             })
             .collect();
         let sent = needed.iter().map(Vec::len).sum::<usize>();
-        // A critic's question confirms every model it names, so its titles stay whole. The
-        // lead's own keeps the first row of its title.
-        let whole = parts.iter().any(|part| part.text(RowName::Sees).is_some());
+        // A question about the critic, or about two roles, confirms every model it names,
+        // so its titles stay whole. The lead's own keeps the first row of its title.
+        let alone = parts.len() == 1;
+        let whole = !alone || parts.iter().any(|part| part.text(RowName::Sees).is_some());
         let titles: Vec<_> = parts
             .iter()
             .map(|part| {
@@ -1295,7 +1004,7 @@ fn layout(parts: &[Part], width: u16, height: u16) -> WarningLayout {
             })
             .collect();
         let titled = titles.iter().map(Vec::len).sum::<usize>();
-        let named = if sent == 0 { 0 } else { titled + sent };
+        let named = if alone && sent == 0 { 0 } else { titled + sent };
         // Keep the answers even when they wrap over several rows.
         if named + answers.len() > height {
             answers = dim(parts.first().map_or("esc", |part| part.short)).collect();
@@ -1362,7 +1071,11 @@ fn layout(parts: &[Part], width: u16, height: u16) -> WarningLayout {
 /// has no room in the area, the figures are written again whenever that row changes: the
 /// figure a person can see when they press Enter is the one recorded.
 pub(crate) fn announce(app: &mut App, area: Rect) {
-    let height = app.overlay_rows().unwrap_or(LIVE_HEIGHT).min(area.height);
+    // Under a plan prompt the question is not on screen. It is measured when it returns.
+    let Some(height) = app.overlay_rows() else {
+        return;
+    };
+    let height = height.min(area.height);
     let (Some(warning), Some(ctl)) = (&mut app.warning, &app.ctl) else {
         return;
     };
@@ -1420,15 +1133,13 @@ pub(crate) fn close_answered(app: &mut App) {
     app.transcript.aside_note(&line);
 }
 
-pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
-    let ctl = app.ctl.as_ref()?;
+pub(crate) fn render(app: &App, frame: &mut Frame) {
+    let (Some(ctl), Some(height)) = (&app.ctl, app.overlay_rows()) else {
+        return;
+    };
     let area = frame.area();
-    // Once for the whole draw, so the rows, the area's height and the marks agree.
+    // Once for the whole draw, so the columns and the question agree.
     let waiting = ctl.waiting();
-    let (groups, height) = app.picker.as_ref().map_or((Vec::new(), LIVE_HEIGHT), |p| {
-        p.visible_groups(ctl, waiting.as_ref())
-    });
-    let height = app.menu.as_ref().map_or(height, |m| m.rows_wanted(ctl));
     let height = height.min(area.height);
     let panel = app.panel.lines(
         area.width,
@@ -1458,7 +1169,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
                 .set(Some(lead.estimate.map(|est| est.dollars)));
         }
         Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
-        return None;
+        return;
     }
     let style = if !app.colour_enabled {
         Style::new()
@@ -1468,19 +1179,15 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         Style::new().fg(Color::Blue)
     };
     if let Some(menu) = &app.menu {
-        let lines = menu.lines(ctl, (rect.width, rect.height), style);
+        let lines = menu.lines((rect.width, rect.height), style);
         Paragraph::new(lines).render(rect, frame.buffer_mut());
-        return None;
+        return;
     }
-    let picker = app.picker.as_ref()?;
-    let facts = Facts::new(ctl, waiting);
-    let lines = picker.lines(&groups, &facts, rect.width, rect.height, style);
-    if picker.filter_open {
-        let col = lines[1].width().min(usize::from(rect.width - 1));
-        frame.set_cursor_position((rect.x + col as u16, rect.y + 1));
-    }
+    let Some(board) = &app.picker else { return };
+    let columns = columns(ctl, board, waiting.as_ref());
+    let (width, height) = (usize::from(rect.width), usize::from(rect.height));
+    let lines = board.lines(&columns, width, height, style);
     Paragraph::new(lines).render(rect, frame.buffer_mut());
-    picker.filter_open.then_some(rect.y + 1)
 }
 
 #[cfg(test)]

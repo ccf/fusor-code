@@ -89,9 +89,9 @@ pub struct App {
     pub has_answered: bool,
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
-    pub picker: Option<models::Picker>,
+    pub picker: Option<models::Board>,
     pub warning: Option<models::Warning>,
-    /// The critic's list or the places to save to, drawn as the picker is.
+    /// The places `/model save` can write to.
     pub menu: Option<models::Menu>,
     /// The key that opened or closed the picker or warning: its repeat within [`PAUSE`]
     /// does nothing. A held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
@@ -206,14 +206,21 @@ impl App {
     }
 
     fn overlay_open(&self) -> bool {
+        self.has_overlay() && !self.plan_prompt.in_front()
+    }
+
+    fn has_overlay(&self) -> bool {
         self.picker.is_some() || self.warning.is_some() || self.menu.is_some()
     }
 
     pub fn overlay_rows(&self) -> Option<u16> {
-        if let Some(menu) = &self.menu {
-            self.ctl.as_ref().map(|ctl| menu.rows_wanted(ctl))
+        // A plan prompt raised over the screen is answered in the chat's own rows.
+        if self.plan_prompt.in_front() {
+            None
+        } else if let Some(menu) = &self.menu {
+            Some(menu.rows_wanted())
         } else if self.picker.is_some() {
-            self.ctl.as_ref().map(models::picker_rows)
+            Some(models::PICKER_CAP)
         } else {
             self.warning.as_ref().map(|_| crate::render::LIVE_HEIGHT)
         }
@@ -263,19 +270,28 @@ impl App {
 
     pub fn set_rows(&mut self, rows: u16) {
         self.rows = rows;
-        if (self.picker.is_some() || self.menu.is_some()) && rows < models::PICKER_FLOOR {
-            let critic = self.menu.is_some();
+        if rows >= models::PICKER_FLOOR {
+            return;
+        }
+        if let Some(board) = &self.picker {
+            let focus = board.focus();
             self.close_overlay();
-            self.note_menu_floor(if critic {
-                "/model critic NAME"
-            } else {
-                "/model NAME"
-            });
+            self.note_board_floor(focus);
+        } else if self.menu.is_some() {
+            self.close_overlay();
+            self.note_menu_floor(commands::SAVE_ELSEWHERE);
         }
     }
 
-    pub fn note_picker_floor(&mut self) {
-        self.note_menu_floor("/model NAME");
+    pub fn note_board_floor(&mut self, focus: models::Role) {
+        match (focus, &self.ctl) {
+            // No typed form changes it, and the reason says what does.
+            (models::Role::Sidekick, Some(ctl)) => {
+                self.transcript.aside_note(&models::sidekick_stays(ctl));
+            }
+            (models::Role::Critic, _) => self.note_menu_floor("/model critic NAME"),
+            _ => self.note_menu_floor("/model NAME"),
+        }
     }
 
     pub fn note_menu_floor(&mut self, instead: &str) {
@@ -381,6 +397,10 @@ impl App {
             }
         }
         self.plan_prompt.leave_front();
+        if self.overlay_open() {
+            // The key only sent the plan prompt back, and what it covered returns.
+            return;
+        }
         if !ctrl && !completing && self.landings.takes_key(&key, now) {
             let (took, lines) = self.landings.on_key(key);
             if !lines.is_empty() {
@@ -540,6 +560,12 @@ impl App {
 
     fn plan_note(&mut self, raised: plan_prompt::Raised) {
         self.transcript.aside_note(&plan_prompt::note(&raised));
+        if matches!(raised, plan_prompt::Raised::New(..)) && self.has_overlay() {
+            // Its row is under the screen that is open, so it comes up over it. A key on
+            // its way to that screen must not answer it.
+            self.plan_prompt.come_front();
+            self.keys_back = Some(Instant::now());
+        }
         self.bell |= quiet_long_enough(self.last_key, Instant::now());
     }
 
@@ -743,7 +769,7 @@ impl App {
     }
 
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
-    /// Into a prompt's comment it goes on one line. A visible filter takes printable text.
+    /// Into a prompt's comment it goes on one line.
     pub fn on_paste(&mut self, text: &str) {
         self.plan_prompt.leave_front();
         self.landings.clear_focus();
@@ -754,13 +780,6 @@ impl App {
             self.guard = Some(now);
         }
         if self.overlay_open() && !matches!(self.prompt, PromptInput::Comment(_)) {
-            if self.warning.is_none()
-                && self.approvals.current().is_none()
-                && let Some(picker) = &mut self.picker
-                && let Some(ctl) = &self.ctl
-            {
-                picker.paste(ctl, text);
-            }
             return;
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");

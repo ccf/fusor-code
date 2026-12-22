@@ -8,7 +8,7 @@ use fusor_protocol::{LogEvent, ModelRef, ProviderId};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 use ratatui::backend::TestBackend;
 
-use crate::tests::{Env, TestRoles, chat_sized, end, env, launch};
+use crate::tests::{Env, TestRoles, chat_sized, end, env, go_to, launch, pick};
 use crate::{Chat, TuiLaunch};
 
 const NO_KEY: (&str, &str, &str) = (
@@ -107,71 +107,14 @@ fn critic(c: &Chat<TestBackend>) -> Option<String> {
 }
 
 #[tokio::test]
-async fn the_critic_list_offers_none_auto_and_lead_tier_models_without_delegation() {
-    let e = env();
-    let mut c = open(
-        &e,
-        TestRoles {
-            missing: vec![NO_KEY],
-            ..Default::default()
-        },
-    );
-    c.send("/model critic");
-    assert!(c.app.menu.is_some() && !c.app.delegating);
-    assert_eq!(
-        shown(&mut c),
-        "\
-Select critic
-Enter uses your pick for this session only.
-
-❯   1. None ✓           No extra review
-    2. Auto             Fusor picks a lead-tier model
-    3. Fable 5.2        Most capable                                             $8 in / $40 out
-    4. GPT-6.3 Astra    For complex coding work                                  $8 in / $40 out
-    5. GPT-6.2 Sol      For everyday coding                                               no key
-
-The lead answers without an extra review.
-
-↑↓ move · 1-9 jump · enter use this session · esc close"
-    );
-    press(&mut c, KeyCode::Char('2'));
-    assert!(
-        shown(&mut c).contains("Picks GPT-6.3 Astra now · OpenAI API key · new destination"),
-        "{}",
-        shown(&mut c)
-    );
-    press(&mut c, KeyCode::Char('3'));
-    let fable = shown(&mut c);
-    assert!(
-        fable.contains("claude-fable-5-2 · Anthropic API key\n"),
-        "{fable}"
-    );
-    // What is missing, and no way to choose it.
-    press(&mut c, KeyCode::Char('5'));
-    let sol = shown(&mut c);
-    assert!(
-        sol.contains(
-            "GPT-6.2 Sol cannot run because no OpenAI API key was found. Add one with fusor setup."
-        ),
-        "{sol}"
-    );
-    assert!(!sol.contains("enter use"));
-    press(&mut c, KeyCode::Enter);
-    assert!(c.app.menu.is_some() && critic(&c).is_none());
-    press(&mut c, KeyCode::Esc);
-    assert!(c.app.menu.is_none() && recorded(&c, &e).is_empty());
-    c.quit().await;
-}
-
-#[tokio::test]
 async fn a_pick_takes_effect_with_its_rows() {
     let e = env();
     let mut c = open(&e, TestRoles::default());
     c.send("/model critic");
-    press(&mut c, KeyCode::Char('4'));
+    pick(&mut c, "GPT-6.3 Astra");
     press(&mut c, KeyCode::Enter);
     confirm(&mut c);
-    assert!(c.app.menu.is_none());
+    assert!(c.app.picker.is_none());
     assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
     let said = c.committed().join("\n");
     assert!(
@@ -192,7 +135,7 @@ async fn a_pick_takes_effect_with_its_rows() {
     // The list opens on it, and it is no longer a new destination.
     c.send("/model critic");
     let list = shown(&mut c);
-    assert!(list.contains("❯   4. GPT-6.3 Astra ✓"), "{list}");
+    assert!(list.contains("❯✓ GPT-6.3 Astra"), "{list}");
     assert!(!list.contains("new destination"), "{list}");
     press(&mut c, KeyCode::Esc);
     c.send("/model critic none");
@@ -270,24 +213,51 @@ async fn typed_names_auto_and_none_use_the_same_rules() {
 }
 
 #[tokio::test]
-async fn a_flag_or_policy_keeps_the_critic_from_chat() {
+async fn managed_policy_keeps_the_lead_and_the_critic_from_chat() {
     let e = env();
-    let mut c = open(
-        &e,
-        TestRoles {
-            fixed: Some("--critic-model".into()),
-            ..Default::default()
-        },
-    );
-    for command in ["/model critic", "/model critic astra", "/model critic none"] {
+    let roles = TestRoles {
+        fixed: Some("managed policy".into()),
+        ..Default::default()
+    };
+    let mut l = start(&e, Arc::new(FakeProvider::default()), roles);
+    l.fixed.lead = Some("managed policy".into());
+    let mut c = chat_sized(l, 100, 40);
+    for (command, what) in [
+        ("/model critic astra", "critic not changed"),
+        ("/model critic none", "critic not changed"),
+        ("/model fable", "not switched"),
+        ("/model openai:gpt-6.3-astra", "not switched"),
+    ] {
         c.send(command);
-        assert_eq!(
-            c.app.notice.as_deref(),
-            Some("critic not changed: --critic-model sets it for this session")
-        );
-        assert!(c.app.menu.is_none() && critic(&c).is_none());
+        let why = format!("{what}: managed policy sets it for this session");
+        assert_eq!(c.app.notice.as_deref(), Some(why.as_str()), "{command}");
+        assert!(c.app.picker.is_none() && c.app.warning.is_none());
     }
-    assert!(recorded(&c, &e).is_empty());
+    // On the screen every row of both is there to read, and says why.
+    for (command, why) in [
+        (
+            "/model",
+            "This chat keeps Opus 5.5: managed policy sets it for this session.",
+        ),
+        (
+            "/model critic",
+            "This chat has no critic: managed policy sets it for this session.",
+        ),
+    ] {
+        c.send(command);
+        for _ in 0..8 {
+            press(&mut c, KeyCode::Down);
+            let screen = shown(&mut c);
+            assert!(screen.contains(why), "{screen}");
+            assert!(!screen.contains("Space") && !screen.contains("Enter use ·"));
+            press(&mut c, KeyCode::Char(' '));
+            press(&mut c, KeyCode::Enter);
+            assert_eq!(shown(&mut c), screen);
+        }
+        press(&mut c, KeyCode::Esc);
+    }
+    assert!(c.app.ctl.as_ref().unwrap().waiting().is_none());
+    assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
     c.quit().await;
 }
 
@@ -315,64 +285,17 @@ async fn a_repository_choice_can_be_changed_and_keeps_its_row() {
     let mut c = chat_sized(l, 100, 40);
     c.send("/model critic");
     // Outside the lead tier, but in use.
-    assert!(
-        shown(&mut c).contains("❯   6. GPT-6 Luna ✓"),
-        "{}",
-        shown(&mut c)
-    );
-    press(&mut c, KeyCode::Up);
+    assert!(shown(&mut c).contains("❯✓ GPT-6 Luna"), "{}", shown(&mut c));
+    pick(&mut c, "GPT-6.2 Sol");
     press(&mut c, KeyCode::Enter);
     assert_eq!(critic(&c).as_deref(), Some("gpt-6.2-sol"));
     c.send("/model critic");
-    assert!(!shown(&mut c).contains("Luna"));
-    press(&mut c, KeyCode::Esc);
-    c.quit().await;
-}
-
-#[tokio::test]
-async fn every_width_and_height_keeps_the_focused_name_and_the_keys() {
-    let e = env();
-    let mut c = open(
-        &e,
-        TestRoles {
-            missing: vec![NO_KEY],
-            ..Default::default()
-        },
-    );
-    c.send("/model critic");
-    for row in ['1', '2', '3', '4', '5'] {
-        press(&mut c, KeyCode::Char(row));
-        let ctl = c.app.ctl.as_ref().unwrap();
-        let menu = c.app.menu.as_ref().unwrap();
-        for width in 24..=110 {
-            for height in super::PICKER_FLOOR..=super::PICKER_CAP {
-                let lines: Vec<_> = menu
-                    .lines(ctl, (width, height), Default::default())
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-                assert!(
-                    lines.len() <= usize::from(height),
-                    "{width}x{height} {lines:#?}"
-                );
-                for line in &lines {
-                    assert!(
-                        unicode_width::UnicodeWidthStr::width(line.as_str()) <= usize::from(width),
-                        "{width}: {line}"
-                    );
-                }
-                let focused = lines.iter().find(|l| l.starts_with('❯')).unwrap();
-                assert!(!focused.contains('…'), "{width}: {focused}");
-                assert!(lines.last().unwrap().contains("esc"), "{width}");
-                if row == '5' {
-                    // The reason and the remedy survive the narrowest screen.
-                    let text = lines.join(" ");
-                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    assert!(text.contains("OpenAI API key"), "{width}x{height}: {text}");
-                }
-            }
-        }
-    }
+    let critic_column = |c: &mut Chat<TestBackend>| -> String {
+        let rows = shown(c);
+        let cells = rows.lines().map(|l| l.chars().skip(62).collect::<String>());
+        cells.collect::<Vec<_>>().join("\n")
+    };
+    assert!(!critic_column(&mut c).contains("Luna"));
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }
@@ -383,7 +306,7 @@ async fn a_small_terminal_names_the_typed_form() {
     let l = start(&e, Arc::new(FakeProvider::default()), TestRoles::default());
     let mut c = chat_sized(l, 100, 9);
     c.send("/model critic");
-    assert!(c.app.menu.is_none());
+    assert!(c.app.picker.is_none());
     let said = c.screen();
     assert!(said.contains("Use /model critic NAME."), "{said}");
     c.quit().await;
@@ -465,11 +388,12 @@ async fn a_lead_change_to_the_critic_turns_it_off_and_says_why() {
     );
     assert_eq!(recorded(&c, &e).last().unwrap(), "none");
     c.send("/model critic");
+    go_to(&mut c, "Fable 5.2");
     let list = shown(&mut c);
-    assert!(
-        !list.contains("Fable") && list.contains("Opus 5.5"),
-        "{list}"
-    );
+    assert!(list.contains("Fable 5.2 is the lead, and"), "{list}");
+    go_to(&mut c, "Opus 5.5");
+    let list = shown(&mut c);
+    assert!(list.contains("anthropic:claude-opus-5-5 ·"), "{list}");
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }
@@ -598,7 +522,7 @@ async fn auto_leaves_out_a_lead_change_that_waits() {
     assert_eq!(ctl.waiting().unwrap().model, "gpt-6.3-astra");
     c.send("/model critic");
     c.app.pause();
-    press(&mut c, KeyCode::Char('2'));
+    pick(&mut c, "Auto");
     let list = shown(&mut c);
     assert!(list.contains("Picks Fable 5.2 now"), "{list}");
     press(&mut c, KeyCode::Enter);
@@ -637,9 +561,10 @@ async fn a_critic_at_a_new_destination_is_asked_about_typed_or_picked() {
             c.send(&format!("/model critic {name}"));
         } else {
             c.send("/model critic");
-            press(&mut c, KeyCode::Char('4'));
+            pick(&mut c, "GPT-6.3 Astra");
             let list = shown(&mut c);
-            assert!(list.contains("OpenAI API key · new destination"), "{list}");
+            let detail = "OpenAI, your API key · new destination";
+            assert!(list.contains(detail), "{list}");
             press(&mut c, KeyCode::Enter);
         }
         assert_eq!(waits(&mut c), ASTRA_QUESTION);
@@ -648,7 +573,7 @@ async fn a_critic_at_a_new_destination_is_asked_about_typed_or_picked() {
         press(&mut c, KeyCode::Char('c'));
         assert!(c.app.warning.is_some() && critic(&c).is_none());
         confirm(&mut c);
-        assert!(c.app.menu.is_none());
+        assert!(c.app.picker.is_none());
         assert_eq!(critic(&c).as_deref(), Some("gpt-6.3-astra"));
         let choice = typed.filter(|t| *t == "auto");
         assert_eq!(recorded(&c, &e), [choice.unwrap_or("openai:gpt-6.3-astra")]);
@@ -770,17 +695,17 @@ async fn declining_the_critic_question_keeps_the_critic_and_sends_nothing() {
         } else {
             press(&mut c, KeyCode::Esc);
         }
-        assert!(c.app.warning.is_none() && c.app.menu.is_none());
+        assert!(c.app.warning.is_none() && c.app.picker.is_none());
         assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
 
         // Esc over the list goes back to it.
         c.app.pause();
         c.send("/model critic");
-        press(&mut c, KeyCode::Char('4'));
+        pick(&mut c, "GPT-6.3 Astra");
         press(&mut c, KeyCode::Enter);
         assert!(c.app.warning.is_some());
         press(&mut c, KeyCode::Esc);
-        assert!(shown(&mut c).contains("❯   4. GPT-6.3 Astra"));
+        assert!(shown(&mut c).contains("❯✓ GPT-6.3 Astra"));
         c.app.pause();
         press(&mut c, KeyCode::Esc);
         assert!(critic(&c).is_none() && recorded(&c, &e).is_empty());
@@ -1015,7 +940,7 @@ fn ask_both(c: &mut Chat<TestBackend>) {
         }),
         critic: Some(crate::models::CriticChange {
             choice: "astra".into(),
-            role: pick.choice.active().unwrap().clone(),
+            role: pick.choice.active().cloned(),
         }),
     }));
     c.draw().unwrap();

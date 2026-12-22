@@ -1,6 +1,7 @@
 # The model picker
 
-**Status** Proposed, 2026-12-19. Code references are to `ccd92dc4`.
+**Status** Partly built. Proposed 2026-12-19, revised 2026-12-22. Code references are to
+`ccd92dc4`.
 
 ## Summary
 
@@ -14,40 +15,7 @@ existing `/model` list and `/model openai:gpt-6.3-astra` can choose it too.
 
 ## What exists today
 
-Here `provider/models.rs` means `crates/fusor-provider/src/models.rs`, and likewise for the other
-crates.
-
-**Why can't Astra lead?** Fusor ships no price for it. There is no rule that the lead must be
-Claude. `openai:gpt-6-luna` can already lead. A model reference holds a provider and an ID. The role
-belongs to the session (`protocol/usage.rs`, `protocol/event.rs`).
-
-- `provider/models.rs` already reads a bare `gpt-*` ID as OpenAI. Astra, Sol and Terra are missing
-  from `crates/fusor-provider/prices.json`. Launch and a change in chat both require a price. With
-  access, a valid row in `~/.fusor/prices.json` already suffices (`provider/pricing.rs`,
-  `code/launch_plan.rs`, `agent/session.rs`).
-- Two other tables affect what you see and what you can send. Without a row in `NAMES`, the picker
-  shows the ID. Without a row in `HIGHEST_EFFORT`, a GPT-6 model gets at most `high`
-  (`tui/models.rs`, `provider/openai/request.rs`).
-- `default_pairing` in `provider/pairing.rs` recommends Opus with Luna directly, then both through
-  OpenRouter, then Opus with Haiku directly. OpenAI access alone gives no pair. With no lead named,
-  `code/launch_plan.rs` can offer Luna alone. It checks for Luna on a plan before offering that
-  choice.
-- Launch asks about pairs in the single list in `fusor_tui::ask` (`code/defaults.rs`). Setup checks
-  keys and recommends a pair. It can say who would pay without fetching the plan's model list
-  (`code/setup.rs`). Launch checks that list once for plan access (`code/access.rs`). In chat,
-  `models::Picker` groups leads by provider. Picking or typing a name changes only the lead.
-- The lead takes `--effort`, then `effortLevel`, then the profile's effort. The sidekick takes only
-  the profile's effort. Both are fixed at launch. There is no `/effort`. The supervisor holds one
-  `SidekickConfig` for the run. The sidekick cannot change in chat. Only the lead gets a `model_switch`
-  (`code/launch.rs`, `supervisor/supervisor.rs`, `tui/commands.rs`, `agent/session.rs`).
-- Resume starts from the last lead in the log unless `--model` or managed policy overrides it. It
-  resolves the sidekick and efforts afresh. Replaying requests already takes account of lead switches
-  (`code/launch.rs`, `agent/rebuild.rs`).
-- Setup and the defaults question write `lead.model` and `sidekick.model` to the person's
-  `~/.fusor/settings.json`. Today a trusted folder can change the lead through plain `model`
-  only when neither `--model` nor `lead.model` chose it and the destination stays the same
-  (`config/settings.rs`, `code/headless.rs`). Part 2 replaces that rule with
-  [Fusor's settings][settings]. A trusted repository can choose each role, effort and level.
+The [plan][built] lists what is built and what is left. Where the two differ, the plan wins.
 
 ## Design
 
@@ -229,27 +197,25 @@ profile's review or takeover adjustment applies only to the lead and never moves
 
 ### Changing in chat
 
-Show a role fixed by policy, a flag or `--settings` with its source. Leave it in place when
-editing the other roles. A session choice takes precedence over the three saved files.
+Show a role fixed by managed policy with its source. Leave it in place when editing the other
+roles. In a running chat, a choice replaces one from a flag, `--settings` or a saved file.
 
 **Lead and effort take effect at the next request.** Finish a request already sent, including its
 retries, on its original model and effort. Take the latest confirmed choice before building the next
 request. An effort-only change must work even when the model stays the same. `agent/session.rs`
 currently drops a switch to the model in use.
 
-Today a change within one destination can happen between requests of one turn. Another destination
-waits for the next turn. This design moves that change to the next request too, after confirmation.
-Finish outstanding calls and pair each call with its result. Keep the destination-specific view in
+A change within one destination can happen between requests of one turn. A lead at another
+destination waits for the next turn, and `/status` says so. Keep the destination-specific view in
 `provider/view.rs`. Omit foreign reasoning and item IDs, keep call and result IDs matched and leave
-the log intact. If a continuation cannot be sent safely, stop before sending it and say why. Verify
-a change in the middle of a turn on each supported path.
+the log intact. If a continuation cannot be sent safely, stop before sending it and say why.
 
 **Sidekick changes take effect at the next attempt.** Keep the following parts of the
 [step 3 plan][step3] for a change from one model to another.
 
 | Part | What carries over |
 |---|---|
-| 3a and 3b | The named pairs and usage tally, the starting sidekick record after each delegating start or resume and the replay of each pair's usage |
+| 3a and 3b | A pair typed as two model names. There is no usage tally |
 | 3c | A replaceable sidekick in the supervisor. Take model, effort and cache choice together when marking an attempt live. Use the checked client for that model. Keep the destination guard and never replace a confirmed key with a launch client |
 | 3d | Each task shows its own last model. Count affected tasks, log a switch before installing it and let the supervisor change effort alone without restarting anything |
 | 3e | Restart eligible waits and pauses once, tell the lead and preserve the checkout, step spend and attempt allowance. Record all moves before waking any task |
@@ -304,13 +270,11 @@ is in use and what is waiting in `/status`, including destinations still used by
 
 ### Critic
 
-Add the column only with [B6][b6]. Until then there is no heading, space or key reserved for it.
-Default to `None`. List every lead-tier model except the selected lead. Compare catalogue identities
-across aliases and routes. If the lead is outside that tier, list all four. If a new lead would be
-its own critic, clear the draft critic to None and say `Choose another critic or confirm None.` A
-typed lead change needs the same confirmation. Refuse a launch naming the same lead and critic.
-Wait for a pending lead change before using its chosen critic. Recheck the actual lead when the
-change takes effect, fails or is undone. On a conflict leave the critic off and tell the person.
+Default to `None`. The column has `None`, `Auto` and every lead-tier model. Dim the lead in use and
+the lead picked or waiting, with the reason. Compare catalogue identities across aliases and routes.
+If a new lead is the critic in use, the critic turns off when the lead changes. Say so in the lead's
+question before Enter. Refuse a launch naming the same lead and critic. Recheck the actual lead when
+the change takes effect, fails or is undone. On a conflict leave the critic off and tell the person.
 
 **This revises [decision 23][decisions].** Allow a critic at another provider. At launch, including
 `-p`, resolve `critic.model` like the other roles. A trusted repository can choose it. Show the
@@ -320,8 +284,9 @@ the current critic's destination, or the lead's if there is no critic. Name the 
 payer and the data it will see.
 
 Keep decisions 21, 22 and 24. Choosing a critic turns [B5][b5] off. Returning to None does not turn
-B5 on. The permission reviewer is separate. At most one round per task across retries, takeover and
-resume, zero on a skip. Send only the goal and redacted diff. The lead decides what to do with the
+B5 on. The permission reviewer is separate. One round per task by default, or two with
+`critic.rounds`, across retries, takeover and resume, zero on a skip. What it is sent follows
+`critic.depth`, and every line that names it uses the depth in force. The lead decides what to do with the
 findings. Keep B6's separate cost row, refusal and skip rules. Changing critics never gives a task a
 second round.
 
@@ -341,10 +306,8 @@ second round.
    Report plan usage separately. Dollar limits exclude plan turns (`agent/session.rs`,
    `agent/meter.rs`, `code/stats.rs`). Every listed model needs a working cost display and a
    compaction threshold when it leads with automatic compaction on.
-4. Keep the selected pair's blended list rate and sidekick token share on the detail line and in
-   `/status`. Read the session tally, including plan tokens at list rates for this comparison alone.
-   Show `no usage yet` without tokens and `rate unknown` for missing historical prices. The effort
-   scale is the only bar.
+4. Show list rates on the screen, with no blended rate or tally for a pair. `/stats` and `/cost`
+   show use and cost per model. The effort scale is the only bar.
 
 ### Streams
 
@@ -370,27 +333,26 @@ Lead                                      Sidekick
 Effort     low ───── [medium] ───── high
 Lead and sidekick · OpenAI API key · openai:gpt-6.3-astra
 
-↑↓ move · ←→ column · Tab next · Space pick · Enter save · s this run · Esc quit
+↑↓ move · ←→ column · Tab next · Space pick · Enter save · Esc quit
 ```
 
-**120 columns.** In chat after B6. Opus and Haiku run on an Anthropic key. The person has marked
-Astra as critic. No code has gone to OpenAI yet.
+**96 columns.** In chat, once the effort scale has shipped. The person has marked Astra as critic.
+No code has gone to OpenAI yet.
 
 ```text
 Choose models · List rates in USD per million tokens, input/output
-Enter saves your defaults. Press s for this session only.
+Enter uses your picks in this chat. /model save keeps them for new chats.
 
-Lead                                     Sidekick                                 Critic
-   Fable 5.2      $8/$40                    Sonnet 5.5     $2/$10                    Fable 5.2      $8/$40
-   GPT-6.3 Astra  $8/$40                    GPT-6.1 Terra  $1/$5                  ❯✓ GPT-6.3 Astra  $8/$40       new
- ✓ Opus 5.5       $4/$20                  ✓ Haiku 5.5      $0.10/$0.50               GPT-6.2 Sol    $2/$10       new
-   GPT-6.2 Sol    $2/$10                    GPT-6 Luna     $0.10/$0.50               None
-                                            None, lead works alone
-
+Lead                           Sidekick                       Critic
+   Fable 5.2     $8/$40           Sonnet 5.5    $2/$10           None
+   GPT-6.3 Astra $8/$40           GPT-6.1 Terra $1/$5            Auto
+ ✓ Opus 5.5      $4/$20           Haiku 5.5     $0.10/$0.50      Fable 5.2     $8/$40
+   GPT-6.2 Sol   $2/$10         ✓ GPT-6 Luna    $0.10/$0.50   ❯✓ GPT-6.3 Astra $8/$40
+                                  None                           Opus 5.5      lead
+                                                                 GPT-6.2 Sol   $2/$10
 Effort     low ───── [medium] ───── high
-Critic · openai:gpt-6.3-astra · OpenAI API key · new destination · turns off the automatic result check
-Opus 5.5 ✦ Haiku 5.5 · Anthropic API key · no usage yet
-↑↓ move · ←→ column · Tab next · Shift+Tab back · Space select · Enter save · s this session · Esc cancel
+openai:gpt-6.3-astra · OpenAI, your API key · new destination
+↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel
 ```
 
 `❯` is the cursor. `✓` marks the draft in each column. Open on the marked lead, or the first
@@ -410,9 +372,10 @@ For a different route, put its name beside the model, wrapping if needed.
 | `solo` | `This chat has no sidekick. Choose one when starting a new chat with delegation.` |
 | `busy` | `Finish or cancel outstanding tasks before choosing None.` |
 
-Stack the columns in order below 80 columns for two or 120 for three. Keep the scale below them.
-Wrap prices and explanations before cutting a name. Show the full focused name in the detail. On
-short screens remove blank lines, then scroll the lists with the cursor. Keep the scale, detail and
+Keep the columns side by side. From 90 columns show every price, and from 66 only those in the
+focused column. Below that show the focused column and one line with the other picks. Wrap
+explanations before cutting a name. Show the full focused name in the detail. On short screens
+remove blank lines, then the subtitle, then scroll the lists with the cursor. Keep the scale, detail and
 applicable keys visible. Resize keeps the draft and focus. If even these cannot fit, show
 `Make the window larger to choose models.` and accept only cancel. A warning must show every changed
 payer and destination before it can take an answer.
@@ -422,24 +385,21 @@ payer and destination before it can take an answer.
 | Key | Effect |
 |---|---|
 | Up, Down | Move within the column, including dim rows. Stop at the ends. On the scale, Up returns to the last column visited and Down stays put |
-| Left, Right | Move between columns, including when stacked. On the scale move one stop, stopping at low or high |
+| Left, Right | Move between columns. On the scale move one stop, stopping at low or high |
 | Tab, Shift+Tab | Cycle through Lead, Sidekick, Critic when present, and Effort, forwards or backwards |
 | Space | Mark the focused model or None. On the scale explicitly choose the marked stop. With none marked use an arrow first |
-| `r` | Where there are multiple routes, preview the next one and its rates. Space selects it |
-| Enter | Confirm the marked choices together, after any warning. Save and use them. In setup, save only |
-| `s`, `S` | Apply for this session only. Absent in setup |
+| Enter | Confirm the marked choices together, after any warning. In chat they last for this chat and `/model save` keeps them. On first run, save and use them. In setup, save only |
 | Esc | Discard the draft. In a warning return to the draft. From a typed warning keep the current choices |
 | Ctrl+C | Keep the usual interrupt. Never confirm or save |
 
-No digit jumps or filter. Moving through a list selects nothing. On a dim row Space, Enter and `s`
-do nothing. Hide those hints. Other keys never reach chat input. An approval takes priority and
-returns to the same draft. On the scale the arrow hint reads `←→ effort`. Show `r route` when
-there is a choice. Previewing a route leaves the mark on the original route until Space.
+No digit jumps or filter. Moving through a list selects nothing. On a dim row Space does
+nothing, and Enter only uses picks already made. Hide the hint of a key that does nothing. Other keys never reach chat input. An approval takes priority and
+returns to the same draft. On the scale the arrow hint reads `←→ effort`. A row shows the route in
+use, or else the first that works. Type another route by its full reference.
 
 In setup the footer ends `Enter save · Esc cancel`. On first run, Esc keeps an already runnable
 launch and says `No default saved.` Use `Esc quit` when a choice is required. The chat footer says
-`Esc cancel`. When opened from a plan stop to change sidekicks, focus only that column. Enter reads
-`Enter use this session`, never saves and Esc returns to the stop.
+`Enter use · Esc cancel`. The plan stop names `/model sidekick`.
 
 ### Before code moves
 
@@ -468,9 +428,8 @@ boundary. Show `covered by your plan` in place of a dollar estimate for plan acc
 for a lead change. For `too large` remove Enter. Wait for a second without a key after drawing a
 question. Esc declines even in a window too small to confirm.
 
-For the critic above ask
-`Send the goal and redacted diff to GPT-6.3 Astra at OpenAI using your API key?` Include it in a
-combined warning when several roles change. A change from plan to key keeps the separate
+For a critic at a new destination, name the model, the destination, who pays and what its depth
+sends. Include it in a combined warning when several roles change. A change from plan to key keeps the separate
 `Use metered API key? [y] then Enter [n]o` question (`tui/plan_prompt.rs`). Press `y`, pause, then
 Enter. `n` or Esc declines. This changes direct OpenAI access for the rest of this session only. A
 model pick cannot answer that question.
@@ -490,12 +449,13 @@ Use [one order][order] for every role and effort. The three files below are
 | `effortLevel`, `--effort VALUE` | Lead override in any of the three files or at launch. Both accept low, medium, high, xhigh and max |
 | `pairEffort` | Shared request saved by the scale. All three files accept all five values |
 | `/effort`, `/effort low`, `/effort medium`, `/effort high` | Open on the scale or set both for this session. Other values give `Choose low, medium or high. For xhigh or max use --effort or settings.` |
-| `/model`, `/model sidekick` | Open on Lead or Sidekick |
+| `/model`, `/model sidekick`, `/model critic` | Open on Lead, Sidekick or Critic |
 | `/model astra+terra`, `/model sol+luna` | Choose a named pair. Keep the other [pair names][pairs]. Try a known pair first, then a whole priced ID, then two names joined by `+` |
 | `/model save` | Save the models and explicit shared effort now in use. Offer “Save for me” and “Save for this repository” in a trusted repository. Never save a pending change |
 | `critic.model`, `--critic-model ID` | With B6, choose a critic in any of the three files or at launch, including in `-p`. Use `none` to turn it off |
 
-Typed changes last for this run. Enter and “Save for me” write `~/.fusor/settings.json`.
+Changes made in chat last for this run. Enter in setup and on first run, and “Save for me”, write
+`~/.fusor/settings.json`.
 [Save for this repository][save] writes `.fusor/settings.json` and adds
 `.fusor/settings.local.json` to `.gitignore`.
 Show the destination and values first. Merge full `provider:model` references and an explicitly
@@ -542,13 +502,12 @@ If a later trial undoes the lead, say which default is still saved.
 | 2 | Read role models and effort from a repository's Fusor settings. | In chat and `-p`, use both folder files, aliases and full IDs. Let Astra lead over a personal Opus. Check the source for each role, effort and level, flag overrides, no trust, fallback on missing access or price and refusal of a payer or endpoint. |
 | 3 | Resolve the suggested choices, including incomplete plan lists. | All six access rows, overlapping keys, a missing Luna, only Luna, empty and failed lists, one saved role and a lost key. No switch to a paying key and no changed unattended default. |
 | 4 | Save solo and shared effort. | Round-trip None, omitted roles and both overrides. Keep other settings. A failed write leaves the old file intact. Test both levels on all profiles. |
-| 5a | Keep 3a's pair names and usage tally. | Resolve each name. Count reported tokens once, including a plan and key on one model, late summaries and failed attempts. |
+| 5a | Accept two model names joined by `+`. | Resolve each name. There is no usage tally. |
 | 5b | Add 3b's starting record and replay. | Compare live and replayed usage. Check the extra line in `stream-json` and no change to totals. |
 | 6 | Make the sidekick replaceable as in 3c. | Hold a request during a switch. The attempt finishes on the old client. A retry takes the new one. Refuse an unconfirmed destination. |
 | 7 | Add 3d's task rows, records and effort changes. | Check the model and effort at the moment an attempt starts, refusal on a failed log write and unchanged task limits. |
 | 8a | Add 3e's restart transition. | Check the two allowed moves, unchanged attempt count and refusal from other states. |
 | 8b | Wake waiting tasks and restart eligible pauses. | Race a switch with a reset. Restart once, preserve spend, leave other pauses alone and wake nothing on journal failure. |
-| 9 | Apply lead changes at the next request across destinations. | Switch between rounds, filter reasoning, match calls and replies, test refusal, compact first, overflow undo and a second choice during compaction. |
 | 10 | Apply shared effort and add `/effort high` and its two other values. | Change effort during a request and a summary. Check independent clamps, stable prefix and threshold, no extra summary, correct log order and unchanged active attempts. Reject `/effort max`. |
 | 11a | Show status and accept a typed sidekick change. | Check the warning, running task destinations, None with pending work and no supervisor. |
 | 11b | Accept a typed pair with one warning. | Check one answer, changed payer, changed upstream, repeated Enter, too little room, pending changes and partial failure. |
@@ -557,7 +516,7 @@ If a later trial undoes the lead, say which default is still saved.
 | 13b | Use it in setup. | Check the list before offering a plan row. Keep a usable saved choice. Fail clearly on a write error. |
 | 14a | Open it from chat. | Exercise `/model`, `/effort`, approvals, session only, both save destinations and the plan stop in a terminal. Check typed choices outside each tier and that a forced solo run preserves settings. |
 | 14b | Restore the last pair. | Resume old and new logs after a switch, undo, explicit None, unsaved effort and lost access. |
-| 15 | With B6, add Critic. | Check the three-column drawing. Exclude the lead by every route. Use a repository critic without asking in chat and `-p`. Override it locally and by flag. Decline a switch in chat and change the lead. Check B5 is off, only the goal and redacted diff leave and no round repeats on resume. |
+| 15 | With B6, add Critic. | Check the three-column drawing. Dim the lead by every route. Use a repository critic without asking in chat and `-p`. Override it locally and by flag. Decline a switch in chat and change the lead. Check B5 is off, only what the depth names leaves and no round repeats on resume. |
 
 ## Open decisions for the owner
 
@@ -566,11 +525,12 @@ If a later trial undoes the lead, say which default is still saved.
 2. **Should saving effort give an old lead setting a new meaning?** Use a separate `pairEffort`.
    Existing scripts keep their lead-only override and people can still set the profile's limits
    separately.
-3. **Should a temporary effort survive resume?** Resolve it afresh, as today. Enter saves a
-   preference, while `s` and a typed change leave the next launch alone.
+3. **Should a temporary effort survive resume?** Resolve it afresh, as today. Only `/model save`
+   changes the next launch.
 4. **Should the picker save a critic with the pair?** Save an explicit critic or None to the
    chosen file. Keep the critic off by default. Scripts use the same settings as chat.
 
+[built]: ../plans/2026-12-22-model-picker.md
 [settings]: 2026-12-19-settings.md
 [order]: 2026-12-19-settings.md#precedence
 [save]: 2026-12-19-settings.md#fusor-init-and-model-save

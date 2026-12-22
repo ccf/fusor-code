@@ -16,7 +16,7 @@ The order below is approximate.
 The [critic (B6)][b6] works in chat and `-p` and is off by default. It reviews the
 goal, the redacted diff with surrounding code, the commands and the lead's draft,
 with or without a sidekick. The lead decides what to fix. Choose it at launch, in
-settings or [with `/model critic`](setup.md#model-names). Choosing a critic
+settings or [in chat with `/model`](setup.md#model-names). Choosing a critic
 disables [the result check (B5)][b5].
 
 ### The sidekick works everywhere
@@ -42,16 +42,14 @@ tool definitions on demand.
 
 ### Choosing models
 
-- **[Model picker][picker].** Choose the lead and sidekick side by side in
-  `/model` and set effort for both with one scale. A [Critic column][critic]
-  would replace the separate `/model critic` list. New attempts use
-  your pick. Running attempts keep their model. Fusor asks before sending code
-  somewhere new.
+- **[Model picker][picker].** `/model` shows the lead, sidekick and
+  [critic](setup.md#model-names) side by side and changes the lead and critic.
+  Next, change the sidekick there too, and set effort for both with one scale.
+  New attempts would use your pick. Running attempts would keep their model.
+  Fusor asks before sending code somewhere new.
 - **[Named pairs][pairs].** Pick both models with `/model opus+luna` or
   [`/model astra+terra`][models]. Today the model flags already accept Astra,
-  Sol and Terra for either role, and `/model` can switch the lead. For each
-  pair used this session, the [picker][picker] would show its blended list
-  rate and the sidekick's share of tokens.
+  Sol and Terra for either role, and `/model` can switch the lead.
 
 ### Measuring both patterns on public benchmarks
 
@@ -236,7 +234,6 @@ These are in priority order. Several ideas here draw on Perplexity's
 [device]: specs/2026-12-15-chatgpt-sign-in.md#11-the-device-code-sign-in-wanted-blocked-on-openai
 [scope]: specs/2026-12-15-chatgpt-sign-in.md#scope
 [picker]: specs/2026-12-19-model-picker.md
-[critic]: specs/2026-12-19-model-picker.md#critic
 [pairs]: specs/2026-12-15-live-model-pairing.md#2-fusions
 [save]: plans/2026-12-17-fusion-picker-step-3.md#for-step-4
 [limit]: specs/2026-12-15-live-model-pairing.md#9-the-sign-in-design
