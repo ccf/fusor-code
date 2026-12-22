@@ -492,3 +492,118 @@ fn recorded_deletions_and_replacements_check_the_before_bytes_in_either_order() 
         assert!(input.notes.contains("3 files or paths withheld"));
     }
 }
+
+fn deny_edit(f: &mut Fixture, path: &str) {
+    let rule = fusor_policy::parse_rule(
+        &format!("Edit(/{path})"),
+        fusor_config::RuleOrigin {
+            scope: fusor_config::Scope::Flag,
+            base_dir: f.root().to_owned(),
+        },
+    )
+    .unwrap();
+    f.policy.deny.push(rule);
+}
+
+fn ran<'a>(
+    f: &'a Fixture,
+    run: &'a BashInvocation,
+    command: &'a str,
+    output: &'a str,
+) -> Command<'a> {
+    Command {
+        invocation: Some(run),
+        cwd: f.root(),
+        command,
+        status: CommandStatus::Exit(0),
+        output,
+    }
+}
+
+#[test]
+fn reading_an_unchanged_copy_of_a_withheld_file_sends_no_output() {
+    let mut f = Fixture::new();
+    for name in ["locked.toml", "notes.toml"] {
+        fs::write(f.root().join(name), "restricted content").unwrap();
+    }
+    fs::write(f.root().join("open.toml"), "ordinary content").unwrap();
+    deny_edit(&mut f, "locked.toml");
+    let mut source = f.source("unchanged-copy");
+    let before = take(&mut source);
+    let runs = [
+        "cat notes.toml",
+        "cat open.toml",
+        "cat open.toml notes.toml",
+    ]
+    .map(|command| (command, f.invocation(command, f.root())));
+    let commands = runs.each_ref().map(|(command, run)| {
+        let output = match *command {
+            "cat open.toml" => "ordinary content",
+            _ => "restricted content",
+        };
+        ran(&f, run, command, output)
+    });
+    let context = Context {
+        draft: "",
+        commands: &commands,
+    };
+    let solo = compare(&f, &mut source, &before, context);
+    let task = f
+        .review()
+        .prepare(
+            "check",
+            Revision::Task {
+                repo: source.repo().unwrap(),
+                base: &before.commit,
+                head: &before.commit,
+                base_flags: &[],
+                head_flags: &[],
+                policy: &f.policy,
+            },
+            context,
+        )
+        .unwrap();
+    for input in [solo, task] {
+        let shown = body(&input);
+        assert!(!shown.contains("restricted content"), "{shown}");
+        assert!(shown.contains("ordinary content"), "{shown}");
+        // The copy did not change, so its name is not sensitive.
+        assert!(shown.contains("1 cat notes.toml\n"), "{shown}");
+        assert!(
+            input.notes.contains("2 command results withheld."),
+            "{}",
+            input.notes
+        );
+    }
+}
+
+#[test]
+fn output_of_a_file_the_snapshot_lacks_is_withheld_or_noted() {
+    let mut f = Fixture::new();
+    git(&f, &["init", "-q", "-b", "main"]);
+    fs::write(f.root().join(".gitignore"), "copy.toml\n").unwrap();
+    for name in ["locked.toml", "copy.toml"] {
+        fs::write(f.root().join(name), "restricted content").unwrap();
+    }
+    git(&f, &["add", "."]);
+    git(&f, &["commit", "-qm", "base"]);
+    deny_edit(&mut f, "locked.toml");
+    let mut source = f.source("ignored-copy");
+    let before = take(&mut source);
+    let run = f.invocation("cat copy.toml", f.root());
+    let commands = [ran(&f, &run, "cat copy.toml", "restricted content")];
+    let context = Context {
+        draft: "",
+        commands: &commands,
+    };
+    let input = compare(&f, &mut source, &before, context);
+    let shown = body(&input);
+    assert!(!shown.contains("restricted content"), "{shown}");
+    assert!(shown.contains("cat copy.toml") && shown.contains("Output withheld."));
+    // Recorded edits have no tree to look the file up in.
+    let input = f
+        .review()
+        .prepare("check", recorded(&Edits::new()), context)
+        .unwrap();
+    assert!(input.notes.contains(COPY_NOTICE), "{}", input.notes);
+}

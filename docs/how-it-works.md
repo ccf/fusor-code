@@ -5,10 +5,21 @@ a cheaper model and reviews what comes back. The aim is to solve about as many t
 as the lead could on its own while spending less per task. The cost includes review
 and any work the lead has to redo.
 
-**Lead, sidekick and critic (planned).** A frontier model from a different provider
-would read the goal and the redacted diff. It might spot a mistake both models
-missed, and the lead would decide what to fix. Here the aim is a higher pass rate
-than the best single model at the same budget per task, even if the review costs more.
+**Lead, sidekick and critic.** A frontier model from a different provider reads the
+goal, the redacted diff with surrounding code, the commands with their results, and
+the lead's draft answer. It might spot a mistake both models missed, and the lead
+decides what to fix. Here the aim is a higher pass rate than the best single model at
+the same budget per task, even if the review costs more. The critic is off by default,
+and also works with a lead alone. With `--critic-depth diff` it reads only the goal
+and the redacted diff.
+
+The critic never receives files that `.fusorignore`, your permission rules or Fusor's
+own protections withhold, and their names are hidden. The lead's answer or a command
+line can still repeat text from a file the lead was allowed to read. Secrets in it are
+redacted. Command output is sent only for read-only commands that name permitted files,
+such as `cat`, `grep` and `diff`. It is withheld when a file is an exact copy of a
+withheld one, or is ignored by Git so that Fusor cannot check. For other commands the critic sees the command line
+and how it ended.
 
 ## Why two models
 

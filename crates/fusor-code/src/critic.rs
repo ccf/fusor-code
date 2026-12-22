@@ -42,7 +42,7 @@ impl Choice {
         self.selected.as_ref().map(|s| &s.resolved.model)
     }
 
-    fn depth(&self) -> Depth {
+    pub fn depth(&self) -> Depth {
         match self.controls.depth {
             CriticDepth::Context => Depth::Context,
             CriticDepth::Diff => Depth::Diff,

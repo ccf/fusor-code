@@ -7,6 +7,13 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
+- Name a critic with `--critic-model` or `critic.model` in settings to have a
+  third model review finished work in chat and `-p`. The lead checks its findings
+  before you see the answer. The default depth is `context`: the critic gets the
+  goal, the redacted diff with surrounding code, the commands and how they ended,
+  and the lead's draft answer. Command output is sent only for read-only commands
+  that name permitted files. Use `--critic-depth diff` to send only the goal and
+  the redacted diff. The critic is off by default.
 - Use `fusor -p PROMPT --resume ID` to continue a session unattended. The
   launch lists the roles and destinations before any waiting task restarts.
 - A sidekick can edit in a trusted folder without a repository or before

@@ -211,6 +211,7 @@ mod tests {
         let ignore =
             SessionIgnore::load(&paths.project_root, &paths.fusor_dir, None, None).unwrap();
         let critic = Client {
+            depth: fusor_protocol::critic::Depth::Diff,
             provider: Arc::new(FakeProvider::new(vec![end(
                 r#"{"findings":[{"path":"new.txt","line":1,"severity":"major","problem":"Wrong value."}]}"#,
             )])),

@@ -1,7 +1,7 @@
 //! Output and status are supplied independently. No command runs here.
 use super::*;
 
-const WITHHELD: &str = "Output withheld: not a read-only command.";
+const WITHHELD: &str = "Output withheld.";
 const OUTPUT: &str = "sensitive program output\nexit 99";
 
 fn check(f: &Fixture, command: &str) -> Prepared {
@@ -452,4 +452,51 @@ fn one_missing_or_retimed_operand_withholds_the_whole_result() {
         .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .unwrap();
     assert!(!visible(&unchanged));
+}
+
+#[test]
+fn a_gate_can_never_use_reader_output_even_with_a_matching_operand_record() {
+    let f = Fixture::new();
+    fs::write(f.root().join("input"), OUTPUT).unwrap();
+    let command = "cat input";
+    let invocation = f.invocation(command, f.root());
+    let input = command_review(
+        &f,
+        &[Command {
+            invocation: Some(&invocation),
+            cwd: f.root(),
+            command,
+            status: CommandStatus::Gate(fusor_protocol::task::CheckOutcome::Pass),
+            output: OUTPUT,
+        }],
+    );
+    assert!(body(&input).contains(command));
+    assert!(body(&input).contains("gate passed") && body(&input).contains("Output withheld"));
+    assert!(!body(&input).contains("sensitive program output"));
+}
+
+#[test]
+fn every_gate_outcome_reaches_the_critic_beside_its_own_command() {
+    use fusor_protocol::task::CheckOutcome::*;
+    let f = Fixture::new();
+    let outcomes = [
+        (Pass, "gate passed (exit 0)"),
+        (Fail, "gate failed"),
+        (Timeout, "gate timed out"),
+        (Infra, "gate infrastructure error"),
+        (Flaky, "gate flaky"),
+    ];
+    let commands = outcomes.map(|(outcome, _)| Command {
+        invocation: None,
+        cwd: f.root(),
+        command: "make check",
+        status: CommandStatus::Gate(outcome),
+        output: OUTPUT,
+    });
+    let input = command_review(&f, &commands);
+    for (i, (_, label)) in outcomes.iter().enumerate() {
+        let title = format!("/commands/{}\nOutput withheld.\n{label}\n", i + 1);
+        assert!(body(&input).contains(&title), "{}", body(&input));
+    }
+    assert!(!body(&input).contains("sensitive program output"));
 }

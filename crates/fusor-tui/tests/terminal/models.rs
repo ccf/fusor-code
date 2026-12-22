@@ -120,29 +120,48 @@ fn astra_starts_a_solo_chat_by_id_or_alias() {
     }
 }
 
-#[test]
-fn a_trusted_repository_critic_requires_diff_until_context_is_available() {
-    let home = Rig::home(false, vec![]);
+fn with_repository_critic(lead: Vec<Value>, path: &str, extra: &[&str]) -> Rig {
+    let home = Rig::home(false, lead);
     trust::commit(&home);
-    let project = home.path().join("project");
-    let dir = project.join(".fusor");
+    let dir = home.path().join("project/.fusor");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
-    let mut rig = Rig::bare_fresh(
-        home,
-        &project,
-        &["--trust", "--model", "opus", "--no-delegate"],
-        &[KEY, ("OPENAI_API_KEY", "sk-FAKE-openai")],
-        "Context review is not available yet. Use --critic-depth diff.",
+    let critic = home.path().join("critic.json");
+    let finding = json!({"findings":[{"path":path, "line":1,
+        "severity":"major", "problem":"Returns an expired entry."}]});
+    fs::write(
+        &critic,
+        serde_json::to_vec(&(false, vec![reply(&finding.to_string())])).unwrap(),
+    )
+    .unwrap();
+    let rig = repository_chat(
+        &home,
+        &[&["--model", "opus", "--no-delegate"][..], extra].concat(),
+        &[
+            KEY,
+            ("OPENAI_API_KEY", "sk-FAKE-openai"),
+            ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
+        ],
     );
-    rig.wait_for_exit(2);
-    rig.assert_no_chat();
-    let (before, _) = rig
-        .output
-        .split_once("Context review is not available yet. Use --critic-depth diff.")
-        .unwrap();
-    assert!(before.contains("Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key"));
-    assert!(before.contains("sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"));
+    rig.assert_launch_row("Critic GPT-6.3 Astra .fusor/settings.json OpenAI API key");
+    rig.assert_launch_row("sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)");
+    rig
+}
+
+#[test]
+fn a_trusted_repository_critic_reviews_a_draft_by_default() {
+    let mut rig = with_repository_critic(
+        vec![reply("private first draft"), reply("Corrected answer.")],
+        "/draft",
+        &[],
+    );
+    rig.send("/status\r");
+    rig.see("Critic: GPT-6.3 Astra · OpenAI API key · context");
+    rig.send("hello\r");
+    rig.see("Corrected answer.");
+    rig.see(READY);
+    assert!(!rig.output.contains("private first draft"));
+    rig.quit();
 }
 
 #[test]
@@ -151,45 +170,21 @@ fn a_solo_critic_reviews_the_edit_before_the_answer_reaches_chat() {
         json!({"type":"tool_use", "id":id, "name":"Bash",
         "input":{"command":format!("echo {value} > expiry.txt")}})
     };
-    let home = Rig::home(
-        false,
+    let mut rig = with_repository_critic(
         vec![
             edit("write", "expired"),
             reply("private first draft"),
             edit("fix", "fixed"),
             reply("Checked the fix."),
         ],
-    );
-    trust::commit(&home);
-    let dir = home.path().join("project/.fusor");
-    fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
-    let critic = home.path().join("critic.json");
-    let finding = json!({"findings":[{"path":"expiry.txt", "line":1,
-        "severity":"major", "problem":"Returns an expired entry."}]});
-    fs::write(
-        &critic,
-        serde_json::to_vec(&(false, vec![reply(&finding.to_string())])).unwrap(),
-    )
-    .unwrap();
-    let mut rig = repository_chat(
-        &home,
+        "expiry.txt",
         &[
-            "--model",
-            "opus",
-            "--no-delegate",
             "--critic-depth",
             "diff",
             "--permission-mode",
             "bypassPermissions",
         ],
-        &[
-            KEY,
-            ("OPENAI_API_KEY", "sk-FAKE-openai"),
-            ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
-        ],
     );
-    rig.assert_launch_row("Critic GPT-6.3 Astra .fusor/settings.json OpenAI API key");
     rig.send("Fix the expiry check.\r");
     rig.see("Checked the fix.");
     rig.see(READY);

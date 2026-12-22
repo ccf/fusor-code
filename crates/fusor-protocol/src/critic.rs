@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-use crate::task::{GitSha, TaskId};
+use crate::journal::LandingId;
+use crate::task::{CheckOutcome, GitSha, TaskId};
 use crate::{Access, BlobRef, Effort, ModelRef};
 
 /// A retry keeps the same key, as does a task taken over by the lead.
@@ -97,6 +99,70 @@ impl Default for Limits {
     }
 }
 
+/// Recorded independently of output. Never infer an outcome from text
+/// supplied by a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandStatus {
+    Exit(i32),
+    Signal(i32),
+    TimedOut,
+    Interrupted,
+    Gate(CheckOutcome),
+}
+
+impl fmt::Display for CommandStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exit(code) => write!(f, "exit {code}"),
+            Self::Signal(signal) => write!(f, "signal {signal}"),
+            Self::TimedOut => f.write_str("timed out"),
+            Self::Interrupted => f.write_str("interrupted"),
+            Self::Gate(outcome) => f.write_str(match outcome {
+                CheckOutcome::Pass => "gate passed (exit 0)",
+                CheckOutcome::Fail => "gate failed",
+                CheckOutcome::Timeout => "gate timed out",
+                CheckOutcome::Infra => "gate infrastructure error",
+                CheckOutcome::Flaky => "gate flaky",
+            }),
+        }
+    }
+}
+
+/// Last landing and the number of its writes that reached the project.
+pub type LandingMark = (LandingId, usize);
+
+/// A tool call as a later review sees it. Never holds output, and never
+/// allows a file to be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Call {
+    Command(Ran),
+    /// A direct edit in the project, or in the checkout of a takeover.
+    Edited(Option<TaskId>),
+    /// No command ran, or an edit was made elsewhere.
+    Unrelated,
+}
+
+/// How a command ran. The logged call holds its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ran {
+    pub status: CommandStatus,
+    pub cwd: PathBuf,
+    /// The takeover it belongs to. Otherwise it belongs to the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+    /// Takeovers it may belong to, when it cannot be given to just one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched: Vec<TaskId>,
+    /// It names a file in the reviewed tree that it writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes: bool,
+    /// The project's latest landing when the command started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<LandingMark>,
+}
+
 /// Private inputs are never tool-result pointers. Compare the unframed
 /// content on recovery, and just the evidence when checking for a fix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,10 +182,17 @@ pub struct Request {
     pub route: String,
     pub access: Access,
     pub omissions: String,
+    /// The review did not cover everything. A resume cannot always tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     pub instructions: BlobRef,
     pub message: BlobRef,
     pub content_sha256: String,
     pub evidence_sha256: String,
+    /// One digest for each distinct command and status, so that a resume
+    /// which lost some commands can still be compared with this round.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub checks: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

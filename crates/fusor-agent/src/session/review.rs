@@ -136,7 +136,7 @@ impl Session {
             && self.reviews.disabled().is_none()
         {
             let deadline = client.deadline();
-            decision = self.check_proposal(work, client, deadline).await;
+            decision = self.check_proposal(work, client, deadline, message).await;
         }
         let mut check = matches!(decision, AnswerReview::Check);
         if !progress
@@ -193,6 +193,7 @@ impl Session {
         work: Work,
         client: Arc<Client>,
         deadline: Instant,
+        message: &Message,
     ) -> AnswerReview {
         if same_model(&client.model, &self.cfg.model) {
             self.skip_review(work, "The lead cannot review its own work.");
@@ -206,6 +207,10 @@ impl Session {
         // or send anything, even if it finishes after timeout or cancellation.
         let prices = self.switch.prices.clone();
         let nonces = self.reviews.nonces();
+        let draft = match client.depth {
+            Depth::Context => message_text(message),
+            Depth::Diff => String::new(),
+        };
         let config = client.clone();
         let pack = move |proposal: changes::Proposal<'_>| {
             let revision = match &proposal.revision {
@@ -217,7 +222,7 @@ impl Session {
                 prices: &prices,
                 instructions: &critic::instructions(config.limits.reply),
                 context_percent: config.context_percent,
-                depth: Depth::Diff,
+                depth: config.depth,
                 policy: proposal.policy,
                 ignore: &config.ignore,
                 scanner: proposal.scanner,
@@ -226,7 +231,11 @@ impl Session {
             .prepare_excluding(
                 proposal.goal,
                 proposal.revision,
-                Context::default(),
+                Context {
+                    draft: &draft,
+                    commands: proposal.commands,
+                },
+                proposal.gaps,
                 proposal.landed,
             );
             (revision, input)

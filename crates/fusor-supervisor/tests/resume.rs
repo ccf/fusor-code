@@ -331,10 +331,18 @@ mod resume {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_rewraps_unseen_critic_findings_only_for_the_same_inputs() {
-        for changed in [false, true] {
+        use fusor_protocol::critic::Depth;
+
+        for (critic_depth, changed) in [
+            (Depth::Diff, false),
+            (Depth::Diff, true),
+            (Depth::Context, false),
+            (Depth::Context, true),
+        ] {
             let critic = critic_provider(&[DONE_ISSUE]);
             let options = || Opts {
                 critic: Some(critic.clone()),
+                critic_depth,
                 ..Opts::default()
             };
             let h = H::new(options()).await;
@@ -352,8 +360,14 @@ mod resume {
                 |journal| {
                     if changed {
                         for record in journal {
-                            if let J::TaskClaimed { brief, .. } = &mut record.entry {
-                                brief.goal = "a different goal".into();
+                            match (&mut record.entry, critic_depth) {
+                                (J::TaskClaimed { brief, .. }, Depth::Diff) => {
+                                    brief.goal = "a different goal".into();
+                                }
+                                (J::CriticPending { result, .. }, Depth::Context) => {
+                                    result.checks.clear();
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1359,6 +1373,549 @@ mod resume {
                 Some(&commit),
                 "{name}"
             );
+        }
+    }
+
+    /// Keep the lead's log through the last matching record, as if Fusor had
+    /// stopped there.
+    fn stop_log_after(h: &H, matching: impl Fn(&serde_json::Value) -> bool) {
+        let path = h.repo.store.log_path(h.lead.id());
+        let log = fs::read_to_string(&path).unwrap();
+        let rows: Vec<_> = log.lines().collect();
+        let last = rows
+            .iter()
+            .rposition(|row| {
+                matching(&serde_json::from_str::<serde_json::Value>(row).unwrap()["event"])
+            })
+            .unwrap();
+        assert!(last + 1 < rows.len());
+        fs::write(path, rows[..=last].join("\n") + "\n").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_landing_dates_the_checks_before_it_live_and_after_resume() {
+        let critic = critic_provider(&[NO_ISSUES, NO_ISSUES, NO_ISSUES]);
+        let options = || Opts {
+            critic: Some(critic.clone()),
+            critic_depth: fusor_protocol::critic::Depth::Context,
+            ..Opts::default()
+        };
+        let h = H::new(options()).await;
+        h.router.sidekick("t1", writes_done("done"));
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        h.next_events().await.unwrap();
+        let accept = json!({"action":"accept","task":"t1"});
+        assert!(!h.tool("TaskReview", accept).await.is_error);
+        h.until_state_within(1, S::Merged, 90).await;
+        until(|| h.sup.merging_for_tests().is_none()).await;
+        // The merge lands in the project after the first call.
+        h.router.lead_script(vec![
+            call("early", "Bash", json!({"command":"test -f done.txt"})),
+            call("late", "Bash", json!({"command":"test -s done.txt"})),
+            end("checked"),
+        ]);
+        h.run_lead("Check the work").await;
+        assert_eq!(h.sup.landings().list()[0].state, LandingState::Landed);
+        let check = |sent: String| {
+            let (early, late) = sent.split_once("/commands/2").unwrap();
+            let label = "This result predates later edits.";
+            assert!(early.contains("exit 1") && early.contains(label), "{sent}");
+            assert!(late.contains("exit 0") && !late.contains(label), "{sent}");
+        };
+        assert_eq!(critic.requests().len(), 2);
+        check(request_text(&critic.requests()[1]));
+
+        h.sup.end_run(RunEnd::Quit).await;
+        stop_log_after(&h, |event| {
+            event["type"] == "tool_result" && event["id"] == "early"
+        });
+        let h = resume_with_opts(h, true, |_| {}, options()).await;
+        h.router.lead_script(vec![
+            call("late", "Bash", json!({"command":"test -s done.txt"})),
+            end("checked"),
+            end("checked"),
+        ]);
+        let mut lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        lead.run(
+            "continue".into(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(critic.requests().len(), 3);
+        check(request_text(&critic.requests()[2]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn undelivered_context_advice_survives_a_resume_that_has_no_output() {
+        // The finding cites a line of output. An empty report still has to
+        // tell the lead that the output it covered was cut.
+        let finding = r#"{"findings":[{"path":"/commands/1","line":2,"severity":"major","problem":"Missing timestamp"}]}"#;
+        let cut = "/commands/1 output was cut by the tool.";
+        for (reply, file, text, advice, changed) in [
+            (finding, "README.md", "hello", "Missing timestamp", false),
+            (finding, "README.md", "hello", "Missing timestamp", true),
+            (NO_ISSUES, "long.txt", "a row", cut, false),
+        ] {
+            let critic = critic_provider(&[reply]);
+            let options = || Opts {
+                critic: Some(critic.clone()),
+                critic_depth: fusor_protocol::critic::Depth::Context,
+                ..Opts::default()
+            };
+            let h = H::new(options()).await;
+            fs::write(h.repo.user.join("long.txt"), "a row\n".repeat(10_000)).unwrap();
+            h.router.sidekick(
+                "t1",
+                vec![call(
+                    "r",
+                    "Report",
+                    json!({
+                        "claimed_status":"blocked", "findings":[],
+                        "open_questions":["when?"], "notes":"stuck"
+                    }),
+                )],
+            );
+            let step = h.add_step("write done.txt").await;
+            assert!(!h.start(&step, &done_brief()).await.is_error);
+            h.next_events().await.unwrap();
+            let dir = h.task_dir(1).join("work");
+            let finish = || {
+                call(
+                    "finish",
+                    "TaskReview",
+                    json!({"action":"finish_takeover","task":"t1"}),
+                )
+            };
+            let skip = || call("skip", "TaskReview", json!({"action":"skip_critic"}));
+            h.router.lead_script(vec![
+                call(
+                    "take",
+                    "TaskReview",
+                    json!({"action":"take_over","task":"t1"}),
+                ),
+                call(
+                    "show",
+                    "Bash",
+                    json!({"command":format!("cat {}/{file}", dir.display())}),
+                ),
+                finish(),
+                skip(),
+                end("waiting"),
+                end("later"),
+            ]);
+            h.run_lead("inspect the task").await;
+            assert_eq!(critic.requests().len(), 1);
+            assert!(request_text(&critic.requests()[0]).contains(&format!("2 {text}")));
+            assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+            stop_log_after(&h, |event| event["type"] == "critic_finished");
+            let h = resume_with_opts(h, true, |_| {}, options()).await;
+            if changed {
+                fs::write(dir.join("done.txt"), "done\n").unwrap();
+            }
+            let lead = h
+                .router
+                .lead_script(vec![finish(), skip(), end("working"), end("done")]);
+            let mut session = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+            session
+                .run(
+                    "finish the task".into(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(critic.requests().len(), 1);
+            let sent = request_text(lead.requests().last().unwrap());
+            assert_eq!(sent.contains(advice), !changed, "{sent}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mid_takeover_resume_keeps_commands_and_statuses_but_never_replays_output() {
+        for (plain, missing) in [(false, false), (true, false), (true, true)] {
+            let critic = critic_provider(&[NO_ISSUES]);
+            let options = || Opts {
+                critic: Some(critic.clone()),
+                critic_depth: fusor_protocol::critic::Depth::Context,
+                ..Opts::default()
+            };
+            let h = if plain {
+                H::folder(options(), false).await
+            } else {
+                H::new(options()).await
+            };
+            let private = "task_private";
+            fs::write(h.repo.user.join("restricted.txt"), private).unwrap();
+            h.router.sidekick("t1", vec![call("r", "Report", json!({
+                "claimed_status":"blocked", "findings":[], "open_questions":["when?"], "notes":"stuck"
+            }))]);
+            let mut brief = done_brief();
+            brief.capabilities.deny.push("Read(/restricted.txt)".into());
+            let step = h.add_step("write done.txt").await;
+            assert!(!h.start(&step, &brief).await.is_error);
+            h.next_events().await.unwrap();
+            let dir = h.task_dir(1).join("work");
+            let skip = || call("skip", "TaskReview", json!({"action":"skip_critic"}));
+            let first = h.router.lead_script(vec![
+                call(
+                    "take",
+                    "TaskReview",
+                    json!({"action":"take_over","task":"t1"}),
+                ),
+                call(
+                    "read",
+                    "Bash",
+                    json!({"command":format!("cat {}/restricted.txt",dir.display())}),
+                ),
+                call(
+                    "show",
+                    "Bash",
+                    json!({"command":format!("cat {}/README.md",dir.display())}),
+                ),
+                call(
+                    "fail",
+                    "Bash",
+                    json!({"command":format!("cd {} && exit 17",dir.display())}),
+                ),
+                skip(),
+                end("waiting"),
+                end("later"),
+            ]);
+            h.run_lead("inspect the task").await;
+            let log = request_text(first.requests().last().unwrap());
+            assert!(
+                log.contains(private) && log.contains("hello") && log.contains("exit code: 17")
+            );
+            assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+            assert!(critic.requests().is_empty());
+            assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+            if missing {
+                let path = h.repo.store.log_path(h.lead.id());
+                let log = fs::read_to_string(&path).unwrap();
+                let record = r#""type":"critic_call","id":"show""#;
+                let kept = log.replace(record, r#""type":"critic_call","id":"another""#);
+                assert_ne!(kept, log);
+                fs::write(path, kept).unwrap();
+            }
+            let h = resume_with_opts(h, true, |_| {}, options()).await;
+            assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+            h.router.lead_script(vec![
+                call(
+                    "repeat",
+                    "Bash",
+                    json!({"command":format!("cd {} && true again",dir.display())}),
+                ),
+                call(
+                    "finish",
+                    "TaskReview",
+                    json!({"action":"finish_takeover","task":"t1"}),
+                ),
+                skip(),
+                end("working"),
+                end("done"),
+            ]);
+            let mut lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+            lead.run(
+                "finish the task".into(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(critic.requests().len(), 1);
+            let sent = request_text(&critic.requests()[0]);
+            for required in [
+                "/commands/1",
+                "/commands/2",
+                "exit 0",
+                "exit 17",
+                "Output withheld",
+            ] {
+                assert!(sent.contains(required), "{required}: {sent}");
+            }
+            let notice = "Commands run before this resume are not included.";
+            assert_eq!(sent.contains(notice), missing, "{sent}");
+            assert_eq!(sent.contains("README.md"), !missing, "{sent}");
+            assert!(sent.contains("cat [withheld]"), "{sent}");
+            assert_eq!(sent.contains("/commands/4"), !missing, "{sent}");
+            for forbidden in [private, "hello", "restricted.txt"] {
+                assert!(!sent.contains(forbidden), "{sent}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_takeover_check_still_predates_a_later_edit_after_resume() {
+        let critic = critic_provider(&[NO_ISSUES]);
+        let options = || Opts {
+            critic: Some(critic.clone()),
+            critic_depth: fusor_protocol::critic::Depth::Context,
+            ..Opts::default()
+        };
+        let h = H::new(options()).await;
+        h.router.sidekick(
+            "t1",
+            vec![call(
+                "r",
+                "Report",
+                json!({
+                    "claimed_status":"blocked", "findings":[],
+                    "open_questions":["when?"], "notes":"stuck"
+                }),
+            )],
+        );
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        h.next_events().await.unwrap();
+        let dir = h.task_dir(1).join("work");
+        let skip = || call("skip", "TaskReview", json!({"action":"skip_critic"}));
+        let run = |id: &str, exit: u8| {
+            let command = format!("cd {} && exit {exit}", dir.display());
+            call(id, "Bash", json!({"command":command}))
+        };
+        h.router.lead_script(vec![
+            call(
+                "take",
+                "TaskReview",
+                json!({"action":"take_over","task":"t1"}),
+            ),
+            run("early", 17),
+            call(
+                "edit",
+                "Write",
+                json!({"file_path":dir.join("done.txt"),"content":"done\n"}),
+            ),
+            run("late", 18),
+            // Nothing in this line can be matched to the checkout.
+            call(
+                "unreadable",
+                "Bash",
+                json!({"command":format!("cd {} && diff <(true) <(true)", dir.display())}),
+            ),
+            skip(),
+            end("waiting"),
+            end("later"),
+        ]);
+        h.run_lead("inspect the task").await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        let h = resume_with_opts(h, true, |_| {}, options()).await;
+        h.router.lead_script(vec![
+            call(
+                "finish",
+                "TaskReview",
+                json!({"action":"finish_takeover","task":"t1"}),
+            ),
+            skip(),
+            end("working"),
+            end("done"),
+        ]);
+        let mut lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        lead.run(
+            "finish the task".into(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(critic.requests().len(), 1);
+        let sent = request_text(&critic.requests()[0]);
+        let (early, late) = sent.split_once("/commands/2").unwrap();
+        let label = "This result predates later edits.";
+        assert!(early.contains("exit 17") && early.contains(label), "{sent}");
+        assert!(late.contains("exit 18") && !late.contains(label), "{sent}");
+        assert!(
+            sent.contains("Some commands could not be matched to this task"),
+            "{sent}"
+        );
+        assert!(!sent.contains("before this resume"), "{sent}");
+    }
+
+    fn context_options(critic: &Arc<fusor_agent::FakeProvider>) -> Opts {
+        Opts {
+            critic: Some(critic.clone()),
+            critic_depth: fusor_protocol::critic::Depth::Context,
+            ..Opts::default()
+        }
+    }
+
+    /// Start a task whose sidekick needs the lead.
+    async fn blocked_edit(h: &H, task: &str) {
+        let blocked = json!({
+            "claimed_status":"blocked", "findings":[], "open_questions":["when?"], "notes":"stuck"
+        });
+        h.router.sidekick(task, vec![call("r", "Report", blocked)]);
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        h.next_events().await.unwrap();
+    }
+
+    type Turn = Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError>;
+
+    /// Finish the takeover of a task, after one more check if there is one.
+    fn finish_script(task: &str, check: Option<Turn>) -> Vec<Turn> {
+        let mut script: Vec<_> = check.into_iter().collect();
+        script.extend([
+            call(
+                "finish",
+                "TaskReview",
+                json!({"action":"finish_takeover","task":task}),
+            ),
+            call("skip", "TaskReview", json!({"action":"skip_critic"})),
+            end("working"),
+            end("done"),
+        ]);
+        script
+    }
+
+    async fn go_on(mut lead: Session) {
+        lead.run(
+            "finish the task".into(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_takeover_command_is_reviewed_live_and_after_a_resume() {
+        use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, TurnInterrupt, TurnOutcome};
+        use tokio_util::sync::CancellationToken;
+
+        struct Continue;
+        #[async_trait::async_trait]
+        impl Inbox for Continue {
+            async fn at_safe_point(&self) -> SafePoint {
+                SafePoint::default()
+            }
+            async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+                (why == Pause::Interrupted).then(|| vec![LeadEvent::human("finish the task")])
+            }
+        }
+        for resumed in [false, true] {
+            let critic = critic_provider(&[NO_ISSUES]);
+            let h = H::new(context_options(&critic)).await;
+            blocked_edit(&h, "t1").await;
+            let dir = h.task_dir(1).join("work");
+            let run = |id: &str, command: &str| {
+                let command = format!("cd {} && {command}", dir.display());
+                call(id, "Bash", json!({"command":command}))
+            };
+            let take = json!({"action":"take_over","task":"t1"});
+            assert!(!h.tool("TaskReview", take).await.is_error);
+            let mut script = vec![
+                run("early", "exit 17"),
+                run("edit", "echo partial > done.txt && sleep 60"),
+            ];
+            let mut rest = finish_script("t1", Some(run("late", "exit 18")));
+            if !resumed {
+                script.append(&mut rest);
+            }
+            h.router.lead_script(script);
+            let (cancel, interrupt) = (CancellationToken::new(), Arc::new(TurnInterrupt::new()));
+            let mut deps = h.lead_deps(None);
+            deps.interrupt = Some(interrupt.clone());
+            deps.inbox = Some(Arc::new(Continue));
+            let mut lead = Session::new(deps, lead_cfg()).unwrap();
+            let written = dir.join("done.txt");
+            let (outcome, ()) =
+                tokio::join!(lead.run("work on it".into(), cancel.clone()), async {
+                    until(|| fs::read(&written).is_ok_and(|t| !t.is_empty())).await;
+                    if resumed {
+                        cancel.cancel();
+                    } else {
+                        interrupt.fire();
+                    }
+                });
+            drop(lead);
+            assert_eq!(outcome == TurnOutcome::Interrupted, resumed, "{outcome:?}");
+            let _h = if resumed {
+                assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+                let h = resume_with_opts(h, true, |_| {}, context_options(&critic)).await;
+                h.router.lead_script(rest);
+                go_on(Session::resume(h.lead_deps(None), lead_cfg()).unwrap()).await;
+                h
+            } else {
+                h
+            };
+            assert_eq!(critic.requests().len(), 1);
+            let sent = request_text(&critic.requests()[0]);
+            assert!(sent.contains("+partial"), "{sent}");
+            let (early, rest) = sent.split_once("/commands/2").unwrap();
+            let (edit, late) = rest.split_once("/commands/3").unwrap();
+            let label = "This result predates later edits.";
+            assert!(early.contains("exit 17") && early.contains(label), "{sent}");
+            assert!(
+                edit.contains("sleep 60") && edit.contains("interrupted"),
+                "{sent}"
+            );
+            assert!(late.contains("exit 18"), "{sent}");
+            assert!(!rest.contains(label), "{sent}");
+            assert!(!sent.contains("are not included"), "{sent}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_landing_in_the_project_does_not_date_the_checks_of_a_takeover() {
+        for resumed in [false, true] {
+            let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+            let h = H::new(context_options(&critic)).await;
+            blocked_edit(&h, "t1").await;
+            h.router.sidekick("t2", writes_done("done"));
+            let step = h.add_step("write done.txt").await;
+            assert!(!h.start(&step, &done_brief()).await.is_error);
+            h.next_events().await.unwrap();
+            let accept = json!({"action":"accept","task":"t2"});
+            assert!(!h.tool("TaskReview", accept).await.is_error);
+            h.until_state_within(2, S::Merged, 90).await;
+            until(|| h.sup.merging_for_tests().is_none()).await;
+            let take = json!({"action":"take_over","task":"t1"});
+            assert!(!h.tool("TaskReview", take).await.is_error);
+            let dir = h.task_dir(1).join("work");
+            let run = |id: &str, exit: u8| {
+                let command = format!("cd {} && exit {exit}", dir.display());
+                call(id, "Bash", json!({"command":command}))
+            };
+            // The merge lands in the project after the first call.
+            let mut script = vec![run("early", 17), run("late", 18)];
+            if resumed {
+                script.extend([
+                    call("skip", "TaskReview", json!({"action":"skip_critic"})),
+                    end("waiting"),
+                    end("later"),
+                ]);
+            } else {
+                script.extend(finish_script("t1", None));
+            }
+            h.router.lead_script(script);
+            h.run_lead("check the task").await;
+            assert_eq!(h.sup.landings().list()[0].state, LandingState::Landed);
+            let marks: Vec<_> = h
+                .repo
+                .store
+                .read_log(h.lead.id())
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| match r.event {
+                    fusor_protocol::LogEvent::CriticCall {
+                        call: fusor_protocol::critic::Call::Command(ran),
+                        ..
+                    } => Some(ran.landed),
+                    _ => None,
+                })
+                .collect();
+            assert_ne!(marks[0], marks[1]);
+            let _h = if resumed {
+                assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+                let h = resume_with_opts(h, true, |_| {}, context_options(&critic)).await;
+                h.router.lead_script(finish_script("t1", None));
+                go_on(Session::resume(h.lead_deps(None), lead_cfg()).unwrap()).await;
+                h
+            } else {
+                h
+            };
+            // The first request reviewed t2.
+            assert_eq!(critic.requests().len(), 2);
+            let sent = request_text(&critic.requests()[1]);
+            assert!(
+                sent.contains("exit 17") && sent.contains("exit 18"),
+                "{sent}"
+            );
+            assert!(!sent.contains("predates later edits"), "{sent}");
         }
     }
 

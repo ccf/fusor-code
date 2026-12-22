@@ -248,10 +248,12 @@ fn critic_attempts_are_separate_on_a_shared_model_even_across_a_payer_change() {
                         route: "openai".into(),
                         access: if paid { Access::Metered } else { Access::Plan },
                         omissions: String::new(),
+                        partial: false,
                         instructions: prefix("b"),
                         message: prefix("c"),
                         content_sha256: "c".repeat(64),
                         evidence_sha256: "d".repeat(64),
+                        checks: Default::default(),
                     }),
                 },
             ));

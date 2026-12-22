@@ -1372,15 +1372,6 @@ async fn assemble(
         }
         stop(reason)
     })?;
-    if critic.selected.is_some() && critic.controls.depth == crate::headless::CriticDepth::Context {
-        show_roles(
-            &role_lines(&models, Some(&critic), paths, &selection, &scanner),
-            print,
-        );
-        return Err(stop(
-            "Context review is not available yet. Use --critic-depth diff.".into(),
-        ));
-    }
     // Resolve the two effort requests separately. Provider builders apply each model's clamp.
     let (profile, level_name) = run_profile(
         args.level,
@@ -1690,6 +1681,7 @@ async fn assemble(
                 .map_err(|e| stop(e.to_string()))?,
             model: model.clone(),
             ignore: fusorignore.clone(),
+            depth: critic.depth(),
             context_percent: critic.controls.context_percent,
             limits: fusor_protocol::critic::Limits {
                 timeout_seconds: critic.controls.timeout.as_secs(),
@@ -4303,14 +4295,7 @@ pub(crate) mod tests {
             r#"{"critic":{"model":"astra"}}"#,
         )
         .unwrap();
-        let flags = args(&[
-            "--model",
-            "opus",
-            "--no-delegate",
-            "--trust",
-            "--critic-depth",
-            "diff",
-        ]);
+        let flags = args(&["--model", "opus", "--no-delegate", "--trust"]);
         for resume in [None, Some(id)] {
             let mut p = f.process();
             p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
@@ -4384,12 +4369,14 @@ pub(crate) mod tests {
                 .all(|r| !matches!(r.event, fusor_protocol::LogEvent::CriticChanged { .. }))
         );
         let flags = args(&["--trust", "--no-delegate"]);
-        assert_eq!(
-            prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
-                .await
-                .err(),
-            Some(exit::USAGE)
-        );
+        let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        let critic = run.critic.active().unwrap();
+        assert_eq!(critic.model.model, "claude-fable-5-2");
+        assert_eq!(critic.source, ".fusor/settings.json");
+        assert_eq!(critic.depth, fusor_protocol::critic::Depth::Context);
+        run.cancel.cancel();
         assert_eq!(store.read_log(&id).unwrap(), before);
     }
 
@@ -4442,12 +4429,14 @@ pub(crate) mod tests {
             "--settings",
             ".fusor/settings.json",
         ]);
-        assert_eq!(
-            prepare_resuming(f.process(), &flags, mode, Some(id))
-                .await
-                .err(),
-            Some(exit::USAGE)
-        );
+        let run = prepare_resuming(f.process(), &flags, mode, Some(id))
+            .await
+            .unwrap();
+        let critic = run.critic.active().unwrap();
+        assert_eq!(critic.model.model, "claude-fable-5-2");
+        assert_eq!(critic.source, "--settings .fusor/settings.json");
+        assert_eq!(critic.depth, Depth::Context);
+        run.cancel.cancel();
         assert_eq!(store.read_log(&id).unwrap(), log);
         assert_eq!(store.sessions().unwrap().sessions.len(), 1);
     }

@@ -26,7 +26,7 @@ Options:
       --critic-model <ID>
           Choose a critic by alias, provider:model, auto or none (default)
       --critic-depth <CRITIC_DEPTH>
-          Use diff to review the goal and redacted diff. The default context depth is not available yet [possible values: context, diff]
+          Use diff to review only the goal and redacted diff. The default context depth adds surrounding code, commands, eligible output and the draft [possible values: context, diff]
       --critic-timeout-seconds <CRITIC_TIMEOUT_SECONDS>
           Seconds per round, including any retry
       --critic-context-percent <CRITIC_CONTEXT_PERCENT>

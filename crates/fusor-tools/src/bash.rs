@@ -22,7 +22,7 @@ use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::time::{Sleep, sleep};
 
-use crate::cap::{Captured, cap_output};
+use crate::cap::{Captured, cap_observed};
 use crate::env::child_env;
 use crate::process::{Running, alive};
 use crate::review::{BashInvocation, CommandStatus, RecordedCommand};
@@ -418,7 +418,7 @@ fn expand(w: &str, env: &std::collections::BTreeMap<String, String>) -> String {
 }
 
 /// `p` with `.` and `..` removed lexically.
-fn normalize(p: &Path) -> PathBuf {
+pub fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -560,6 +560,11 @@ impl Tool for Bash {
                     } else {
                         out.content.push_str(&note);
                     }
+                }
+                if let Some(recording) = &ctx.bash_recording
+                    && let Some(record) = lock(&recording.completed).as_mut()
+                {
+                    crate::cap::recap(record, &out, ctx.cap_chars);
                 }
                 out
             }
@@ -757,6 +762,15 @@ async fn run(
         .as_ref()
         .map(|recording| BashInvocation::capture(command, &cwd, &recording.policy));
     let mut child = cmd.spawn()?;
+    // The caller can drop this call at any await below. The command has
+    // already started then and may have changed files.
+    if let Some((recording, invocation)) = ctx.bash_recording.as_ref().zip(invocation) {
+        *lock(&recording.completed) = Some(RecordedCommand {
+            invocation,
+            status: CommandStatus::Interrupted,
+            output: String::new(),
+        });
+    }
     // The command holds the pipe's write ends; drop them so end of file comes when the
     // command's processes close theirs.
     drop(cmd);
@@ -853,6 +867,23 @@ async fn run(
         }
     }
 
+    let mut record = ctx
+        .bash_recording
+        .as_ref()
+        .and_then(|recording| lock(&recording.completed).take());
+    if let Some(record) = &mut record {
+        record.status = match end {
+            End::TimedOut => CommandStatus::TimedOut,
+            End::Cancelled => CommandStatus::Interrupted,
+            End::Finished | End::Lingering => status
+                .and_then(|s| {
+                    s.code()
+                        .map(CommandStatus::Exit)
+                        .or_else(|| s.signal().map(CommandStatus::Signal))
+                })
+                .unwrap_or(CommandStatus::Interrupted),
+        };
+    }
     let mut out = if let Some(book) = &ctx.evidence {
         captured.end_redaction()?;
         let mut sample = crate::evidence::Sample::command(
@@ -866,39 +897,33 @@ async fn run(
                 .omissions
                 .push("command interrupted or processes stopped".into());
         }
-        let out = crate::cap::cap_observed(
+        let out = cap_observed(
             captured,
             is_error,
             crate::evidence::body_cap(ctx.cap_chars),
             &ctx.store,
             &ctx.lock,
             Some(&mut sample),
+            None,
         );
         book.record(ctx, sample, out)
     } else if enveloped {
-        crate::takeover::command_output(ctx, captured, is_error)
+        crate::takeover::command_output(ctx, captured, is_error, record.as_mut())
     } else {
-        cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock)
+        cap_observed(
+            captured,
+            is_error,
+            ctx.cap_chars,
+            &ctx.store,
+            &ctx.lock,
+            None,
+            record.as_mut(),
+        )
     };
     // Keep the bounded output paired with the exact pre-spawn record.
     // The tool's human-readable status notes have not been appended yet.
-    if let (Some(recording), Some(invocation)) = (&ctx.bash_recording, invocation) {
-        let outcome = match end {
-            End::TimedOut => CommandStatus::TimedOut,
-            End::Cancelled => CommandStatus::Interrupted,
-            End::Finished | End::Lingering => status
-                .and_then(|s| {
-                    s.code()
-                        .map(CommandStatus::Exit)
-                        .or_else(|| s.signal().map(CommandStatus::Signal))
-                })
-                .unwrap_or(CommandStatus::Interrupted),
-        };
-        *lock(&recording.completed) = Some(RecordedCommand {
-            invocation,
-            status: outcome,
-            output: out.content.clone(),
-        });
+    if let Some(recording) = &ctx.bash_recording {
+        *lock(&recording.completed) = record;
     }
     if out.content.is_empty() && notes.is_empty() {
         out.content = "(no output)".into();

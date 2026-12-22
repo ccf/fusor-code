@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fusor_protocol::critic::{Finding, Limits, Outcome, Request, RoundKey, Work};
-use fusor_protocol::task::GitSha;
+use fusor_protocol::task::{GitSha, TaskId};
 use fusor_protocol::{Access, AgentRole, Billing, BlobRef, Effort, LogEvent, Usage};
 use fusor_provider::Destination;
 use fusor_store::{LiveLock, LogRecord, SessionStore, StoreError};
@@ -13,7 +13,7 @@ use fusor_tools::envelope::Nonces;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
-use super::{Prepared, Report};
+use super::{Observations, Prepared, Report};
 
 #[derive(Default)]
 pub(crate) struct Book {
@@ -30,6 +30,9 @@ pub(crate) struct Book {
     // TaskReview returns advice inside the action result. Carry its delivery
     // metadata alongside that result, without parsing model-visible text.
     action: Option<crate::LeadEvent>,
+    // A takeover can span lead requests, so its commands do not belong to
+    // the request that ran them.
+    pub(super) observed: HashMap<TaskId, Observations>,
 }
 
 /// The supervisor opened this run under the same lock as the lead.
@@ -164,6 +167,9 @@ impl Book {
         if !enabled && recovered.pending.is_empty() {
             return Ok(());
         }
+        if enabled {
+            recovered.restore_calls(store, lock.id(), &log, None);
+        }
         let model = self.lead.as_ref().unwrap_or(model);
         store.append(
             lock,
@@ -263,6 +269,14 @@ fn invalid(reason: &str) -> StoreError {
     StoreError::Corrupt(reason.into())
 }
 
+/// When a resume lost some commands, only a check the round did not have is
+/// a change. A missing one shows nothing.
+fn same_evidence(req: &Request, p: &Prepared) -> bool {
+    req.evidence_sha256 == p.evidence_sha256
+        && p.checks.is_subset(&req.checks)
+        && (p.checks_missing || p.checks.len() == req.checks.len())
+}
+
 impl Rounds {
     pub(crate) fn new(
         store: Arc<SessionStore>,
@@ -355,7 +369,7 @@ impl Rounds {
         })
     }
 
-    fn book(&self) -> MutexGuard<'_, Book> {
+    pub(super) fn book(&self) -> MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -458,7 +472,7 @@ impl Rounds {
             matches!(r.stage, Stage::Fixed)
                 && r.last
                     .as_ref()
-                    .is_some_and(|(_, req)| req.evidence_sha256 == p.evidence_sha256)
+                    .is_some_and(|(_, req)| same_evidence(req, p))
         })
     }
 
@@ -512,7 +526,7 @@ impl Rounds {
         let round = match (&r.stage, &r.last) {
             (Stage::Ready, None) => 1,
             (Stage::Fixed, Some((_, req)))
-                if req.key.round < r.allowance && req.evidence_sha256 != p.evidence_sha256 =>
+                if req.key.round < r.allowance && !same_evidence(req, p) =>
             {
                 req.key.round + 1
             }
@@ -552,12 +566,14 @@ impl Rounds {
             context_percent: p.context_percent,
             window: p.window,
             omissions: p.notes.clone(),
+            partial: p.partial,
             message: put(
                 &serde_json::to_vec(message).map_err(|_| invalid("invalid critic message"))?
             )?,
             instructions: put(&p.instructions)?,
             content_sha256: p.content_sha256.clone(),
             evidence_sha256: p.evidence_sha256.clone(),
+            checks: p.checks.clone(),
         });
         self.record(&mut book, LogEvent::CriticRequested { request })
             .map(Some)
@@ -709,7 +725,7 @@ impl Rounds {
             || req.key.lead_session != self.lock.id().to_string()
             || req.depth != p.depth
             || req.content_sha256 != p.content_sha256
-            || req.evidence_sha256 != p.evidence_sha256
+            || !same_evidence(req, p)
             || get(&req.instructions)? != p.instructions
         {
             return Ok(false);
@@ -776,8 +792,9 @@ impl Rounds {
             }
             Err(e) => return Err(e),
         }
-        if items.is_empty() && !p.partial {
-            // The verified input settles the ambiguity of an empty reply.
+        if items.is_empty() && !req.partial && !p.partial {
+            // The verified input settles the ambiguity of an empty reply. A
+            // resume has no output, so it cannot see that some was cut.
             // There is nothing to deliver, even on a later takeover.
             if let Some(r) = book.work.get_mut(&work) {
                 r.stage = Stage::Closed;
@@ -785,13 +802,13 @@ impl Rounds {
             return Ok(false);
         }
         let id = *id;
-        // The response was checked before logging. Redaction can lengthen
-        // a problem. Check citations and redact again against current rules
-        // without applying the original text length limit to the markers.
-        let reply = serde_json::json!({"findings":items}).to_string();
-        let mut limits = req.limits.reply;
-        limits.max_problem_chars = usize::MAX;
-        let body = match p.feedback_body(&reply, limits) {
+        // The reply was checked against the lines of its own round before
+        // logging. A resume may no longer have them. Redact it again against
+        // current rules, and report the omissions of that round.
+        let body = match p
+            .clean(items.clone())
+            .and_then(|items| p.feedback_body(items, &req.omissions))
+        {
             Ok(body) => body,
             Err(reason) => return self.withhold(&mut book, work, reason),
         };

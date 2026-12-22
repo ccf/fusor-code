@@ -1438,6 +1438,12 @@ impl Supervisor {
         let t = st.tasks.get_mut(&task).ok_or(MoveError::NoTask)?;
         t.state = s.to;
         t.counters = c.task;
+        if from == TaskState::Takeover
+            && s.to != TaskState::Takeover
+            && let Some(critic) = &self.critic
+        {
+            critic.rounds.clear_takeover_commands(task);
+        }
         // The circuit breaker counts each task taken over once, however it entered
         // Takeover and however many cycles it runs (Ruling 62).
         let taken = s.to == TaskState::Takeover && !t.taken_over;

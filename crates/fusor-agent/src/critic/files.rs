@@ -12,7 +12,7 @@ use fusor_protocol::task::{Flag, GitSha};
 use fusor_secrets::Scanner;
 use similar::{ChangeTag, TextDiff};
 
-use super::{Hidden, Review, access::Access};
+use super::{Depth, Hidden, Review, access::Access};
 use crate::changes::Revision;
 
 pub(super) struct Files {
@@ -20,6 +20,9 @@ pub(super) struct Files {
     pub hidden: Hidden,
     /// All excluded paths, even those that must not affect name scrubbing.
     pub excluded: BTreeSet<PathBuf>,
+    /// Command inputs that copy a withheld file, or that the pinned tree
+    /// lacks, so that nobody can tell.
+    pub unsafe_inputs: BTreeSet<PathBuf>,
     pub withheld: usize,
     pub copy_check_incomplete: bool,
     pub capture: usize,
@@ -30,8 +33,19 @@ pub(super) struct Files {
 pub(super) struct File {
     pub path: String,
     pub bytes: usize,
+    /// Both complete versions and their modes, for context reviews.
+    pub version: Option<String>,
     pub fact: String,
     pub hunks: Vec<Vec<Line>>,
+    // Only context reviews retain the spaces between normal diff hunks.
+    // Keep these compact, without a String allocation per unchanged line.
+    pub gaps: Vec<Gap>,
+}
+
+pub(super) struct Gap {
+    pub text: String,
+    pub first: u32,
+    pub last: u32,
 }
 
 pub(super) struct Line {
@@ -48,6 +62,8 @@ struct Excluded {
     paths: BTreeSet<PathBuf>,
     capture: BTreeSet<PathBuf>,
     oversize: BTreeSet<PathBuf>,
+    /// The files that supplied command output, until their blobs are checked.
+    inputs: BTreeSet<PathBuf>,
 }
 
 impl Excluded {
@@ -98,22 +114,34 @@ fn excluded_blobs(
     excluded: &mut Excluded,
     access: &Access<'_>,
     scanner: &Scanner,
-) -> Result<BTreeSet<String>, &'static str> {
-    // Either side can appear in a hunk, including an original whose
-    // identical excluded counterpart was never edited.
-    let rendered: BTreeSet<_> = changes
-        .iter()
-        .flat_map(|c| c.before.iter().chain(&c.after))
-        .map(|(_, id)| id.as_str())
-        .collect();
-    let mut blocked = BTreeSet::new();
-    if rendered.is_empty() && excluded.paths.is_empty() {
-        return Ok(blocked);
-    }
+) -> Result<(BTreeSet<String>, BTreeMap<PathBuf, String>), &'static str> {
     let list = |tree| {
         repo.ls_tree(tree)
             .map_err(|_| "could not check excluded blobs")
     };
+    let current = if excluded.inputs.is_empty() && excluded.paths.is_empty() {
+        Vec::new()
+    } else {
+        list(head)?
+    };
+    // Either side can appear in a hunk, including an original whose
+    // identical excluded counterpart was never edited. A command can print
+    // a copy that no hunk shows.
+    let rendered: BTreeSet<_> = changes
+        .iter()
+        .flat_map(|c| c.before.iter().chain(&c.after))
+        .map(|(_, id)| id.as_str())
+        .chain(
+            current
+                .iter()
+                .filter(|entry| excluded.inputs.contains(&entry.path))
+                .map(|entry| entry.sha.as_str()),
+        )
+        .collect();
+    let mut blocked = BTreeSet::new();
+    if rendered.is_empty() && excluded.paths.is_empty() {
+        return Ok((blocked, BTreeMap::new()));
+    }
     let mut prior = BTreeMap::new();
     for entry in list(base)? {
         if rendered.contains(entry.sha.as_str()) && !excluded.allowed(&entry.path, access, scanner)
@@ -126,19 +154,21 @@ fn excluded_blobs(
     }
     // A SecretName or Filtered flag can refer to an entry retained at
     // its base value. Its ID still protects copies, even with no diff.
-    if !excluded.paths.is_empty() {
-        for entry in list(head)? {
-            if !excluded.paths.contains(&entry.path) {
-                continue;
-            }
-            blocked.insert(entry.sha.to_string());
-            if prior.remove(&entry.path) != Some((entry.mode, entry.sha)) {
-                excluded.changed.insert(entry.path);
-            }
+    let mut inputs = BTreeMap::new();
+    for entry in current {
+        if excluded.inputs.contains(&entry.path) {
+            inputs.insert(entry.path.clone(), entry.sha.to_string());
         }
-        excluded.changed.extend(prior.into_keys());
+        if !excluded.paths.contains(&entry.path) {
+            continue;
+        }
+        blocked.insert(entry.sha.to_string());
+        if prior.remove(&entry.path) != Some((entry.mode, entry.sha)) {
+            excluded.changed.insert(entry.path);
+        }
     }
-    Ok(blocked)
+    excluded.changed.extend(prior.into_keys());
+    Ok((blocked, inputs))
 }
 
 // Finish all checks before publishing any file. The copy can sort ahead of
@@ -168,9 +198,11 @@ fn tree_files(
     changes: &[FileChange],
     excluded: &mut Excluded,
     access: &Access<'_>,
-    scanner: &Scanner,
+    review: &Review<'_>,
 ) -> Result<Vec<File>, &'static str> {
-    let mut blocked = excluded_blobs(repo, base, head, changes, excluded, access, scanner)?;
+    let scanner = review.scanner;
+    let (mut blocked, inputs) =
+        excluded_blobs(repo, base, head, changes, excluded, access, scanner)?;
     let mut candidates = Vec::new();
     for change in changes {
         let path = &change.path;
@@ -187,7 +219,7 @@ fn tree_files(
             && let Some(old) = blob(repo, &change.before)
             && let Some(new) = blob(repo, &change.after)
             && let Some(file) = file(
-                scanner,
+                review,
                 path,
                 old.as_deref(),
                 new.as_deref(),
@@ -204,6 +236,9 @@ fn tree_files(
             blocked.extend(versions.into_iter().flatten());
         }
     }
+    excluded
+        .inputs
+        .retain(|path| inputs.get(path).is_none_or(|id| blocked.contains(id)));
     Ok(remove_copies(candidates, &blocked, excluded))
 }
 
@@ -211,9 +246,13 @@ pub(super) fn collect(
     review: &Review<'_>,
     revision: Revision<'_>,
     access: &Access<'_>,
+    inputs: BTreeSet<PathBuf>,
 ) -> Result<Files, &'static str> {
     let scanner = review.scanner;
-    let mut excluded = Excluded::default();
+    let mut excluded = Excluded {
+        inputs,
+        ..Excluded::default()
+    };
     let mut limit = None;
     // Task captures can silently skip Git-ignored files. Recorded writes
     // lack unchanged sources. Only a private walk can account for every path.
@@ -260,7 +299,7 @@ pub(super) fn collect(
                 &delta.changes,
                 &mut excluded,
                 access,
-                scanner,
+                review,
             )?
         }
         Revision::Task {
@@ -275,7 +314,7 @@ pub(super) fn collect(
             excluded.flags(head_flags);
             let changes =
                 diff::changes(repo, base, head).map_err(|_| "could not compare task commits")?;
-            tree_files(repo, base, head, &changes, &mut excluded, access, scanner)?
+            tree_files(repo, base, head, &changes, &mut excluded, access, review)?
         }
         Revision::Recorded {
             edits,
@@ -284,6 +323,8 @@ pub(super) fn collect(
             ..
         } => {
             limit = reason;
+            // Without a tree only the copy notice can cover these.
+            excluded.inputs.clear();
             excluded.paths.extend(omitted.iter().cloned());
             excluded.changed.extend(omitted.iter().cloned());
             let mut blocked = BTreeSet::new();
@@ -294,7 +335,7 @@ pub(super) fn collect(
                 }
                 if excluded.allowed(path, access, scanner)
                     && let Some(file) = file(
-                        scanner,
+                        review,
                         path,
                         edit.before.as_deref(),
                         edit.after.as_deref(),
@@ -331,6 +372,7 @@ pub(super) fn collect(
         hidden,
         withheld: excluded.changed.len(),
         excluded: excluded.paths,
+        unsafe_inputs: excluded.inputs,
         copy_check_incomplete,
         limit,
         capture: excluded.capture.len(),
@@ -377,12 +419,13 @@ fn line_diff<'a>(old: &'a str, new: &'a str, deadline: Instant) -> TextDiff<'a, 
 }
 
 fn file(
-    scanner: &Scanner,
+    review: &Review<'_>,
     path: &Path,
     old: Option<&[u8]>,
     new: Option<&[u8]>,
     modes: Option<(u32, u32)>,
 ) -> Option<File> {
+    let scanner = review.scanner;
     let (before, after) = (old.unwrap_or_default(), new.unwrap_or_default());
     if !clean(scanner, before) || !clean(scanner, after) {
         return None;
@@ -394,13 +437,29 @@ fn file(
         _ => String::new(),
     };
     let mut hunks = Vec::new();
+    let mut gaps = Vec::new();
     let mut raw = String::new();
     if let (Ok(a), Ok(b)) = (std::str::from_utf8(before), std::str::from_utf8(after))
         && !a.contains('\0')
         && !b.contains('\0')
     {
         let diff = line_diff(a, b, Instant::now() + DIFF_TIME);
+        // An unchanged row always has a current location, even when the
+        // neighbouring change only removes lines. Only removals use old
+        // numbers. A removed file consists entirely of such rows.
+        let gap = |first: usize, end: usize| Gap {
+            first: first as u32 + 1,
+            last: end as u32,
+            text: (first..end).filter_map(|i| diff.new_slice(i)).collect(),
+        };
+        let mut previous = 0;
         for group in diff.grouped_ops(3) {
+            if review.depth == Depth::Context
+                && let (Some(first), Some(last)) = (group.first(), group.last())
+            {
+                gaps.push(gap(previous, first.new_range().start));
+                previous = last.new_range().end;
+            }
             let mut hunk = Vec::new();
             raw.push_str("@@\n");
             for op in &group {
@@ -427,6 +486,9 @@ fn file(
                 hunks.push(hunk);
             }
         }
+        if !gaps.is_empty() {
+            gaps.push(gap(previous, diff.new_len()));
+        }
         // A replacement could consume line breaks and invalidate citations.
         // Withhold the whole section in that case rather than renumber it.
         if !diff::redact_section(scanner, &raw).hits.is_empty() {
@@ -435,11 +497,18 @@ fn file(
     } else {
         fact.push_str("binary change\n");
     }
+    // Content and mode, independent of how much text fits the window.
+    let version = (review.depth == Depth::Context).then(|| {
+        let digest = |data: Option<&[u8]>| data.map(fusor_store::SessionStore::content_digest);
+        format!("{:?} {:?} {modes:?}", digest(old), digest(new))
+    });
     Some(File {
+        version,
         path: path.to_str()?.to_owned(),
         bytes: raw.len() + fact.len(),
         fact,
         hunks,
+        gaps,
     })
 }
 

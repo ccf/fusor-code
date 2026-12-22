@@ -10,6 +10,7 @@ use fusor_protocol::BlobRef;
 use fusor_secrets::{Scanner, StreamRedactor};
 use fusor_store::{LiveLock, SessionStore};
 
+use crate::review::RecordedCommand;
 use crate::{ToolOutput, truncate_chars};
 
 /// Output kept in memory before it spills to a file.
@@ -276,10 +277,10 @@ pub fn cap_output(
     store: &SessionStore,
     lock: &LiveLock,
 ) -> ToolOutput {
-    cap_observed(captured, is_error, cap_chars, store, lock, None)
+    cap_observed(captured, is_error, cap_chars, store, lock, None, None)
 }
 
-/// Take the scout's excerpt where the actual head, tail and omission are known.
+/// Take the scout's or critic's excerpt where the actual head, tail and omission are known.
 /// Output may itself contain text that looks like a truncation marker.
 pub(crate) fn cap_observed(
     mut captured: Captured,
@@ -288,6 +289,7 @@ pub(crate) fn cap_observed(
     store: &SessionStore,
     lock: &LiveLock,
     sample: Option<&mut crate::evidence::Sample>,
+    review: Option<&mut RecordedCommand>,
 ) -> ToolOutput {
     let result = |content: String, pointer: Option<BlobRef>| ToolOutput {
         content,
@@ -314,16 +316,14 @@ pub(crate) fn cap_observed(
             if let Some(s) = sample {
                 s.push_decoded(&bytes, &text, 0);
             }
+            if let Some(record) = review {
+                record.excerpt(&text, "", false);
+            }
             return result(text.into_owned(), None);
         }
     }
 
-    let (head_chars, tail_chars) = if is_error {
-        let head = cap_chars * 2 / 5;
-        (head, cap_chars - head)
-    } else {
-        (SUCCESS_HEAD_CHARS.min(cap_chars), 0)
-    };
+    let (head_chars, tail_chars) = excerpt_chars(is_error, cap_chars);
     let raw_head = match captured.head(head_chars * MAX_CHAR_BYTES) {
         Ok(b) => b,
         Err(e) => return fail(e),
@@ -349,6 +349,9 @@ pub(crate) fn cap_observed(
     let decoded_tail = String::from_utf8_lossy(&raw_tail);
     let tail = last_chars(&decoded_tail, tail_chars);
 
+    if let Some(record) = review {
+        record.excerpt(head, tail, true);
+    }
     if let Some(s) = sample {
         s.push_decoded(&raw_head, head, 0);
         if !head.is_empty() && !tail.is_empty() {
@@ -385,6 +388,34 @@ pub(crate) fn cap_observed(
         format!("{head}\n{marker}\n{tail}")
     };
     result(content, pointer)
+}
+
+fn excerpt_chars(is_error: bool, cap_chars: usize) -> (usize, usize) {
+    if is_error {
+        let head = cap_chars * 2 / 5;
+        (head, cap_chars - head)
+    } else {
+        (SUCCESS_HEAD_CHARS.min(cap_chars), 0)
+    }
+}
+
+/// Appended status notes sometimes push an otherwise whole result past
+/// the session cap. Retain only output the lead can still see after that cut.
+pub(crate) fn recap(record: &mut RecordedCommand, out: &ToolOutput, cap: usize) {
+    if out.pointer.is_some() || out.untrusted.is_some() || out.content.chars().count() <= cap {
+        return;
+    }
+    let body = std::mem::take(&mut record.output);
+    let (head, tail) = excerpt_chars(out.is_error, cap);
+    let notes = out
+        .content
+        .strip_prefix(&body)
+        .map_or(tail, |s| s.chars().count());
+    record.excerpt(
+        truncate_chars(&body, head),
+        last_chars(&body, tail.saturating_sub(notes)),
+        true,
+    );
 }
 
 /// The last `n` characters of `s`.

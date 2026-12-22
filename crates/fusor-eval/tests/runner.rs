@@ -2133,10 +2133,12 @@ fn pending_critic(id: &str, blob: &BlobRef, access: fusor_protocol::Access) -> L
             route: "openai".into(),
             access,
             omissions: String::new(),
+            partial: false,
             instructions: blob.clone(),
             message: blob.clone(),
             content_sha256: blob.sha256.clone(),
             evidence_sha256: blob.sha256.clone(),
+            checks: Default::default(),
         }),
     }
 }

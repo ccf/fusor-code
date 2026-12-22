@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 
 use fusor_git::{fusorignore::SessionIgnore, secret};
 use fusor_policy::Policy;
-use fusor_tools::review::PathChecks;
+use fusor_tools::review::{PathChecks, normalize};
+
+use super::{Hidden, files::Files};
 
 pub(super) enum CommandEvidence {
     WithOutput,
-    CommandOnly,
-    SensitivePath,
+    /// The command line without the names of withheld files, and its status.
+    CommandOnly(Hidden),
+    /// The paths in the command line cannot all be checked.
+    Unreadable,
 }
 
 pub(super) struct Access<'a> {
@@ -40,66 +44,157 @@ impl<'a> Access<'a> {
         }
     }
 
-    pub(super) fn command(
+    /// The one decision about command output (critic plan, decision 4).
+    /// Gates supply metadata only. A Bash reader needs explicit input files
+    /// permitted both at invocation and now, with unchanged identities, and
+    /// none may copy a withheld file.
+    pub(super) fn command(&self, command: &super::Command<'_>, files: &Files) -> CommandEvidence {
+        self.checked_command(command, files)
+            .unwrap_or(CommandEvidence::Unreadable)
+    }
+
+    /// The checkout whose files the review covers.
+    fn checks(&self) -> &PathChecks<'a> {
+        self.task.as_ref().unwrap_or(&self.lead)
+    }
+
+    /// Files in the reviewed checkout whose output a command could show.
+    /// Their blobs must be compared with those of withheld files.
+    pub(super) fn inputs(&self, commands: &[super::Command<'_>]) -> BTreeSet<PathBuf> {
+        let checks = self.checks();
+        commands
+            .iter()
+            .filter(|c| c.invocation.is_some())
+            .filter_map(|c| operands(c.command, c.cwd, checks.home()))
+            .filter(|(_, reader)| *reader)
+            .flat_map(|(paths, _)| paths)
+            .filter_map(|path| checks.relative(&normalize(&path)).map(Path::to_owned))
+            .collect()
+    }
+
+    fn checked_command(
         &self,
         command: &super::Command<'_>,
-        excluded: &BTreeSet<PathBuf>,
-    ) -> CommandEvidence {
-        use CommandEvidence::*;
-        let checks = self.task.as_ref().unwrap_or(&self.lead);
-        let Some(root) = checks.root() else {
-            return SensitivePath;
-        };
-        let Some(dir) = checks.relative(command.cwd) else {
-            return SensitivePath;
-        };
-        if self.ignore.is_none() || !command.cwd.is_absolute() || !regular_directory(root, dir) {
-            return SensitivePath;
-        }
-        let Ok(ops) = fusor_policy::path_operands(command.command, command.cwd, checks.home())
-        else {
-            return CommandOnly;
-        };
-        let protected = |path: &Path| {
-            path.ancestors().any(|p| excluded.contains(p)) || !self.allows_from(path, dir)
-        };
-        let commands = fusor_policy::split_commands(command.command);
-        if !ops.exec_unresolved
-            && ops
-                .paths
-                .iter()
-                .all(|op| op.literal && op.access == fusor_policy::Access::Read)
-            && let Ok([simple]) = commands.as_deref()
-            && let Some(files) = super::reader::inputs(simple)
-        {
-            // The policy also lists words such as the "head" in "nice head f".
-            // Only actual file arguments can justify including output.
-            let mut allowed = true;
-            for name in files {
-                let full = command.cwd.join(name);
-                let Some(path) = checks.relative(&full) else {
-                    return SensitivePath;
-                };
-                if protected(path) {
-                    return SensitivePath;
-                }
-                allowed &= ops.paths.iter().any(|op| op.path == full)
-                    && command
-                        .invocation
-                        .is_some_and(|run| run.matches(command.command, command.cwd, &full));
-            }
-            return if allowed { WithOutput } else { CommandOnly };
-        }
-        // Even a non-reader's command line may reveal a protected name.
-        if ops
-            .paths
-            .iter()
-            .filter_map(|op| checks.relative(&op.path))
-            .any(|path| !path.as_os_str().is_empty() && protected(path))
-        {
-            SensitivePath
+        files: &Files,
+    ) -> Option<CommandEvidence> {
+        let excluded = &files.excluded;
+        let checks = self.checks();
+        // A lead can name an absolute takeover operand from its own
+        // working directory. Still check input files against the task root.
+        let cwd_checks = if checks.relative(command.cwd).is_some() {
+            checks
         } else {
-            CommandOnly
+            &self.lead
+        };
+        let dir = cwd_checks.relative(command.cwd)?;
+        if self.ignore.is_none()
+            || !command.cwd.is_absolute()
+            || !regular_directory(cwd_checks.root()?, dir)
+        {
+            return None;
+        }
+        let (mut paths, reader) = operands(command.command, command.cwd, checks.home())?;
+        if !reader {
+            paths.extend(self.indirect(command.command, command.cwd)?);
+        }
+        let mut names = BTreeSet::new();
+        for path in paths.iter().map(|p| normalize(p)) {
+            if self.withheld(&path, dir, excluded) {
+                let relative = checks.relative(&path).or_else(|| self.lead.relative(&path));
+                names.extend(relative.map(Path::to_owned));
+                names.extend(path.file_name().map(PathBuf::from));
+                names.insert(path);
+            }
+        }
+        if names.is_empty() {
+            let eligible = reader
+                && !matches!(command.status, super::CommandStatus::Gate(_))
+                && command.invocation.is_some_and(|run| {
+                    paths.iter().all(|path| {
+                        checks
+                            .relative(&normalize(path))
+                            .is_some_and(|p| !files.unsafe_inputs.contains(p))
+                            && run.matches(command.command, command.cwd, path)
+                    })
+                });
+            return Some(if eligible {
+                CommandEvidence::WithOutput
+            } else {
+                CommandEvidence::CommandOnly(Hidden(None))
+            });
+        }
+        let names: Vec<_> = names.iter().map(|p| p.to_str()).collect::<Option<_>>()?;
+        let hidden = Hidden::new(&names).ok()?;
+        // Quotes or escapes can spell a name in another way. Read the line
+        // again to see that no withheld file is left in it.
+        let shown = hidden
+            .scrub(command.command)
+            .replace("[withheld]", "withheld");
+        let (mut left, _) = operands(&shown, command.cwd, checks.home())?;
+        left.extend(self.indirect(&shown, command.cwd)?);
+        (!left
+            .iter()
+            .any(|p| self.withheld(&normalize(p), dir, excluded)))
+        .then_some(CommandEvidence::CommandOnly(hidden))
+    }
+
+    /// Files that a command can read although the policy lists no operand
+    /// for them: a path in a Git revision, and a name in inline code. Code
+    /// can also build a name from parts, which nothing here can follow.
+    fn indirect(&self, line: &str, cwd: &Path) -> Option<BTreeSet<PathBuf>> {
+        let commands = fusor_policy::split_commands(line).ok()?;
+        let mut dirs = fusor_policy::path_operands(line, cwd, self.checks().home())
+            .ok()?
+            .cwds;
+        // A revision path starts at the top of the repository.
+        let tasks = self.task.iter().chain([&self.lead]);
+        dirs.extend(tasks.filter_map(|checks| checks.root().map(Path::to_owned)));
+        let mut paths = BTreeSet::new();
+        for word in commands
+            .iter()
+            .filter(|c| c.argv.iter().any(|word| program(word) == "git"))
+            .flat_map(|c| &c.argv)
+        {
+            for (at, _) in word.match_indices(':') {
+                let path = revision_path(&word[at + 1..]);
+                if !path.is_empty() {
+                    paths.extend(dirs.iter().map(|dir| dir.join(path)));
+                }
+            }
+        }
+        if commands
+            .iter()
+            .any(|c| c.argv.iter().any(|word| runs_code(word)))
+        {
+            let part = |c: char| c.is_alphanumeric() || "_-+@~./".contains(c);
+            let words: BTreeSet<_> = line.split(|c| !part(c)).filter(|w| !w.is_empty()).collect();
+            for word in words {
+                // Most words in code are not files, and an ignored directory
+                // such as `build` can share its name with a variable.
+                paths.extend(
+                    dirs.iter()
+                        .map(|dir| dir.join(word))
+                        .filter(|path| path.symlink_metadata().is_ok_and(|meta| !meta.is_dir())),
+                );
+            }
+        }
+        Some(paths)
+    }
+
+    fn withheld(&self, full: &Path, dir: &Path, excluded: &BTreeSet<PathBuf>) -> bool {
+        let relative = self
+            .task
+            .as_ref()
+            .and_then(|task| task.relative(full))
+            .or_else(|| self.lead.relative(full));
+        match relative {
+            Some(path) => {
+                !path.as_os_str().is_empty()
+                    && (path.ancestors().any(|p| excluded.contains(p))
+                        || !self.allows_from(path, dir))
+            }
+            // Another task's checkout has restrictions this review cannot see.
+            None => secret::is_secret_name(full) || self.lead.in_tasks(full),
         }
     }
 
@@ -122,6 +217,64 @@ impl<'a> Access<'a> {
             && self.lead.allows(path, dir)
             && self.task.as_ref().is_none_or(|task| task.allows(path, dir))
     }
+}
+
+/// The files a command line names. True marks a single reader whose output
+/// can come only from these files. For others the policy also lists words that
+/// may not be files, such as the "head" in "nice head f".
+fn operands(line: &str, cwd: &Path, home: &Path) -> Option<(Vec<PathBuf>, bool)> {
+    let ops = fusor_policy::path_operands(line, cwd, home).ok()?;
+    if !ops.exec_unresolved
+        && ops
+            .paths
+            .iter()
+            .all(|op| op.literal && op.access == fusor_policy::Access::Read)
+        && let Ok([simple]) = fusor_policy::split_commands(line).as_deref()
+        && let Some(files) = super::reader::inputs(simple)
+    {
+        let files: Vec<_> = files.into_iter().map(|name| cwd.join(name)).collect();
+        let listed = files
+            .iter()
+            .all(|file| ops.paths.iter().any(|op| op.path == *file));
+        return Some((files, listed));
+    }
+    Some((ops.paths.into_iter().map(|op| op.path).collect(), false))
+}
+
+fn program(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// The path in `HEAD:path`, `:0:path`, `-L1,5:path` or `:(top)path`, given
+/// the text after a colon.
+fn revision_path(text: &str) -> &str {
+    let text = match text.strip_prefix('(').and_then(|t| t.split_once(')')) {
+        Some((_, path)) => path,
+        None => text,
+    };
+    text.trim_start_matches(['/', '!', '^'])
+}
+
+/// Whether a program takes code on its command line that can open files.
+fn runs_code(word: &str) -> bool {
+    let name = program(word).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    matches!(
+        name,
+        "python"
+            | "pypy"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "php"
+            | "lua"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "sed"
+    )
 }
 
 fn regular_directory(root: &Path, relative: &Path) -> bool {

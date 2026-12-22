@@ -11,9 +11,10 @@ and talks to you. A cheaper sidekick searches the code, makes edits and runs
 tests. The aim is to lower the total cost per task while staying close to the
 pass rate of the lead working alone.
 
-**Lead, sidekick and critic.** <sup>soon</sup> A frontier model from another provider
-would review the work for mistakes the pair missed. The aim is to pass more tasks
-than the best single model on the same budget per task.
+**Lead, sidekick and critic.** A frontier model from another provider reviews
+the work for mistakes the pair missed. The aim is to pass more tasks than the
+best single model on the same budget per task. It is off by default. Turn it on
+with `--critic-model auto`.
 
 > [!NOTE]
 > Fusor is at version 0.6.0, an early release for macOS and Linux. Lines marked

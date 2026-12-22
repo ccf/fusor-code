@@ -879,6 +879,7 @@ mod tests {
                 .clone()
                 .with_snapshots(d.paths.clone(), fusor_config::TrustState::Trusted, true)
                 .with_critic(fusor_agent::critic::Client {
+                    depth: fusor_protocol::critic::Depth::Diff,
                     provider: critic.clone(),
                     model: d.sidekick.model.clone(),
                     ignore: d.fusorignore.clone(),

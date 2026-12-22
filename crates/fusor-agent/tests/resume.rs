@@ -1610,6 +1610,7 @@ mod reviews {
             .unwrap()
             .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, true)
             .with_critic(Client {
+                depth: fusor_protocol::critic::Depth::Diff,
                 provider: Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi)),
                 model: ModelRef {
                     provider: ProviderId::OpenAi,
@@ -2520,6 +2521,7 @@ async fn a_crash_during_review_restores_private_history_without_releasing_or_res
         };
         let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
         let created = created.with_critic(Client {
+            depth: fusor_protocol::critic::Depth::Diff,
             model: model.clone(),
             provider: critic.clone(),
             ignore: Arc::new(ignore),
@@ -2597,4 +2599,382 @@ async fn a_crash_during_review_restores_private_history_without_releasing_or_res
         1
     );
     assert!(log.iter().any(|r| matches!(r,LogEvent::ModelTurn{draft:Some(blob),..} if second.stored().get(&blob.sha256).is_none())));
+}
+
+#[test]
+fn a_takeover_without_recoverable_observations_is_partial_even_between_requests() {
+    use fusor_agent::critic::Client;
+    use fusor_git::fusorignore::SessionIgnore;
+    use fusor_protocol::journal::JournalEntry;
+    use fusor_protocol::task::{TaskId, TaskState};
+
+    let e = env();
+    let session = Session::new(deps(&e, vec![], None).0, cfg()).unwrap();
+    let id = *session.id();
+    e.store
+        .journal_append(
+            session.lock(),
+            &JournalEntry::TaskMoved {
+                task: TaskId(1),
+                from: TaskState::Review,
+                to: TaskState::Takeover,
+                event: "TakeOver".into(),
+                attempt: 1,
+                elapsed: None,
+            },
+        )
+        .unwrap();
+    // No active request and no completed tool result. An older session
+    // cannot establish the outcome of this command on its resumed task.
+    e.store
+        .append(
+            session.lock(),
+            &LogEvent::ToolCall {
+                id: "previous".into(),
+                name: "Bash".into(),
+                input: json!({"command":"false"}),
+                decision: Decision::Allow,
+            },
+        )
+        .unwrap();
+    drop(session);
+    let created = CreatedSession::reopen(&e.store, &id)
+        .unwrap()
+        .with_snapshots(review_paths(&e), fusor_config::TrustState::Trusted, true)
+        .with_critic(Client {
+            provider: Arc::new(FakeProvider::default()),
+            model: cfg().model,
+            ignore: Arc::new(
+                SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap(),
+            ),
+            depth: Default::default(),
+            context_percent: 75,
+            limits: Default::default(),
+        });
+    let shared = created
+        .task_critic(e.store.clone(), Arc::default(), true)
+        .unwrap()
+        .unwrap();
+    let session = Session::resume(deps(&e, vec![], Some(created)).0, cfg()).unwrap();
+    for rounds in [session.reviews(), &*shared.rounds] {
+        let (commands, gaps) = rounds.takeover_commands(TaskId(1));
+        assert!(commands.is_empty() && gaps.before_resume);
+        assert!(!rounds.takeover_commands(TaskId(2)).1.before_resume);
+    }
+}
+
+/// Sessions whose critic sees the default evidence, stopped and reopened.
+mod context_resume {
+    use super::*;
+    use fusor_agent::{HeldProvider, critic::Client};
+    use fusor_git::fusorignore::SessionIgnore;
+
+    fn configured(
+        e: &Env,
+        critic: &Arc<FakeProvider>,
+        created: CreatedSession,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+    ) -> (SessionDeps, Arc<FakeProvider>) {
+        let model = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-fable-5-2".into(),
+        };
+        let ignore = SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None).unwrap();
+        let created = created.with_critic(Client {
+            depth: Default::default(),
+            model: model.clone(),
+            provider: critic.clone(),
+            ignore: Arc::new(ignore),
+            context_percent: 75,
+            limits: Default::default(),
+        });
+        let (mut deps, fake) = deps(e, script, Some(created));
+        deps.policy.mode = PermissionMode::BypassPermissions;
+        deps.prices
+            .models
+            .insert(model.to_string(), prices().models[MODEL].clone());
+        (deps, fake)
+    }
+
+    fn reopen(e: &Env, id: &SessionId) -> CreatedSession {
+        CreatedSession::reopen(&e.store, id)
+            .unwrap()
+            .with_snapshots(review_paths(e), fusor_config::TrustState::Trusted, true)
+    }
+
+    /// Rewrite the log without the review record of one call.
+    fn forget(e: &Env, id: &SessionId, call: &str) {
+        let path = e.store.log_path(id);
+        let rows = fs::read_to_string(&path).unwrap();
+        let mut found = false;
+        let mut kept = String::new();
+        for line in rows.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["event"]["type"] == "critic_call" && row["event"]["id"] == call {
+                row["event"]["id"] = json!("another call");
+                found = true;
+            }
+            kept.push_str(&format!("{row}\n"));
+        }
+        assert!(found);
+        fs::write(path, kept).unwrap();
+    }
+
+    /// Run a request until its first batch of calls has finished, then stop.
+    async fn stopped_after(mut deps: SessionDeps, calls: Vec<ContentBlock>) {
+        let lead = Arc::new(HeldProvider::new(vec![
+            turn(calls, StopReason::ToolUse),
+            end("unsent"),
+        ]));
+        deps.provider = lead.clone();
+        let mut session = Session::new(deps, cfg()).unwrap();
+        lead.release();
+        tokio::select! {
+            _ = lead.wait_for(1) => (),
+            result = session.run("verify".into(), CancellationToken::new()) => panic!("{result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_request_restores_commands_and_status_without_output() {
+        for incomplete in [false, true] {
+            let e = env();
+            fs::remove_dir(e.root.join(".git")).unwrap();
+            let critic = Arc::new(FakeProvider::new(vec![end(r#"{"findings":[]}"#)]));
+            let created = new_review_lead(&e);
+            let id = *created.id();
+            let bash = |id: &str, command: &str| tool_use(id, "Bash", json!({"command":command}));
+            let calls = vec![
+                bash("reader", "cat a.txt"),
+                bash("check", "printf 'exit code: 99'; false"),
+            ];
+            stopped_after(configured(&e, &critic, created, vec![]).0, calls).await;
+            // An older log has no record of the call.
+            if incomplete {
+                forget(&e, &id, "reader");
+            }
+            let (after, lead) = configured(
+                &e,
+                &critic,
+                reopen(&e, &id),
+                vec![end("Done"), end("checked")],
+            );
+            let mut resumed = Session::resume(after, cfg()).unwrap();
+            resumed
+                .run("continue".into(), CancellationToken::new())
+                .await;
+            let sent = last_sent(&critic);
+            assert!(
+                sent.contains("printf 'exit code: 99'; false") && sent.contains("exit 1"),
+                "{sent}"
+            );
+            assert_eq!(sent.contains("cat a.txt"), !incomplete, "{sent}");
+            assert_eq!(sent.contains("exit 0"), !incomplete, "{sent}");
+            assert!(
+                sent.contains("Output withheld") && !sent.contains("alpha"),
+                "{sent}"
+            );
+            let warning = "Commands run before this resume are not included.";
+            assert_eq!(sent.contains(warning), incomplete, "{sent}");
+            let requests = lead.requests();
+            let feedback = serde_json::to_string(requests[1].messages.last().unwrap()).unwrap();
+            assert_eq!(feedback.contains(warning), incomplete, "{feedback}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_lost_in_a_resume_do_not_make_a_fix_mark_earn_another_round() {
+        // Only a new check is a change. The lost one shows nothing.
+        for (rerun, sends) in [(None, 1), (Some("true lost"), 1), (Some("false new"), 2)] {
+            let e = env();
+            fs::remove_dir(e.root.join(".git")).unwrap();
+            let finding = r#"{"findings":[{"path":"/draft","line":1,"severity":"major","problem":"Unproven."}]}"#;
+            let critic = Arc::new(FakeProvider::new(vec![
+                end(finding),
+                end(r#"{"findings":[]}"#),
+            ]));
+            let created = new_review_lead(&e).with_critic_rounds(2);
+            let id = *created.id();
+            let bash = |id: &str, command: &str| {
+                turn(
+                    vec![tool_use(id, "Bash", json!({"command":command}))],
+                    StopReason::ToolUse,
+                )
+            };
+            let (mut before, _) = configured(&e, &critic, created, vec![]);
+            let lead = Arc::new(HeldProvider::new(vec![
+                bash("lost", "false lost"),
+                end("same answer"),
+                turn(
+                    vec![tool_use(
+                        "mark",
+                        "TaskReview",
+                        json!({"action":"fixed","findings":[1]}),
+                    )],
+                    StopReason::ToolUse,
+                ),
+                end("unsent"),
+            ]));
+            before.provider = lead.clone();
+            let mut first = Session::new(before, cfg()).unwrap();
+            for _ in 0..3 {
+                lead.release();
+            }
+            tokio::select! {
+                _ = lead.wait_for(3) => (),
+                result = first.run("check".into(), CancellationToken::new()) => panic!("{result:?}"),
+            }
+            drop(first);
+            assert_eq!(critic.requests().len(), 1);
+            forget(&e, &id, "lost");
+            let mut script: Vec<_> = rerun.map(|c| bash("again", c)).into_iter().collect();
+            script.extend([end("same answer"), end("checked")]);
+            let (after, _) = configured(&e, &critic, reopen(&e, &id), script);
+            let mut resumed = Session::resume(after, cfg()).unwrap();
+            resumed
+                .run("continue".into(), CancellationToken::new())
+                .await;
+            assert_eq!(critic.requests().len(), sends, "{rerun:?}");
+        }
+    }
+
+    fn last_sent(critic: &FakeProvider) -> String {
+        serde_json::to_string(&critic.requests().last().unwrap().messages).unwrap()
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Lost {
+        Nothing,
+        Record,
+        Result,
+    }
+
+    #[tokio::test]
+    async fn a_resumed_check_still_predates_the_edits_that_followed_it() {
+        let write = json!({"file_path":"a.txt","content":"changed"});
+        let edit = json!({"file_path":"a.txt","old_string":"alpha","new_string":"changed"});
+        let patch = json!({"type":"create_file","path":"new.txt","diff":"+changed\n"});
+        let outside = json!({"file_path":"../outside.txt","content":"changed"});
+        for (name, input, lost, dated) in [
+            ("Write", write.clone(), Lost::Nothing, true),
+            ("Edit", edit, Lost::Nothing, true),
+            ("apply_patch", patch, Lost::Nothing, true),
+            ("Write", outside.clone(), Lost::Nothing, false),
+            // Without its private record the edit's target is unknown.
+            ("Write", outside, Lost::Record, true),
+            ("Write", write.clone(), Lost::Record, true),
+            // The process stopped after the call and before its result.
+            ("Write", write, Lost::Result, true),
+        ] {
+            let e = env();
+            fs::remove_dir(e.root.join(".git")).unwrap();
+            fs::write(e.root.join("a.txt"), "alpha").unwrap();
+            let critic = Arc::new(FakeProvider::new(vec![end(r#"{"findings":[]}"#)]));
+            let created = new_review_lead(&e);
+            let id = *created.id();
+            let (mut before, _) = configured(&e, &critic, created, vec![]);
+            if name == "apply_patch" {
+                before.tools = ToolRegistry::sidekick_for(&ModelRef {
+                    provider: ProviderId::OpenAi,
+                    model: "gpt-6.3-astra".into(),
+                });
+            }
+            let calls = vec![
+                tool_use("read", "Read", json!({"file_path":"a.txt"})),
+                tool_use("early", "Bash", json!({"command":"true early"})),
+                tool_use("edit", name, input.clone()),
+                tool_use("late", "Bash", json!({"command":"true late"})),
+            ];
+            stopped_after(before, calls).await;
+            let edited = events(&e.store, &id).into_iter().any(|event| {
+                matches!(event, LogEvent::ToolResult { id, is_error: false, .. } if id == "edit")
+            });
+            assert!(edited, "{name}");
+            if lost != Lost::Nothing {
+                forget(&e, &id, "edit");
+            }
+            if lost == Lost::Result {
+                let path = e.store.log_path(&id);
+                let rows = fs::read_to_string(&path).unwrap();
+                let end = rows
+                    .lines()
+                    .take_while(|line| {
+                        let row: Value = serde_json::from_str(line).unwrap();
+                        row["event"]["type"] != "tool_result" || row["event"]["id"] != "edit"
+                    })
+                    .map(|line| line.len() + 1)
+                    .sum();
+                fs::write(path, &rows[..end]).unwrap();
+            }
+            let (after, _) = configured(
+                &e,
+                &critic,
+                reopen(&e, &id),
+                vec![end("Done, tests pass"), end("done")],
+            );
+            let mut resumed = Session::resume(after, cfg()).unwrap();
+            resumed
+                .run("continue".into(), CancellationToken::new())
+                .await;
+            let sent = last_sent(&critic);
+            let (early, late) = match lost {
+                Lost::Result => (sent.as_str(), ""),
+                _ => sent.split_once("/commands/2").unwrap(),
+            };
+            let label = "This result predates later edits.";
+            assert!(early.contains("true early"), "{sent}");
+            assert_eq!(early.contains(label), dated, "{name} {input}: {sent}");
+            assert!(!late.contains(label), "{sent}");
+            assert!(!sent.contains("Commands run before"), "{sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_message_drops_undelivered_solo_advice_without_another_review() {
+        // The message that continues the request is part of its goal, so the
+        // review no longer covers the same request. That holds even when the
+        // lead repeats its answer.
+        for answer in ["same answer", "another answer"] {
+            let e = env();
+            fs::remove_dir(e.root.join(".git")).unwrap();
+            let critic = Arc::new(FakeProvider::new(vec![end(
+                r#"{"findings":[{"path":"/draft","line":1,"severity":"major","problem":"Unproven."}]}"#,
+            )]));
+            let created = new_review_lead(&e);
+            let id = *created.id();
+            let script = vec![
+                turn(
+                    vec![tool_use("run", "Bash", json!({"command":"cat a.txt"}))],
+                    StopReason::ToolUse,
+                ),
+                end("same answer"),
+                end("checked"),
+            ];
+            let (before, lead) = configured(&e, &critic, created, script);
+            let mut first = Session::new(before, cfg()).unwrap();
+            first.run("check".into(), CancellationToken::new()).await;
+            drop(first);
+            assert_eq!(lead.requests().len(), 3);
+            // Fusor stopped after the review and before the lead saw it.
+            let path = e.store.log_path(&id);
+            let log = fs::read_to_string(&path).unwrap();
+            let rows: Vec<_> = log.lines().collect();
+            let last = rows
+                .iter()
+                .position(|row| row.contains(r#""type":"critic_finished""#))
+                .unwrap();
+            fs::write(path, rows[..=last].join("\n") + "\n").unwrap();
+
+            let (after, lead) = configured(&e, &critic, reopen(&e, &id), vec![end(answer)]);
+            let mut resumed = Session::resume(after, cfg()).unwrap();
+            let outcome = resumed
+                .run("continue".into(), CancellationToken::new())
+                .await;
+            let text = answer.into();
+            assert_eq!(outcome, TurnOutcome::Completed { text });
+            assert_eq!(critic.requests().len(), 1);
+            let sent = serde_json::to_string(&lead.requests()[0].messages).unwrap();
+            assert!(!sent.contains("Unproven."), "{sent}");
+        }
+    }
 }
