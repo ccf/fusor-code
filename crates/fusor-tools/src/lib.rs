@@ -49,7 +49,7 @@ pub use env::{child_env, is_secret_name};
 pub use evidence::EvidenceBook;
 pub use preview::{MAX_FILE_BYTES, file_before};
 pub use process::{
-    Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups, log_cut_note, poll_input,
+    Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups, kill_group, log_cut_note, poll_input,
 };
 pub use registry::ToolRegistry;
 pub use stored::StoredBlobs;

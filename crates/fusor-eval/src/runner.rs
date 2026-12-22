@@ -29,7 +29,7 @@ use fusor_config::PROJECT_SETTINGS_FILES;
 use fusor_protocol::{LogEvent, Timestamp};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 use fusor_store::SessionStore;
-use fusor_tools::child_env;
+use fusor_tools::{child_env, kill_group};
 use rust_decimal::Decimal;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
@@ -275,7 +275,7 @@ pub fn run_timed(mut cmd: Command, stdout: File, stderr: File, timeout: Duration
                 let _ = child.wait();
             }
             // Whatever is left in the group after its leader exited.
-            let _ = kill_process_group(group, Signal::KILL);
+            kill_group(group);
             if interrupted() {
                 Exit::Interrupted
             } else {

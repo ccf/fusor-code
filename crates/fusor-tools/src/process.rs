@@ -69,8 +69,13 @@ pub struct ProcessGroups {
     guarded: bool,
     /// The guard of each registered group, when guarded.
     guards: Mutex<HashMap<Pid, Pid>>,
+    /// Groups off the list that a thread is still killing.
+    killing: Arc<Mutex<HashSet<Pid>>>,
     /// Runs before each guard starts (tests).
     before_guard: Option<Hook>,
+    /// Makes every kill thread fail to start (tests).
+    #[cfg(test)]
+    no_kill_thread: bool,
 }
 
 /// The registered groups, and whether the set has been closed: one lock, so a group cannot be
@@ -103,7 +108,10 @@ impl ProcessGroups {
             groups: Mutex::default(),
             guarded: true,
             guards: Mutex::default(),
+            killing: Arc::default(),
             before_guard: None,
+            #[cfg(test)]
+            no_kill_thread: false,
         }
     }
 
@@ -121,7 +129,7 @@ impl ProcessGroups {
     /// is [`io::ErrorKind::Interrupted`]: the command was cancelled by the session's end.
     pub fn register(&self, pgid: Pid) -> io::Result<()> {
         if lock(&self.groups).closed {
-            return Err(refuse(pgid));
+            return Err(self.refuse(pgid));
         }
         if self.guarded {
             if let Some(Hook(hook)) = &self.before_guard {
@@ -132,7 +140,7 @@ impl ProcessGroups {
                     lock(&self.guards).insert(pgid, guard);
                 }
                 Err(e) => {
-                    let _ = kill_process_group(pgid, Signal::KILL);
+                    self.kill_now(pgid, None);
                     return Err(e);
                 }
             }
@@ -146,7 +154,7 @@ impl ProcessGroups {
         }
         // Closed while the guard started. The guard exits by itself once the group is empty.
         lock(&self.guards).remove(&pgid);
-        Err(refuse(pgid))
+        Err(self.refuse(pgid))
     }
 
     /// Stops tracking `pgid`. Its guard, if any, exits by itself once the group is empty.
@@ -175,7 +183,8 @@ impl ProcessGroups {
     }
 
     /// Stops every registered group: SIGTERM, up to 2 seconds for the groups to exit, then
-    /// SIGKILL to any left. Blocks until done. The set stays open, so a mid-session cancel or
+    /// SIGKILL to any left. Waits for the group of a command dropped before it ended too. Blocks
+    /// until done. The set stays open, so a mid-session cancel or
     /// signal can go on using it; a group registered after the list is taken is not reached.
     pub fn kill_all(&self) {
         self.stop(false);
@@ -202,21 +211,69 @@ impl ProcessGroups {
             groups
         };
         lock(&self.guards).clear();
-        if groups.is_empty() {
+        // One deadline for every SIGKILL, so the phases do not add up.
+        let end = if groups.is_empty() {
+            Instant::now() + GRACE
+        } else {
+            wait_then_kill(groups)
+        };
+        while !lock(&self.killing).is_empty() && Instant::now() < end {
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Takes `pgid` off the list and sends it SIGKILL now, and again on a thread until the group is gone, so the caller
+    /// never blocks. [`ProcessGroups::kill_all`] and [`ProcessGroups::close`] wait for it.
+    ///
+    /// The thread also reaps `child`, the group's leader. Tokio reaps a dropped child only
+    /// when its driver next turns, which on Linux may be long after the child has died, and
+    /// an unreaped leader keeps its group alive.
+    ///
+    /// If no thread can be started, the group goes back on the list for `kill_all` or
+    /// `close`; a set already closed has sent its one SIGKILL.
+    fn kill_now(&self, pgid: Pid, child: Option<Child>) {
+        // On one list before it leaves the other, so a `kill_all` meanwhile misses neither.
+        lock(&self.killing).insert(pgid);
+        self.unregister(pgid);
+        if kill_process_group(pgid, Signal::KILL) == Err(Errno::SRCH) {
+            lock(&self.killing).remove(&pgid);
             return;
         }
-        wait_then_kill(groups);
+        let killing = self.killing.clone();
+        let started = self.kill_thread(move || {
+            kill_until_gone(vec![pgid], child, Instant::now() + GRACE);
+            lock(&killing).remove(&pgid);
+        });
+        if started.is_err() {
+            let mut registered = lock(&self.groups);
+            if !registered.closed {
+                registered.set.insert(pgid);
+            }
+            drop(registered);
+            lock(&self.killing).remove(&pgid);
+        }
     }
-}
 
-/// SIGKILL to `pgid`, refused by a closed set, and the error [`ProcessGroups::register`]
-/// returns for it.
-fn refuse(pgid: Pid) -> io::Error {
-    let _ = kill_process_group(pgid, Signal::KILL);
-    io::Error::new(
-        io::ErrorKind::Interrupted,
-        "the session has ended; the command's processes were killed",
-    )
+    fn kill_thread(&self, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        #[cfg(test)]
+        if self.no_kill_thread {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        std::thread::Builder::new()
+            .name("fusor-kill".into())
+            .spawn(run)
+            .map(drop)
+    }
+
+    /// Kills `pgid`, refused by a closed set, and returns the error
+    /// [`ProcessGroups::register`] gives for it.
+    fn refuse(&self, pgid: Pid) -> io::Error {
+        self.kill_now(pgid, None);
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the session has ended; the command's processes were killed",
+        )
+    }
 }
 
 impl Drop for ProcessGroups {
@@ -235,14 +292,17 @@ impl Drop for ProcessGroups {
             return;
         }
         terminate(&groups);
-        std::thread::spawn(move || wait_then_kill(groups));
+        std::thread::spawn(move || {
+            wait_then_kill(groups);
+        });
     }
 }
 
 /// Waits up to [`GRACE`] for `groups` to exit, checking every [`POLL`], then sends SIGKILL to
-/// those left. Checking often keeps short the window in which an emptied group's id could be
-/// reused by an unrelated group and then signalled.
-pub(crate) fn wait_then_kill(mut groups: Vec<Pid>) {
+/// those left until they are gone, for up to [`GRACE`] more. Checking often keeps short the
+/// window in which an emptied group's id could be reused by an unrelated group and then
+/// signalled. Returns when the SIGKILLs end at the latest.
+pub(crate) fn wait_then_kill(mut groups: Vec<Pid>) -> Instant {
     let end = Instant::now() + GRACE;
     loop {
         groups.retain(|&g| alive(g));
@@ -251,9 +311,38 @@ pub(crate) fn wait_then_kill(mut groups: Vec<Pid>) {
         }
         std::thread::sleep(POLL);
     }
-    for g in groups {
-        let _ = kill_process_group(g, Signal::KILL);
+    let end = Instant::now() + GRACE;
+    kill_until_gone(groups, None, end);
+    end
+}
+
+/// SIGKILL to `groups`, sent again every [`POLL`] until each is gone, but never past `end`,
+/// reaping `child` meanwhile. Once is not enough: on macOS a process that is being forked as
+/// its group is signalled misses the signal and runs on. It is in the group before its parent
+/// can die, so a group that is gone has left none behind.
+///
+/// `end` is checked after each sleep: if this process was stopped meanwhile, the group may be
+/// long gone and its id another's.
+fn kill_until_gone(mut groups: Vec<Pid>, mut child: Option<Child>, end: Instant) {
+    loop {
+        groups.retain(|&g| kill_process_group(g, Signal::KILL) != Err(Errno::SRCH));
+        if let Some(child) = &mut child {
+            let _ = child.try_wait();
+        }
+        if groups.is_empty() {
+            break;
+        }
+        std::thread::sleep(POLL);
+        if Instant::now() >= end {
+            break;
+        }
     }
+}
+
+/// Kills process group `pgid` with SIGKILL, sent again until no process is left in it, for up
+/// to 2 seconds. It blocks. The caller reaps the group's leader first, if it is its child.
+pub fn kill_group(pgid: Pid) {
+    kill_until_gone(vec![pgid], None, Instant::now() + GRACE);
 }
 
 /// SIGTERM to each group, then SIGCONT, so a stopped process receives the SIGTERM now rather
@@ -271,55 +360,78 @@ pub(crate) fn alive(pgid: Pid) -> bool {
     !matches!(test_kill_process_group(pgid), Err(Errno::SRCH))
 }
 
-/// A command's process group, registered while it may be running. If dropped before
-/// [`Running::done`], the group is killed at once.
+/// A command and its process group, registered while it may be running. If dropped before
+/// [`Running::done`], the group is killed at once, and its leader reaped.
 pub(crate) struct Running<'a> {
     groups: &'a ProcessGroups,
     pgid: Pid,
-    armed: bool,
+    /// The command: the group's leader. `None` once done.
+    child: Option<Child>,
 }
 
 impl<'a> Running<'a> {
-    /// Registers `pgid` with `groups` (starting its guard in a guarded set). On a closed set
-    /// the group has been killed and the error's kind is [`io::ErrorKind::Interrupted`].
-    pub(crate) fn new(groups: &'a ProcessGroups, pgid: Pid) -> io::Result<Self> {
-        groups.register(pgid)?;
-        Ok(Self {
+    /// Registers `child`, which leads group `pgid`, with `groups` (starting its guard in a
+    /// guarded set). On an error the group has been killed and the command reaped; on a closed
+    /// set the error's kind is [`io::ErrorKind::Interrupted`].
+    pub(crate) async fn new(
+        groups: &'a ProcessGroups,
+        pgid: Pid,
+        child: Child,
+    ) -> io::Result<Self> {
+        let registered = groups.register(pgid);
+        let mut running = Self {
             groups,
             pgid,
-            armed: true,
-        })
+            child: Some(child),
+        };
+        if let Err(e) = registered {
+            let _ = running.child().wait().await;
+            running.done();
+            return Err(e);
+        }
+        Ok(running)
     }
 
-    /// SIGTERM and SIGCONT, up to [`GRACE`] for the group to exit while reaping `child`, then
-    /// SIGKILL.
-    pub(crate) async fn kill(&self, child: &mut Child) {
+    /// The command.
+    pub(crate) fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("only `done` takes the child")
+    }
+
+    /// SIGTERM and SIGCONT, up to [`GRACE`] for the group to exit while reaping the command,
+    /// then SIGKILL until it is gone, as [`kill_until_gone`] does.
+    pub(crate) async fn kill(&mut self) {
         terminate(&[self.pgid]);
         let end = Instant::now() + GRACE;
         while Instant::now() < end {
             // An exited leader stays a zombie, and keeps the group alive, until reaped.
-            let _ = child.try_wait();
+            let _ = self.child().try_wait();
             if !alive(self.pgid) {
                 return;
             }
             tokio::time::sleep(POLL).await;
         }
         let _ = kill_process_group(self.pgid, Signal::KILL);
-        let _ = child.wait().await;
+        let end = Instant::now() + GRACE;
+        let _ = self.child().wait().await;
+        while Instant::now() < end {
+            if kill_process_group(self.pgid, Signal::KILL) == Err(Errno::SRCH) {
+                return;
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     /// The command has ended and its group has been stopped.
     pub(crate) fn done(mut self) {
-        self.armed = false;
+        self.child = None;
         self.groups.unregister(self.pgid);
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = kill_process_group(self.pgid, Signal::KILL);
-            self.groups.unregister(self.pgid);
+        if let Some(child) = self.child.take() {
+            self.groups.kill_now(self.pgid, Some(child));
         }
     }
 }
@@ -439,7 +551,7 @@ impl Exec for LocalExec {
                 Ok(())
             });
         }
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return ExecOutcome::SpawnFailed(format!("{program}: {e}")),
         };
@@ -447,21 +559,18 @@ impl Exec for LocalExec {
         let Some(pgid) = child.id().and_then(|id| Pid::from_raw(id as i32)) else {
             return ExecOutcome::SpawnFailed("the command has no process id".into());
         };
-        let running = match Running::new(groups, pgid) {
+        let mut running = match Running::new(groups, pgid, child).await {
             Ok(r) => r,
-            Err(e) => {
-                let _ = child.wait().await;
-                return ExecOutcome::SpawnFailed(format!("guard: {e}"));
-            }
+            Err(e) => return ExecOutcome::SpawnFailed(format!("guard: {e}")),
         };
-        let outcome = match tokio::time::timeout(spec.timeout, child.wait()).await {
+        let outcome = match tokio::time::timeout(spec.timeout, running.child().wait()).await {
             Err(_) => {
-                running.kill(&mut child).await;
+                running.kill().await;
                 ExecOutcome::TimedOut
             }
             Ok(waited) => {
                 if alive(pgid) {
-                    running.kill(&mut child).await;
+                    running.kill().await;
                 }
                 match waited {
                     Ok(s) => match (s.code(), s.signal()) {
@@ -763,6 +872,169 @@ mod tests {
             std::thread::sleep(POLL);
         }
         !alive(g)
+    }
+
+    /// A `sleep 60` that ignores SIGTERM, in `group`, or leading its own when that is 0.
+    fn stubborn(group: i32) -> std::process::Command {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60").process_group(group).stdout(Stdio::null());
+        // SAFETY: signal is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        cmd
+    }
+
+    /// A process that joins `group` once a SIGKILL has reached it, as one does on macOS when
+    /// it is being forked as its group is killed. The first member, unreaped, keeps the group
+    /// and its id until the late one has ended.
+    struct Late(std::thread::JoinHandle<Option<i32>>);
+
+    impl Late {
+        fn after_the_kill(group: Pid) -> Self {
+            let group = group.as_raw_nonzero().get();
+            let mut first = stubborn(group).spawn().unwrap();
+            Self(std::thread::spawn(move || {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: waits for our own child, leaving it unreaped, and fills a local.
+                let r = unsafe {
+                    let flags = libc::WEXITED | libc::WNOWAIT;
+                    libc::waitid(libc::P_PID, first.id(), &mut info, flags)
+                };
+                assert_eq!(r, 0);
+                let mut late = stubborn(group).spawn().unwrap();
+                let end = Instant::now() + GRACE * 3;
+                while late.try_wait().unwrap().is_none() && Instant::now() < end {
+                    std::thread::sleep(POLL);
+                }
+                let _ = late.kill();
+                let ended = Instant::now() < end;
+                let signal = late.wait().unwrap().signal();
+                first.wait().unwrap();
+                signal.filter(|_| ended)
+            }))
+        }
+
+        fn assert_killed(self) {
+            let signal = self.0.join().unwrap();
+            assert_eq!(signal, Some(libc::SIGKILL), "the late process survived");
+        }
+    }
+
+    /// A command that ignores SIGTERM, registered with `groups`.
+    async fn running(groups: &ProcessGroups) -> Running<'_> {
+        let child = tokio::process::Command::from(stubborn(0)).spawn().unwrap();
+        let pgid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
+        Running::new(groups, pgid, child).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_process_forked_as_a_dropped_command_is_killed_does_not_survive() {
+        let groups = ProcessGroups::new();
+        let command = running(&groups).await;
+        let late = Late::after_the_kill(command.pgid);
+        drop(command);
+        late.assert_killed();
+    }
+
+    /// As after a timeout.
+    #[tokio::test]
+    async fn a_process_forked_as_a_stopped_command_is_killed_does_not_survive() {
+        let groups = ProcessGroups::new();
+        let mut command = running(&groups).await;
+        let late = Late::after_the_kill(command.pgid);
+        command.kill().await;
+        command.done();
+        late.assert_killed();
+    }
+
+    #[test]
+    fn a_process_forked_as_a_registered_group_is_killed_does_not_survive() {
+        let mut leader = stubborn(0).spawn().unwrap();
+        let pgid = Pid::from_raw(leader.id() as i32).unwrap();
+        let late = Late::after_the_kill(pgid);
+        wait_then_kill(vec![pgid]);
+        late.assert_killed();
+        leader.wait().unwrap();
+    }
+
+    /// The session answers an interrupted call after `kill_all`, so nothing of the command
+    /// may be left then. The runtime's only thread is blocked here, so its driver cannot reap
+    /// the shell, as on Linux when the driver sleeps through the shell's end. It runs in a
+    /// process of its own, where no other test's runtime can reap the shell either.
+    #[tokio::test]
+    async fn kill_all_ends_a_dropped_command_without_the_runtimes_help() {
+        const ALONE: &str = "FUSOR_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "process::tests::kill_all_ends_a_dropped_command_without_the_runtimes_help";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let groups = ProcessGroups::new();
+        let command = running(&groups).await;
+        let pgid = command.pgid;
+        drop(command);
+        assert!(groups.is_empty());
+        groups.kill_all();
+        assert!(!alive(pgid), "the group was still there after kill_all");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_command_stays_registered_when_no_thread_can_kill_it() {
+        let mut groups = ProcessGroups::new();
+        groups.no_kill_thread = true;
+        let command = running(&groups).await;
+        let pgid = command.pgid;
+        let late = Late::after_the_kill(pgid);
+        drop(command);
+        assert_eq!(groups.registered(), [pgid]);
+        tokio::task::spawn_blocking(move || {
+            groups.kill_all();
+            assert!(groups.is_empty());
+        })
+        .await
+        .unwrap();
+        // It ignores SIGTERM and joined after the first SIGKILL.
+        late.assert_killed();
+    }
+
+    /// One that cannot be killed, here an unreaped leader, holds `kill_all` for the two grace
+    /// periods at most, however many kills it waits for.
+    #[test]
+    fn the_phases_of_kill_all_share_one_deadline() {
+        let groups = ProcessGroups::new();
+        let mut leader = stubborn(0).spawn().unwrap();
+        let pgid = Pid::from_raw(leader.id() as i32).unwrap();
+        groups.register(pgid).unwrap();
+        // A kill that never ends.
+        lock(&groups.killing).insert(rustix::process::getpid());
+        let start = Instant::now();
+        groups.kill_all();
+        let took = start.elapsed();
+        leader.wait().unwrap();
+        assert!(took >= GRACE * 2 && took < GRACE * 3, "{took:?}");
+    }
+
+    /// Past its end nothing more is signalled: the group's id may be another's by then.
+    #[test]
+    fn a_kill_past_its_end_is_not_repeated() {
+        let mut leader = stubborn(0).spawn().unwrap();
+        let pgid = Pid::from_raw(leader.id() as i32).unwrap();
+        let start = Instant::now();
+        // The first SIGKILL ends the leader; only the unreaped zombie is left.
+        kill_until_gone(vec![pgid], None, start);
+        assert!(start.elapsed() < GRACE, "{:?}", start.elapsed());
+        assert!(alive(pgid));
+        leader.wait().unwrap();
     }
 
     #[test]

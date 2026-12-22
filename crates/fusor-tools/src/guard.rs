@@ -12,7 +12,7 @@
 //! container, run with `docker run --init` (or an equivalent init). Under a PID 1 that does
 //! not reap, such as `sleep infinity`, exited guards and killed escapees stay zombies, a group
 //! whose members are zombies still counts as alive, and every group kill waits out its full
-//! grace period.
+//! grace period and then the 2 seconds in which it repeats its SIGKILL.
 
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -298,7 +298,20 @@ unsafe fn guard_body(fusor: i32, pgid: i32, w: libc::c_int, fds: &mut FdList) ->
 
         // Returns only once Fusor has exited; an empty group ends the guard inside.
         watch_fusor(fusor, pgid);
-        libc::kill(-pgid, libc::SIGKILL);
+        // Again until the group is gone, for up to 2 seconds: on macOS a process that is being
+        // forked as its group is signalled misses the signal. The clock is read after each
+        // sleep: if the guard was stopped meanwhile, the group's id may be another's.
+        let end = Instant::now() + Duration::from_secs(2);
+        let pause = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        while libc::kill(-pgid, libc::SIGKILL) == 0 || errno() != libc::ESRCH {
+            libc::nanosleep(&pause, std::ptr::null_mut());
+            if Instant::now() >= end {
+                break;
+            }
+        }
         libc::_exit(0)
     }
 }
