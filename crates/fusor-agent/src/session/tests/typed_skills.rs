@@ -229,17 +229,173 @@ async fn a_refused_command_sends_nothing_and_the_session_waits() {
 }
 
 #[tokio::test]
-async fn a_typed_command_asks_like_the_leads_own_call() {
+async fn typing_a_name_is_the_approval_for_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship $ARGUMENTS.");
+    let type_it = async |change: &dyn Fn(&mut Policy)| {
+        // Nobody answers, so a question would refuse it.
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            d.policy.allow.clear();
+            change(&mut d.policy);
+        });
+        chat.run("/ship it").await;
+        let sent = format!("{:?}", chat.fake.requests());
+        let why = chat.refused().pop().map(|r| r.1).unwrap_or_default();
+        assert_eq!(sent.contains("Ship it."), why.is_empty(), "{why}");
+        why
+    };
+    use PermissionMode::{Default, DontAsk, Plan};
+    for mode in [Default, Plan, DontAsk] {
+        assert_eq!(type_it(&|p| p.mode = mode).await, "", "{mode:?}");
+        for text in ["Skill", "Skill(ship)", "Read(**/ship.md)"] {
+            let why = type_it(&|p| {
+                p.mode = mode;
+                p.deny.push(rule(root, text));
+            })
+            .await;
+            assert!(why.contains("matches the deny rule"), "{text}: {why}");
+        }
+    }
+    // The mode that never asks refuses what a rule says to ask about.
+    let why = type_it(&|p| {
+        p.mode = DontAsk;
+        p.ask.push(rule(root, "Skill"));
+    })
+    .await;
+    assert!(why.contains("matches the ask rule Skill"), "{why}");
+    // Without a person at the prompt the rule is still needed.
+    let why = type_it(&|p| p.unattended = true).await;
+    assert!(why.contains("Add Skill to permissions.allow"), "{why}");
+    // An entry that is off and a restriction in use still refuse it.
+    skill(root, "reader", "---\nallowed-tools: Read\n---\nRead.");
+    skill(root, "off", "Not now.");
+    let settings = r#"{"skills":{"off":{"enabled":false}}}"#;
+    put(temp.path(), "home/.fusor/settings.json", settings);
+    let script = Script::default();
+    let messages = ["/reader", "/off", "/ship it"].map(LeadEvent::human);
+    guard(&script.waits).push_back(messages.into());
+    let mut chat = Chat::with(root, 2, script, |d| d.policy.allow.clear());
+    chat.run("start").await;
+    let why: Vec<_> = chat.refused().into_iter().map(|r| r.1).collect();
+    assert_eq!(why.len(), 2, "{why:?}");
+    assert!(why[0].starts_with("/off: it is turned off"), "{why:?}");
+    assert!(why[1].contains("an active skill excludes Skill"), "{why:?}");
+}
+
+/// The frozen matcher reads the text before a colon as an input parameter.
+#[tokio::test]
+async fn a_rule_with_a_colon_still_covers_a_typed_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship $ARGUMENTS.");
+    command(root, "review/links", "Check $ARGUMENTS.");
+    let type_it = async |text: &str, change: &dyn Fn(&mut Policy)| {
+        // Nobody answers, so a question would refuse it.
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            d.policy.allow.clear();
+            change(&mut d.policy);
+        });
+        chat.run(text).await;
+        let why = chat.refused().pop().map(|r| r.1).unwrap_or_default();
+        assert_eq!(chat.fake.requests().is_empty(), !why.is_empty(), "{why}");
+        why
+    };
+    use PermissionMode::{Default, DontAsk, Plan};
+    let covering = [
+        ("/ship it", "Skill(ship:*)"),
+        ("/ship it", "Skill(skill:ship)"),
+        ("/ship it", "Skill(skill:ship *)"),
+        ("/ship it", "Skill(skill:sh*)"),
+        ("/ship it", "Skill(name:ship)"),
+        ("/ship it", "Skill(args:it)"),
+        ("/review:links it", "Skill(review:*)"),
+        ("/review:links it", "Skill(name:review:*)"),
+        ("/review:links it", "Skill(review:li*)"),
+        ("/review:links it", "Skill(review:links)"),
+        ("/review:links it", "Skill(review:links *)"),
+        ("/review:links it", "Skill(review:links:*)"),
+        ("/review:links it", "Skill(skill:review:*)"),
+    ];
+    for mode in [Default, Plan, DontAsk] {
+        for (typed, text) in covering {
+            let deny = |p: &mut Policy| {
+                p.mode = mode;
+                p.deny.push(rule(root, text));
+            };
+            let why = type_it(typed, &deny).await;
+            assert!(why.contains("matches the deny rule"), "{text}: {why}");
+            let ask = |p: &mut Policy| {
+                p.mode = mode;
+                p.ask.push(rule(root, text));
+            };
+            let why = type_it(typed, &ask).await;
+            if mode == DontAsk {
+                assert!(why.contains("matches the ask rule"), "{text}: {why}");
+            } else {
+                assert!(why.ends_with(": you did not allow it"), "{text}: {why}");
+            }
+        }
+        // One for something else leaves the approval alone.
+        for (typed, text) in [
+            ("/ship it", "Skill(review:*)"),
+            ("/ship it", "Skill(review:links)"),
+            ("/ship it", "Skill(deploy:*)"),
+            ("/ship it", "Skill(skill:shipping)"),
+            ("/ship it", "Skill(name:deploy)"),
+            ("/ship it", "Skill(arguments:now)"),
+            ("/review:links it", "Skill(ship:*)"),
+        ] {
+            let other = |p: &mut Policy| {
+                p.mode = mode;
+                p.deny.push(rule(root, text));
+                p.ask.push(rule(root, text));
+            };
+            assert_eq!(type_it(typed, &other).await, "", "{text}");
+        }
+    }
+    // A test of a parameter that does not exist could mean this name.
+    for ask in [false, true] {
+        let unclear = |p: &mut Policy, mode| {
+            p.mode = mode;
+            let list = if ask { &mut p.ask } else { &mut p.deny };
+            list.push(rule(root, "Skill(skill_name:ship)"));
+        };
+        let why = type_it("/ship it", &|p| unclear(p, DontAsk)).await;
+        assert!(why.contains("Skill(skill_name:ship) might"), "{why}");
+        assert!(!why.contains("Add Skill"), "{why}");
+        let why = type_it("/ship it", &|p| unclear(p, Default)).await;
+        assert_eq!(why, "/ship: you did not allow it");
+        // Unattended, the missing allow rule is the reason, whatever other rules say.
+        let unattended = |p: &mut Policy| {
+            unclear(p, Default);
+            p.unattended = true;
+        };
+        let why = type_it("/ship it", &unattended).await;
+        assert!(why.contains("Add Skill to permissions.allow"), "{why}");
+        assert!(!why.contains("might"), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn an_ask_rule_still_asks_about_a_typed_name() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
     command(root, "ship", "Ship $ARGUMENTS.");
     command(root, "shell", "!`date");
-    for allow in [true, false] {
+    for (text, allow) in [
+        ("Skill", true),
+        ("Skill(ship)", false),
+        ("Skill(ship:*)", true),
+        ("Skill(skill:ship)", false),
+        ("Read(**/ship.md)", true),
+    ] {
         let (approver, mut asks) = ChannelApprover::new();
         let script = Script::default();
         guard(&script.waits).push_back(vec![LeadEvent::human("/ship it")]);
         let mut chat = Chat::with(root, 2, script, |d| {
             d.policy.allow.clear();
+            d.policy.ask.push(rule(root, text));
             d.approver = Arc::new(approver);
         });
         // What cannot run is refused without a question.
@@ -258,6 +414,7 @@ async fn a_typed_command_asks_like_the_leads_own_call() {
                 "{}",
                 req.reason
             );
+            assert!(req.reason.contains("the ask rule"), "{}", req.reason);
             assert!(req.reason.contains("ship.md"), "{}", req.reason);
             let answer = if allow {
                 Answer::Yes
@@ -273,21 +430,6 @@ async fn a_typed_command_asks_like_the_leads_own_call() {
         assert_eq!(sent.contains("/ship it"), allow);
         assert_eq!(chat.refused().len(), if allow { 1 } else { 2 });
     }
-    // A deny rule for the name wins over an allow rule for the tool.
-    let mut chat = Chat::with(root, 0, Script::default(), |d| {
-        d.policy.deny.push(rule(root, "Skill(ship)"));
-    });
-    assert!(
-        !chat
-            .session
-            .accept_prompt("/ship", &CancellationToken::new())
-            .await
-    );
-    let why = chat.refused().remove(0).1;
-    assert!(
-        why.contains("permission denied") && !why.contains("Add Skill"),
-        "{why}"
-    );
 }
 
 #[tokio::test]
@@ -301,7 +443,7 @@ async fn an_interrupt_during_the_question_sends_nothing_and_the_next_message_run
     guard(&script.waits).push_back(vec![LeadEvent::human("/ship")]);
     guard(&script.waits).push_back(vec![LeadEvent::human("hello")]);
     let mut chat = Chat::with(root, 2, script, |d| {
-        d.policy.allow.clear();
+        d.policy.ask.push(rule(root, "Skill"));
         d.approver = Arc::new(approver);
         d.interrupt = Some(interrupt.clone());
     });

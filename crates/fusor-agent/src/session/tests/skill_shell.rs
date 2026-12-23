@@ -206,6 +206,74 @@ async fn one_question_covers_the_approval_and_the_call() {
 }
 
 #[tokio::test]
+async fn a_typed_projects_command_asks_one_question_and_runs_nothing_before_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Now !`touch one`");
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.policy.allow.clear();
+        asks = Some(asking(d));
+    });
+    let (fake, mut asks) = (chat.fake.clone(), asks.unwrap());
+    let run = async {
+        chat.run("/ship").await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let person = async {
+        let (req, tx) = asks.recv().await.unwrap();
+        assert_eq!(req.tool, "Bash");
+        assert_eq!(req.input, json!({"command":"touch one"}));
+        assert!(req.reason.contains("Yes approves it"), "{}", req.reason);
+        assert!(!root.join("one").exists() && fake.requests().is_empty());
+        let (answer, source) = (Answer::Yes, AnswerSource::User);
+        tx.send(Answered { answer, source }).unwrap();
+        answering(&mut asks, Answer::Yes).await
+    };
+    let ((), more) = tokio::join!(run, person);
+    assert!(more.is_empty(), "{more:?}");
+    assert!(root.join("one").exists());
+    assert_eq!(chat.fake.requests().len(), 1);
+}
+
+/// The form that the setup guide gives for a loop over all the words.
+#[tokio::test]
+async fn a_loop_over_the_words_runs_once_for_each() {
+    let form = "```!\nset -- $ARGUMENTS\nfor f in \"$@\"; do wc -l \"$f\"; done\n```";
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    mine(root, "refused", "!`for f in $ARGUMENTS; do wc -l $f; done`");
+    let (mut chat, _) = typed(root, "/refused a", &[]).await;
+    assert!(chat.refused()[0].1.contains("separate argument"));
+    mine(root, "count", form);
+    put(root, "one", "1\n");
+    put(root, "two  words", "1\n2\n");
+    put(root, "$x;*", "1\n2\n3\n");
+    for (words, expected) in [
+        ("", &[][..]),
+        ("one", &["1 one"]),
+        ("one 'two  words'", &["1 one", "2 two  words"]),
+        ("'$x;*' one", &["3 $x;*", "1 one"]),
+    ] {
+        let (chat, _) = typed(root, format!("/count {words}").trim(), &[]).await;
+        let results = log(&chat.session)
+            .into_iter()
+            .filter_map(|r| match r.event {
+                LogEvent::ToolResult { content, .. } => Some(content),
+                _ => None,
+            });
+        let output = results.collect::<Vec<_>>().join("\n");
+        let lines: Vec<_> = output.lines().map(str::trim).collect();
+        if expected.is_empty() {
+            assert_eq!(lines, ["(no output)"]);
+        } else {
+            assert_eq!(lines, expected, "{words}");
+        }
+        assert_eq!(chat.fake.requests().len(), 1, "{words}");
+    }
+}
+
+#[tokio::test]
 async fn each_command_takes_the_ordinary_bash_decision() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);

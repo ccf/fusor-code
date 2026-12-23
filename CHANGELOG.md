@@ -11,8 +11,9 @@ Entries are written for people who use Fusor or script against it.
   Fusor reads command files from `.claude/commands` and `.fusor/commands`,
   yours and the project's, and the lead can use them like skills. They appear
   in the slash menu, <kbd>Tab</kbd> completion and `/help` after the built-in
-  commands, which always win. Without an allow rule for `Skill`, Fusor asks
-  first.
+  commands, which always win. Typing the name is your approval, so Fusor asks
+  first only if an `ask` rule covers it, and a `deny` rule refuses it. The lead's
+  own use still asks unless a rule allows `Skill`.
 - Skills and commands can include the output of shell commands, written as
   `` !`git log --oneline -5` `` or as a block that opens with ```` ```! ````. Each
   runs before anything is sent, as an ordinary `Bash` call with your permission
@@ -31,6 +32,8 @@ Entries are written for people who use Fusor or script against it.
   nothing. These prompts used to go to the lead as text, as others that start
   with a slash still do.
 - An unknown slash command in chat now suggests the nearest name.
+- `deny` and `ask` rules such as `Skill(skill:deploy)` and `Skill(deploy:*)` now
+  cover that skill, also when the lead uses it. They used to match nothing.
 
 ## [0.8.0] - 2026-12-23
 

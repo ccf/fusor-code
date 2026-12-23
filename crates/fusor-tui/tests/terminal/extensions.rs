@@ -29,18 +29,13 @@ fn a_skill_and_a_command_run_from_the_menu() {
     rig.send("\t");
     rig.see("› /release");
     rig.send("Friday\r");
-    rig.see("you typed /release");
-    // The question takes keys once it is drawn and the person has paused.
-    std::thread::sleep(Duration::from_millis(1200));
-    rig.send("y");
     rig.see("the notes are done");
     rig.see(READY);
     rig.send("/review:links docs and site\r");
-    rig.see("you typed /review:links");
-    std::thread::sleep(Duration::from_millis(1200));
-    rig.send("y");
     rig.see("the links are fine");
     rig.see(READY);
+    // Typing the name is the approval.
+    assert!(!rig.output.contains("Allow Skill?"), "{}", rig.output);
     rig.send("/extensions\r");
     rig.see("look for changes");
     let screen = rig.screen();
@@ -91,10 +86,6 @@ fn a_projects_shell_substitution_asks_once_and_fills_in_the_request() {
     );
     put("project/list.txt", "first $0 line\nsecond line\n");
     put(".claude/commands/broken.md", "Now !`cat missing-file`.");
-    put(
-        ".fusor/settings.json",
-        r#"{"permissions":{"allow":["Skill"]}}"#,
-    );
     let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
     rig.see("Found 0 skills and 2 commands.");
     rig.send("/look list.txt\r");
@@ -114,6 +105,7 @@ fn a_projects_shell_substitution_asks_once_and_fills_in_the_request() {
     rig.send("/look list.txt\r");
     rig.see("looks fine too");
     rig.see(READY);
+    assert!(!rig.output.contains("Allow Skill?"), "{}", rig.output);
     rig.quit();
 
     let fusor = home.path().join(".fusor");

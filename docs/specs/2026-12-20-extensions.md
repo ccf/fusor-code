@@ -147,8 +147,9 @@ commands][manifest] from `source` or `content`, `description`, `argumentHint`, `
 | `hooks`, `shell` | Scope hooks to the invocation. Run only supported Bash substitutions. Reject other shells instead of guessing their meaning |
 
 The model calls `Skill` with a name and optional arguments. In chat `/name args` takes
-the same route. Only the literal request counts as human input. Never run a slash command
-from model or extension text. For an unknown or ambiguous name offer `/help`.
+the same route, but typing the name is the approval for `Skill`. Ask and deny rules
+still apply, and `-p` still needs an allow rule. Only the literal request counts as
+human input. Never run a slash command from model or extension text. For an unknown or ambiguous name offer `/help`.
 
 For [substitutions][skills], `$ARGUMENTS` gives the original argument text. Split quoted
 words without evaluating them. Use zero-based `$ARGUMENTS[N]` and `$N` and substitute
@@ -408,8 +409,9 @@ Refuse runs that require the unavailable sandbox (`code/launch.rs:789–805`).
 
 **Keep `fusor-policy` frozen.** Check `Skill` and `ToolSearch` like other tools, including
 chat activations. Check file access as `Read`. Apply deny, ask, allow and the ordinary
-mode on each call. With no matching rule a new tool normally asks. MCP rules already
-take an exact name, `mcp__server` or `mcp__server__*`. Broad `mcp__*` works for ask and
+mode on each call. With no matching rule a new tool normally asks. A `/name` that a
+person types in chat counts as an allow rule for `Skill` in that one decision. MCP
+rules already take an exact name, `mcp__server` or `mcp__server__*`. Broad `mcp__*` works for ask and
 deny only (`policy/evaluate.rs:1039–1090,4725–4751`, `policy/rule.rs:110–138`).
 
 The generic matcher cannot grant [`Skill(name)` or `Skill(name *)`][skills]. A plain

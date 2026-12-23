@@ -153,8 +153,15 @@ load a skill and read supporting files inside the skill directory. Fusor
 discovers nested skills when the lead reads or edits files there.
 
 Extension instructions guide the model like `CLAUDE.md`. Your request and
-permission rules still apply. Fusor asks before you or the lead use one,
-unless a rule allows `Skill`. File reads also follow `Read` rules. An active
+permission rules still apply. When you type `/name` in a chat, that is your
+approval, so Fusor asks first only if an `ask` rule says so. A `deny` rule still
+refuses it. In these two lists `Skill(name:deploy)` covers one skill or command and
+`Skill(name:review:*)` a folder of commands, but a plain name such as `Skill(deploy)`
+covers all of them. If Fusor cannot tell what a rule with a colon covers, it asks
+about every name you type. Before the lead uses one, Fusor asks unless a rule allows `Skill`, and a
+`fusor -p` prompt that names one needs that rule. In plan mode one that you type
+still runs, within the limits of that mode. In `dontAsk` mode it runs too, but one
+that an `ask` rule covers is refused. File reads also follow `Read` rules. An active
 skill can further restrict tools for the rest of the request. One you type
 while the lead works waits its turn, and if it cannot run it comes back to the
 input line with the reason. A skill that needs hooks does not run in this
@@ -175,8 +182,8 @@ order in the current folder before anything is sent, and their output takes
 their place. Each is an ordinary `Bash` call with the same permission rules,
 limits and question. If one is refused, stopped or exits with an error, nothing
 is sent. Add `|| true` where an error is fine. What earlier commands changed
-stays, and a critic sees it with your next request. In plan mode none of them run,
-so a skill or command that needs one is refused.
+stays, and a critic sees it with your next request in the same session. In plan
+mode none of them run, so a skill or command that needs one is refused.
 
 A command from the project's files also needs your approval the first time and
 whenever its file changes. The question shows the command, its folder and the
@@ -190,6 +197,16 @@ here-document, Fusor refuses the file. `$ARGUMENTS` becomes one word for each
 word you type, so it can only be a separate argument of a command. For a file
 name after `>`, a variable or part of a word, use `$0`. A block of several lines, a quoted value
 that holds a quote and other complex commands always ask, whatever rule you have.
+
+A loop such as `for f in $ARGUMENTS; do` is refused. Set the words first, then loop
+over them. With no words the loop does not run:
+
+````markdown
+```!
+set -- $ARGUMENTS
+for f in "$@"; do wc -l "$f"; done
+```
+````
 
 To turn this off for yourself, set `"extensions": {"skillShell": false}` in
 `~/.fusor/settings.json`. `disableSkillShellExecution` in Claude Code settings

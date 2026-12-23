@@ -308,6 +308,12 @@ async fn permissions_and_visibility_gate_each_file_and_exact_invocation() {
             .await
             .is_error
     );
+    // Forms with a colon hold for the lead's own call too.
+    for text in ["Skill(example:*)", "Skill(skill:example)"] {
+        s.policy.deny = vec![rule(root, text)];
+        let out = invoke(&mut s, text, json!({"name":"example"})).await;
+        assert!(out.is_error, "{text}");
+    }
     s.policy.deny.clear();
     assert!(
         !invoke(&mut s, "g", json!({"name":"example"}))

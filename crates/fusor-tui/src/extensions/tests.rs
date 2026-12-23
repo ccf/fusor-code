@@ -23,8 +23,8 @@ fn put(base: &Path, path: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 
-/// A chat over the files under `home` and `project`. `allow` adds a rule for `Skill`.
-fn with_skills(e: &Env, provider: Arc<dyn Provider>, allow: bool) -> TuiLaunch {
+/// A chat over the files under `home` and `project`, with no rule for `Skill`.
+fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
     let mut l = launch(e, provider, None);
     let home = e.base.join("home");
     let vars = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
@@ -40,16 +40,6 @@ fn with_skills(e: &Env, provider: Arc<dyn Provider>, allow: bool) -> TuiLaunch {
         .meta(&e.root, &e.root, false, now, AgentRole::Lead, None);
     let session = CreatedSession::lead(&e.store, meta).unwrap();
     l.deps.session = Some(session.with_skills(catalog));
-    if allow {
-        let origin = RuleOrigin {
-            scope: Scope::FusorUser,
-            base_dir: home.clone(),
-        };
-        l.deps
-            .policy
-            .allow
-            .push(parse_rule("Skill", origin).unwrap());
-    }
     l.switch_extension = Arc::new(move |name, on| {
         if name == "fails" {
             return Err("the disk is full".into());
@@ -102,7 +92,7 @@ async fn skills_follow_the_built_in_commands_in_the_menu() {
     fs::remove_dir_all(e.base.join("home/.claude/skills")).unwrap();
     for (cols, cut) in [(100, false), (60, true)] {
         let fake = Arc::new(FakeProvider::default());
-        let mut c = chat_sized(with_skills(&e, fake, true), cols, 30);
+        let mut c = chat_sized(with_skills(&e, fake), cols, 30);
         c.type_str("/");
         c.draw().unwrap();
         let screen = c.live_region();
@@ -138,7 +128,7 @@ async fn many_skills_never_push_the_built_in_commands_away() {
         );
     }
     let fake = Arc::new(FakeProvider::default());
-    let mut c = chat_sized(with_skills(&e, fake, true), 80, 30);
+    let mut c = chat_sized(with_skills(&e, fake), 80, 30);
     c.type_str("/");
     c.draw().unwrap();
     let screen = c.live_region();
@@ -169,7 +159,7 @@ async fn the_extensions_screen_switches_and_refreshes() {
     put(&e.base, "home/.claude/commands/fails.md", "Never saved.");
     for cols in [100, 60] {
         let fake = Arc::new(FakeProvider::default());
-        let mut c = chat_sized(with_skills(&e, fake, true), cols, 30);
+        let mut c = chat_sized(with_skills(&e, fake), cols, 30);
         c.type_str("/extensions");
         press(&mut c, KeyCode::Enter);
         let screen = c.live_region();
@@ -225,7 +215,7 @@ async fn the_extensions_screen_switches_and_refreshes() {
 async fn the_extensions_screen_needs_its_rows_and_can_be_empty() {
     let e = env();
     let fake = Arc::new(FakeProvider::default());
-    let mut c = chat_sized(with_skills(&e, fake.clone(), true), 80, 30);
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 80, 30);
     c.send("/extensions");
     assert!(c.live_region().contains("None found."));
     press(&mut c, KeyCode::Char(' '));
@@ -247,7 +237,7 @@ async fn a_first_command_shows_once_and_a_refused_one_returns_to_the_editor() {
     files(&e);
     put(&e.base, "home/.claude/commands/shell.md", "Now: !`date");
     let fake = Arc::new(FakeProvider::new(vec![end("noted"), end("done")]));
-    let mut c = chat_sized(with_skills(&e, fake.clone(), true), 100, 30);
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
     c.send("/shell");
     c.idle().await;
     assert_eq!(c.app.editor.text(), "/shell");
@@ -279,8 +269,15 @@ async fn a_message_after_a_refused_first_command_is_sent_and_shown() {
     let e = env();
     put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
     let fake = Arc::new(FakeProvider::new(vec![end("done"), end("done")]));
-    // No rule, so the person is asked, and types on while the question is open.
-    let mut c = chat_sized(with_skills(&e, fake.clone(), false), 100, 30);
+    // A rule says to ask, and the person types on while the question is open.
+    let mut l = with_skills(&e, fake.clone());
+    let origin = RuleOrigin {
+        scope: Scope::FusorUser,
+        base_dir: e.base.join("home"),
+    };
+    let rule = parse_rule("Skill", origin).unwrap();
+    l.deps.policy.ask.push(rule);
+    let mut c = chat_sized(l, 100, 30);
     c.send("/ship");
     c.pump_until(|c| c.app.approvals.current().is_some()).await;
     assert!(c.screen().contains("you typed /ship"), "{}", c.screen());
@@ -309,7 +306,7 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
         let text = "Look at:\n!`git log --oneline -5 $0`";
         put(&e.base, "project/.claude/commands/review.md", text);
         let fake = Arc::new(FakeProvider::new(vec![end("looks fine")]));
-        let mut c = chat_sized(with_skills(&e, fake.clone(), true), cols, 30);
+        let mut c = chat_sized(with_skills(&e, fake.clone()), cols, 30);
         c.send("/review docs");
         c.pump_until(|c| c.app.approvals.current().is_some()).await;
         let screen = c.screen();
@@ -346,7 +343,7 @@ async fn a_command_typed_during_a_turn_waits_for_the_lead() {
     let e = env();
     put(&e.base, "home/.claude/commands/ship.md", "Ship $ARGUMENTS.");
     let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
-    let mut c = chat_sized(with_skills(&e, held.clone(), true), 100, 30);
+    let mut c = chat_sized(with_skills(&e, held.clone()), 100, 30);
     c.send("start");
     held.wait_for(0).await;
     c.send("/ship it");
@@ -375,7 +372,7 @@ async fn an_unknown_name_offers_the_nearest_and_says_why_a_known_one_cannot_run(
         "---\nuser-invocable: false\n---\nLead.",
     );
     let fake = Arc::new(FakeProvider::default());
-    let mut c = chat_sized(with_skills(&e, fake.clone(), true), 100, 30);
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
     for (typed, said) in [
         (
             "/standpu now",

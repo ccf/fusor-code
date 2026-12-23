@@ -8,11 +8,16 @@ use crate::extensions::{Extensions, safe, typed_command};
 use crate::skill_index::{SkillIndex, SkillRows, insert_listing};
 use crate::tag_escaped;
 use fusor_config::skills::{Skill, SkillCatalog, SkillPin};
+use fusor_config::{RuleOrigin, Scope};
+use fusor_policy::Rule;
 use fusor_protocol::BlobRef;
 use fusor_tools::envelope::untrusted;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
+
+/// The policy's reason when only an allow rule is missing.
+const NO_ALLOW_RULE: &str = "no allow rule covers Skill";
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -100,6 +105,62 @@ pub(super) fn redact_calls(message: &mut Message, scanner: &Scanner) {
             *input = json!({"refused":"skill input contained a secret"});
         }
     }
+}
+
+/// What a deny or ask rule for `Skill` with a colon can mean besides a test of an input
+/// parameter, as tests that the matcher knows: a name, a prefix (`ship:*`, `review:*`),
+/// or the parameters `skill` and `args` of the Claude Code format.
+fn named_forms(rule: &Rule) -> Vec<Rule> {
+    let Some(spec) = rule.spec.as_deref().filter(|_| rule.tool == "Skill") else {
+        return Vec::new();
+    };
+    // Without a colon the rule already covers every name.
+    let Some((param, value)) = spec.split_once(':') else {
+        return Vec::new();
+    };
+    let mut names = vec![spec];
+    let mut forms = Vec::new();
+    match param {
+        "skill" | "name" => names.push(value),
+        "args" => forms.push(format!("arguments:{value}")),
+        _ => {}
+    }
+    for name in names {
+        let bare = name.strip_suffix(" *").or_else(|| name.strip_suffix(":*"));
+        forms.extend(
+            [Some(name), bare]
+                .into_iter()
+                .flatten()
+                .map(|n| format!("name:{n}")),
+        );
+    }
+    let form = |spec| Rule {
+        spec: Some(spec),
+        ..rule.clone()
+    };
+    forms.into_iter().map(form).collect()
+}
+
+/// A deny or ask rule for `Skill` whose text before the colon is neither a parameter, a
+/// folder of `catalog` nor a prefix, so that nothing tells what it should cover.
+fn unclear_rule(policy: &Policy, catalog: &SkillCatalog) -> Option<String> {
+    let mut rules = policy.deny.iter().chain(&policy.ask);
+    rules.find_map(|rule| {
+        let spec = rule.spec.as_deref().filter(|_| rule.tool == "Skill")?;
+        let (param, value) = spec.split_once(':')?;
+        let known = [
+            "name",
+            "skill",
+            "arguments",
+            "args",
+            "query",
+            "file",
+            "invocation_id",
+        ];
+        let folder = |s: &Skill| s.name.split_once(':').is_some_and(|(f, _)| f == param);
+        let clear = value == "*" || known.contains(&param) || catalog.all().any(folder);
+        (!clear).then(|| format!("Skill({spec})"))
+    })
 }
 
 fn spec() -> ToolSpec {
@@ -468,7 +529,8 @@ impl Session {
         })
     }
 
-    /// The same for the lead's call and the person's own use of a name.
+    /// The same for the lead's call and the person's own use of a name, whose `policy` has
+    /// a rule more.
     pub(super) fn skill_decision(
         &self,
         call: &Resolved,
@@ -501,24 +563,21 @@ impl Session {
                 },
             ),
         );
-        // Keep the frozen matcher's result and add a veto for qualified names
-        // it could mistake for parameter tests. Never manufacture an allow.
+        // Keep the frozen matcher's result and add a veto for names it could
+        // mistake for parameter tests. Never manufacture an allow.
         let mut named = policy.clone();
-        for rule in named.deny.iter_mut().chain(&mut named.ask) {
-            if rule.tool == "Skill"
-                && rule
-                    .spec
-                    .as_deref()
-                    .is_some_and(|s| s.strip_suffix(" *").unwrap_or(s) == name)
-            {
-                rule.spec = None;
-            }
+        for rules in [&mut named.deny, &mut named.ask] {
+            let more: Vec<_> = rules.iter().flat_map(named_forms).collect();
+            rules.extend(more);
         }
+        // A recall gives no name.
+        let mut input = input.clone();
+        input["name"] = json!(name);
         let named = evaluate(
             &named,
             &ToolCall {
                 tool: "Skill",
-                input,
+                input: &input,
                 cwd,
             },
         );
@@ -702,8 +761,9 @@ impl Session {
     }
 
     /// Run the skill or command that `text` names, when the person typed it. It passes the
-    /// same checks as the lead's own call and asks the same questions. Nothing of it enters
-    /// the history until the message itself does. `starts`: the message begins a request.
+    /// same checks as the lead's own call, but typing the name in a chat counts as an allow
+    /// rule for `Skill`. Nothing of it enters the history until the message itself does.
+    /// `starts`: the message begins a request.
     pub(super) async fn run_typed(
         &mut self,
         text: &str,
@@ -730,7 +790,23 @@ impl Session {
             }
         }
         let cwd = guard(&self.ctx.cwd).clone();
-        let policy = self.overlay.apply(&self.policy, self.task);
+        let mut policy = self.overlay.apply(&self.policy, self.task);
+        let unclear = if policy.unattended {
+            None
+        } else {
+            unclear_rule(&policy, &skills.shared.catalog())
+        };
+        if !policy.unattended && unclear.is_none() {
+            // For this decision alone. Deny and ask rules still come before it.
+            policy.allow.push(Rule {
+                tool: "Skill".into(),
+                spec: None,
+                origin: RuleOrigin {
+                    scope: Scope::Flag,
+                    base_dir: cwd.clone(),
+                },
+            });
+        }
         let input = json!({"name":name,"arguments":self.scanner.redact(arguments).text});
         let call = match self.resolve_skill(&input, true) {
             Ok(call) => call,
@@ -738,18 +814,25 @@ impl Session {
         };
         let mut decision = self.skill_decision(&call, &policy, &cwd, &input);
         if let Decision::Ask { reason, .. } | Decision::Deny { reason } = &mut decision {
+            if let Some(rule) = unclear {
+                let why = format!(
+                    "the rule {rule} might cover it. To name one skill or command, write Skill(name:NAME)"
+                );
+                *reason = reason.replace(NO_ALLOW_RULE, &why);
+            }
             *reason = tag_escaped(&self.scanner.redact(reason).text);
         }
         match decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
-                let hint = if policy.unattended && reason.contains("no allow rule covers Skill") {
+                let hint = if reason.contains(NO_ALLOW_RULE) {
                     ". Add Skill to permissions.allow in your settings to permit it"
                 } else {
                     ""
                 };
                 return refused(&format!("permission denied: {reason}{hint}"));
             }
+            // An ask rule covers `Skill` or the file, or might.
             Decision::Ask { reason, class } => {
                 // Nobody should have to allow what cannot run anyway.
                 if let Some(Err(why)) = call.skill.as_ref().map(|s| self.expansion(s, arguments)) {
