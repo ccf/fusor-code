@@ -10,6 +10,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fusor_config::{MergedSettings, Setting, TrustState, load_settings};
 use fusor_protocol::{AgentRole, Effort, ErrorClass, ModelRef, ProviderId};
@@ -25,6 +26,7 @@ use crate::credentials::{self, CredentialsError, Keys};
 use crate::defaults::{NotSaved, is_claude_path};
 use crate::headless::{ModelChoices, ModelSource, built, destinations, key_var};
 use crate::launch::build_provider;
+use crate::prechat::Prechat;
 use crate::{Launch, access, exit, output, stats};
 
 mod screen;
@@ -71,10 +73,16 @@ impl Source {
 }
 
 /// Asks for a key: hidden on a terminal, a plain line otherwise (a pipe, a test). Enter, or
-/// the end of input, skips it.
-fn ask(prompt: &str) -> Option<String> {
-    let line = if io::stdin().is_terminal() {
-        rpassword::prompt_password(prompt).ok()?
+/// the end of input, skips it. On a terminal, input typed before the prompt is discarded, as
+/// at launch, and a prompt that cannot be shown or read is skipped.
+fn ask(prompt: &str, terminal: Option<&Prechat>) -> Option<String> {
+    let line = if let Some(terminal) = terminal {
+        terminal.discard_typing();
+        let read = || match crate::prechat::read_hidden(prompt) {
+            Err(e) if e.kind() != io::ErrorKind::Interrupted => Ok(String::new()),
+            read => read,
+        };
+        return read_at_launch(read).unwrap_or_else(|_| terminal.interrupt());
     } else {
         eprint!("{prompt}");
         let _ = io::stderr().flush();
@@ -99,33 +107,13 @@ fn ask_at_launch(prompt: &str) -> Result<Option<String>, u8> {
         eprintln!("fusor: cannot open the terminal to ask for a key: {e}");
         return Err(exit::USAGE);
     }
-    read_at_launch(|| rpassword::prompt_password(prompt))
+    read_at_launch(|| crate::prechat::read_hidden(prompt))
 }
 
 /// What one hidden read, repeated while a signal cuts it short, means to the key step.
 pub(crate) fn read_at_launch(
     mut read: impl FnMut() -> io::Result<String>,
 ) -> Result<Option<String>, u8> {
-    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
-
-    // On Ctrl+C rpassword raises SIGINT on this thread, then its guard
-    // restores the hidden settings again on drop. Defer that signal until
-    // the guard is gone so it cannot undo the launch listener's restore.
-    // Other threads can still receive external signals during a blocked read.
-    struct RestoreMask(SigSet);
-    impl Drop for RestoreMask {
-        fn drop(&mut self) {
-            let _ = self.0.thread_set_mask();
-        }
-    }
-    let _mask = RestoreMask(
-        SigSet::from(Signal::SIGINT)
-            .thread_swap_mask(SigmaskHow::SIG_BLOCK)
-            .map_err(|e| {
-                eprintln!("fusor: cannot defer Ctrl+C during key input: {e}");
-                exit::FAILED
-            })?,
-    );
     loop {
         return match read() {
             Ok(line) => {
@@ -189,9 +177,11 @@ pub(crate) trait KeyIo {
 }
 
 pub(crate) struct SetupIo<'a> {
-    /// Setup drives its own single-thread runtime. At launch the chat runtime
+    /// Setup drives its own runtime. At launch the chat runtime
     /// is already running and Prechat owns the terminal with echo off.
     pub setup_runtime: Option<&'a tokio::runtime::Runtime>,
+    /// Setup's terminal, with echo off. `None` at launch and when setup reads a pipe.
+    pub terminal: Option<&'a Prechat>,
     pub settings: &'a MergedSettings,
     /// Set by a launch's prompt only.
     pub stopped: Option<u8>,
@@ -199,8 +189,10 @@ pub(crate) struct SetupIo<'a> {
 
 impl KeyIo for SetupIo<'_> {
     fn ask(&mut self, prompt: &str) -> Option<String> {
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        crate::prechat::rig_pause("FUSOR_RIG_HOLD_BEFORE_PROMPT_MS", "before prompt");
         if self.setup_runtime.is_some() {
-            return ask(prompt);
+            return ask(prompt, self.terminal);
         }
         if self.stopped.is_some() {
             return None;
@@ -443,6 +435,19 @@ fn projected_destinations(
     Ok(destinations(lead, sidekick, label, None))
 }
 
+/// Setup's runtime, shut down on every way out. A key check that gave up can leave a name
+/// lookup behind, which nothing can cancel. A plain drop would wait for it, with Ctrl+C
+/// caught and nothing left to act on it.
+struct SetupRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for SetupRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
+}
+
 pub fn run(non_interactive: bool) -> u8 {
     let launch = match Launch::here() {
         Ok(l) => l,
@@ -501,19 +506,52 @@ pub fn run(non_interactive: bool) -> u8 {
         }
     };
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    // The worker hears a signal while this thread waits at a prompt.
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
     {
-        Ok(rt) => rt,
+        Ok(rt) => SetupRuntime(Some(rt)),
         Err(e) => {
             eprintln!("fusor: cannot start the async runtime: {e}");
             return exit::FAILED;
         }
     };
+    let rt = rt.0.as_ref().expect("taken only as it is dropped");
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if let Some(ms) = std::env::var("FUSOR_RIG_STUCK_LOOKUP_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        eprintln!("[rig stuck lookup]");
+        rt.spawn_blocking(move || std::thread::sleep(Duration::from_millis(ms)));
+    }
+    // Until setup returns, every way out puts the terminal back.
+    let mut terminal = None;
+    if !non_interactive && io::stdin().is_terminal() {
+        let _entered = rt.enter();
+        match Prechat::new() {
+            Ok(pre) => terminal = Some(pre),
+            Err(e) => {
+                eprintln!("fusor: cannot set up the terminal or listen for signals: {e}");
+                return exit::FAILED;
+            }
+        }
+    }
+    if let Some(terminal) = &terminal {
+        terminal.end_by_signal(true);
+        // Echo stays off at each prompt, during each check and in between, and then until
+        // setup returns, except while `confirm` waits for an answer.
+        if let Err(e) = terminal.hide_typing() {
+            eprintln!("fusor: cannot hide key input: {e}");
+            return exit::FAILED;
+        }
+    }
     println!("Keys:");
     let mut io = SetupIo {
-        setup_runtime: Some(&rt),
+        setup_runtime: Some(rt),
+        terminal: terminal.as_ref(),
         settings: &settings,
         stopped: None,
     };
@@ -526,6 +564,10 @@ pub fn run(non_interactive: bool) -> u8 {
         non_interactive,
         false,
     );
+    if let Some(terminal) = &terminal {
+        // A Ctrl+C typed right after the last key must end setup before it saves anything.
+        terminal.discard_typing();
+    }
     let available: BTreeSet<ProviderId> = outcome
         .providers
         .iter()
@@ -542,10 +584,12 @@ pub fn run(non_interactive: bool) -> u8 {
             }
         };
     keys.0.extend(outcome.typed.0.clone());
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    crate::prechat::rig_wait("FUSOR_RIG_HOLD_BEFORE_QUESTION", "before question");
     // A person at a terminal that cannot draw the screen confirms what it would have shown.
     let mut asks = !non_interactive && io::stdin().is_terminal();
     let reach = |keys: &Keys, available: BTreeSet<ProviderId>| {
-        Reach::new(&launch, &settings, keys, available, &rt)
+        Reach::new(&launch, &settings, keys, available, rt)
     };
     if !non_interactive
         && screen::draws(&launch)
@@ -560,7 +604,8 @@ pub fn run(non_interactive: bool) -> u8 {
             if outcome.save_failed {
                 return exit::FAILED;
             }
-            return screen.run(&rt);
+            let terminal = terminal.as_mut().expect("the screen draws on a terminal");
+            return screen.run(rt, terminal);
         }
         proposal = screen.into_proposal();
         outcome.providers = providers;
@@ -569,13 +614,14 @@ pub fn run(non_interactive: bool) -> u8 {
     // hard-coded pairing on the next unattended setup.
     if !proposal.is_empty() || proposal.leave_lead_unset() {
         let review = Review {
+            terminal: terminal.as_ref(),
             launch: &launch,
             settings: &settings,
             prices: &prices,
             providers: &outcome.providers,
             available,
         };
-        let choices = match review.choose(&proposal, keys, &rt, non_interactive) {
+        let choices = match review.choose(&proposal, keys, rt, non_interactive) {
             Ok(Decision::Save(choices)) => choices,
             Ok(Decision::DeferLead(reason)) => {
                 // Unattended setup cannot confirm a replacement. The cap,
@@ -779,10 +825,13 @@ pub fn run(non_interactive: bool) -> u8 {
                 .iter()
                 .map(|(saved, new)| format!("the {} with {new}", saved.role))
                 .collect();
-            confirm(&format!(
-                "Replace {}? Code would then go to: {where_to}. [y/N] ",
-                changes.join(" and ")
-            ))
+            confirm(
+                &format!(
+                    "Replace {}? Code would then go to: {where_to}. [y/N] ",
+                    changes.join(" and ")
+                ),
+                terminal.as_ref(),
+            )
         };
         if !agreed {
             for (saved, new) in &moves {
@@ -860,7 +909,7 @@ pub fn run(non_interactive: bool) -> u8 {
         if alone {
             println!("{LEAD_ALONE}");
         }
-        if !confirm("Save these models? [y/N] ") {
+        if !confirm("Save these models? [y/N] ", terminal.as_ref()) {
             println!("No models saved.");
             return exit::FAILED;
         }
@@ -1033,6 +1082,7 @@ type Access<'a> = (
 );
 
 struct Review<'a> {
+    terminal: Option<&'a Prechat>,
     launch: &'a Launch,
     settings: &'a MergedSettings,
     prices: &'a Result<PriceTable, String>,
@@ -1214,7 +1264,7 @@ impl Review<'_> {
         if let Some(effort) = &effort {
             println!("Shared effort: {effort}");
         }
-        if !non_interactive && !confirm("Save these defaults? [y/N] ") {
+        if !non_interactive && !confirm("Save these defaults? [y/N] ", self.terminal) {
             return Ok(Decision::Cancel);
         }
         Ok(Decision::Save(Choices {
@@ -1435,33 +1485,35 @@ fn judge(
 }
 
 /// One visible yes or no, read as a line. Anything but `y` or `yes` is No, as is the end
-/// of the input.
-fn confirm(question: &str) -> bool {
-    eprint!("{question}");
-    let _ = io::stderr().flush();
+/// of the input. On a terminal, what was typed before the question is discarded, and typing
+/// is hidden again once it is answered.
+fn confirm(question: &str, terminal: Option<&Prechat>) -> bool {
+    if let Some(terminal) = terminal {
+        terminal.discard_typing();
+        terminal.show_typing();
+    }
     let mut line = String::new();
-    let read = io::stdin().lock().read_line(&mut line).is_ok();
+    let mut ask = || {
+        eprint!("{question}");
+        let _ = io::stderr().flush();
+        io::stdin().lock().read_line(&mut line).is_ok()
+    };
+    let read = match terminal {
+        Some(terminal) => terminal.with_default_signals(ask),
+        None => ask(),
+    };
+    if let Some(terminal) = terminal
+        && let Err(e) = terminal.hide_typing()
+    {
+        eprintln!("fusor: cannot hide key input: {e}");
+        return false;
+    }
     read && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_key_read_defers_its_own_sigint_until_the_reader_has_dropped() {
-        use nix::sys::signal::{SigSet, Signal};
-
-        // rpassword raises SIGINT on this thread, then restores the modes it
-        // saved (echo off) a second time on drop. The listener must run last.
-        let before = SigSet::thread_get_mask().unwrap();
-        let interrupted = read_at_launch(|| {
-            assert!(SigSet::thread_get_mask().unwrap().contains(Signal::SIGINT));
-            Err(io::Error::new(io::ErrorKind::Interrupted, "Ctrl+C"))
-        });
-        assert_eq!(interrupted, Err(exit::INTERRUPTED));
-        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
-    }
 
     #[test]
     fn the_destinations_line_names_the_access() {

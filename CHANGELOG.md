@@ -42,6 +42,17 @@ Entries are written for people who use Fusor or script against it.
 - `deny` and `ask` rules such as `Skill(skill:deploy)` and `Skill(deploy:*)` now
   cover that skill, also when the lead uses it. They used to match nothing.
 
+### Fixed
+
+- `fusor setup` on a terminal no longer shows a key typed or pasted just before a key
+  prompt or while a key is checked, and what you type before a `[y/N]` question appears
+  no longer answers it. While setup is not asking such a question, Ctrl+Z and Ctrl+\ do
+  nothing; Ctrl+C still ends it.
+- A signal that arrives just as a key prompt, a question, the model screen or the chat
+  opens no longer leaves the terminal without echo, in `fusor setup` and at launch.
+- `kill` ends a Fusor that is stopped or in the background while it is starting. It used
+  to stay stopped.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

@@ -117,6 +117,8 @@ impl Backend for Tty<'_> {
     type Error = io::Error;
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        crate::rig_hold("before cursor query");
         if !self.timed_out() {
             // Crossterm waits two seconds per request. Keep the cursor still
             // for one retry so either reply can satisfy a four-second wait.

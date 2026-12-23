@@ -70,6 +70,8 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 # The capture walk hashes blobs in a SHA-1 harness repo's format.
 sha1 = "0.11"
 sha2 = "0.11.1"
+# Lets `fusor setup` restore the terminal and then end by the signal it caught.
+signal-hook = { version = "0.3.18", default-features = false }
 # The TUI uses bundled syntaxes and themes with the pure-Rust regex engine.
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 tempfile = "3.27.0"
