@@ -1160,6 +1160,11 @@ async fn a_restart_overtaken_by_an_end_or_a_cancel_starts_no_session() {
             cancel(&h, 1).await;
             TaskState::Cancelled
         };
+        // Nor does it take the slot for a moment, which another task may be waiting for.
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            assert!(!h.sup.task_holds_slot(TaskId(1)));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(h.sup.task_state(TaskId(1)), Some(state));
         assert!(!h.sup.task_holds_slot(TaskId(1)));

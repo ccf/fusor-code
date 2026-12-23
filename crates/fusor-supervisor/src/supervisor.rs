@@ -2221,6 +2221,10 @@ impl Supervisor {
         let Some(t) = st.tasks.get_mut(&id) else {
             return false;
         };
+        // The slot can come free together with the cancel.
+        if token.is_cancelled() {
+            return false;
+        }
         t.slot = Some(permit);
         let step = t.step;
         Self::sync_clock(&st, step);
