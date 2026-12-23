@@ -836,10 +836,13 @@ fn the_drain_waits_a_bounded_time_for_the_last_reader() {
 
 #[test]
 fn dropping_the_question_gives_the_terminal_back() {
-    // No terminal here: the flag is what `leave` acts on.
-    crate::ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Not this process's terminal: the kept settings are what `leave` acts on.
+    let pty = portable_pty::native_pty_system();
+    let pair = pty.openpty(portable_pty::PtySize::default()).unwrap();
+    let tty = std::fs::File::open(pair.master.tty_name().unwrap()).unwrap();
+    *crate::modes().0 = Some(rustix::termios::tcgetattr(&tty).unwrap());
     drop(Leave);
-    assert!(!crate::ACTIVE.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(crate::modes().0.is_none());
 }
 
 fn with_intro(text: &[&str]) -> Question {

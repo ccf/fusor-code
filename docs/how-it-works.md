@@ -196,8 +196,10 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
   sidekick is offered only the ones its brief names and those for the brief's files,
   under the same rules. Any
   [shell commands in it](setup.md#shell-substitutions) run first, under your `Bash`
-  permissions, and their output becomes part of the text. `/extensions` shows which
-  are on and turns them off or on for you.
+  permissions, and their output becomes part of the text. One can also
+  [list tools](setup.md#tools-a-skill-can-use-without-asking) that run without a
+  question while it is in use, a project's too once you trust the folder. `/extensions`
+  shows which are on and what each runs without asking, and turns them off or on for you.
 - **Where your code is sent.** A trusted repository can choose a different provider
   or OpenRouter vendor without asking. Check both models and who pays in the
   opening chat or on stderr in `-p`. `/status` shows where code goes, and `/model`

@@ -249,9 +249,13 @@ A call that needs a person's approval is refused. Named rules such as
 `Skill(release)` cannot grant access. A bare `Skill` allow applies to all
 eligible skills. File reads still need to pass the ordinary read checks.
 
-A [shell substitution](setup.md#shell-substitutions) in a skill or command needs a
-`Bash` allow rule that covers it, unless the command is read-only. One from the
-project's files also needs your approval first. Run it once in a chat on the same
+While a skill or command is in use, the tools in its
+[`allowed-tools`](setup.md#tools-a-skill-can-use-without-asking) run as if a rule
+allowed them, a project's too in a trusted folder.
+
+A [shell substitution](setup.md#shell-substitutions) that this list covers runs. Any
+other needs a `Bash` allow rule, unless the command is read-only. One from the
+project's files then also needs your approval first. Run it once in a chat on the same
 machine to give it. If either is missing, or a command fails, Fusor names the
 command and the reason, sends nothing and exits 1.
 

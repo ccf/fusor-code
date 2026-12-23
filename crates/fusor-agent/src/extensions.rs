@@ -13,6 +13,7 @@ use fusor_config::skills::{Skill, SkillCatalog};
 use fusor_secrets::Scanner;
 
 use crate::SharedSkills;
+use crate::skill_grants;
 use crate::skill_index::BRIEF_HINT;
 
 /// Text shown on one line has no use for more.
@@ -43,6 +44,9 @@ pub struct Entry {
     pub kind: Kind,
     pub name: String,
     pub description: String,
+    /// What its `allowed-tools` lets it do, and what of it Fusor ignored. For an entry
+    /// that is on.
+    pub tools: String,
     pub source: String,
     /// `None` for a file or folder that was skipped before its name counted.
     pub scope: Option<Scope>,
@@ -113,7 +117,6 @@ pub(crate) fn safe(skill: &Skill, scanner: &Scanner) -> bool {
         && skill
             .allowed_tools
             .iter()
-            .flatten()
             .chain(&skill.disallowed_tools)
             .all(|s| scanner.scan(s).is_empty())
 }
@@ -208,6 +211,7 @@ impl Extensions {
         let catalog = self.catalog();
         let told = guard(&self.0.told);
         let path = |p: &Path| self.shown(&p.to_string_lossy());
+        let root = &catalog.paths().project_root;
         let reach = |s: &Skill| match (s.model_invocable, s.user_invocable) {
             (false, _) => Reach::PersonOnly,
             (_, false) => Reach::LeadOnly,
@@ -233,6 +237,8 @@ impl Extensions {
                     kind: l.kind,
                     name: self.shown(&l.name),
                     description: skill.map_or_else(String::new, |s| self.shown(&s.description)),
+                    tools: skill
+                        .map_or_else(String::new, |s| self.shown(&skill_grants::about(s, root))),
                     source: path(&l.source),
                     scope: l.scope,
                     state: match l.state {

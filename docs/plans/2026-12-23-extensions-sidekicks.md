@@ -47,8 +47,9 @@ hooks come later.
   task directory. `Read` rules and secret names still apply.
 - The approval of a project's shell command is by content under the live project's
   name. The same text in a task's base needs no second yes. Other text does.
-- Limits of a skill hold until the sidekick's session ends, through an answer, a raised
-  budget and a rate limit. A new attempt starts without them. `Report` always works.
+- What a skill allows or blocks holds until the sidekick's session ends, through an
+  answer, a raised budget and a rate limit. A new attempt starts without it, and it never
+  reaches the lead or another task. `Report` always works.
 - Scouts, queries and plan mode run no shell substitutions. An edit task runs them in
   its checkout under its own `Bash` decision, and what they change is in its patch.
 - Nothing a lead or sidekick writes is read as a typed command.
@@ -76,7 +77,7 @@ hooks come later.
   `an_approval_covers_the_same_text_in_a_copy_and_no_other`,
   `a_file_the_session_has_not_taken_up_waits_in_a_task_too`.
 - Agent: `a_task_listing_takes_a_quarter_and_keeps_named_entries`,
-  `a_task_loads_from_its_own_list_only`, `limits_leave_report_alone`,
+  `a_task_loads_from_its_own_list_only`, `an_exclusion_leaves_report_alone`,
   `a_brief_is_never_a_typed_command`, `a_query_runs_no_command_of_a_skill`,
   `without_a_list_a_task_has_no_skill_tool`.
 - Supervisor: `a_named_skill_reaches_one_task_and_no_other`,
@@ -86,7 +87,7 @@ hooks come later.
   `a_personal_skill_loads_without_a_read_question`,
   `an_edit_task_runs_substitutions_and_a_query_none`,
   `an_approval_for_the_live_file_covers_only_the_same_text`,
-  `limits_last_through_an_answer_and_end_with_the_attempt`,
+  `the_tools_of_a_skill_last_through_an_answer_and_end_with_the_attempt`,
   `unattended_tasks_ask_nothing_and_plan_mode_runs_nothing`,
   `a_name_that_is_not_the_tasks_is_no_question`,
   `a_restarted_task_keeps_its_named_skills`,

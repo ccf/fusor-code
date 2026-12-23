@@ -15,6 +15,7 @@ mod rebuild;
 pub mod scanning;
 mod session;
 pub mod size;
+mod skill_grants;
 mod skill_history;
 mod skill_index;
 mod skill_template;
@@ -41,4 +42,5 @@ pub use session::{
     AccessSwitch, CreatedSession, EffortSwitch, LeadConfig, ModelSwitch, Session, SessionDeps,
     SessionError, SwitchRequest, TurnOutcome, refused,
 };
+pub use skill_grants::ignored_tools;
 pub use task_skills::{SharedSkills, TaskPlace, TaskSkills};

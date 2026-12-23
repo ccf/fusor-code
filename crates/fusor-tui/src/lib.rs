@@ -36,7 +36,7 @@ mod words;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
@@ -57,6 +57,7 @@ use ratatui::backend::{Backend, ClearType};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::{Terminal, TerminalOptions, Viewport};
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -583,6 +584,19 @@ async fn rig_wait(stage: &str) {
     }
 }
 
+/// Hold a screen that is opening until the rig sends a line.
+#[cfg(all(feature = "test-rig", debug_assertions))]
+fn rig_hold(stage: &str) {
+    if std::env::var("FUSOR_RIG_HOLD_SCREEN").as_deref() == Ok(stage) {
+        eprintln!("[rig {stage}]");
+        // A signal cuts a poll short.
+        let end = Instant::now() + Duration::from_secs(60);
+        while !fusor_tools::poll_input(&std::io::stdin(), Duration::from_secs(1)).unwrap() {
+            assert!(Instant::now() < end, "no line to let the screen open");
+        }
+    }
+}
+
 /// Runs the chat on this process's terminal until the person quits or the session ends,
 /// and returns how it ended. The terminal is restored on every way out, a panic included.
 pub async fn run(
@@ -633,12 +647,43 @@ pub async fn run(
     ended.write_end(text, err)
 }
 
-/// Whether this process has the terminal in raw mode.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The terminal's settings from before a screen turned raw mode on, while it is on. Every
+/// change to the terminal's settings takes this lock.
+static RAW: Mutex<Option<Termios>> = Mutex::new(None);
+
+/// The right to change the terminal's settings, one holder at a time. A signal that ends the
+/// process holds it until the process is gone, so other threads stop at their next change
+/// instead of undoing the restore. The panic hook takes it too: do nothing that can panic,
+/// such as `eprintln!`, while holding it.
+pub struct Modes(MutexGuard<'static, Option<Termios>>);
+
+pub fn modes() -> Modes {
+    Modes(RAW.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Whether the shell has the terminal and this process is one of its background jobs. A change
+/// to the terminal's settings then stops the process, or undoes the shell's own, so a way out
+/// leaves them alone. Safe to call in a signal handler.
+pub fn in_background() -> bool {
+    rustix::termios::tcgetpgrp(std::io::stdin())
+        .is_ok_and(|front| front != rustix::process::getpgrp())
+}
+
+impl Modes {
+    /// [`restore_terminal`] for a signal that ends the process, which keeps the lock after
+    /// this. Crossterm is not told: when it takes raw mode to be off, its cursor query turns
+    /// it on for as long as the terminal takes to answer, and it knows nothing of the lock.
+    pub fn restore_to_end(&mut self) {
+        if let Some(found) = self.0.take() {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &found);
+            close_screen(true);
+        }
+    }
+}
 
 /// Puts the terminal back as it was: cooked mode, the cursor shown, on a fresh line. Safe to
-/// call from anywhere, at any time, more than once; it does nothing unless the chat set the
-/// terminal up. For the panic hook and for an exit that cannot wait, such as a second signal.
+/// call more than once, from anywhere that does not hold [`Modes`]; it does nothing unless a
+/// screen set the terminal up. For the panic hook and for a chat that could not start.
 pub fn restore_terminal() {
     leave(true);
 }
@@ -655,10 +700,16 @@ fn clear_screen(backend: &mut impl Backend) {
 }
 
 pub(crate) fn enter() -> std::io::Result<()> {
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    rig_hold("before raw mode");
+    let mut modes = modes();
+    let found = tcgetattr(std::io::stdin())?;
     crossterm::terminal::enable_raw_mode()?;
-    ACTIVE.store(true, Ordering::SeqCst);
-    // A paste arrives as one event, so its newlines do not each send a message.
+    *modes.0 = Some(found);
+    // A paste arrives as one event, so its newlines do not each send a message. Under the
+    // lock as well, or this could follow a signal's restore.
     paste_mode(&mut std::io::stdout(), true)?;
+    drop(modes);
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -668,16 +719,24 @@ pub(crate) fn enter() -> std::io::Result<()> {
 }
 
 pub(crate) fn leave(newline: bool) {
-    if ACTIVE.swap(false, Ordering::SeqCst) {
+    let mut modes = modes();
+    if modes.0.take().is_some() && !in_background() {
         let _ = crossterm::terminal::disable_raw_mode();
-        let mut out = std::io::stdout();
-        let _ = paste_mode(&mut out, false);
-        let _ = crossterm::execute!(out, EndSynchronizedUpdate, crossterm::cursor::Show);
-        if newline {
-            let _ = write!(out, "\r\n");
-        }
-        let _ = out.flush();
+        // Free before the writes: a terminal that takes no output must not keep a second
+        // signal from ending the process.
+        drop(modes);
+        close_screen(newline);
     }
+}
+
+fn close_screen(newline: bool) {
+    let mut out = std::io::stdout();
+    let _ = paste_mode(&mut out, false);
+    let _ = crossterm::execute!(out, EndSynchronizedUpdate, crossterm::cursor::Show);
+    if newline {
+        let _ = write!(out, "\r\n");
+    }
+    let _ = out.flush();
 }
 
 /// Turns the terminal's bracketed paste on or off.

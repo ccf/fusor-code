@@ -50,7 +50,7 @@ fn setup_at(
     )]);
     let fs = StdFs::new(&env);
     let mut paths = ConfigPaths::from_env(&env, cwd, &fs);
-    paths.managed_dir = None;
+    paths.managed_dir = Some(root.parent().unwrap().join("managed"));
     let (settings, _) = load_settings(&paths, &fs, trust, None);
     let catalog =
         fusor_config::skills::SkillCatalog::new(&paths, &fs, trust, &settings, Arc::new(|_| true));
@@ -225,33 +225,294 @@ async fn on_demand_only_and_every_request_keeps_the_launch_prefix() {
 }
 
 #[tokio::test]
-async fn restrictions_are_immediate_and_intersect_in_one_reply() {
+async fn the_lists_of_two_skills_add_up_at_once_and_an_exclusion_wins() {
     let temp = tempfile::tempdir().unwrap();
     let root = &temp.path().canonicalize().unwrap().join("repo");
-    skill(root, "one", "---\nallowed-tools: Read Skill\n---\nFirst.");
-    skill(root, "two", "---\ndisallowed-tools: Read\n---\nSecond.");
+    skill(
+        root,
+        "one",
+        "---\nallowed-tools: Bash(touch a*)\n---\nFirst.",
+    );
+    skill(
+        root,
+        "two",
+        "---\nallowed-tools: Read Edit\ndisallowed-tools: Read\n---\nSecond.",
+    );
     put(root, "example", "public");
     let (d, cfg) = setup(root, None, TrustState::Trusted);
     let mut s = Session::new(d, cfg).unwrap();
+    let write = |path: &str| json!({"file_path":path,"content":"x"});
     let requests = Message {
         role: Role::Assistant,
         content: vec![
-            call("1", "Skill", json!({"name":"one"})),
-            call("2", "Skill", json!({"name":"two"})),
-            call("3", "Read", json!({"file_path":"example"})),
-            call("4", "Bash", json!({"command":"pwd"})),
+            call("0", "Bash", json!({"command":"touch a"})),
+            call("1", "Read", json!({"file_path":"example"})),
+            call("2", "Skill", json!({"name":"one"})),
+            call("3", "Write", write("b")),
+            call("4", "Skill", json!({"name":"two"})),
+            call("5", "Bash", json!({"command":"touch a"})),
+            call("6", "Write", write("b")),
+            // Unlisted: the ordinary rules, which here ask and nobody answers.
+            call("7", "Bash", json!({"command":"touch c"})),
+            call("8", "Read", json!({"file_path":"example"})),
         ],
     };
     s.answer_tools(&requests, false, &CancellationToken::new())
         .await
         .unwrap();
-    for (i, result) in s.outbox.iter().enumerate() {
-        assert!(
-            matches!(result,ContentBlock::ToolResult{is_error,..} if *is_error==(i>=2)),
-            "{result:?}"
-        );
+    let failed =
+        |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { is_error, .. } if *is_error);
+    let failed: Vec<_> = s.outbox.iter().map(failed).collect();
+    let expected = [true, false, false, true, false, false, false, true, true];
+    assert_eq!(failed, expected, "{:?}", s.outbox);
+}
+
+/// What an ordinary allow rule does not skip, a skill's list does not either.
+#[tokio::test]
+async fn a_listed_tool_takes_the_ordinary_decision() {
+    use PermissionMode::{DontAsk, Plan};
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().canonicalize().unwrap().join("repo");
+    skill(
+        root,
+        "one",
+        "---\nallowed-tools: Bash(touch:*), Bash(git *), Edit, WebFetch\n---\nFirst.",
+    );
+    put(root, "example", "public");
+    let touch = json!({"command":"touch a"});
+    let deny = |p: &mut Policy, text: &str| p.deny.push(rule(root, text));
+    type Change<'a> = &'a dyn Fn(&mut Policy);
+    for (what, change, input, runs) in [
+        (
+            "listed",
+            &(|_: &mut Policy| {}) as Change,
+            touch.clone(),
+            true,
+        ),
+        ("dontAsk", &|p| p.mode = DontAsk, touch.clone(), true),
+        ("plan", &|p| p.mode = Plan, touch.clone(), false),
+        ("deny", &|p| deny(p, "Bash(touch a)"), touch.clone(), false),
+        (
+            "ask",
+            &|p| p.ask.push(rule(root, "Bash(touch a)")),
+            touch.clone(),
+            false,
+        ),
+        ("push", &|_| {}, json!({"command":"git push"}), false),
+        (
+            "variable",
+            &|_| {},
+            json!({"command":"touch \"$HOME/a\""}),
+            false,
+        ),
+        ("secret", &|_| {}, json!({"command":"touch .env"}), false),
+    ] {
+        let (mut d, cfg) = setup(root, None, TrustState::Trusted);
+        change(&mut d.policy);
+        let mut s = Session::new(d, cfg).unwrap();
+        let cancel = CancellationToken::new();
+        let before = s.call_tool("0", "Bash", &input, &cancel).await;
+        assert!(before.unwrap().unwrap().is_error, "{what}");
+        let out = invoke(&mut s, "1", json!({"name":"one"})).await;
+        assert!(!out.is_error, "{what}: {out:?}");
+        let out = s.call_tool("2", "Bash", &input, &cancel).await;
+        let out = out.unwrap().unwrap();
+        assert_eq!(!out.is_error, runs, "{what}: {out:?}");
     }
-    assert_eq!(s.outbox.len(), 4);
+}
+
+#[tokio::test]
+async fn a_list_outlives_a_summary_but_no_resume_and_a_recall_reads_it_from_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().canonicalize().unwrap().join("repo");
+    skill(
+        root,
+        "one",
+        "---\nallowed-tools: Bash(touch *)\n---\nFirst.",
+    );
+    let (mut d, cfg) = setup(root, None, TrustState::Trusted);
+    d.provider = Arc::new(FakeProvider::new(vec![reply(vec![text("summary".into())])]));
+    let mut s = Session::new(d, cfg).unwrap();
+    s.push_history(msg(Role::User, "start"), &[0], vec![])
+        .unwrap();
+    let catalog = s.skills.as_ref().unwrap().shared.clone();
+    let version = catalog.catalog().get("one").unwrap().version.clone();
+    // As 0.8.0 wrote one, whose list was a limit then.
+    let old = SkillPlacement::Invocation {
+        id: "old".into(),
+        name: "one".into(),
+        source: root
+            .join(".claude/skills/one/SKILL.md")
+            .to_string_lossy()
+            .into(),
+        version,
+        allowed_tools: Some(vec!["Edit".into(), "WebSearch".into()]),
+        disallowed_tools: vec![],
+    };
+    s.queue_skill(old, "Old text.".into());
+    assert!(!invoke(&mut s, "1", json!({"name":"one"})).await.is_error);
+    s.push_answers(vec![text("go on".into())], &[]).unwrap();
+    let cancel = CancellationToken::new();
+    s.arm(&cancel);
+    let n = s.history.len() - 1;
+    let ready = s.prepare(CompactionReason::Overflow, n, true).await;
+    let Preparation::Ready(prepared) = ready.unwrap() else {
+        panic!("expected summary")
+    };
+    assert_eq!(s.install(prepared, None).unwrap(), Compacted::Accepted);
+    let touch = json!({"command":"touch a"});
+    let out = s.call_tool("a", "Bash", &touch, &cancel).await;
+    assert!(!out.unwrap().unwrap().is_error);
+    let id = *s.id();
+    drop(s);
+    let (d, cfg) = setup(root, Some(id), TrustState::Trusted);
+    let mut s = Session::resume(d, cfg).unwrap();
+    let write = json!({"file_path":"b","content":"x"});
+    let refused = async |s: &mut Session| {
+        let touched = s.call_tool("t", "Bash", &touch, &cancel).await;
+        let written = s.call_tool("w", "Write", &write, &cancel).await;
+        [touched, written].map(|out| out.unwrap().unwrap().is_error)
+    };
+    assert_eq!(refused(&mut s).await, [true, true]);
+    let out = invoke(&mut s, "2", json!({"invocation_id":"old"})).await;
+    assert_eq!(out.content, "Old text.");
+    assert_eq!(refused(&mut s).await, [false, true]);
+}
+
+#[tokio::test]
+async fn a_recall_grants_only_what_the_lead_may_use_and_the_file_lists_now() {
+    let list = "allowed-tools: Bash(touch *)\ndisallowed-tools: Write";
+    let person = format!("disable-model-invocation: true\n{list}");
+    type Change<'a> = &'a dyn Fn(&Path);
+    let edit: Change = &|root| skill(root, "ship", "---\nlicense: MIT\n---\nShip.");
+    let remove: Change = &|root| fs::remove_dir_all(root.join(".claude/skills/ship")).unwrap();
+    for (what, header, change, resumed, runs) in [
+        ("unchanged", list, &(|_: &Path| {}) as Change, false, true),
+        ("unchanged", list, &|_| {}, true, true),
+        ("person only", &person, &|_| {}, false, false),
+        ("person only", &person, &|_| {}, true, false),
+        ("edited", list, edit, false, false),
+        ("edited", list, edit, true, false),
+        ("removed", list, remove, false, false),
+        ("removed", list, remove, true, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &temp.path().canonicalize().unwrap().join("repo");
+        skill(root, "ship", &format!("---\n{header}\n---\nShip."));
+        let (d, cfg) = setup(root, None, TrustState::Trusted);
+        let mut s = Session::new(d, cfg).unwrap();
+        let crate::session::skills::Typed::Ran(placement, body) =
+            s.run_typed("/ship", true).await.unwrap()
+        else {
+            panic!("expected an expansion")
+        };
+        s.queue_skill(placement, body);
+        s.push_answers(vec![text("/ship".into())], &[]).unwrap();
+        change(root);
+        if resumed {
+            let id = *s.id();
+            drop(s);
+            let (d, cfg) = setup(root, Some(id), TrustState::Trusted);
+            s = Session::resume(d, cfg).unwrap();
+        } else {
+            // As a new request does.
+            s.skills.as_mut().unwrap().take_active();
+        }
+        let cancel = CancellationToken::new();
+        let out = invoke(&mut s, "1", json!({"invocation_id":"chat-1"})).await;
+        assert!(!out.is_error && out.content.contains("Ship."), "{out:?}");
+        let touch = json!({"command":"touch a"});
+        let out = s.call_tool("2", "Bash", &touch, &cancel).await;
+        let out = out.unwrap().unwrap();
+        assert_eq!(!out.is_error, runs, "{what}, resumed: {resumed}: {out:?}");
+        let write = json!({"file_path":"b","content":"x"});
+        let out = s.call_tool("3", "Write", &write, &cancel).await;
+        let out = out.unwrap().unwrap();
+        assert!(out.content.contains("excludes Write"), "{what}: {out:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_skill_turned_off_in_use_grants_nothing_more_and_still_excludes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().canonicalize().unwrap().join("repo");
+    let list = "allowed-tools: Bash(touch *)\ndisallowed-tools: Write";
+    skill(root, "one", &format!("---\n{list}\n---\nFirst."));
+    skill(root, "two", "---\nallowed-tools: Bash(mkdir *)\n---\nTwo.");
+    let (d, cfg) = setup(root, None, TrustState::Trusted);
+    let mut s = Session::new(d, cfg).unwrap();
+    for name in ["one", "two"] {
+        assert!(!invoke(&mut s, name, json!({"name":name})).await.is_error);
+    }
+    let off = r#"{"skills":{"one":{"enabled":false}}}"#;
+    // The last cannot be read, so nothing tells what is off.
+    for (i, (settings, expected)) in [
+        ("{}", [false, false]),
+        (off, [true, false]),
+        ("{", [true, true]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put(temp.path(), "home/.fusor/settings.json", settings);
+        let cancel = CancellationToken::new();
+        let mut refused = Vec::new();
+        for program in ["touch", "mkdir"] {
+            let input = json!({"command":format!("{program} {program}{i}")});
+            let out = s.call_tool("b", "Bash", &input, &cancel).await;
+            refused.push(out.unwrap().unwrap().is_error);
+        }
+        assert_eq!(refused, expected, "{settings}");
+        let write = json!({"file_path":"b","content":"x"});
+        let out = s.call_tool("w", "Write", &write, &cancel).await;
+        let out = out.unwrap().unwrap();
+        assert!(out.content.contains("excludes Write"), "{out:?}");
+    }
+}
+
+#[tokio::test]
+async fn managed_settings_can_keep_allow_rules_to_themselves() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().canonicalize().unwrap().join("repo");
+    let text = "---\nallowed-tools: Bash(touch *)\n---\nGo.";
+    skill(root, "project", text);
+    put(temp.path(), "home/.claude/skills/own/SKILL.md", text);
+    put(temp.path(), "managed/skills/central/SKILL.md", text);
+    let only = r#"{"allowManagedPermissionRulesOnly":true}"#;
+    put(temp.path(), "managed/managed-settings.json", only);
+    for (name, runs) in [("project", false), ("own", false), ("central", true)] {
+        let (d, cfg) = setup(root, None, TrustState::Trusted);
+        let mut s = Session::new(d, cfg).unwrap();
+        assert!(!invoke(&mut s, "1", json!({"name":name})).await.is_error);
+        let cancel = CancellationToken::new();
+        let touch = json!({"command":"touch a"});
+        let out = s.call_tool("2", "Bash", &touch, &cancel).await;
+        assert_eq!(!out.unwrap().unwrap().is_error, runs, "{name}");
+        let view = s.extensions().unwrap().view();
+        let entry = view.entries.iter().find(|e| e.name == name).unwrap();
+        assert_eq!(entry.tools.contains("managed settings"), !runs, "{entry:?}");
+    }
+}
+
+/// An edit of an existing file is a separate operation of the patch tool.
+#[tokio::test]
+async fn edit_in_a_list_means_the_patch_tool_too() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().canonicalize().unwrap().join("repo");
+    skill(root, "one", "---\nallowed-tools: Edit\n---\nFirst.");
+    let (mut d, cfg) = setup(root, None, TrustState::Trusted);
+    d.tools = ToolRegistry::sidekick_for(&ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "example".into(),
+    });
+    let mut s = Session::new(d, cfg).unwrap();
+    assert!(!invoke(&mut s, "1", json!({"name":"one"})).await.is_error);
+    for (kind, diff) in [("create_file", "+value"), ("delete_file", "")] {
+        let input = json!({"type":kind,"path":"new","diff":diff});
+        let cancel = CancellationToken::new();
+        let out = s.call_tool("2", "apply_patch", &input, &cancel).await;
+        assert!(!out.unwrap().unwrap().is_error, "{kind}");
+    }
 }
 
 #[tokio::test]

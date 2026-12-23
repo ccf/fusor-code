@@ -357,6 +357,7 @@ impl Prompts for crate::prechat::Asker<'_> {
             .cooked(move || {
                 let mut io = setup::SetupIo {
                     setup_runtime: None,
+                    terminal: None,
                     settings: &settings,
                     stopped: None,
                 };

@@ -61,6 +61,12 @@ pub enum LiveEvent {
         content: String,
         is_error: bool,
     },
+    /// A skill or command that lists tools is in use from now until the request ends.
+    SkillActive {
+        name: String,
+        /// What it can do without asking, as "git add, npm test, edit files".
+        tools: String,
+    },
     /// The conversation's context figure changed.
     Context(ContextReading),
     /// Redraw the shared meter without ending a foreground response.

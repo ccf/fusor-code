@@ -1827,8 +1827,16 @@ pub(crate) fn cancel_on_signals(cancel: CancellationToken) -> std::io::Result<()
         }
     });
     tokio::spawn(on_signals(rx, cancel, || {
-        // The chat may have the terminal in raw mode; give it back before exiting.
-        fusor_tui::restore_terminal();
+        // The chat may have the terminal in raw mode, or be about to. Give it back, and keep
+        // the lock so that nothing changes it before the exit. In the background the terminal
+        // is the shell's, and a stopped thread can hold the lock.
+        let _modes = (!fusor_tui::in_background()).then(|| {
+            let mut modes = fusor_tui::modes();
+            modes.restore_to_end();
+            modes
+        });
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        crate::prechat::rig_pause("FUSOR_RIG_HOLD_AFTER_RESTORE_MS", "after restore");
         std::process::exit(i32::from(exit::INTERRUPTED))
     }));
     Ok(())
