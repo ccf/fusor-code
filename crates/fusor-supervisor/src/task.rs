@@ -61,6 +61,14 @@ pub(crate) struct Task {
     /// Why the provider paused the task's run (it keeps its state), or the rate limit it
     /// waits out in Waiting; cleared when the limit lifts.
     pub paused: Option<fusor_protocol::ErrorClass>,
+    /// Ends the rate-limit wait the task is in. Each wait makes its own, so an end meant for
+    /// one never reaches the next.
+    pub wait_over: CancellationToken,
+    /// The note of a new attempt that the task's own driver must start, set by a change of
+    /// the sidekick while that driver still has the last one. Cleared as it starts.
+    pub restart: Option<String>,
+    /// What the latest attempt was told beside the brief, the lead's answers to it included.
+    pub note: String,
     /// Rate-limit waits in a row with no reset time, which double each wait.
     pub limit_waits: u32,
     /// The sidekick slot while the task is Running (Ruling 9); released when it leaves.
@@ -159,6 +167,14 @@ pub(crate) struct Task {
 impl Task {
     pub fn scout(&self) -> bool {
         self.envelope.base_sha.is_none()
+    }
+
+    /// Adds what the lead tells the attempt in its own conversation, which a new one lacks.
+    pub fn told(&mut self, text: &str) {
+        if !self.note.is_empty() {
+            self.note.push('\n');
+        }
+        self.note.push_str(text);
     }
 
     /// Child sessions arrive in creation order, including on resume.

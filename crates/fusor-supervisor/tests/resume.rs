@@ -790,6 +790,78 @@ mod resume {
         assert!(h.sup.end_run(RunEnd::Quit).await.parked.is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_journal_with_a_sidekick_changed_move_is_replayed() {
+        use fusor_protocol::{CacheIntent, Effort, ErrorClass, ModelRef, ProviderId};
+        use fusor_provider::ProviderError;
+
+        let h = H::new(Opts::default()).await;
+        h.sup
+            .set_limit_wait_for_tests(Some(Box::new(|_| Box::pin(std::future::pending()))));
+        let fails = |class| {
+            Err(ProviderError {
+                class,
+                status: None,
+                message: "scripted".into(),
+                usage: None,
+            })
+        };
+        // Each first attempt uses its "once more". The new one is paused in its turn.
+        for (n, class) in [
+            (1, ErrorClass::RateLimited { retry_after: None }),
+            (2, ErrorClass::RetiredModel),
+        ] {
+            let mut script = vec![end("no report"), fails(class)];
+            script.push(fails(ErrorClass::CreditsExhausted));
+            script.extend(writes_done("ready"));
+            h.router.sidekick(&format!("t{n}"), script);
+            let step = h.add_step("write done.txt").await;
+            assert!(!h.start(&step, &done_brief()).await.is_error);
+            until(|| h.sup.task_rows()[n - 1].paused.is_some()).await;
+        }
+        let haiku = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: HAIKU.into(),
+        };
+        h.sup
+            .change_sidekick(fusor_supervisor::SidekickChange {
+                model: haiku.clone(),
+                provider: None,
+                effort: Effort::Medium,
+                cache_intent: CacheIntent::Long,
+                fusion: None,
+                profile: None,
+                confirmed: true,
+            })
+            .unwrap();
+        let again = Some(ErrorClass::CreditsExhausted);
+        until(|| h.sup.task_rows().iter().all(|r| r.paused == again)).await;
+        until(|| (1..=2).all(|n| !h.sup.task_holds_slot(TaskId(n)))).await;
+        let spent: Vec<_> = h.sup.task_rows().iter().map(|r| r.spent).collect();
+
+        let h = reopen(h).await;
+        // The new attempt had its "once more" again, so the restart does not go to the lead.
+        assert_eq!(
+            restarts(&h),
+            [(S::Parked, S::Running), (S::Parked, S::Running)]
+        );
+        let rows = h.sup.task_rows();
+        assert!(rows.iter().zip(&spent).all(|(r, s)| r.spent >= *s));
+        for n in [1, 2] {
+            h.until_state_within(n, S::Review, 60).await;
+        }
+        let mut models = Vec::new();
+        for (id, meta) in h.repo.store.sessions().unwrap().sessions {
+            if let Some(parent) = meta.parent {
+                assert_eq!(parent.attempt, 1, "{id}");
+                models.push(meta.model);
+            }
+        }
+        // Two sessions on the launch's model and one on Haiku for each, then the resume's.
+        assert_eq!(models.len(), 8);
+        assert_eq!(models.iter().filter(|m| **m == haiku).count(), 2);
+    }
+
     #[tokio::test]
     async fn a_restart_into_lead_decision_tells_the_lead() {
         let h = H::new(Opts::default()).await;

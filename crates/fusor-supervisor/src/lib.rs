@@ -48,7 +48,7 @@ pub use approvals::{ModeSwitch, mode_is_stricter};
 pub use end_run::{RunEnd, RunReport};
 pub use limits::Limits;
 pub use plan_access::{PlanStopReport, PlanStops};
-pub use sidekick::{ChangeRefused, SidekickChange, TaskCount, TaskCounts};
+pub use sidekick::{ChangeRefused, Changed, Held, SidekickChange, TaskCount, TaskCounts};
 pub use supervisor::{
     IdleHook, PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps,
     SupervisorError, TaskRow, result_cap,

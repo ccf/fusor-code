@@ -726,7 +726,8 @@ impl Supervisor {
     }
 
     /// An interrupt cancels every driver (Ruling 64). Otherwise wait only for sessions
-    /// held at a rate limit, even if a concurrent cancellation moved them out of Waiting.
+    /// held at a rate limit, even if a concurrent cancellation or change of the sidekick
+    /// moved them out of Waiting.
     async fn wait_for_drivers(&self, why: RunEnd) {
         let wait = async {
             loop {
@@ -736,6 +737,7 @@ impl Supervisor {
                 if !lock(&self.state).tasks.values().any(|t| {
                     t.busy
                         && (why == RunEnd::Interrupted
+                            || t.restart.is_some()
                             || matches!(t.paused, Some(ErrorClass::RateLimited { .. })))
                 }) {
                     return;

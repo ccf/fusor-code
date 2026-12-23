@@ -48,7 +48,7 @@ impl PlanState {
         !self.closed.is_empty()
     }
 
-    fn refuses(&self, sidekick: Access) -> Option<PlanCause> {
+    pub(crate) fn refuses(&self, sidekick: Access) -> Option<PlanCause> {
         match sidekick {
             Access::Plan => self.closed.first().copied(),
             Access::Metered => None,
