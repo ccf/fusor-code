@@ -1055,6 +1055,139 @@ mod resume {
         assert_eq!(h.sup.task_rows()[0].model, model());
     }
 
+    #[tokio::test]
+    async fn a_restarted_task_keeps_its_named_skills() {
+        let opts = || Opts {
+            skills: true,
+            allow: vec!["Bash(test -f done.txt)".into(), "Skill".into()],
+            ..Opts::default()
+        };
+        let text = "Check links.\nBody of links.";
+        let repo = Repo::with(&[(".claude/skills/links/SKILL.md", text)]);
+        let h = H::try_new(repo, opts()).await.unwrap();
+        h.router.sidekick("t1", vec![pause()]);
+        let step = h.add_step("make done.txt").await;
+        let mut b = done_brief();
+        b.skills = vec!["links".into()];
+        let out = h.start(&step, &b).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(h.next_events().await.is_some());
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+
+        let mut script = vec![call("k1", "Skill", json!({"name": "links"}))];
+        script.extend(writes_done("finished"));
+        h.router.sidekick("t1", script);
+        let h = resume_with_opts(h, true, |_| {}, opts()).await;
+        h.until_state_within(1, S::Review, 60).await;
+        let requests = h.router.sidekick_requests("t1");
+        let sent = |n: usize| format!("{:?}", requests[n]);
+        assert!(sent(0).contains("links: Check links."));
+        assert_eq!(sent(1).matches("Body of links.").count(), 1);
+    }
+
+    /// What each request of the lead logged as its prefix.
+    fn prefixes(h: &H) -> Vec<fusor_protocol::BlobRef> {
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        log.into_iter()
+            .filter_map(|r| match r.event {
+                fusor_protocol::LogEvent::ModelTurn { request, .. } => Some(request.prefix),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_resume_keeps_the_prefix_whatever_became_of_the_skills() {
+        const NESTED: &str = "web/.claude/skills/links/SKILL.md";
+        const ROOT: &str = ".claude/skills/links/SKILL.md";
+        for (file, change) in [
+            (NESTED, "none"),
+            (ROOT, "none"),
+            (ROOT, "edited"),
+            (ROOT, "removed"),
+            (ROOT, "off"),
+        ] {
+            let opts = || Opts {
+                skills: true,
+                ..Opts::default()
+            };
+            let repo = Repo::with(&[(file, "Check links.\nBody."), ("web/a.txt", "a\n")]);
+            let h = H::try_new(repo, opts()).await.unwrap();
+            let fake = h.router.lead_script(vec![
+                call("r1", "Read", json!({"file_path": "web/a.txt"})),
+                end("read"),
+            ]);
+            h.run_lead("read it").await;
+            let first = format!("{:?}", fake.requests()[0].tools);
+            let offered = file == ROOT;
+            assert_eq!(first.contains("\"skills\""), offered);
+            // A lead whose tools do not have the field hears of it with the new skill.
+            let hint = "A task's brief can name the new ones in `skills`.";
+            let second = format!("{:?}", fake.requests()[1].messages);
+            assert_eq!(second.contains(hint), !offered, "{second}");
+
+            let live = h.repo.user.join(file);
+            match change {
+                "edited" => fs::write(&live, "Other links.\nBody.").unwrap(),
+                "removed" => fs::remove_file(&live).unwrap(),
+                "off" => fs::write(
+                    h.repo.fusor.join("settings.json"),
+                    r#"{"skills":{"links":{"enabled":false}}}"#,
+                )
+                .unwrap(),
+                _ => {}
+            }
+            // The second resume finds the choice in what the first one logged.
+            let mut h = h;
+            for _ in 0..2 {
+                h = resume_with_opts(h, true, |_| {}, opts()).await;
+                h.router.lead_script(vec![end("again")]);
+                let mut lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+                lead.run("again".into(), h.cancel.clone()).await;
+            }
+            let sent = prefixes(&h);
+            assert_eq!(sent.len(), 4);
+            assert!(
+                sent.iter().all(|p| *p == sent[0]),
+                "{file} {change}: {sent:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_task_says_which_skill_is_gone() {
+        let opts = || Opts {
+            skills: true,
+            allow: vec!["Bash(test -f done.txt)".into(), "Skill".into()],
+            ..Opts::default()
+        };
+        let text = "Check links.\nBody of links.";
+        let repo = Repo::with(&[(".claude/skills/links/SKILL.md", text)]);
+        let h = H::try_new(repo, opts()).await.unwrap();
+        h.router.sidekick("t1", vec![pause()]);
+        let step = h.add_step("make done.txt").await;
+        let mut b = done_brief();
+        b.skills = vec!["links".into()];
+        assert!(!h.start(&step, &b).await.is_error);
+        assert!(h.next_events().await.is_some());
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        fs::write(
+            h.repo.fusor.join("settings.json"),
+            r#"{"skills":{"links":{"enabled":false}}}"#,
+        )
+        .unwrap();
+
+        h.router.sidekick("t1", writes_done("finished"));
+        let h = resume_with_opts(h, true, |_| {}, opts()).await;
+        h.until_state_within(1, S::Review, 60).await;
+        let first = format!("{:?}", h.router.sidekick_requests("t1")[0].messages);
+        assert!(
+            first.contains("it is turned off") && first.contains("in your report"),
+            "{first}"
+        );
+        assert!(!first.contains("<skills>"));
+    }
+
     async fn accept(h: &H) {
         let out = h
             .tool("TaskReview", json!({"action": "accept", "task": "t1"}))

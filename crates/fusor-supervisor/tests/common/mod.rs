@@ -230,6 +230,7 @@ pub fn brief(files: &[&str], acceptance: &[&str], may_edit_tests: bool) -> TaskB
             wall_clock_s: 600,
         },
         hints: vec![],
+        skills: vec![],
     }
 }
 
@@ -695,6 +696,8 @@ pub mod sup {
         pub sidekick_model: Option<ModelRef>,
         /// Providers besides the router, which answers Anthropic.
         pub providers: Vec<Arc<dyn Provider>>,
+        /// Whether the session looked for skills and commands.
+        pub skills: bool,
     }
 
     impl Opts {
@@ -740,6 +743,7 @@ pub mod sup {
                 scanner: None,
                 sidekick_model: None,
                 providers: Vec::new(),
+                skills: false,
             }
         }
     }
@@ -1006,6 +1010,15 @@ pub mod sup {
         d.lead = d
             .lead
             .with_snapshots(d.paths.clone(), trust, o.critic.is_some());
+        if o.skills {
+            let env = BTreeMap::new();
+            let fs = fusor_config::StdFs::new(&env);
+            let (settings, _) = fusor_config::load_settings(&d.paths, &fs, trust, None);
+            let all = Arc::new(|_: &Path| true);
+            d.lead = d.lead.with_skills(fusor_config::skills::SkillCatalog::new(
+                &d.paths, &fs, trust, &settings, all,
+            ));
+        }
         if let Some(provider) = &o.critic {
             d.lead = d
                 .lead

@@ -18,6 +18,7 @@ pub mod size;
 mod skill_history;
 mod skill_index;
 mod skill_template;
+mod task_skills;
 
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
 pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};
@@ -40,3 +41,4 @@ pub use session::{
     AccessSwitch, CreatedSession, EffortSwitch, LeadConfig, ModelSwitch, Session, SessionDeps,
     SessionError, SwitchRequest, TurnOutcome, refused,
 };
+pub use task_skills::{SharedSkills, TaskPlace, TaskSkills};

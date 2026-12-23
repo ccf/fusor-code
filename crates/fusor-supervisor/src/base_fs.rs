@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use fusor_config::ReadFs;
+use fusor_config::{MAX_INSTRUCTION_BYTES, ReadFs, StdFs};
 use fusor_git::{GitError, HarnessRepo};
 use fusor_protocol::task::GitSha;
 
@@ -18,6 +18,19 @@ pub struct BaseTreeFs {
     work: PathBuf,
     files: BTreeMap<PathBuf, GitSha>,
     dirs: BTreeSet<PathBuf>,
+    /// The declarations of its skills, by path, once one of them was read.
+    skills: OnceLock<BTreeMap<PathBuf, Vec<u8>>>,
+}
+
+/// Whether `rel` is a `.claude/skills/<name>/SKILL.md` or a `.fusor` one, at any depth.
+fn is_skill(rel: &Path) -> bool {
+    let mut up = rel.components().rev().map(|c| c.as_os_str());
+    up.next() == Some("SKILL.md".as_ref())
+        && up.next().is_some()
+        && up.next() == Some("skills".as_ref())
+        && up
+            .next()
+            .is_some_and(|dir| dir == ".claude" || dir == ".fusor")
 }
 
 impl BaseTreeFs {
@@ -41,7 +54,19 @@ impl BaseTreeFs {
             work: work.to_path_buf(),
             files,
             dirs,
+            skills: OnceLock::new(),
         })
+    }
+
+    /// One Git process reads all the skills, since a task looks at the header of each. If
+    /// that fails, or for one over the size limit, a read of its own says why.
+    fn read_skills(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let found = self.files.iter().filter(|(p, _)| is_skill(p));
+        let (paths, shas): (Vec<_>, Vec<_>) = found.unzip();
+        let blobs = self.harness.read_blobs(&shas).unwrap_or_default();
+        let read = paths.into_iter().cloned().zip(blobs);
+        read.filter(|(_, b)| b.len() <= MAX_INSTRUCTION_BYTES)
+            .collect()
     }
 
     /// `p` as a tree path, if it lies under `work`: `..` and `.` are resolved lexically, and
@@ -78,10 +103,13 @@ fn not_found(p: &Path) -> io::Error {
 
 impl ReadFs for BaseTreeFs {
     fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
-        let sha = self
-            .rel(p)
-            .and_then(|r| self.files.get(&r))
-            .ok_or_else(|| not_found(p))?;
+        let rel = self.rel(p).ok_or_else(|| not_found(p))?;
+        let sha = self.files.get(&rel).ok_or_else(|| not_found(p))?;
+        if is_skill(&rel)
+            && let Some(bytes) = self.skills.get_or_init(|| self.read_skills()).get(&rel)
+        {
+            return Ok(bytes.clone());
+        }
         self.harness.read_blob(sha).map_err(io::Error::other)
     }
 
@@ -112,7 +140,69 @@ impl ReadFs for BaseTreeFs {
         }
     }
 
+    /// The tree lists no links.
+    fn read_link(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        self.canonicalize(p).map(|_| None)
+    }
+
     fn is_dir(&self, p: &Path) -> bool {
         self.rel(p).is_some_and(|r| self.is_tree_dir(&r))
+    }
+}
+
+/// What a private task's skills are read through: the project from its base commit, and the
+/// person's own files where they are.
+pub(crate) struct TaskFs {
+    work: PathBuf,
+    base: Arc<dyn ReadFs + Send + Sync>,
+    live: StdFs,
+}
+
+impl TaskFs {
+    pub(crate) fn new(work: &Path, base: Arc<dyn ReadFs + Send + Sync>, live: StdFs) -> Self {
+        let work = work.to_owned();
+        Self { work, base, live }
+    }
+
+    fn at(&self, p: &Path) -> &dyn ReadFs {
+        if p.starts_with(&self.work) {
+            self.base.as_ref()
+        } else {
+            &self.live
+        }
+    }
+}
+
+impl ReadFs for TaskFs {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.at(p).read(p)
+    }
+
+    fn open_bounded(&self, p: &Path, cap: u64) -> io::Result<Box<dyn io::Read>> {
+        self.at(p).open_bounded(p, cap)
+    }
+
+    fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> {
+        self.at(p).read_bounded(p, cap)
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        self.at(p).exists(p)
+    }
+
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        self.at(p).read_dir(p)
+    }
+
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.at(p).canonicalize(p)
+    }
+
+    fn read_link(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        self.at(p).read_link(p)
+    }
+
+    fn is_dir(&self, p: &Path) -> bool {
+        self.at(p).is_dir(p)
     }
 }

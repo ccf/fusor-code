@@ -130,3 +130,99 @@ fn a_projects_shell_substitution_asks_once_and_fills_in_the_request() {
     assert!(!sent(1).contains("missing-file"));
     assert_eq!(sent(1).matches("Say list.txt.").count(), 2);
 }
+
+/// From the files on disk to the requests of two tasks, one of whose briefs names a skill.
+#[test]
+fn a_sidekick_loads_the_skill_its_brief_names() {
+    let task = |step: &str, skills: Value| {
+        json!({"type":"tool_use", "id":format!("d{step}"), "name":"Delegate", "input":{
+            "action":"start", "step":step, "brief":{
+                "kind":"query", "goal":"check the links", "files":[], "constraints":[],
+                "acceptance":[], "may_edit_tests":false, "capabilities":{},
+                "budget":{"usd_cents":100, "wall_clock_s":600}, "skills":skills
+            }
+        }})
+    };
+    let step = |id: &str| {
+        json!({"type":"tool_use", "id":id, "name":"Plan",
+            "input":{"action":"add","text":"check"}})
+    };
+    let load = |id: &str| {
+        json!({"type":"tool_use", "id":id, "name":"Skill",
+            "input":{"name":"links","arguments":"docs"}})
+    };
+    let report = |id: &str| {
+        json!({"type":"tool_use", "id":id, "name":"Report", "input":{
+            "claimed_status":"done", "findings":[], "open_questions":[], "notes":"checked"
+        }})
+    };
+    let home = Rig::home(
+        false,
+        vec![
+            step("p1"),
+            task("s1", json!(["links"])),
+            reply("the first is under way"),
+            step("p2"),
+            task("s2", json!(["style"])),
+            reply("the second is under way"),
+            reply("both are checked"),
+        ],
+    );
+    trust::commit(&home);
+    let side = vec![load("k1"), report("r1"), load("k2"), report("r2")];
+    let script = home.path().join("side.json");
+    fs::write(&script, serde_json::to_vec(&(false, side)).unwrap()).unwrap();
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"off","sidekick":{"model":"openai:gpt-6-luna"}}"#,
+    )
+    .unwrap();
+    for (name, text) in [
+        ("links", "Check links.\nLook in $ARGUMENTS."),
+        ("style", "Keep the style.\nBody of style."),
+    ] {
+        let dir = home.path().join("project/.claude/skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    let project = home.path().join("project");
+    let mut rig = Rig::bare(
+        home.clone(),
+        &project,
+        &["--trust"],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("OPENAI_API_KEY", "sk-FAKE-openai"),
+            ("FUSOR_FAKE_PROVIDER_OPENAI", script.to_str().unwrap()),
+        ],
+        READY,
+    );
+    rig.see("Found 2 skills.");
+    rig.send("check it\r");
+    // No rule allows it, so it is a question of the task.
+    rig.see("Waiting for your answer");
+    std::thread::sleep(Duration::from_millis(1200));
+    rig.send("y");
+    // A name that is not on its list is not a question of the second one.
+    rig.see("both are checked");
+    rig.see(READY);
+    rig.quit();
+
+    let store = SessionStore::open(&home.path().join(".fusor")).unwrap();
+    let lead = store.latest_lead().unwrap().unwrap();
+    let mut tasks: Vec<_> = store.children(&lead).unwrap().ids;
+    tasks.sort_by_key(|id| store.meta(id).unwrap().created_at);
+    assert_eq!(tasks.len(), 2);
+    let sent = |task: usize| -> Vec<String> {
+        let requests = rebuild_requests(&store, &tasks[task]).unwrap();
+        let text = requests.iter().map(|r| format!("{:?}", r.messages));
+        text.collect()
+    };
+    let (first, second) = (sent(0), sent(1));
+    assert_eq!((first.len(), second.len()), (2, 2));
+    assert!(first[0].contains("links: Check links.") && !first[0].contains("Look in docs."));
+    assert_eq!(first[1].matches("Look in docs.").count(), 1);
+    assert!(!first[1].contains("Keep the style"));
+    assert!(second[0].contains("style: Keep the style."));
+    assert!(!second[1].contains("Check links") && !second[1].contains("Look in docs"));
+}

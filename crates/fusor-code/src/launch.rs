@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use fusor_agent::{
     Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
-    ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at,
+    ScanningProvider, SessionDeps, SharedSkills, SpendMeter, check_input, compact_at,
     lead_system_prompt_with_attribution,
 };
 use fusor_config::{
@@ -1941,6 +1941,9 @@ async fn assemble(
     } else {
         None
     };
+    // A resumed task starts with the supervisor, so its skills have to be known by then.
+    let catalog = discover_skills(&launch, &settings, state, &policy, overlay.clone());
+    let skills = SharedSkills::from(catalog);
     let mut delegation = match sidekick {
         _ if !loaded => Delegation::off("this folder's files are not loaded", None),
         Some(sidekick) => {
@@ -1978,6 +1981,7 @@ async fn assemble(
                 fusorignore: fusorignore.clone(),
                 resume,
                 recorded: recorded.clone(),
+                skills: skills.clone(),
                 critic: critic_client.clone(),
                 critic_rounds: critic.controls.rounds,
                 trust: state,
@@ -2046,8 +2050,7 @@ async fn assemble(
         role_lines.push('\n');
         role_lines.push_str(line);
     }
-    let catalog = discover_skills(&launch, &settings, state, &policy, overlay.clone());
-    skills::report(&catalog, &policy, &scanner, &mut role_lines);
+    skills::report(&skills.catalog(), &policy, &scanner, &mut role_lines);
     if print {
         show_roles(role_lines[block_len..].trim_start_matches('\n'), true);
     }
@@ -2220,7 +2223,7 @@ async fn assemble(
         clock: Arc::new(SystemClock),
         cwd: paths.cwd.clone(),
         project_root: root.clone(),
-        session: Some(lead_session.with_skills(catalog)),
+        session: Some(lead_session.with_skills(skills)),
         // Unattended: the policy turns every Ask into a Deny, except a reviewable ask in
         // `auto`, which reaches this and is refused. Attended: the person answers, through
         // the supervisor when the run delegates, so a takeover's clock stops meanwhile.
@@ -4092,7 +4095,7 @@ pub(crate) mod tests {
 
         use crate::Command::{Login, Logout};
         assert!(access::installed().is_some());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 8);
+        assert_eq!(fusor_store::SCHEMA_VERSION, 9);
         let parse = |argv: &[&str]| {
             crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };

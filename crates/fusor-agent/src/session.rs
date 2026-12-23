@@ -63,7 +63,7 @@ mod skills;
 #[cfg(test)]
 use compaction::Preparation;
 use compaction::{Background, Boundary};
-use skills::LeadSkills;
+use skills::SessionSkills;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
 const FILE_TOOLS: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep", "apply_patch"];
@@ -198,7 +198,8 @@ pub struct CreatedSession {
     rounds: u8,
     /// Where to capture from, and whether to from the first request.
     snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState, bool)>,
-    skills: Option<fusor_config::skills::SkillCatalog>,
+    skills: Option<crate::SharedSkills>,
+    task_skills: Option<crate::TaskSkills>,
     id: SessionId,
     lock: Arc<LiveLock>,
     meta: SessionMeta,
@@ -214,6 +215,7 @@ impl CreatedSession {
             lock: Arc::new(lock),
             meta,
             skills: None,
+            task_skills: None,
             snapshots: None,
             reviews: Arc::default(),
             choices: vec![],
@@ -234,6 +236,7 @@ impl CreatedSession {
             lock: Arc::new(lock),
             meta,
             skills: None,
+            task_skills: None,
             snapshots: None,
             reviews: Arc::default(),
             choices: vec![],
@@ -257,6 +260,7 @@ impl CreatedSession {
             lock: Arc::new(lock),
             meta,
             skills: None,
+            task_skills: None,
             snapshots: None,
             reviews: Arc::default(),
             choices: vec![],
@@ -362,9 +366,22 @@ impl CreatedSession {
     }
 
     /// Bind only a lead to the catalog selected at launch under the current trust decision.
-    pub fn with_skills(mut self, catalog: fusor_config::skills::SkillCatalog) -> Self {
+    pub fn with_skills(mut self, catalog: impl Into<crate::SharedSkills>) -> Self {
         if self.meta.parent.is_none() && self.meta.role == AgentRole::Lead {
-            self.skills = Some(catalog);
+            self.skills = Some(catalog.into());
+        }
+        self
+    }
+
+    /// The skills of this lead's session, which its tasks choose from.
+    pub fn skills(&self) -> Option<&crate::SharedSkills> {
+        self.skills.as_ref()
+    }
+
+    /// Give a sidekick or scout what [`crate::TaskSkills::find`] found for it.
+    pub fn with_task_skills(mut self, skills: crate::TaskSkills) -> Self {
+        if self.meta.parent.is_some() {
+            self.task_skills = Some(skills);
         }
         self
     }
@@ -696,7 +713,7 @@ pub struct Session {
     changes: Option<Tracker>,
     /// Waits here while there is no critic, for a choice made in chat.
     idle_changes: Option<Tracker>,
-    skills: Option<LeadSkills>,
+    skills: Option<SessionSkills>,
     provider: Arc<dyn Provider>,
     access: AccessSwitch,
     tools: ToolRegistry,
@@ -854,6 +871,7 @@ impl Session {
             meta,
             lock,
             skills: catalog,
+            task_skills,
             snapshots,
             choices,
             rounds,
@@ -932,19 +950,29 @@ impl Session {
                     .collect(),
             ))
         });
-        let skills = if let Some(mut catalog) = catalog.filter(|_| cfg.role == AgentRole::Lead) {
+        let window = price.context_window;
+        let skills = if let Some(task) = task_skills {
+            SessionSkills::for_task(task, &scanner, window, &deps.store, nonces.clone())
+        } else if let Some(catalog) = catalog.filter(|_| cfg.role == AgentRole::Lead) {
+            if let Some(had) = resumed.as_ref().and_then(|r| r.skills_in_briefs) {
+                catalog.keep_in_briefs(had);
+            }
             let counts =
                 if let Some(snapshot) = resumed.as_ref().and_then(|r| r.skill_catalog.as_ref()) {
                     let bytes = deps.store.get_blob(lock.id(), snapshot, None)?;
-                    Some(skills::restore(&mut catalog, fs.as_ref(), &bytes)?)
+                    Some(skills::restore(
+                        &mut catalog.catalog(),
+                        fs.as_ref(),
+                        &bytes,
+                    )?)
                 } else {
                     None
                 };
-            Some(LeadSkills::new(
+            Some(SessionSkills::new(
                 catalog,
                 fs.clone(),
                 &scanner,
-                price.context_window,
+                window,
                 &deps.store,
                 nonces.clone(),
                 counts,
@@ -1701,6 +1729,16 @@ impl Session {
         content.push(text(prompt));
         // The prompt is the user's (or, for a sidekick, the lead's brief) and goes as given.
         let typed = [content.len() - 1];
+        let mut placed = Vec::new();
+        // Outside the prefix, so that it is the same for every task with a list.
+        if let Some(listing) = self.skills.as_mut().and_then(|s| s.take_listing()) {
+            placed.push(InstructionPlacement {
+                block: content.len(),
+                paths: Vec::new(),
+                skill: Some(SkillPlacement::Changes),
+            });
+            content.push(text(listing));
+        }
         if let Some(notice) = self.begin_request().await {
             content.push(text(notice.to_owned()));
         }
@@ -1710,7 +1748,7 @@ impl Session {
                 content,
             },
             &typed,
-            Vec::new(),
+            placed,
         )?;
         self.tell_changes();
         self.queue_typed();
@@ -2729,6 +2767,8 @@ impl Session {
         let canonical = self.tools.get(name).and_then(|t| t.canonical(input));
         let mut decision = match (&skill, canonical) {
             (Some(Ok(call)), _) => self.skill_decision(call, &policy, &cwd, input),
+            // It only says why, so nobody is asked about a name that is not a task's.
+            (Some(Err(_)), _) if self.cfg.role != AgentRole::Lead => Decision::Allow,
             // Judged as the calls it stands for; the log keeps the call as made (Ruling P7).
             (_, Some(calls)) => self.restrict_skill(
                 name,
@@ -3671,6 +3711,7 @@ mod tests {
     mod skill_history;
     mod skill_shell;
     mod skills;
+    mod task_skills;
     mod typed_skills;
 
     fn fixture(root: &Path) -> (SessionDeps, LeadConfig) {

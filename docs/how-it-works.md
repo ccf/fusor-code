@@ -109,6 +109,7 @@ three things pass between them; a takeover adds a fourth.
 - constraints, such as "no public API changes";
 - for an edit, at least one acceptance command that shows the step is done;
 - whether the sidekick may edit tests;
+- the [skills](setup.md#skills-in-a-task) it needs, by name, if any;
 - a budget in dollars and seconds.
 
 The sidekick also sees the current plan, with security-sensitive steps left out.
@@ -191,7 +192,9 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
 - **Your own skills and commands.** Type `/name` in a chat to run
   [one of yours](setup.md#lead-skills), or let the lead use it. What you type runs
   without a question unless a rule says to ask or denies it. The lead's own use asks
-  first unless a rule allows it. The lead gets its text only when it is used. Any
+  first unless a rule allows it. The lead gets its text only when it is used. A
+  sidekick is offered only the ones its brief names and those for the brief's files,
+  under the same rules. Any
   [shell commands in it](setup.md#shell-substitutions) run first, under your `Bash`
   permissions, and their output becomes part of the text. `/extensions` shows which
   are on and turns them off or on for you.

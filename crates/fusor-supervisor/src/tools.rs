@@ -44,11 +44,14 @@ pub(crate) fn lead_tools(sup: &Arc<Supervisor>) -> Vec<Box<dyn Tool>> {
 
 fn task_schema(sup: &Supervisor) -> Value {
     let mut schema = brief_schema();
-    if sup.critic.as_ref().is_none_or(|c| c.client().is_none())
-        && let Some(fields) = schema["properties"].as_object_mut()
-    {
+    if let Some(fields) = schema["properties"].as_object_mut() {
         // Preserve every other field's position in the cached prefix.
-        fields.shift_remove("skip_critic");
+        if sup.critic.as_ref().is_none_or(|c| c.client().is_none()) {
+            fields.shift_remove("skip_critic");
+        }
+        if !(sup.lead.skills()).is_some_and(|s| s.in_briefs()) {
+            fields.shift_remove("skills");
+        }
     }
     schema
 }

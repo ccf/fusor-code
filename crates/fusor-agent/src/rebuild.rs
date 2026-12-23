@@ -1,6 +1,6 @@
 //! Rebuilding a session's requests, and its history, from its log.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use fusor_protocol::critic::Request;
@@ -200,6 +200,8 @@ pub(crate) struct Replay {
     /// Successful activations awaiting their batch's single instruction message.
     pub(crate) pending_activations: Vec<BlobRef>,
     launch_listing: Option<SystemBlock>,
+    /// Whether the lead's tools described a brief's `skills`. `None` if it had no `Delegate`.
+    pub(crate) skills_in_briefs: Option<bool>,
     /// Each tool result logged since the last ordinary `ModelTurn`, by call id.
     pub(crate) results: HashMap<String, (String, bool)>,
     /// Ordinary model turns, the summaries' not counted.
@@ -315,7 +317,8 @@ impl Replay {
         // Reuse the first successful request's exact listing, including its
         // omissions. Compaction requests use the same prefix as ordinary turns.
         // Older sessions can resume from the log alone, even without a prefix blob.
-        if (replay.skill_catalog.is_some() || !replay.skill_history.is_empty())
+        let had_skills = replay.skill_catalog.is_some() || !replay.skill_history.is_empty();
+        if had_skills
             && let Some(prefix) = log.iter().find_map(|record| match &record.event {
                 LogEvent::ModelTurn { request, .. } if request.message_count > 0 => {
                     Some(&request.prefix)
@@ -327,6 +330,24 @@ impl Replay {
             let (system, _) = parse_prefix(&bytes)
                 .map_err(|e| StoreError::Corrupt(format!("prefix {prefix}: {e}")))?;
             replay.launch_listing = system.into_iter().find(is_listing);
+        }
+        // Delegation can come and go between launches, so the last request that had it says.
+        let mut seen = HashSet::new();
+        for record in log.iter().rev().filter(|_| had_skills) {
+            let LogEvent::ModelTurn { request, .. } = &record.event else {
+                continue;
+            };
+            if request.message_count == 0 || !seen.insert(&request.prefix) {
+                continue;
+            }
+            let bytes = store.get_blob(id, &request.prefix, None)?;
+            let (_, tools) = parse_prefix(&bytes)
+                .map_err(|e| StoreError::Corrupt(format!("prefix {}: {e}", request.prefix)))?;
+            if let Some(tool) = tools.iter().find(|t| t.name == "Delegate") {
+                let field = "/properties/brief/properties/skills";
+                replay.skills_in_briefs = Some(tool.input_schema.pointer(field).is_some());
+                break;
+            }
         }
         Ok(replay)
     }

@@ -1155,6 +1155,7 @@ pub(crate) fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrie
             wall_clock_s: 600,
         },
         hints: vec![],
+        skills: vec![],
     }
 }
 

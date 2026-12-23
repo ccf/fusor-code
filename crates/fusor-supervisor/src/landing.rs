@@ -4509,6 +4509,7 @@ fn empty_brief() -> TaskBrief {
             wall_clock_s: 0,
         },
         hints: Vec::new(),
+        skills: vec![],
     }
 }
 

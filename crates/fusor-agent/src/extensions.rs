@@ -12,6 +12,9 @@ pub use fusor_config::skills::{Kind, RESERVED, State};
 use fusor_config::skills::{Skill, SkillCatalog};
 use fusor_secrets::Scanner;
 
+use crate::SharedSkills;
+use crate::skill_index::BRIEF_HINT;
+
 /// Text shown on one line has no use for more.
 const MAX_SHOWN: usize = 300;
 
@@ -68,7 +71,10 @@ impl Told {
     /// Read the names from a listing, or from a change to one, which marks removals.
     pub fn read(&mut self, block: &str) {
         for line in block.lines() {
-            if line.starts_with('<') || line.ends_with("Use Skill to search.") {
+            if line.starts_with('<')
+                || line.ends_with("Use Skill to search.")
+                || line == BRIEF_HINT.trim_end()
+            {
                 continue;
             }
             if let Some(gone) = line.strip_prefix("- ") {
@@ -82,7 +88,7 @@ impl Told {
 }
 
 struct Shared {
-    catalog: Mutex<SkillCatalog>,
+    catalog: SharedSkills,
     told: Mutex<Told>,
     view: Mutex<Arc<View>>,
     /// The lead has to be told of a change at its next message.
@@ -123,12 +129,12 @@ pub fn typed_command(text: &str) -> Option<(&str, &str)> {
 
 impl Extensions {
     pub(crate) fn new(
-        catalog: SkillCatalog,
+        catalog: SharedSkills,
         fs: Arc<dyn ReadFs + Send + Sync>,
         scanner: Arc<Scanner>,
     ) -> Self {
         Self(Arc::new(Shared {
-            catalog: Mutex::new(catalog),
+            catalog,
             told: Mutex::default(),
             view: Mutex::default(),
             changed: AtomicBool::new(false),
@@ -138,7 +144,16 @@ impl Extensions {
     }
 
     pub(crate) fn catalog(&self) -> MutexGuard<'_, SkillCatalog> {
-        guard(&self.0.catalog)
+        self.0.catalog.catalog()
+    }
+
+    pub(crate) fn in_briefs(&self) -> bool {
+        self.0.catalog.in_briefs()
+    }
+
+    /// What the catalog's files are read through.
+    pub(crate) fn fs(&self) -> Arc<dyn ReadFs + Send + Sync> {
+        self.0.fs.clone()
     }
 
     pub(crate) fn take_changed(&self) -> bool {
@@ -258,7 +273,9 @@ mod tests {
     fn told_names_follow_a_listing_and_its_changes() {
         let mut told = Told::default();
         told.read("<skills>\na: First.\nreview:links: Check.\nz\n2 omitted. Use Skill to search.\n</skills>");
-        told.read("<skill_changes>\n- a\nnew: Just now.\n</skill_changes>");
+        told.read(&format!(
+            "<skill_changes>\n{BRIEF_HINT}- a\nnew: Just now.\n</skill_changes>"
+        ));
         let shown: Vec<_> = told.shown.iter().map(String::as_str).collect();
         assert_eq!(shown, ["new", "review:links", "z"]);
     }

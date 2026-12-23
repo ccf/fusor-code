@@ -1620,6 +1620,7 @@ impl Supervisor {
             .await
             .map_err(|r| r.0)?;
         let (note, tip) = self.task_base(private).await?;
+        self.check_skills(&brief, tip.as_ref()).await?;
         let budget = Budget {
             usd_cents: brief
                 .budget
@@ -2477,6 +2478,13 @@ impl Supervisor {
                     ToolRegistry::scout_with_git_reads(book, t.scout_git.object_reads(&policy)?),
                 )
             };
+        // One that the brief names can be gone by now. The rest still help.
+        let (skills, refused) = self
+            .task_skills(&brief, policy.clone(), base_fs.clone())
+            .await
+            .unzip();
+        let skills = skills.filter(|skills| !skills.is_empty());
+        let gone = refused.and_then(|refused| self.skills_gone(&refused));
         let system = sidekick_system_with_attribution(
             &self.plan().sidekick_prefix(),
             &instructions,
@@ -2519,8 +2527,11 @@ impl Supervisor {
                 attempt: attempt + 1,
             }),
         );
-        let created = CreatedSession::child(&self.store, self.lead.lock(), meta)
+        let mut created = CreatedSession::child(&self.store, self.lead.lock(), meta)
             .map_err(|e| format!("creating the sidekick session: {e}"))?;
+        if let Some(skills) = skills {
+            created = created.with_task_skills(skills);
+        }
         // Order session starts with a change of provider under the state lock. The client is
         // the snapshot's, whatever the sidekick is now: none is ever removed.
         let provider = {
@@ -2575,7 +2586,11 @@ impl Supervisor {
             interrupt: None,
         };
         let mut session = Session::new(deps, cfg).map_err(|e| e.to_string())?;
-        let prompt = render_brief(&envelope, &brief, note);
+        let notes: Vec<_> = [note, gone.as_deref().unwrap_or_default()]
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .collect();
+        let prompt = render_brief(&envelope, &brief, &notes.join("\n"));
         let outcome = session.run(prompt, cancel.child_token()).await;
         let spent = lock(&self.state).steps[&step].meter.spent();
         let _ = self.journal(&JournalEntry::StepSpend { step, usd: spent });

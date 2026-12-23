@@ -6,7 +6,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fusor_config::skills::{Kind, SkillCatalog, State};
+use fusor_config::skills::{Kind, SkillCatalog, State, TaskView};
 use fusor_config::{ConfigPaths, Scope, StdFs, TrustState, load_settings};
 use tempfile::TempDir;
 
@@ -64,6 +64,25 @@ impl Tree {
     fn catalog(&self, trust: TrustState) -> SkillCatalog {
         let (settings, _) = load_settings(&self.paths, &self.fs, trust, None);
         SkillCatalog::new(&self.paths, &self.fs, trust, &settings, Arc::new(|_| true))
+    }
+
+    /// What a task at `project` gets for these names and files.
+    fn task(
+        &self,
+        project: &Path,
+        names: &[&str],
+        files: &[&str],
+    ) -> (SkillCatalog, Vec<(String, String)>) {
+        let mut paths = self.paths.clone();
+        paths.cwd = project.to_owned();
+        paths.project_root = project.to_owned();
+        let view = TaskView {
+            paths,
+            can_read: Arc::new(|_| true),
+            names: &names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            files: &files.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        };
+        self.launch().for_task(&self.fs, view)
     }
 
     fn launch(&self) -> SkillCatalog {
@@ -876,4 +895,207 @@ fn an_approval_covers_one_command_of_one_unchanged_project_file() {
     fs::remove_file(t.paths.project_root.join(".claude/commands/ship.md")).unwrap();
     t.write("cc/commands/ship.md", "Notes.");
     assert_eq!(approval("git log $0", "Notes."), None);
+}
+
+#[test]
+fn a_task_gets_the_named_entries_and_those_for_its_files() {
+    let t = Tree::new();
+    let root = t.paths.project_root.clone();
+    t.skill("cc", "style", "Keep the style.\nBody.");
+    t.skill("repo/.claude", "plain", "Named only.\nBody.");
+    t.skill(
+        "repo/.claude",
+        "links",
+        "---\npaths: docs/**\n---\nCheck links.",
+    );
+    t.skill(
+        "repo/.claude",
+        "sql",
+        "---\npaths: '*.sql'\n---\nCheck SQL.",
+    );
+    t.skill(
+        "repo/.claude",
+        "mine",
+        "---\npaths: docs/**\ndisable-model-invocation: true\n---\nFor the person.",
+    );
+    t.skill("repo/web/.claude", "web", "---\npaths: src/**\n---\nWeb.");
+    t.command("repo/.claude", "review/diff", "Review a diff.\nBody.");
+
+    for (named, files, expected) in [
+        (&[][..], &[][..], &[][..]),
+        (&[], &["src/a.rs"], &[]),
+        (&[], &["src/a.rs", "docs/a.md"], &["links"]),
+        (&[], &["web/src/a.js", "db/a.sql"], &["sql", "web"]),
+        (&["style", "review:diff"], &[], &["review:diff", "style"]),
+        // A name counts even where its `paths` match nothing, and only once.
+        (
+            &["sql", "links", "links"],
+            &["docs/a.md"],
+            &["links", "sql"],
+        ),
+    ] {
+        let (task, refused) = t.task(&root, named, files);
+        assert_eq!(refused, [], "{named:?} {files:?}");
+        assert_eq!(names(&task), expected, "{named:?} {files:?}");
+        assert!(task.get("plain").is_none());
+    }
+    // A file named by its full path in the session's folder means the same one.
+    let full = root.join("docs/a.md");
+    let (task, _) = t.task(&root, &[], &[full.to_str().unwrap()]);
+    assert_eq!(names(&task), ["links"]);
+    // The session's own view did not change.
+    assert_eq!(names(&t.launch()), ["plain", "review:diff", "style"]);
+}
+
+#[test]
+fn a_name_a_task_cannot_use_says_why() {
+    let t = Tree::new();
+    let root = t.paths.project_root.clone();
+    t.skill("repo/.claude", "off", "Off.\n");
+    t.skill("repo/.claude", "broken", "---\nhooks: {}\n---\nBroken.");
+    t.skill("repo/.claude", "model", "Reserved.");
+    t.skill("repo/web/.claude", "nested", "For web.");
+    t.command(
+        "repo/.claude",
+        "ship",
+        "---\ndisable-model-invocation: true\n---\nShip.",
+    );
+    t.write(
+        "user/settings.json",
+        r#"{"skills":{"off":{"enabled":false}}}"#,
+    );
+    let names = ["off", "broken", "model", "nested", "ship", "nope"];
+    let (task, refused) = t.task(&root, &names, &["src/a.rs"]);
+    assert_eq!(task.all().count(), 0);
+    let why: BTreeMap<_, _> = refused.into_iter().collect();
+    for (name, part) in [
+        ("off", "turned off"),
+        ("broken", "hooks are not supported"),
+        ("model", "built-in"),
+        ("nested", "nothing at the project root or beside"),
+        ("ship", "disable-model-invocation"),
+        ("nope", "nothing at the project root"),
+    ] {
+        assert!(why[name].contains(part), "{name}: {}", why[name]);
+    }
+    let (task, refused) = t.task(&root, &["nested"], &["web/a.js"]);
+    assert!(refused.is_empty() && task.get("nested").is_some());
+
+    // In a folder that is not trusted a task has only the person's own.
+    t.skill("cc", "own", "Mine.");
+    let list = ["own".to_string(), "broken".to_string()];
+    let view = TaskView {
+        paths: t.paths.clone(),
+        can_read: Arc::new(|_| true),
+        names: &list,
+        files: &[],
+    };
+    let (task, refused) = t.catalog(TrustState::Untrusted).for_task(&t.fs, view);
+    assert!(task.get("own").is_some());
+    assert_eq!(refused.len(), 1);
+}
+
+#[test]
+fn a_name_means_the_definition_nearest_to_the_briefs_files() {
+    let t = Tree::new();
+    let root = t.paths.project_root.clone();
+    let top = t.skill("repo/.claude", "check", "Top.");
+    let web = t.skill("repo/web/.claude", "check", "Web.");
+    for (files, source) in [
+        (&[][..], &top),
+        (&["web/a.js"], &web),
+        (&["src/a.rs", "web/a.js"], &top),
+        (&["web/a.js", "src/a.rs"], &web),
+    ] {
+        let (task, refused) = t.task(&root, &["check"], files);
+        assert!(refused.is_empty());
+        assert_eq!(&task.get("check").unwrap().source, source, "{files:?}");
+    }
+    // A personal command comes first here too, though nothing named it.
+    t.skill(
+        "repo/.claude",
+        "links",
+        "---\npaths: docs/**\n---\nProject.",
+    );
+    let (task, _) = t.task(&root, &[], &["docs/a.md"]);
+    assert_eq!(names(&task), ["links"]);
+    let own = t.command("cc", "links", "Personal.");
+    let (task, _) = t.task(&root, &[], &["docs/a.md"]);
+    assert_eq!(task.all().count(), 0);
+    let (task, _) = t.task(&root, &["links"], &["docs/a.md"]);
+    assert_eq!(task.get("links").unwrap().source, own);
+}
+
+#[test]
+fn a_file_the_session_has_not_taken_up_waits_in_a_task_too() {
+    let t = Tree::new();
+    let root = t.paths.project_root.clone();
+    let everywhere = |text: &str| format!("---\npaths: '**'\n---\n{text}");
+    let known = t.skill("repo/.claude", "known", &everywhere("Before."));
+    let mut session = t.launch();
+    t.skill("repo/.claude", "known", &everywhere("After."));
+    t.skill("cc", "known", &everywhere("Another."));
+    t.skill("repo/.claude", "new", &everywhere("New."));
+    t.skill("cc", "mine", &everywhere("Mine."));
+    // The session never looked in this folder.
+    t.skill("repo/web/.claude", "nested", &everywhere("Nested."));
+    let find = |session: &SkillCatalog| {
+        let list = ["new".to_owned()];
+        let view = TaskView {
+            paths: ConfigPaths {
+                cwd: root.clone(),
+                ..t.paths.clone()
+            },
+            can_read: Arc::new(|_| true),
+            names: &list,
+            files: &["web/a.js".into()],
+        };
+        session.for_task(&t.fs, view)
+    };
+    let (task, refused) = find(&session);
+    assert_eq!(names(&task), ["known", "nested"]);
+    // What it knows is read as it is now, and a new file does not hide it.
+    let found = task.get("known").unwrap();
+    assert_eq!(
+        (&found.source, found.description.as_str()),
+        (&known, "After.")
+    );
+    assert_eq!(refused.len(), 1);
+    assert!(
+        refused[0].1.contains("added after this session"),
+        "{refused:?}"
+    );
+    session.refresh(&t.fs);
+    let (task, refused) = find(&session);
+    assert_eq!(names(&task), ["known", "mine", "nested", "new"]);
+    assert_eq!(task.get("known").unwrap().description, "Another.");
+    assert!(refused.is_empty());
+}
+
+#[test]
+fn an_approval_covers_the_same_text_in_a_copy_and_no_other() {
+    let t = Tree::new();
+    let text = "---\ndescription: Notes.\n---\n!`git log`";
+    t.command("repo/.claude", "notes", text);
+    t.command("copy/work/.claude", "notes", text);
+    let live = t.launch();
+    let copy = t.dir.path().canonicalize().unwrap().join("copy/work");
+    let hash = |c: &SkillCatalog, command: &str| {
+        let skill = c.get("notes").unwrap();
+        let body = skill.body(&t.fs).unwrap();
+        c.shell_approval(skill, &body, command).unwrap()
+    };
+    let approved = hash(&live, "git log");
+    let (task, _) = t.task(&copy, &["notes"], &[]);
+    assert!(task.get("notes").unwrap().source.starts_with(&copy));
+    assert_eq!(hash(&task, "git log"), approved);
+    assert_ne!(hash(&task, "git status"), approved);
+    for other in [
+        text.replace("Notes.", "Other."),
+        text.replace("git log`", "git log`\nMore."),
+    ] {
+        t.command("copy/work/.claude", "notes", &other);
+        let (task, _) = t.task(&copy, &["notes"], &[]);
+        assert_ne!(hash(&task, "git log"), approved);
+    }
 }

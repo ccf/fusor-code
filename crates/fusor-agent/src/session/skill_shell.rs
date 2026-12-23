@@ -1,5 +1,5 @@
 //! Shell substitutions: the commands whose output becomes part of a skill's or command's
-//! text. Each one is an ordinary `Bash` call of the lead, with its decision, question,
+//! text. Each one is an ordinary `Bash` call of the session, with its decision, question,
 //! limits and record. One that a project supplies also needs a person's approval.
 
 use super::skills::Limits;
@@ -108,7 +108,7 @@ impl Session {
     pub(super) fn expansion(&self, skill: &Skill, arguments: &str) -> Result<Expansion, String> {
         let skills = self.skills.as_ref().ok_or("skills unavailable")?;
         let dir = skill.source.parent().ok_or("missing skill directory")?;
-        let body = skill.body(self.fs.as_ref())?;
+        let body = skill.body(&*skills.shared.fs())?;
         let project = skills.shared.catalog().paths().project_root.clone();
         let session = self.lock.id().to_string();
         let names = &skill.arguments;
@@ -130,8 +130,11 @@ impl Session {
     fn check_command(&self, skill: &Skill, body: &str, command: &Command) -> Result<Check, String> {
         let name = shown(&command.run);
         let skills = self.skills.as_ref().ok_or("skills unavailable")?;
+        if skills.text_only() {
+            return Err(format!("{name} did not run, a query runs no commands"));
+        }
         let catalog = skills.shared.catalog();
-        if let Some(setting) = catalog.shell_off(self.fs.as_ref()) {
+        if let Some(setting) = catalog.shell_off(&*skills.shared.fs()) {
             return Err(format!("{name} did not run, {setting} turns this off"));
         }
         if !self.scanner.scan(&command.run).is_empty() {
@@ -163,8 +166,8 @@ impl Session {
             decision = Decision::Deny { reason };
         }
         // A trust file that cannot be read approves nothing.
-        let approve = skill
-            .shell_approval(&paths.project_root, body, &command.written)
+        let approve = catalog
+            .shell_approval(skill, body, &command.written)
             .filter(|hash| {
                 !TrustStore::load(&paths.fusor_dir, &paths.home)
                     .is_ok_and(|t| t.is_content_trusted(ContentKind::SkillCommand, hash))
@@ -300,7 +303,7 @@ impl Session {
         // can have taken a while.
         if (self.skills.as_ref()).is_none_or(|s| {
             let catalog = s.shared.catalog();
-            catalog.disabled(self.fs.as_ref(), &skill.name)
+            catalog.disabled(&*s.shared.fs(), &skill.name)
         }) {
             return Ok(Err("it was turned off meanwhile".to_owned().into()));
         }

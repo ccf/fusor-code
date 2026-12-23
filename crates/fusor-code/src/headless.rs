@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use fusor_agent::{
-    Approver, CreatedSession, Inbox, LiveEvent, Session, SessionError, SpendMeter, TurnOutcome,
+    Approver, CreatedSession, Inbox, LiveEvent, Session, SessionError, SharedSkills, SpendMeter,
+    TurnOutcome,
 };
 use fusor_config::{ConfigPaths, MergedSettings, Scope, Setting, StdFs, TrustState};
 use fusor_git::fusorignore::SessionIgnore;
@@ -1025,6 +1026,8 @@ pub(crate) struct DelegationIn {
     pub(crate) resume: Option<SessionId>,
     /// The session's own choices, whose access launch checked before recovery.
     pub(crate) recorded: Option<launch::Recorded>,
+    /// The lead's skills, which a task can be given some of.
+    pub(crate) skills: SharedSkills,
     /// Bind the same checked client before restoring any task driver.
     pub(crate) critic: Option<Arc<fusor_agent::critic::Client>>,
     /// A chat can choose a critic later, with these rounds and this folder trust.
@@ -1238,6 +1241,7 @@ pub(crate) async fn start_delegation(
         .budget
         .and_then(|b| (b * Decimal::ONE_HUNDRED).floor().to_u32());
     let lead = lead
+        .with_skills(d.skills.clone())
         .with_snapshots(d.paths.clone(), d.trust, d.critic.is_some())
         .with_critic_rounds(d.critic_rounds);
     let lead = match &d.critic {
@@ -1910,6 +1914,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use fusor_agent::{ChannelApprover, LeadConfig};
+    use fusor_config::skills::SkillCatalog;
     use fusor_protocol::{AgentRole, CacheIntent, ModelRef, ProviderId};
     use fusor_provider::anthropic::AnthropicProvider;
     use fusor_provider::retry::RetryPolicy;
@@ -2983,6 +2988,20 @@ mod tests {
                 ),
                 resume: None,
                 recorded: None,
+                skills: SkillCatalog::new(
+                    &self.paths,
+                    &StdFs::new(&BTreeMap::new()),
+                    TrustState::Trusted,
+                    &load_settings(
+                        &self.paths,
+                        &StdFs::new(&BTreeMap::new()),
+                        TrustState::Trusted,
+                        None,
+                    )
+                    .0,
+                    Arc::new(|_| true),
+                )
+                .into(),
                 critic: None,
                 critic_rounds: 1,
                 trust: TrustState::Trusted,

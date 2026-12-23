@@ -38,6 +38,7 @@ mod review;
 pub mod router;
 mod scout_git;
 mod sidekick;
+mod skills;
 mod supervisor;
 mod takeover;
 mod task;
