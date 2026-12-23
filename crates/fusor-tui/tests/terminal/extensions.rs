@@ -29,18 +29,13 @@ fn a_skill_and_a_command_run_from_the_menu() {
     rig.send("\t");
     rig.see("› /release");
     rig.send("Friday\r");
-    rig.see("you typed /release");
-    // The question takes keys once it is drawn and the person has paused.
-    std::thread::sleep(Duration::from_millis(1200));
-    rig.send("y");
     rig.see("the notes are done");
     rig.see(READY);
     rig.send("/review:links docs and site\r");
-    rig.see("you typed /review:links");
-    std::thread::sleep(Duration::from_millis(1200));
-    rig.send("y");
     rig.see("the links are fine");
     rig.see(READY);
+    // Typing the name is the approval.
+    assert!(!rig.output.contains("Allow Skill?"), "{}", rig.output);
     rig.send("/extensions\r");
     rig.see("look for changes");
     let screen = rig.screen();
@@ -73,4 +68,65 @@ fn a_skill_and_a_command_run_from_the_menu() {
     assert!(sent(1).contains("/review:links docs and site"));
     assert_eq!(sent(1).matches("Look in docs and site.").count(), 1);
     assert_eq!(requests[0].system, requests[1].system);
+}
+
+/// A project's command with a shell substitution, from the question to the request, and
+/// from a failure back to the input line.
+#[test]
+fn a_projects_shell_substitution_asks_once_and_fills_in_the_request() {
+    let home = Rig::home(false, vec![reply("looks fine"), reply("looks fine too")]);
+    let put = |path: &str, body: &str| {
+        let path = home.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    put(
+        "project/.claude/commands/look.md",
+        "Look at this list:\n!`cat $0`\nSay $0.",
+    );
+    put("project/list.txt", "first $0 line\nsecond line\n");
+    put(".claude/commands/broken.md", "Now !`cat missing-file`.");
+    let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
+    rig.see("Found 0 skills and 2 commands.");
+    rig.send("/look list.txt\r");
+    rig.see("Allow Bash?");
+    rig.see("cat 'list.txt'");
+    rig.see("Yes approves it until");
+    // The question takes keys once it is drawn and the person has paused.
+    std::thread::sleep(Duration::from_millis(1200));
+    rig.send("y");
+    rig.see("looks fine");
+    rig.see(READY);
+    rig.send("/broken\r");
+    rig.see("not sent: /broken: `cat missing-file` failed");
+    rig.see("› /broken");
+    rig.send("\x15");
+    // The same command again asks nothing.
+    rig.send("/look list.txt\r");
+    rig.see("looks fine too");
+    rig.see(READY);
+    assert!(!rig.output.contains("Allow Skill?"), "{}", rig.output);
+    rig.quit();
+
+    let fusor = home.path().join(".fusor");
+    let trust: Value =
+        serde_json::from_slice(&fs::read(fusor.join("trust.json")).unwrap()).unwrap();
+    assert_eq!(
+        trust["content"]["skill_command"].as_array().unwrap().len(),
+        1
+    );
+    let store = SessionStore::open(&fusor).unwrap();
+    let id = store.latest_lead().unwrap().unwrap();
+    let requests = rebuild_requests(&store, &id).unwrap();
+    assert_eq!(requests.len(), 2);
+    let sent = |i: usize| format!("{:?}", requests[i].messages);
+    assert!(sent(0).contains("/look list.txt") && sent(0).contains("Say list.txt."));
+    assert_eq!(
+        sent(0)
+            .matches("first $0 line\\nsecond line</untrusted-data")
+            .count(),
+        1
+    );
+    assert!(!sent(1).contains("missing-file"));
+    assert_eq!(sent(1).matches("Say list.txt.").count(), 2);
 }

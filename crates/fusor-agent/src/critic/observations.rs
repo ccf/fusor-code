@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use fusor_protocol::critic::{Call, LandingMark, Ran, Work};
+use fusor_protocol::critic::{Call, LandingMark, Ran};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_protocol::{Decision, LogEvent, Timestamp};
@@ -151,7 +151,7 @@ impl Book {
                     };
                     let current =
                         |task: &TaskId| starts.get(task).is_some_and(|start| *start <= record.ts);
-                    let request = active.as_deref_mut().filter(|r| in_request(r, record));
+                    let request = active.as_deref_mut().filter(|r| r.covers(record.seq, id));
                     match call {
                         Call::Unrelated => {}
                         Call::Edited(None) => {
@@ -224,7 +224,10 @@ impl Book {
         call: &LogRecord,
         command: bool,
     ) {
-        let request = active.filter(|r| in_request(r, call));
+        let LogEvent::ToolCall { id, .. } = &call.event else {
+            return;
+        };
+        let request = active.filter(|r| r.covers(call.seq, id));
         if command {
             if let Some(request) = request {
                 request.observations.gaps.before_resume = true;
@@ -244,8 +247,4 @@ impl Book {
             }
         }
     }
-}
-
-fn in_request(request: &Recovery, record: &LogRecord) -> bool {
-    matches!(request.work, Work::Request { seq, .. } if record.seq >= seq)
 }

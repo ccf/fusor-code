@@ -189,8 +189,11 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
   Those checks examine the command text. This build has no operating-system sandbox
   to enforce what an executable actually does.
 - **Your own skills and commands.** Type `/name` in a chat to run
-  [one of yours](setup.md#lead-skills), or let the lead use it. Both ask first unless a
-  rule allows it. The lead gets its text only when it is used. `/extensions` shows which
+  [one of yours](setup.md#lead-skills), or let the lead use it. What you type runs
+  without a question unless a rule says to ask or denies it. The lead's own use asks
+  first unless a rule allows it. The lead gets its text only when it is used. Any
+  [shell commands in it](setup.md#shell-substitutions) run first, under your `Bash`
+  permissions, and their output becomes part of the text. `/extensions` shows which
   are on and turns them off or on for you.
 - **Where your code is sent.** A trusted repository can choose a different provider
   or OpenRouter vendor without asking. Check both models and who pays in the

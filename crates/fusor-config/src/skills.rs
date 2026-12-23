@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::instructions::{Located, Shut, locate, normalize};
 use crate::rules::{RuleGlobs, split_frontmatter};
@@ -62,8 +63,8 @@ impl Kind {
 }
 
 /// The selected header. Source and version together identify the resolved
-/// directory, declaration and fallback description. An executable would need
-/// a separate hash covering its contents.
+/// directory, declaration and fallback description. A shell substitution has
+/// a separate hash that covers the body, see [`Skill::shell_approval`].
 #[derive(Clone)]
 pub struct Skill {
     pub kind: Kind,
@@ -132,6 +133,29 @@ impl Skill {
         Ok(self.root.join(relative))
     }
 
+    /// What an approval of `command`, a shell substitution in `body`, covers: the project,
+    /// the file with its whole declaration and body, and the command as the file has it.
+    /// Arguments are left out. They are only ever quoted words, and the permission rules
+    /// judge the command with them each time. `None` for a file that is the person's own.
+    pub fn shell_approval(&self, project: &Path, body: &str, command: &str) -> Option<String> {
+        if !self.scope.is_repo() {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        for part in [
+            project.as_os_str().as_encoded_bytes(),
+            self.source.as_os_str().as_encoded_bytes(),
+            self.version.as_bytes(),
+            body.as_bytes(),
+            command.as_bytes(),
+        ] {
+            digest.update((part.len() as u64).to_le_bytes());
+            digest.update(part);
+        }
+        let digest = digest.finalize();
+        Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     fn resolve(&self, fs: &dyn ReadFs, relative: &Path) -> Result<PathBuf, String> {
         let real = within(fs, &self.directory, relative)
             .ok_or("missing file or path outside the skill directory")?;
@@ -190,14 +214,32 @@ impl MergedSettings {
 
     /// A personal off switch cannot be overridden by a repository.
     pub fn skill_shell(&self) -> bool {
-        self.value
-            .pointer("/extensions/skillShell")
-            .is_none_or(|v| v == true)
-            && self
-                .value
-                .get("disableSkillShellExecution")
-                .is_none_or(|v| v == false)
+        self.skill_shell_off().is_none()
     }
+
+    /// The setting that turns shell substitutions off.
+    fn skill_shell_off(&self) -> Option<&'static str> {
+        let off = |v: &Value| v != false;
+        if !shell_switch(&self.value) {
+            Some(SKILL_SHELL_OFF)
+        } else if self
+            .value
+            .get("disableSkillShellExecution")
+            .is_some_and(off)
+        {
+            Some("disableSkillShellExecution in Claude Code settings")
+        } else {
+            None
+        }
+    }
+}
+
+const SKILL_SHELL_OFF: &str = "extensions.skillShell in your settings";
+
+fn shell_switch(settings: &Value) -> bool {
+    settings
+        .pointer("/extensions/skillShell")
+        .is_none_or(|v| v == true)
 }
 
 fn enabled(settings: &Value, name: &str) -> bool {
@@ -369,6 +411,8 @@ pub struct SkillCatalog {
     conflicts: usize,
     disabled: BTreeSet<String>,
     unavailable: bool,
+    /// The setting that turned shell substitutions off at launch.
+    shell_off: Option<&'static str>,
     /// Names that a restored session does not list, until a refresh.
     added: BTreeSet<String>,
 }
@@ -395,6 +439,7 @@ impl SkillCatalog {
             conflicts: 0,
             disabled: BTreeSet::new(),
             unavailable: false,
+            shell_off: settings.skill_shell_off(),
             added: BTreeSet::new(),
         };
         catalog.load(fs, Some(&settings.value));
@@ -603,6 +648,16 @@ impl SkillCatalog {
         let mut names = disabled_names(&personal_settings(fs, &self.paths)?)?;
         names.extend(self.disabled.iter().cloned());
         Some(names)
+    }
+
+    /// The setting that keeps shell substitutions from running, if any. Like a disable, the
+    /// personal switch counts as soon as it is saved.
+    pub fn shell_off(&self, fs: &dyn ReadFs) -> Option<&'static str> {
+        self.shell_off.or_else(|| {
+            personal_settings(fs, &self.paths)
+                .is_none_or(|s| !shell_switch(&s))
+                .then_some(SKILL_SHELL_OFF)
+        })
     }
 
     pub fn refresh(&mut self, fs: &dyn ReadFs) {

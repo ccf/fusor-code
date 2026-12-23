@@ -854,3 +854,26 @@ fn a_resume_keeps_a_commands_place_and_name() {
     assert!(gone.get("review:links").is_none());
     assert_eq!(t.state(&gone, &project), State::Overridden(source));
 }
+
+#[test]
+fn an_approval_covers_one_command_of_one_unchanged_project_file() {
+    let t = Tree::new();
+    let file = "repo/.claude/commands/ship.md";
+    let approval = |command: &str, body: &str| {
+        let c = t.catalog(TrustState::Trusted);
+        let skill = c.typed("ship").unwrap().unwrap();
+        assert!(skill.body(&t.fs).is_ok());
+        skill.shell_approval(&t.paths.project_root, body, command)
+    };
+    t.write(file, "Notes.");
+    let first = approval("git log $0", "Notes.").unwrap();
+    assert!(first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(approval("git log $0", "Notes.").unwrap(), first);
+    assert_ne!(approval("git log $1", "Notes.").unwrap(), first);
+    assert_ne!(approval("git log $0", "Notes!").unwrap(), first);
+    t.write(file, "---\nallowed-tools: Bash\n---\nNotes.");
+    assert_ne!(approval("git log $0", "Notes.").unwrap(), first);
+    fs::remove_file(t.paths.project_root.join(".claude/commands/ship.md")).unwrap();
+    t.write("cc/commands/ship.md", "Notes.");
+    assert_eq!(approval("git log $0", "Notes."), None);
+}

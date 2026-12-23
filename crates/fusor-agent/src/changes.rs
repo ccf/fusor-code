@@ -30,6 +30,9 @@ pub const FALLBACK: &str =
     "Snapshot unavailable. Review covers recorded file edits only. Command changes may be missing.";
 pub const RESUMED_FALLBACK: &str = "Snapshot unavailable. Review covers recorded file edits only. Command changes may be missing. Edits made before this resume are not covered.";
 
+/// Begins the id of an invocation that the person typed, and of each command in it.
+pub(crate) const TYPED_PREFIX: &str = "chat-";
+
 fn fallback(resumed: bool) -> &'static str {
     if resumed { RESUMED_FALLBACK } else { FALLBACK }
 }
@@ -221,9 +224,20 @@ pub(crate) struct Recovery {
     goal: String,
     baseline: Option<GitSha>,
     checkpoint: Option<BlobRef>,
+    /// Where the commands of a typed skill can begin. They run before their message is
+    /// logged.
+    typed_from: u64,
 }
 
 impl Recovery {
+    /// Whether the call `id`, logged as `seq`, belongs to this request.
+    pub(crate) fn covers(&self, seq: u64, id: &str) -> bool {
+        let Work::Request { seq: first, .. } = self.work else {
+            return false;
+        };
+        seq >= first || seq >= self.typed_from && id.starts_with(TYPED_PREFIX)
+    }
+
     pub(crate) fn from_log(log: &[LogRecord]) -> Option<Self> {
         let event = log.iter().rev().find(|r| {
             matches!(
@@ -246,6 +260,17 @@ impl Recovery {
         else {
             return None;
         };
+        // The last request ended with an answer, and its own typed commands came before that.
+        let earlier = log.iter().rev().filter(|r| r.seq < *seq);
+        let typed_from = earlier
+            .take_while(|r| {
+                !matches!(
+                    r.event,
+                    LogEvent::ModelTurn { .. } | LogEvent::SessionResumed { .. }
+                )
+            })
+            .last()
+            .map_or(*seq, |r| r.seq);
         let mut goal = Vec::new();
         for entry in log.iter().filter(|r| r.seq >= *seq) {
             if let LogEvent::HistoryMessage {
@@ -270,6 +295,7 @@ impl Recovery {
             observations: Observations::default(),
             baseline: baseline.clone(),
             checkpoint: checkpoint.clone(),
+            typed_from,
         })
     }
 }

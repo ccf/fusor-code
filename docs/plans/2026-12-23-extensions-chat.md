@@ -16,8 +16,14 @@ come later.
   before a command of the same name.
 - `/name args` runs one as a new request. What was typed is the message. The
   expanded text follows it once, outside the person's words, with its source
-  and version. The same permission check applies as when the lead uses it, so
-  without a rule for `Skill` it asks first.
+  and version. Typing the name is the approval, so no question comes for `Skill`
+  itself, in `dontAsk` mode either. A deny rule, a switched-off entry and a
+  restriction in use still refuse it. An explicit ask rule still asks, and
+  `dontAsk` mode then refuses. The lead's own calls ask as before.
+- Ask and deny rules also cover the name in the forms `Skill(ship:*)`,
+  `Skill(review:*)` for a folder and `Skill(skill:ship)`, which the matcher reads
+  as tests of a parameter. If the text before the colon is none of these and no
+  parameter or folder has that name, the question comes and names the rule.
 - During a turn it waits like any other message and is checked when the lead
   reaches it. A permission question keeps the keys and the draft waits. Plan
   mode keeps its limits. Restrictions of a skill already in use hold until the
@@ -49,7 +55,8 @@ come later.
   chat, with redacted text prepared on change, so that no key press reads a
   file. The lead hears of changes with the next message, after the history.
 - `fusor-agent/src/session/skills.rs`: typed use. It shares the decision,
-  expansion, restrictions and history record with the lead's call. Only text
+  expansion, restrictions and history record with the lead's call. In a chat the
+  decision gets one more allow rule, for `Skill`, which is never kept. Only text
   from the person is looked at, never events or model output.
 - `fusor-tui/src/extensions.rs` and `commands.rs`: the screen, menu and help.
 - `fusor-code`: the saved switch, `fusor config` and the reason under `-p`.
@@ -65,7 +72,9 @@ come later.
   `a_resume_names_what_was_added_since_until_a_refresh`.
 - Agent: `a_typed_command_follows_the_message_once_and_keeps_the_prefix`,
   `a_refused_command_sends_nothing_and_the_session_waits`,
-  `a_typed_command_asks_like_the_leads_own_call`,
+  `typing_a_name_is_the_approval_for_it`,
+  `an_ask_rule_still_asks_about_a_typed_name`,
+  `a_rule_with_a_colon_still_covers_a_typed_name`,
   `only_the_persons_messages_run_commands`,
   `a_refused_message_leaves_the_running_request_and_its_restrictions_alone`,
   `only_an_accepted_command_counts_as_said`,
@@ -79,15 +88,76 @@ come later.
 
 ## Second half: shell substitutions
 
-A body with a substitution is refused until then, before anything is sent.
+### What a person sees
 
-- A personal body runs its substitutions through the shell tool, with its
-  permission check, limits, sandbox and redaction. A project's body first needs
-  approval by content hash, kept in the trust store under `SkillCommand`. A
-  changed body asks again.
-- The question shows the source and the exact commands. A template cannot
-  supply its own approval, and arguments never become shell text unquoted.
-- Every substitution finishes before the message is sent. If one is refused or
-  fails, nothing is sent and the text returns. Unattended runs never ask.
-- The saved expansion is replayed on resume and after a summary. No command
-  runs twice.
+- `` !`git log --oneline -5` `` at the start of a line or after a space, or a
+  block that opens with ```` ```! ````, runs before the text is sent. Its
+  output takes its place. It works the same for `/name`, `-p` and the lead's
+  own call.
+- Each command is an ordinary `Bash` call. It shows in the chat, and asks if
+  no rule allows it. The question shows the command with its values, the
+  folder, and the skill or command and file it comes from.
+- A command that a project supplies also needs approval once. The same
+  question covers both. Yes approves it until the file changes.
+  A script that the command runs is not covered.
+- If one is refused, fails, times out or is stopped with Esc, nothing is sent.
+  The reason names the command, and the message returns to the input line. For
+  the lead the reason is the result of its call.
+
+### Rules
+
+- Only the original body holds substitutions. Arguments, paths and output are
+  never read for more. Any exit code but zero is a failure.
+- A value enters a command as a quoted word, and `$ARGUMENTS` as one quoted
+  word for each of its words. It has to be a separate argument of a command,
+  because after an assignment or a redirect its second word would name a program.
+  So a loop over `$ARGUMENTS` is refused, and `set -- $ARGUMENTS` before a loop
+  over `"$@"` works instead. A missing name adds nothing. The parser behind
+  the permission rules has to see each value as text of a plain word.
+  Otherwise, as inside quotes or a here-document, the body is refused.
+- Plan mode runs none, not even one that only reads.
+- Before the first command runs, all of them are checked. A deny, a
+  tool limit of this or an active skill, a secret in the command or a switch
+  that is off stops the whole body. Each one is decided again when its turn
+  comes, in the folder the last one left.
+- An approval is a hash of the project root, the file's path, header and body,
+  and the command as written. Any change to the file asks again. Arguments are
+  not part of it, because a new one would ask forever. They can only be quoted
+  words, and the permission rules judge the full command each time. Personal
+  and managed files need no approval.
+- A run without a person refuses a command that has no rule or no approval, and
+  names what is missing. `dontAsk` mode refuses one without an approval too.
+- Output is labelled as data and redacted. All outputs of a body share the size
+  limit of one result, and the rest can be read with `ReadStored`. The log
+  holds the finished text, so a resume, a summary or a recall runs nothing.
+- A new request starts before its first command, so a review sees what the
+  command changed. If the message is refused, that start stays for the next
+  request, whose review then shows what the refused one left behind. A resumed
+  review lists the commands too. Two gaps remain: such changes are not reviewed if
+  the session ends first, and a resumed review does not list a refused command if
+  the lead answered a landing in between.
+
+### Files
+
+- `fusor-agent/src/skill_template.rs`: finds commands and quotes values.
+- `fusor-agent/src/session/skill_shell.rs`: checks, asks, runs and records them
+  through the lead's `Bash` path in `session.rs`.
+- `fusor-config/src/skills.rs`: the hash and the two switches.
+
+### Tests
+
+- Agent: `a_value_where_quoting_is_unclear_is_refused`,
+  `the_argument_text_is_refused_where_only_one_word_fits`,
+  `commands_fill_in_the_body_before_the_message_is_sent`,
+  `a_projects_command_is_approved_once_until_its_file_changes`,
+  `one_question_covers_the_approval_and_the_call`,
+  `a_typed_projects_command_asks_one_question_and_runs_nothing_before_it`,
+  `a_loop_over_the_words_runs_once_for_each`,
+  `each_command_takes_the_ordinary_bash_decision`,
+  `later_uses_read_the_log_and_run_nothing`,
+  `an_unattended_run_names_the_missing_rule_or_approval`,
+  `a_review_sees_what_the_commands_of_a_request_changed`,
+  `a_landing_after_a_refused_command_keeps_its_changes_for_the_next_review`,
+  `a_resumed_review_lists_the_commands_that_ran_before_the_message`.
+- Terminal:
+  `a_projects_shell_substitution_asks_once_and_fills_in_the_request`.

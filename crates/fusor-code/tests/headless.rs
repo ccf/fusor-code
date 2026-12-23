@@ -55,7 +55,7 @@ fn p_runs_a_command_by_name_only_with_a_rule_and_sends_an_unknown_name() {
     let dir = env.repo_path().join(".claude/commands");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("ship.md"), "Ship notes.\nShip $0 today.").unwrap();
-    fs::write(dir.join("shell.md"), "Now: !`date`").unwrap();
+    fs::write(dir.join("shell.md"), "Now: !`touch marker`").unwrap();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
 
     let out = run(&env, "/ship it");
@@ -68,12 +68,31 @@ fn p_runs_a_command_by_name_only_with_a_rule_and_sends_an_unknown_name() {
     assert!(err.contains("Add Skill to permissions.allow"), "{err}");
     assert!(env.requests().is_empty());
 
+    // A project's shell substitution needs a rule and an approval, and names what is missing.
     env.permissions(&["Skill"], &[]);
-    let out = run(&env, "/shell");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(err.contains("not supported yet"), "{err}");
-    assert!(env.requests().is_empty());
+    for (rules, missing) in [
+        (&["Skill"][..], "A Bash rule for it in permissions.allow"),
+        (&["Skill", "Bash(touch *)"], "needs your approval first"),
+    ] {
+        env.permissions(rules, &[]);
+        let out = run(&env, "/shell");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        let refused = "fusor: not sent: /shell: `touch marker` did not run";
+        assert!(err.contains(refused) && err.contains(missing), "{err}");
+        assert!(env.requests().is_empty());
+        assert!(!env.repo_path().join("marker").exists());
+    }
+
+    // A personal one needs only the rule.
+    let mine = env.home.path().join(".claude/commands");
+    fs::create_dir_all(&mine).unwrap();
+    fs::write(mine.join("own.md"), "Now: !`printf from-%s $0`").unwrap();
+    env.permissions(&["Skill", "Bash(printf *)"], &[]);
+    let out = run(&env, "/own shell");
+    assert!(out.status.success(), "{out:?}");
+    let sent = body(env.requests().last().unwrap()).to_string();
+    assert!(sent.contains(">from-shell</untrusted-data"), "{sent}");
 
     for (prompt, expanded) in [("/ship it", true), ("/etc/hosts is wrong", false)] {
         let out = run(&env, prompt);
@@ -82,7 +101,7 @@ fn p_runs_a_command_by_name_only_with_a_rule_and_sends_an_unknown_name() {
         assert!(sent.contains(prompt), "{sent}");
         assert_eq!(sent.contains("Ship it today."), expanded, "{sent}");
     }
-    assert_eq!(env.requests().len(), 2);
+    assert_eq!(env.requests().len(), 3);
 }
 
 #[test]
