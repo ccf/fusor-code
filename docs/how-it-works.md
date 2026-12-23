@@ -286,8 +286,9 @@ To choose your own:
 - `/model` shows all three roles during a chat and switches any of them, even one set by a
   flag. Only managed policy fixes them. `/model astra+terra` sets the lead and sidekick
   together. A new sidekick takes the next attempt, and an attempt already running finishes
-  on its own model. `/model save` keeps the models for new sessions. A resumed session
-  takes its sidekick from your flags and settings, not from the earlier chat.
+  on its own model. Pick None and the lead works alone until you pick a sidekick again.
+  `/model save` keeps the models for new sessions. A resumed session starts on the last
+  lead, and on the last sidekick or None you picked in chat.
 - `--no-delegate` runs the lead alone.
 
 Each pair gets a profile. Fusor has built-in profiles for the three default pairs and a

@@ -131,8 +131,9 @@ pub struct CriticPick {
 #[derive(Clone)]
 pub struct InUse {
     pub lead: ModelRef,
-    /// `None` when the lead works alone, which leaves a saved sidekick as it is.
-    pub sidekick: Option<ModelRef>,
+    /// A full reference, or `none` when the person chose that in this session. `None` when the
+    /// lead works alone for another reason, which leaves a saved sidekick as it is.
+    pub sidekick: Option<String>,
     /// A full reference, `auto` or `none`. `None` when nothing ever chose one.
     pub critic: Option<String>,
     /// The effort the person set for both roles in this chat, `None` when they set none.
@@ -293,8 +294,8 @@ pub struct TuiLaunch {
     pub critic: CriticChoice,
     pub roles: Arc<dyn ModelRoles>,
     pub fixed: FixedRoles,
-    /// The pairing profile and level, as in the headless JSON result.
-    pub profile: String,
+    /// The profile and level of a lead alone, as in the headless JSON result.
+    pub solo: SoloOf,
     /// What a sidekick chosen in chat runs with, for its lead.
     pub pair: PairOf,
     pub text: TuiText,
@@ -310,6 +311,8 @@ pub struct TuiLaunch {
     pub cache_note: Option<String>,
     /// Why the lead works alone, for `/status`.
     pub delegation_off: Option<String>,
+    /// It works alone because the person chose None in an earlier run of this session.
+    pub none_chosen: bool,
     /// The session to continue, which `deps.session` holds reopened; `None` starts one.
     pub resume: Option<Resumed>,
     /// A release notice to show when the status area has room.
@@ -326,13 +329,15 @@ pub struct TuiLaunch {
 /// What launch's settings give a sidekick beside a lead.
 #[derive(Clone, Debug)]
 pub struct PairProfile {
-    /// The pair's profile and level, as `TuiLaunch::profile` has them.
+    /// The pair's profile and level, as in the headless JSON result.
     pub label: String,
     /// An effort the person set, else the profile's.
     pub sidekick_effort: Effort,
     pub cache_intent: CacheIntent,
 }
 
+/// The profile and level of a lead that works alone.
+pub type SoloOf = Arc<dyn Fn(&ModelRef) -> String + Send + Sync>;
 /// The profile of a lead, given first, and a sidekick.
 pub type PairOf = Arc<dyn Fn(&ModelRef, &ModelRef) -> PairProfile + Send + Sync>;
 
@@ -827,7 +832,7 @@ impl<B: Backend + Clone> Chat<B> {
             critic,
             roles,
             fixed,
-            profile,
+            solo,
             pair,
             text,
             cache_intent,
@@ -835,6 +840,7 @@ impl<B: Backend + Clone> Chat<B> {
             auto_compact,
             cache_note,
             delegation_off,
+            none_chosen,
             resume,
             update_notice,
             version,
@@ -900,12 +906,15 @@ impl<B: Backend + Clone> Chat<B> {
                 app.transcript.note(line);
             }
         };
+        let mut last_sidekick = None;
+        let recoverable = resume.as_ref().and_then(|r| r.recoverable.clone());
         if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
             let mut log = deps
                 .store
                 .read_log(&id)
                 .map_err(|e| (1, format!("session {id}: {e}")))?;
+            last_sidekick = resume::last_sidekick(&log);
             if let Some((records, _)) = created.preloaded_log_start() {
                 // Compare the destination against the last run, not the
                 // resume marker already written by the supervisor.
@@ -921,6 +930,9 @@ impl<B: Backend + Clone> Chat<B> {
             launch_notes(&mut app);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
                 app.transcript.note(&scanner.redact(&line).text);
+            }
+            if let Some(line) = &r.unfinished {
+                app.transcript.note(line);
             }
             if let (Some(sup), Some(w)) = (&sup, &mut watcher) {
                 if let Some(reason) = sup.last_stop_reason() {
@@ -1016,7 +1028,10 @@ impl<B: Backend + Clone> Chat<B> {
             roles,
             fixed,
             delegation_off,
-            solo_profile: profile,
+            none_chosen,
+            last_sidekick,
+            recoverable,
+            solo,
             pair,
             text,
             cache_intent,

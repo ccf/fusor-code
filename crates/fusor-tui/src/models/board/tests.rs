@@ -113,7 +113,7 @@ Lead                           Sidekick                       Critic
    GPT-6.3 Astra $8/$40           GPT-6.1 Terra $1/$5            Auto
  ✓ Opus 5.5      $4/$20           Haiku 5.5     $0.10/$0.50      Fable 5.2     $8/$40
    GPT-6.2 Sol   $2/$10         ✓ GPT-6 Luna    $0.10/$0.50   ❯✓ GPT-6.3 Astra $8/$40
-                                  None          new chats        Opus 5.5      lead
+                                  None                           Opus 5.5      lead
                                                                  GPT-6.2 Sol   $2/$10
 
 Effort     low ───── [medium] ───── high
@@ -291,9 +291,9 @@ async fn marks_do_not_need_colour_and_a_dim_row_is_dim() {
     assert_eq!(at(&c, 0, 6).fg, Color::Blue);
     assert!(at(&c, 0, 3).modifier.contains(Modifier::BOLD));
     assert!(!at(&c, 3, 6).modifier.contains(Modifier::DIM));
-    // Sol has no key, and a running chat keeps a sidekick.
+    // Sol has no key.
     assert!(at(&c, 3, 7).modifier.contains(Modifier::DIM));
-    assert!(at(&c, 34, 8).modifier.contains(Modifier::DIM));
+    assert!(!at(&c, 34, 8).modifier.contains(Modifier::DIM));
     assert!(!at(&c, 34, 4).modifier.contains(Modifier::DIM));
     assert!(!at(&c, 34, 7).modifier.contains(Modifier::DIM));
     c.app.colour_enabled = false;
@@ -552,27 +552,22 @@ async fn the_sidekick_column_marks_the_one_in_use_and_offers_the_others() {
         assert!(screen.contains(&format!("\n{detail}\n")), "{screen}");
         assert!(screen.contains("Space pick"), "{screen}");
     }
-    for (name, reason, detail) in [
-        (
-            "GPT-6.1 Terra",
-            "not on plan",
-            "GPT-6.1 Terra is absent from your plan.",
-        ),
-        (
-            "None",
-            "new chats",
-            "A running chat keeps its sidekick. For a lead alone, start with --no-delegate.",
-        ),
-    ] {
-        go_to(&mut c, name);
-        let screen = shown(&mut c);
-        assert!(
-            screen.contains(reason) && screen.contains(detail),
-            "{screen}"
-        );
-        press(&mut c, KeyCode::Char(' '));
-        assert_eq!(shown(&mut c), screen);
-    }
+    go_to(&mut c, "GPT-6.1 Terra");
+    let screen = shown(&mut c);
+    assert!(
+        screen.contains("not on plan")
+            && screen.contains("GPT-6.1 Terra is absent from your plan."),
+        "{screen}"
+    );
+    press(&mut c, KeyCode::Char(' '));
+    assert_eq!(shown(&mut c), screen);
+    pick(&mut c, "None");
+    let screen = shown(&mut c);
+    let alone = "The lead does the work itself. New tasks are refused until you pick a sidekick.";
+    assert!(
+        screen.contains("❯✓ None") && screen.contains(alone),
+        "{screen}"
+    );
     press(&mut c, KeyCode::Esc);
     // Managed policy alone keeps it.
     const STAYS: &str = "This chat keeps GPT-6 Luna: managed policy sets it for this session.";
@@ -602,7 +597,8 @@ async fn a_chat_without_a_sidekick_marks_none_and_gives_the_reason() {
     c.send("/model sidekick");
     let screen = shown(&mut c);
     assert!(screen.contains("❯✓ None"), "{screen}");
-    let why = "This chat has no sidekick. Delegation is off: --no-delegate.";
+    let why = "This chat started without a sidekick and cannot add one. Delegation is off: \
+               --no-delegate.";
     assert!(screen.contains(why), "{screen}");
     press(&mut c, KeyCode::Esc);
     c.send("/model sidekick haiku");
@@ -958,11 +954,16 @@ async fn none_turns_off_a_critic_that_waits_to_lead() {
 #[tokio::test]
 async fn enter_uses_the_picks_from_a_row_that_cannot_be_picked() {
     let e = env();
-    let mut c = sized(&e, 96, 40);
+    let roles = TestRoles {
+        missing: vec![("gpt-6.1-terra", "not on plan", "is absent from your plan")],
+        ..Default::default()
+    };
+    let mut c = chat_sized(started(&e, Arc::default(), roles), 96, 40);
     c.send("/model");
     pick(&mut c, "Fable 5.2");
     press(&mut c, KeyCode::Tab);
-    press(&mut c, KeyCode::Down);
+    press(&mut c, KeyCode::Up);
+    press(&mut c, KeyCode::Up);
     let screen = shown(&mut c);
     assert!(
         screen.ends_with("↑↓ move · ←→ column · Tab next · Enter use · Esc cancel"),

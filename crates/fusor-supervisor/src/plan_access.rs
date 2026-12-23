@@ -1,4 +1,5 @@
-//! A plan stop closes new delegation for its cause until the person acts.
+//! A plan stop closes new delegation for its cause until the person acts, and so does the
+//! person's choice of no sidekick, until they pick one. Neither opens what the other closed.
 //! The run keeps the stops even after a task is cancelled or delegation reopens.
 
 use std::collections::BTreeSet;
@@ -10,6 +11,7 @@ use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
 use fusor_protocol::task::TaskId;
 use fusor_provider::{Access, Provider};
 
+use crate::sidekick::OPEN;
 use crate::supervisor::{State, Supervisor, lock};
 
 /// A snapshot for the chat. Each stop advances `seq`, including a late stop
@@ -91,18 +93,33 @@ impl PlanState {
     }
 }
 
+/// Refuses new work for a sidekick while the person has chosen none.
+pub(crate) fn no_sidekick(st: &State) -> Result<(), String> {
+    if st.no_sidekick {
+        return Err("The person chose no sidekick for this chat. Do the work yourself.".into());
+    }
+    Ok(())
+}
+
 impl Supervisor {
     /// Whether delegation is open for this session, before any per-task checks.
     pub fn accepting_tasks(&self) -> bool {
         let st = lock(&self.state);
-        st.stopped.is_none() && self.plan_refusal(&st).is_ok() && !st.policy_blocked
+        st.stopped.is_none() && self.delegation_refusal(&st).is_ok() && !st.policy_blocked
     }
 
     pub fn plan_stops(&self) -> PlanStops {
         lock(&self.state).plan_access.view()
     }
 
-    /// Check before admission and again under the lock that claims the task.
+    /// Why delegation is closed, if it is: check before admission and again under the lock
+    /// that claims the task. None and a plan stop are apart, and None is named first, since a
+    /// new sidekick may be one the plan stop does not hold.
+    pub(crate) fn delegation_refusal(&self, st: &State) -> Result<(), String> {
+        no_sidekick(st)?;
+        self.plan_refusal(st)
+    }
+
     pub(crate) fn plan_refusal(&self, st: &State) -> Result<(), String> {
         let provider = self.sidekick_model().provider;
         let provider = lock(&self.providers)
@@ -149,9 +166,9 @@ impl Supervisor {
         let mut st = lock(&self.state);
         self.append(&mut st, &JournalEntry::PlanAccessAnswer { cause, answer })
             .map_err(|s| s.message())?;
-        // A change of the sidekick may have opened it already.
+        // A change of the sidekick may have opened it already, and None keeps it closed.
         let was_closed = self.plan_refusal(&st).is_err();
-        if st.plan_access.reopen(cause) && was_closed {
+        if st.plan_access.reopen(cause) && was_closed && !st.no_sidekick {
             self.delegation_open(&mut st, "");
         }
         Ok(())
@@ -189,7 +206,7 @@ impl Supervisor {
         .map_err(|_| "the journal write failed and the supervisor stopped".to_owned())?;
         let was_closed = self.plan_refusal(&st).is_err();
         self.install_provider(provider);
-        if st.plan_access.key_chosen() && was_closed {
+        if st.plan_access.key_chosen() && was_closed && !st.no_sidekick {
             self.delegation_open(&mut st, ", on the person's API key.");
         }
         Ok(())
@@ -208,9 +225,12 @@ impl Supervisor {
         } else {
             ""
         };
-        self.queue(st, LeadEvent::runtime(format!(
-            "<fusor_event kind=\"delegation\" status=\"open\">\nthe person acted: new tasks are accepted again{on}{note}\n</fusor_event>"
-        )));
+        self.queue(
+            st,
+            LeadEvent::runtime(format!(
+                "{OPEN}\nthe person acted: new tasks are accepted again{on}{note}\n</fusor_event>"
+            )),
+        );
     }
 }
 

@@ -706,6 +706,7 @@ fn change_to(provider: ProviderId, name: &str) -> SidekickChange {
             provider,
             model: name.into(),
         },
+        lead: model(),
         provider: None,
         effort: fusor_protocol::Effort::Medium,
         cache_intent: fusor_protocol::CacheIntent::Long,
@@ -759,6 +760,68 @@ async fn a_change_that_lifts_the_plan_refusal_tells_the_lead_delegation_is_open(
     let step = h.add_step("one more").await;
     let out = h.start(&step, &done_brief()).await;
     assert_eq!(out.content, format!("Delegate start refused: {REFUSAL}"));
+}
+
+/// The plan stop and None close delegation apart: opening one leaves the other closed, and
+/// each refusal gives its own reason.
+#[tokio::test]
+async fn none_and_a_plan_stop_open_separately() {
+    const NONE: &str = "The person chose no sidekick for this chat. Do the work yourself.";
+    for answer in [TryAgain, UseKey] {
+        let (h, _) = stopped().await;
+        let cancel = json!({"action":"cancel","task":"t1","reason":"test"});
+        assert!(!h.tool("Delegate", cancel).await.is_error);
+        let events = async || -> Vec<String> {
+            let point = h.inbox.at_safe_point().await;
+            point.events.into_iter().map(|e| e.text).collect()
+        };
+        events().await;
+        let refused = async || {
+            let step = h.add_step("one more").await;
+            let out = h.start(&step, &done_brief()).await;
+            assert!(out.is_error);
+            out.content
+        };
+        assert_eq!(
+            refused().await,
+            format!("Delegate start refused: {REFUSAL}")
+        );
+
+        // None is said while it is in force, and it outlasts the answer to the plan stop.
+        h.sup.choose_no_sidekick().unwrap();
+        assert_eq!(events().await.len(), 1);
+        assert_eq!(refused().await, format!("Delegate start refused: {NONE}"));
+        if answer == UseKey {
+            h.sup.use_openai_key(PlanLimit, key()).unwrap();
+        } else {
+            h.sup.reopen_plan_delegation(PlanLimit, answer).unwrap();
+        }
+        assert_eq!(events().await, Vec::<String>::new());
+        assert!(!h.sup.accepting_tasks());
+        assert_eq!(refused().await, format!("Delegate start refused: {NONE}"));
+        let luna = || change_to(ProviderId::OpenAi, LUNA);
+        h.sup.change_sidekick(luna()).unwrap();
+        assert!(h.sup.accepting_tasks());
+        assert_eq!(events().await.len(), 1);
+    }
+
+    // A pick lifts None alone: the plan stop is then the reason, until its own answer.
+    let (h, _) = stopped().await;
+    let cancel = json!({"action":"cancel","task":"t1","reason":"test"});
+    assert!(!h.tool("Delegate", cancel).await.is_error);
+    h.sup.choose_no_sidekick().unwrap();
+    h.inbox.at_safe_point().await;
+    h.sup
+        .change_sidekick(change_to(ProviderId::OpenAi, LUNA))
+        .unwrap();
+    assert!(h.inbox.at_safe_point().await.events.is_empty());
+    assert!(!h.sup.accepting_tasks());
+    let step = h.add_step("one more").await;
+    let out = h.start(&step, &done_brief()).await;
+    assert_eq!(out.content, format!("Delegate start refused: {REFUSAL}"));
+    h.sup.reopen_plan_delegation(PlanLimit, TryAgain).unwrap();
+    assert!(h.sup.accepting_tasks());
+    assert_eq!(h.inbox.at_safe_point().await.events.len(), 1);
 }
 
 /// Delegation that a change of the sidekick opened is not announced again by the answer to

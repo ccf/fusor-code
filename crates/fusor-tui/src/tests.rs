@@ -169,7 +169,8 @@ pub(crate) fn launch(
         critic: crate::CriticChoice::Off("built-in default".into()),
         roles: Arc::new(TestRoles::default()),
         fixed: Default::default(),
-        profile: "generic@2/standard".into(),
+        solo: Arc::new(|_| "generic@2/standard".into()),
+        none_chosen: false,
         pair: Arc::new(|_, _| crate::PairProfile {
             label: "generic@2/standard".into(),
             sidekick_effort: Effort::Medium,

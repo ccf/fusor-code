@@ -7,6 +7,7 @@
 mod skills;
 pub(crate) use skills::discover_skills;
 
+use std::borrow::Cow;
 use std::io::{IsTerminal, Read};
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +24,8 @@ use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
 use fusor_protocol::journal::{JournalEntry, LandMode};
-use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta, Timestamp};
+use fusor_protocol::task::TaskId;
+use fusor_protocol::{AgentRole, Effort, LogEvent, ModelRef, ProviderId, SessionMeta, Timestamp};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::openai::OpenAiProvider;
 use fusor_provider::openrouter::OpenRouterProvider;
@@ -46,8 +48,8 @@ use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, ModelChoices, ModelSource, ProviderKeys, RunArgs, Skipped,
-    built, cache_intent, cancel_on_signals, destinations, key_var, policy_loader, provider_keys,
-    run_limits, run_profile, start_delegation, stored_keys, with_flag,
+    built, cache_intent, cancel_on_signals, destinations, key_var, model_sources, policy_loader,
+    provider_keys, run_limits, run_profile, start_delegation, stored_keys, with_flag,
 };
 use crate::prechat::Asker;
 use crate::{Launch as Process, critic, exit, first_run, login, stats};
@@ -511,6 +513,19 @@ pub(crate) struct Launch {
     pub launch_banner: LaunchBanner,
     /// The pairing profile and level, `<name>@<version>/<level>`.
     pub profile: String,
+    /// The same for a lead that works alone, which can change in chat.
+    pub solo: fusor_tui::SoloOf,
+    /// Whether the session resumed on the person's None for the sidekick, for `/model save`.
+    pub none_chosen: bool,
+    /// Whether the session's log has its own choice of sidekick, or None.
+    pub own_sidekick: bool,
+    /// Tasks an earlier run left unfinished, when this launch has no supervisor for them.
+    pub unfinished: Vec<TaskId>,
+    /// Why the chat cannot keep None for a resume: it names the tasks a supervisor could still
+    /// finish.
+    pub recoverable: Option<String>,
+    /// The line that names them.
+    pub unfinished_note: Option<String>,
     /// The opening chat's model and access rows, also written to stderr in print mode.
     pub role_lines: String,
     pub critic: fusor_tui::CriticChoice,
@@ -994,7 +1009,8 @@ async fn assemble(
         })
     };
     // Only managed policy and --model override a resumed session's last lead.
-    // The sidekick and efforts are chosen from the current launch settings.
+    // A sidekick, or None, that the session chose in chat comes after every flag and before
+    // settings. The efforts are chosen from the current launch settings.
     let resumed = if let Some(id) = resume {
         let store = open_store()?;
         resumable(&store, &id, root, loaded).map_err(|reason| {
@@ -1009,6 +1025,7 @@ async fn assemble(
     let recorded = resumed.as_ref().map(|(_, _, recorded)| recorded.clone());
     let last_lead = recorded.as_ref().map(|r| r.lead.to_string());
     let recorded_critic = recorded.as_ref().and_then(|r| r.critic.as_deref());
+    let recorded_sidekick = recorded.as_ref().and_then(|r| r.sidekick.as_deref());
     // Folder trust gates every sidekick. Git only gates work in a copy.
     let candidate = loaded && !args.no_delegate;
     // The supervisor hashes the folder's settings files with a plain read, which a pipe or
@@ -1136,6 +1153,7 @@ async fn assemble(
         .map_err(fail)?;
     let needs_list = || {
         let choices = ModelChoices {
+            session_sidekick: recorded_sidekick,
             resuming: resume.is_some(),
             flags: (lead_flag, sidekick_flag),
             settings: proposal.settings(),
@@ -1194,10 +1212,44 @@ async fn assemble(
             return Err(stop(reason));
         }
     }
+    // An earlier launch went on without the session's sidekick, which could not run. While it
+    // still cannot, this one does too: asking again at each resume would also stop every -p.
+    let went_without = recorded
+        .as_ref()
+        .filter(|r| r.sidekick_unavailable)
+        .and_then(|r| {
+            let name = r.sidekick.as_deref().unwrap_or("none");
+            let model = match fusor_provider::models::parse_model_ref(name, &|_| None) {
+                Ok(model) => model,
+                Err(e) => return Some(format!("{name}, still cannot run: {e}")),
+            };
+            let available = selection.available(&access.0);
+            crate::launch_plan::check_candidate(&model, &prices, &available)
+                .and_then(|()| crate::launch_plan::check_plan(&selection, &model))
+                .err()
+                .map(|why| {
+                    let why = match why.strip_prefix("is ") {
+                        Some(rest) => format!("is still {rest}"),
+                        None => format!("still {why}"),
+                    };
+                    format!("{}, {why}", fusor_tui::model_name(&model))
+                })
+        });
+    let recorded_sidekick = if went_without.is_some() {
+        Some("none")
+    } else {
+        recorded_sidekick
+    };
     // A scout can run without a private copy. A flag or managed policy can
     // require a particular sidekick in a supported checkout.
-    let wants_sidekick =
-        may_delegate && with_flag(settings.sidekick_choice(), sidekick_flag) != Some("none");
+    let first_sidekick = model_sources(
+        settings.model_choices(AgentRole::Sidekick),
+        sidekick_flag,
+        "--sidekick-model",
+        recorded_sidekick,
+    )
+    .next();
+    let wants_sidekick = may_delegate && first_sidekick.is_none_or(|(name, _)| name != "none");
     let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
     let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
     // Keep the existing solo fallback for a missing sidekick before the first commit.
@@ -1212,6 +1264,7 @@ async fn assemble(
         sidekick_refusal: None,
         scout_only,
         recorded: recorded.as_ref().map(|r| &r.lead),
+        recorded_sidekick,
         draws,
     };
     if selection.launch_sub().is_some() && state == TrustState::Trusted {
@@ -1290,7 +1343,7 @@ async fn assemble(
         }
         result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
-    let mut solo_note = None;
+    let mut solo_note: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
     let mut models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
         let (models, note) = crate::launch_plan::with_defaults(
             asker,
@@ -1300,7 +1353,7 @@ async fn assemble(
             first_chat && !carried && can_save && alias_failure.is_none(),
         )
         .await?;
-        solo_note = note;
+        solo_note = note.map(|(status, line)| (status.into(), line.into()));
         models
     } else {
         use crate::launch_plan::Plan;
@@ -1323,16 +1376,22 @@ async fn assemble(
                 ));
             }
             Plan::Cannot(c) => {
-                // Nobody named this lead on the command line, so say where it came from.
+                use crate::launch_plan::Which;
+
+                // Nobody named this model on the command line, so say where it came from.
                 let own = c
                     .model
                     .as_ref()
-                    .filter(|m| {
-                        c.which == crate::launch_plan::Which::Lead
-                            && args.model.is_none()
-                            && ctx.recorded == Some(*m)
+                    .and_then(|m| match c.which {
+                        Which::Lead if args.model.is_none() && ctx.recorded == Some(m) => {
+                            Some(("lead", m))
+                        }
+                        Which::Sidekick if ctx.session_sidekick().flatten().as_ref() == Some(m) => {
+                            Some(("sidekick", m))
+                        }
+                        _ => None,
                     })
-                    .map(|m| format!("this session's lead, {m}, cannot run: "))
+                    .map(|(role, m)| format!("this session's {role}, {m}, cannot run: "))
                     .unwrap_or_default();
                 let remedy = c.remedy(&selection, print && args.no_delegate);
                 return Err(usage(&format!("{own}{remedy}")));
@@ -1363,7 +1422,7 @@ async fn assemble(
         && models.scout_failure.is_none()
         && solo_note.is_none()
     {
-        solo_note = Some(match models.sidekick_source {
+        let (status, line) = match models.sidekick_source {
             ModelSource::Flag("--sidekick-model") => (
                 "--sidekick-model none",
                 "--sidekick-model none, so the lead works alone.",
@@ -1372,8 +1431,48 @@ async fn assemble(
                 "sidekick.model is none",
                 "sidekick.model is none, so the lead works alone.",
             ),
-        });
+        };
+        solo_note = Some((status.into(), line.into()));
     }
+    // The sidekick in force for this session: its own last choice, or the answer that
+    // replaced one that cannot run.
+    let session_sidekick = ctx
+        .session_sidekick()
+        .filter(|_| may_delegate && models.scout_failure.is_none());
+    // An answer that leaves out a sidekick which cannot run is not a choice of None to save.
+    let alone = session_sidekick == Some(None);
+    let mut lost = None;
+    if let Some(why) = went_without.filter(|_| alone) {
+        let why = safe_line(&why.replace(['\n', '\t'], " "), &scanner);
+        let sidekick = format!("session's sidekick, {}", why.trim_end_matches('.'));
+        let line = format!(
+            "{sidekick}. The lead works alone, and the sidekick comes back on a resume where \
+             it can run. Resume with --sidekick-model NAME to use another."
+        );
+        solo_note = Some((
+            format!("the {sidekick}").into(),
+            format!("this {line}").into(),
+        ));
+        lost = Some(format!("This {line}"));
+    } else if alone {
+        solo_note = Some((
+            "you chose no sidekick in this session".into(),
+            "you chose no sidekick in this session, so the lead works alone. Resume it with \
+             --sidekick-model NAME to delegate."
+                .into(),
+        ));
+    }
+    let none_chosen = alone && lost.is_none();
+    let answered_sidekick = session_sidekick
+        .filter(|last| *last != models.sidekick)
+        .map(|last| sidekick_event(last, models.sidekick.clone()));
+    // Whether --sidekick-model would give this session a sidekick again.
+    let flag_delegates = may_delegate
+        && models.sidekick.is_none()
+        && models.scout_failure.is_none()
+        && settings
+            .sidekick_choice()
+            .is_none_or(|s| s.scope != Scope::Managed);
     let lead = &models.lead;
     if let Some(note) = &lead.unsupported {
         eprintln!("fusor: {note}");
@@ -1440,6 +1539,14 @@ async fn assemble(
     let effort = with_flag(settings.lead_effort(), args.effort.map(Effort::from))
         .unwrap_or(level.lead_effort);
     let pair = pair_profiles(&settings, level_name);
+    let solo: fusor_tui::SoloOf = {
+        let (settings, available) = (settings.clone(), selection.available(&keys));
+        let flag = args.level;
+        Arc::new(move |lead| {
+            let (profile, level) = run_profile(flag, &settings, lead, None, &available);
+            profile.label(level)
+        })
+    };
     // Said at a first launch and on a resume alike, and carried into the chat, whose first
     // screen clears what was printed before it.
     let cost_lines = folder_cost_lines(
@@ -1804,7 +1911,7 @@ async fn assemble(
         _ if let Some(reason) = &models.scout_failure => {
             Delegation::off(safe_line(reason, &scanner), None)
         }
-        _ if let Some((reason, _)) = solo_note => Delegation::off(reason, None),
+        _ if let Some((reason, _)) = &solo_note => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
     // A lead-only launch uses the short print tier, including on fallback.
@@ -1854,6 +1961,11 @@ async fn assemble(
             reason.trim_end_matches('.')
         ));
     }
+    // The chat clears what launch printed, and nothing asks about this sidekick again.
+    if let Some(line) = lost.as_ref().filter(|_| !print) {
+        role_lines.push('\n');
+        role_lines.push_str(line);
+    }
     let catalog = discover_skills(&launch, &settings, state, &policy, overlay.clone());
     skills::report(&catalog, &policy, &scanner, &mut role_lines);
     if print {
@@ -1888,7 +2000,7 @@ async fn assemble(
     }
     if let Some((_, note)) = settings_off {
         eprintln!("fusor: {note}");
-    } else if let Some((_, note)) = solo_note {
+    } else if let Some((_, note)) = solo_note.filter(|_| print || lost.is_none()) {
         eprintln!("fusor: {note}");
     }
     let mut reconciled = delegation.reconciled.take();
@@ -1916,6 +2028,8 @@ async fn assemble(
     // A solo launch has no supervisor to close live queries. The reopened
     // session holds the lead lock even on a late fallback. Never repair a
     // journal we could not read (the existing solo recovery path).
+    let mut unfinished = Vec::new();
+    let mut recoverable = Vec::new();
     if let Some(id) = resume
         && delegation.on.is_none()
         && let Ok(journal) = store.read_journal(&id)
@@ -1926,6 +2040,28 @@ async fn assemble(
                 exit::FAILED
             },
         )?;
+        let copy = user_repo
+            .as_ref()
+            .is_some_and(|user| crate::headless::has_private_storage(paths, user));
+        let failed = reconciled
+            .as_ref()
+            .and_then(|r| r.session_error(&id.to_string()));
+        if copy && failed.is_none() {
+            recoverable = reconcile::recoverable_tasks(&journal);
+        }
+        unfinished = reconcile::unfinished_tasks(&journal);
+    }
+    // The next resume starts on the answer, as it does on a lead chosen here. An answer that
+    // only leaves the sidekick out holds until it can run, so it strands no unfinished task.
+    if let Some(event) = answered_sidekick {
+        store.append(lead_session.lock(), &event).map_err(|e| {
+            eprintln!("fusor: cannot record the session's sidekick: {e}");
+            exit::FAILED
+        })?;
+    }
+    let unfinished_note = unfinished_note(&unfinished, flag_delegates.then_some(&*recoverable));
+    if print && let Some(note) = &unfinished_note {
+        eprintln!("fusor: {note}");
     }
     if !loaded && resume.is_none() {
         store
@@ -2160,6 +2296,12 @@ async fn assemble(
         update_check,
         launch_banner: settings.launch_banner(),
         profile: profile.label(level_name),
+        solo,
+        none_chosen,
+        own_sidekick: recorded.is_some_and(|r| r.sidekick.is_some()),
+        recoverable: none_held(&recoverable, flag_delegates),
+        unfinished,
+        unfinished_note,
         role_lines,
         pair,
         cache_note,
@@ -2224,8 +2366,84 @@ async fn assemble(
 pub(crate) struct Recorded {
     /// The last lead in effect.
     pub lead: ModelRef,
+    /// The last sidekick chosen in chat, or `none`.
+    pub sidekick: Option<String>,
+    /// It could not run at a later launch, which went on without it.
+    pub sidekick_unavailable: bool,
     /// The last choice of critic, if one was recorded.
     pub critic: Option<String>,
+}
+
+fn task_names(tasks: &[TaskId]) -> Option<String> {
+    let (last, rest) = tasks.split_last()?;
+    let rest: Vec<_> = rest.iter().map(TaskId::to_string).collect();
+    Some(match rest.as_slice() {
+        [] => last.to_string(),
+        _ => format!("{} and {last}", rest.join(", ")),
+    })
+}
+
+/// Names the tasks a lead alone cannot finish or cancel. `recoverable` are those that
+/// `--sidekick-model` would bring back the tools for, where the flag can delegate.
+fn unfinished_note(tasks: &[TaskId], recoverable: Option<&[TaskId]>) -> Option<String> {
+    let names = task_names(tasks)?;
+    let (are, all) = match tasks {
+        [_] => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let mut note = format!("{names} {are} not finished, and delegation is off.");
+    if let Some(some) = recoverable.and_then(task_names) {
+        let them = if recoverable == Some(tasks) {
+            all
+        } else {
+            &some
+        };
+        note.push_str(&format!(
+            " Resume this session with --sidekick-model NAME to finish or cancel {them}."
+        ));
+    }
+    Some(note)
+}
+
+/// Why a chat without a sidekick cannot keep None for a resume, as in "it holds for this chat
+/// only, as ...". `flag_delegates` is whether `--sidekick-model` would bring delegation back.
+fn none_held(recoverable: &[TaskId], flag_delegates: bool) -> Option<String> {
+    let names = task_names(recoverable)?;
+    let (are, them) = match recoverable {
+        [_] => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let mut why = format!("{names} {are} not finished.");
+    if flag_delegates {
+        why.push_str(&format!(
+            " To keep None, resume with --sidekick-model NAME, finish or cancel {them}, then \
+             choose None."
+        ));
+    }
+    Some(why)
+}
+
+/// The record of an answer at launch that replaces the session's `last` sidekick, which cannot
+/// run, with another or with none.
+fn sidekick_event(last: Option<ModelRef>, next: Option<ModelRef>) -> LogEvent {
+    let role = AgentRole::Sidekick;
+    match next {
+        None => LogEvent::RoleDisabled {
+            role,
+            from: last,
+            unavailable: true,
+        },
+        Some(to) => LogEvent::ModelSwitch {
+            role,
+            from: last,
+            to,
+            fusion: None,
+            profile: None,
+            prompt_tokens: 0,
+            estimate_usd: None,
+            confirmed: true,
+        },
+    }
 }
 
 impl Recorded {
@@ -2240,8 +2458,11 @@ impl Recorded {
             // It stopped before its first record.
             None => store.meta(id).map_err(unreadable)?.model,
         };
+        let sidekick = fusor_tui::resume::last_sidekick(&log);
         Ok(Self {
             lead,
+            sidekick_unavailable: sidekick.as_ref().is_some_and(|s| s.unavailable),
+            sidekick: sidekick.map(|s| s.model.map_or("none".to_owned(), |m| m.to_string())),
             critic: critic::recorded(&log).map(str::to_owned),
         })
     }
@@ -2266,10 +2487,14 @@ pub(crate) fn reopen(
     if let Some(planned) = planned {
         let now = Recorded::read(store, id)?;
         if now != *planned {
-            let role = if now.lead == planned.lead {
-                "critic"
-            } else {
+            let role = if now.lead != planned.lead {
                 "lead"
+            } else if (&now.sidekick, now.sidekick_unavailable)
+                != (&planned.sidekick, planned.sidekick_unavailable)
+            {
+                "sidekick"
+            } else {
+                "critic"
             };
             eprintln!("fusor: the session's {role} changed during launch. Resume again.");
             return Err(exit::USAGE);
@@ -2525,6 +2750,7 @@ fn print_prompt(given: Option<String>) -> Result<String, u8> {
 pub(crate) mod tests {
     mod chat_roles;
     mod critic_clients;
+    mod last_sidekick;
     mod skills;
     use std::collections::BTreeMap;
     use std::fs;
@@ -3613,7 +3839,7 @@ pub(crate) mod tests {
 
         use crate::Command::{Login, Logout};
         assert!(access::installed().is_some());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 7);
+        assert_eq!(fusor_store::SCHEMA_VERSION, 8);
         let parse = |argv: &[&str]| {
             crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };
@@ -4556,25 +4782,8 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_ignores_lead_settings_but_reads_sidekick_and_effort_afresh() {
-        use fusor_protocol::LogEvent;
-
         let f = Fixture::new();
         let (id, store) = started(&f, "--trust").await;
-        store
-            .append(
-                &store.lock_session(&id).unwrap().unwrap(),
-                &LogEvent::ModelSwitch {
-                    role: AgentRole::Sidekick,
-                    from: None,
-                    to: luna(),
-                    fusion: None,
-                    profile: None,
-                    prompt_tokens: 0,
-                    estimate_usd: None,
-                    confirmed: false,
-                },
-            )
-            .unwrap();
         let dir = f.repo_path().join(".fusor");
         fs::create_dir_all(&dir).unwrap();
         fs::write(

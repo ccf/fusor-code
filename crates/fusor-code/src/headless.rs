@@ -143,6 +143,9 @@ pub(crate) struct ModelChoices<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub available: &'a BTreeSet<ProviderId>,
     pub flags: (Option<&'a str>, Option<&'a str>),
+    /// The sidekick, or `none`, that a resumed session last chose in chat. Managed policy,
+    /// `--sidekick-model` and a `--settings` file come first.
+    pub session_sidekick: Option<&'a str>,
 }
 
 /// No model can be chosen.
@@ -319,9 +322,9 @@ impl ModelChoices<'_> {
         check: Option<&FolderCheck<'_>>,
         skipped: &mut Vec<String>,
     ) -> Result<RoleChoice, ModelError> {
-        let (flag, key) = match role {
-            AgentRole::Lead => (self.flags.0, "--model"),
-            AgentRole::Sidekick => (self.flags.1, "--sidekick-model"),
+        let (flag, key, session) = match role {
+            AgentRole::Lead => (self.flags.0, "--model", None),
+            AgentRole::Sidekick => (self.flags.1, "--sidekick-model", self.session_sidekick),
         };
         if self.resuming
             && role == AgentRole::Lead
@@ -331,7 +334,7 @@ impl ModelChoices<'_> {
             return self.resolve(role, Some(name), ModelSource::Flag(key));
         }
         choose_from(
-            model_sources(self.settings.model_choices(role), flag, key, None),
+            model_sources(self.settings.model_choices(role), flag, key, session),
             check,
             skipped,
             |name, source| self.resolve(role, name, source),
@@ -687,7 +690,7 @@ impl<const GLOBAL: bool> CriticArgs<GLOBAL> {
 
 /// Only a folder choice can fall through. A fixed choice or a session
 /// override is final, even if it disables a role.
-fn model_sources<'a>(
+pub(crate) fn model_sources<'a>(
     files: impl Iterator<Item = Setting<'a, &'a str>>,
     flag: Option<&'a str>,
     key: &'static str,
@@ -1279,17 +1282,22 @@ pub(crate) async fn start_delegation(
             .store(true, std::sync::atomic::Ordering::Release);
     }
     match started {
-        Ok((sup, inbox)) => Ok(Delegation {
-            status: "on".into(),
-            lead: Some(lead),
-            on: Some(On {
-                sup,
-                inbox,
-                nonces,
-                stored,
-            }),
-            reconciled,
-        }),
+        Ok((sup, inbox)) => {
+            if d.resume.is_some() {
+                sup.reopened_after_none();
+            }
+            Ok(Delegation {
+                status: "on".into(),
+                lead: Some(lead),
+                on: Some(On {
+                    sup,
+                    inbox,
+                    nonces,
+                    stored,
+                }),
+                reconciled,
+            })
+        }
         // A rule that landed after the launch's first build stops the launch as one that
         // landed before it does: nothing is delegated, resumed or run under it.
         Err(SupervisorError::Policy(reason)) if reason == first_run::GAINED_RULE => {
@@ -1405,6 +1413,12 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         update_check: _,
         launch_banner: _,
         profile,
+        solo: _,
+        none_chosen: _,
+        own_sidekick,
+        unfinished,
+        unfinished_note: _,
+        recoverable: _,
         pair: _,
         model_aliases: _,
         cache_intent: _,
@@ -1566,6 +1580,8 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         report,
         plan_stop: stop.as_ref(),
         openai_key,
+        own_sidekick,
+        unfinished: &unfinished,
         landings: &landings,
         pending: &pending,
     };
@@ -1748,7 +1764,7 @@ fn print_result(
         say(&format!("fusor: {note}"));
     }
     if let Some(view) = run.plan_stop {
-        let line = output::plan_stop_line(view, run.openai_key, &id);
+        let line = output::plan_stop_line(view, run.openai_key, run.own_sidekick, &id);
         say(&format!("fusor: {line}"));
     }
     if let TurnOutcome::Paused { class } = outcome
@@ -2027,6 +2043,8 @@ mod tests {
                 report,
                 plan_stop: stop.as_ref(),
                 openai_key: false,
+                own_sidekick: false,
+                unfinished: &[],
                 landings: &[],
                 pending: &[],
             };
@@ -2229,6 +2247,7 @@ mod tests {
             let check = |m: &ModelRef| crate::launch_plan::check_candidate(m, &prices, &available);
             let mut skipped = Skipped::default();
             let choices = ModelChoices {
+                session_sidekick: None,
                 resuming: false,
                 settings: &settings,
                 env: &env,
@@ -2767,6 +2786,8 @@ mod tests {
             report: None,
             plan_stop: None,
             openai_key: false,
+            own_sidekick: false,
+            unfinished: &[],
             landings: &[],
             pending: &[],
         };

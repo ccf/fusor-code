@@ -66,6 +66,59 @@ pub fn close_interrupted_scouts(
     Ok(())
 }
 
+/// The tasks a session's journal leaves to finish or cancel, parked ones included. Scouts
+/// are left out: [`close_interrupted_scouts`] withdraws them.
+pub fn unfinished_tasks(journal: &[JournalRecord]) -> Vec<TaskId> {
+    fold_tasks(journal.iter().map(|r| &r.entry))
+        .into_iter()
+        .filter(|(_, t)| t.scout.is_none() && !t.state.is_terminal())
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Of [`unfinished_tasks`], those a supervisor could still finish or cancel on a later resume.
+/// The others have no private work to go back to, or stopped where only recovery can settle
+/// them, and it did not. A chat's None leaves those out too.
+///
+/// This reads only the journal. In a folder without Git history, a resume can still find that a
+/// task's private copy holds files excluded since, and leave that task stopped.
+pub fn recoverable_tasks(journal: &[JournalRecord]) -> Vec<TaskId> {
+    let mut started = false;
+    // In the merge queue, or parked from it, with a merge begun and not recorded as done.
+    let mut queued = std::collections::BTreeSet::new();
+    let mut merging = std::collections::BTreeSet::new();
+    for r in journal {
+        match &r.entry {
+            JournalEntry::SessionInit { .. } => started = true,
+            JournalEntry::MergeIntent { task, .. } => {
+                merging.insert(*task);
+            }
+            JournalEntry::Merged { task, .. } => {
+                merging.remove(task);
+            }
+            JournalEntry::TaskMoved { task, to, .. } => match to {
+                TaskState::Parked | TaskState::Waiting => {}
+                TaskState::MergeQueue => {
+                    queued.insert(*task);
+                }
+                _ => {
+                    queued.remove(task);
+                }
+            },
+            _ => {}
+        }
+    }
+    if !started {
+        return Vec::new();
+    }
+    fold_tasks(journal.iter().map(|r| &r.entry))
+        .into_iter()
+        .filter(|(id, t)| t.scout.is_none() && !(queued.contains(id) && merging.contains(id)))
+        .filter(|(_, t)| matches!(t.state, TaskState::Parked | TaskState::MergeQueue))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// A completed scout has both a checked final report and a Delivered move.
 /// Older writers moved first. A blocked report from an earlier turn is not a
 /// final result. Ignore private queries, whose pinned bases survive a restart.

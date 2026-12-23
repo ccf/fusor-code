@@ -337,8 +337,9 @@ impl PlanStopView {
     }
 }
 
-/// Each cause names only the tasks and lead that stopped for that reason.
-pub fn plan_stop_line(v: &PlanStopView, key: bool, id: &SessionId) -> String {
+/// Each cause names only the tasks and lead that stopped for that reason. `own_sidekick` is
+/// whether the session has its own choice of sidekick, which comes before the settings.
+pub fn plan_stop_line(v: &PlanStopView, key: bool, own_sidekick: bool, id: &SessionId) -> String {
     let clause = |cause| {
         let lead = v.lead == Some(cause);
         let action = if cause != v.cause {
@@ -355,7 +356,11 @@ pub fn plan_stop_line(v: &PlanStopView, key: bool, id: &SessionId) -> String {
                     fix.push_str(KEY_CLAUSE);
                 }
                 if !lead {
-                    fix.push_str(", or set sidekick.model");
+                    fix.push_str(if own_sidekick {
+                        ", or pass --sidekick-model NAME"
+                    } else {
+                        ", or set sidekick.model"
+                    });
                 }
                 ("plan limit reached", fix)
             }
@@ -499,6 +504,10 @@ pub struct RunInfo<'a> {
     pub report: Option<&'a RunReport>,
     pub plan_stop: Option<&'a PlanStopView>,
     pub openai_key: bool,
+    /// The session's log has its own choice of sidekick, or None.
+    pub own_sidekick: bool,
+    /// Tasks an earlier run left unfinished, when this one did not delegate.
+    pub unfinished: &'a [TaskId],
     /// The session's landings as the run ended, including successful ones.
     pub landings: &'a [LandingInfo],
     /// The merges the run left with no landing record.
@@ -604,6 +613,10 @@ pub fn result_json(
     if let Some(critic) = s.critic_json() {
         value["fusor"]["critic"] = critic;
     }
+    if !run.unfinished.is_empty() {
+        let ids: Vec<_> = run.unfinished.iter().map(ToString::to_string).collect();
+        value["fusor"]["unfinished_tasks"] = json!(ids);
+    }
     if let Some(stop) = run.plan_stop {
         value["fusor"]["plan_access"] = stop.json();
     }
@@ -675,7 +688,7 @@ mod tests {
     fn assert_line(view: &PlanStopView, key: bool, expected: &str) {
         let id = id();
         assert_eq!(
-            plan_stop_line(view, key, &id),
+            plan_stop_line(view, key, false, &id),
             expected.replace("<session>", &id.to_string())
         );
     }
@@ -731,6 +744,8 @@ mod tests {
                 report,
                 plan_stop,
                 openai_key,
+                own_sidekick: false,
+                unfinished: &[],
                 landings: &[],
                 pending: &[],
             },
@@ -773,7 +788,7 @@ mod tests {
              https://chatgpt.com/settings/usage, or pass --openai-auth api-key, or set \
              sidekick.model; then fusor --resume <session>.",
         );
-        assert!(!plan_stop_line(&v, false, &id()).contains("--openai-auth"));
+        assert!(!plan_stop_line(&v, false, false, &id()).contains("--openai-auth"));
         for (key, clause) in [(false, ""), (true, ", or pass --openai-auth api-key")] {
             let lines = report_notes(LaunchMode::Print, &r, &[], &id().tag(), &[], key);
             assert!(lines.is_empty(), "{lines:?}");
@@ -843,7 +858,9 @@ mod tests {
             let paused = fixes(Some(&v));
             assert_eq!(paused[1]["fix"], expected);
             assert_eq!(paused[2]["fix"], "run fusor login");
-            assert!(plan_stop_line(&v, true, &id()).ends_with(&format!("For that: {expected}.")));
+            assert!(
+                plan_stop_line(&v, true, false, &id()).ends_with(&format!("For that: {expected}."))
+            );
         }
     }
 
@@ -867,7 +884,7 @@ mod tests {
             Reported { report: json!({}) },
         ] {
             let v = plan_stop(&o, true, Some(&r), SignInFix::Login).unwrap();
-            let line = plan_stop_line(&v, false, &id());
+            let line = plan_stop_line(&v, false, false, &id());
             assert_eq!(
                 line.contains("the lead is carrying on without the sidekick"),
                 matches!(o, Completed { .. }),
@@ -884,7 +901,9 @@ mod tests {
         r.plan_paused.clear();
         let v = plan_stop(&o, false, Some(&r), SignInFix::Login).unwrap();
         assert_eq!(exit_code(&o, Some(&r)), 0);
-        assert!(plan_stop_line(&v, false, &id()).contains("task t3 paused (since cancelled)"));
+        assert!(
+            plan_stop_line(&v, false, false, &id()).contains("task t3 paused (since cancelled)")
+        );
         assert_eq!(
             printed(&o, Some(&r), Some(&v), false)["fusor"]["plan_access"],
             json!({"stopped":"plan_limit","tasks":["t3"]})
@@ -961,12 +980,23 @@ mod tests {
         assert_eq!(paused[1]["fix"], "add credits");
     }
 
+    /// The session's own choice comes before the settings on the next resume.
+    #[test]
+    fn a_sidekick_the_session_chose_is_replaced_by_the_flag_not_the_setting() {
+        let r = stopped(&[(3, PlanLimit)]);
+        let v = plan_stop(&completed(), false, Some(&r), SignInFix::Login).unwrap();
+        let own = plan_stop_line(&v, false, true, &id());
+        assert!(own.contains(", or pass --sidekick-model NAME; then fusor --resume"));
+        assert!(!own.contains("sidekick.model"), "{own}");
+        assert!(plan_stop_line(&v, false, false, &id()).contains(", or set sidekick.model;"));
+    }
+
     #[test]
     fn several_stopped_tasks_are_named_once_each() {
         let mut r = stopped(&[(3, PlanLimit), (5, PlanLimit)]);
         let line = |r: &RunReport| {
             let v = plan_stop(&completed(), false, Some(r), SignInFix::Login).unwrap();
-            plan_stop_line(&v, false, &id())
+            plan_stop_line(&v, false, false, &id())
         };
         assert!(line(&r).contains("tasks t3 and t5 are paused"));
         r.paused.pop();
@@ -1033,7 +1063,7 @@ mod tests {
             ),
         ] {
             let v = plan_stop(&ended, true, Some(&r), fix).unwrap();
-            assert!(plan_stop_line(&v, true, &id()).ends_with(remedy));
+            assert!(plan_stop_line(&v, true, false, &id()).ends_with(remedy));
         }
 
         let r = stopped(&[(3, SignInEnded)]);
@@ -1057,7 +1087,7 @@ mod tests {
 
         let r = stopped(&[(3, PlanLimit), (5, SignInEnded)]);
         let v = plan_stop(&ended, true, Some(&r), SignInFix::Login).unwrap();
-        let line = plan_stop_line(&v, true, &id());
+        let line = plan_stop_line(&v, true, false, &id());
         assert!(line.ends_with(
             " Also: ChatGPT sign-in ended; task t5 is paused and the lead is paused. \
              For that: run fusor login."
@@ -1153,6 +1183,8 @@ mod tests {
                 report: Some(&report),
                 plan_stop: None,
                 openai_key: false,
+                own_sidekick: false,
+                unfinished: &[],
                 landings: &[],
                 pending: &[],
             };

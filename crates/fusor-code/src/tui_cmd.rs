@@ -307,6 +307,7 @@ fn picker_destination(
         return Ok(None);
     }
     let choices = headless::ModelChoices {
+        session_sidekick: None,
         resuming: true,
         settings,
         env: &process.env,
@@ -393,7 +394,8 @@ async fn chat(
         critic: launch.critic,
         roles: launch.roles,
         fixed: launch.fixed,
-        profile: launch.profile,
+        solo: launch.solo,
+        none_chosen: launch.none_chosen,
         pair: launch.pair,
         text: TuiText {
             describe: output::describe,
@@ -419,6 +421,8 @@ async fn chat(
         update_notice,
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
+            unfinished: launch.unfinished_note,
+            recoverable: launch.recoverable,
         }),
         first_run: launch.first_run,
     };
@@ -602,6 +606,7 @@ mod tests {
                 assert_eq!((at.destination.provider, at.managed), (provider, false));
                 for delegate in [false, true] {
                     let models = headless::ModelChoices {
+                        session_sidekick: None,
                         resuming: false,
                         flags: (Some(flag), None),
                         settings: &settings,

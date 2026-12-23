@@ -1001,15 +1001,19 @@ async fn a_sidekick_change_without_a_supervisor_says_why() {
         let mut c = chat(l);
         for (typed, start) in [
             ("sidekick luna", "sidekick not changed: "),
-            ("sidekick none", "sidekick not changed: "),
             ("opus+luna", "nothing changed: "),
         ] {
             c.send(&format!("/model {typed}"));
-            let said = format!("{start}This chat has no sidekick. {why}");
+            let said =
+                format!("{start}This chat started without a sidekick and cannot add one. {why}");
             assert_eq!(c.app.notice, Some(said));
             let ctl = c.app.ctl.as_ref().unwrap();
             assert!(c.app.warning.is_none() && ctl.waiting().is_none());
         }
+        // What is in use already is no change, so nothing refuses it.
+        c.send("/model sidekick none");
+        assert_eq!(c.app.notice, None);
+        assert!(has(&c.committed(), "sidekick: already None"));
         c.quit().await;
     }
 }
@@ -1026,7 +1030,8 @@ async fn a_priced_model_id_holding_a_plus_is_switched_to() {
     let mut c = chat(l);
     // Any other plus joins a lead and a sidekick, which a chat without a supervisor has not.
     c.send("/model anthropic:claude-none+fast");
-    let why = "nothing changed: This chat has no sidekick. Delegation is off.";
+    let why = "nothing changed: This chat started without a sidekick and cannot add one. \
+               Delegation is off.";
     assert_eq!(c.app.notice.as_deref(), Some(why));
     c.send(&format!("/model anthropic:{PLUS}"));
     assert_eq!(c.app.notice, None);
@@ -1389,7 +1394,7 @@ async fn key_help_and_completion_are_unchanged() {
             "[name] choose the lead, sidekick and critic on one screen, or switch the lead to \
              NAME: at once inside its destination, from the next turn at another. /model A+B \
              sets the lead and sidekick, /model sidekick [name] and /model critic [name] choose \
-             one role, and /model save keeps your models for new sessions",
+             one role, none leaves out a sidekick or critic, and /model save keeps your models for new sessions",
         ),
         (
             "/effort",
@@ -1598,10 +1603,11 @@ async fn status_says_why_delegation_is_off() {
 }
 
 #[tokio::test]
-async fn status_keeps_the_launch_profile_after_a_model_switch() {
+async fn status_shows_the_profile_of_the_lead_in_use() {
     let e = env();
-    let mut l = launch_with_other(&e, Arc::new(FakeProvider::new(vec![])));
-    l.profile = "opus-haiku@2/max".into();
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut l = launch_with_other(&e, fake);
+    l.solo = Arc::new(|lead| format!("{}@2/max", lead.model));
     let mut c = chat(l);
     c.send(&format!("/model {OTHER}"));
     c.send("/status");
@@ -1614,7 +1620,15 @@ async fn status_keeps_the_launch_profile_after_a_model_switch() {
         screen.contains(&format!("next: anthropic:{OTHER}, from the next request")),
         "{screen}"
     );
-    assert!(screen.contains("profile: opus-haiku@2/max"), "{screen}");
+    // The one that waits does not lead yet.
+    let profile = |lead| format!("profile: {lead}@2/max");
+    assert!(screen.contains(&profile(FIRST)), "{screen}");
+    assert!(!screen.contains(&profile(OTHER)), "{screen}");
+    c.send("hi");
+    c.idle().await;
+    c.send("/status");
+    let screen = c.screen();
+    assert!(screen.contains(&profile(OTHER)), "{screen}");
     c.quit().await;
 }
 
@@ -1652,7 +1666,7 @@ async fn the_spend_text_says_metered_once_a_plan_turn_was_seen() {
 async fn cost_shows_the_profile_and_level() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
-    l.profile = "opus-haiku@2/max".into();
+    l.solo = Arc::new(|_| "opus-haiku@2/max".into());
     let mut c = chat(l);
     c.send("/cost");
     let screen = c.screen();

@@ -98,6 +98,7 @@ fn plan_roles(
         ..
     } = *ctx;
     let choices = ModelChoices {
+        session_sidekick: ctx.recorded_sidekick,
         resuming: ctx.recorded.is_some(),
         flags: ctx.flags,
         settings,
@@ -600,7 +601,16 @@ async fn settle(
         .settings
         .lead_choice()
         .filter(|s| ctx.recorded.is_none() || s.scope == Scope::Managed);
-    let fixed = ctx.sidekick_refusal.is_some()
+    // So does the session's own sidekick, which is planned afresh when it cannot run, for
+    // the question or the stop that names it.
+    let session_sidekick = ctx.session_sidekick();
+    let lost = ctx.may_delegate
+        && session_sidekick.iter().flatten().any(|m| {
+            ctx.check_folder(m, &ctx.selection.available(&access.0))
+                .is_err()
+        });
+    let fixed = lost
+        || ctx.sidekick_refusal.is_some()
         || [lead, ctx.settings.sidekick_choice()]
             .into_iter()
             .flatten()
@@ -610,10 +620,10 @@ async fn settle(
         // The answer itself is kept as given, for the chats after this one.
         let mut restored = Answered {
             lead: previous.lead.clone(),
-            sidekick: previous.sidekick.clone(),
+            sidekick: session_sidekick.unwrap_or_else(|| previous.sidekick.clone()),
         };
-        // A later /resume keeps the chosen sidekick or solo answer. Unless
-        // --model overrides it, the history supplies its own lead.
+        // A later /resume keeps the chosen sidekick or solo answer, unless that session
+        // chose its own in chat. Unless --model overrides it, the history supplies its lead.
         if let Some(recorded) = ctx.recorded
             && ctx.flags.0 == Some(&recorded.to_string())
         {
@@ -823,6 +833,8 @@ pub(crate) struct Interactive<'a> {
     /// start even if the optional scout cannot.
     pub scout_only: bool,
     pub recorded: Option<&'a ModelRef>,
+    /// The sidekick, or `none`, that the session being resumed last chose in chat.
+    pub recorded_sidekick: Option<&'a str>,
     /// Whether this terminal can draw a question (`first_run::can_ask`). Where it cannot,
     /// neither the launch question nor the defaults question is asked. The key step
     /// draws nothing and is still offered.
@@ -830,11 +842,29 @@ pub(crate) struct Interactive<'a> {
 }
 
 impl Interactive<'_> {
-    /// Only a command-line or managed sidekick is required in a supported
-    /// repository. A saved default never prevents a working lead from starting.
+    /// The session's own last sidekick, or its None, when no flag or policy comes first.
+    pub(crate) fn session_sidekick(&self) -> Option<Option<ModelRef>> {
+        let outranked = self.flags.1.is_some()
+            || self
+                .settings
+                .sidekick_choice()
+                .is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag));
+        let recorded = self.recorded_sidekick.filter(|_| !outranked)?;
+        if recorded == "none" {
+            return Some(None);
+        }
+        fusor_provider::models::parse_model_ref(recorded, &|_| None)
+            .ok()
+            .map(Some)
+    }
+
+    /// Only a command-line or managed sidekick, or the one a resumed session chose, is
+    /// required in a supported repository. A saved default never prevents a working lead
+    /// from starting.
     pub(crate) fn optional_sidekick(&self) -> bool {
         self.scout_only
             || (self.flags.1.is_none()
+                && self.session_sidekick().is_none()
                 && self
                     .settings
                     .sidekick_choice()
@@ -934,6 +964,7 @@ impl Interactive<'_> {
             _ => return Ok(None),
         };
         let choices = ModelChoices {
+            session_sidekick: self.recorded_sidekick,
             resuming: self.recorded.is_some(),
             flags: self.flags,
             settings: self.settings,
@@ -1083,6 +1114,10 @@ fn launch_question(
         };
         let subject = if stop.which == Which::Lead && ctx.recorded == Some(model) {
             "This session's lead".to_owned()
+        } else if stop.which == Which::Sidekick
+            && ctx.session_sidekick().flatten().as_ref() == Some(model)
+        {
+            "This session's sidekick".to_owned()
         } else if named.is_some() {
             "The model you named".to_owned()
         } else if let Some(path) = &stop.source {
@@ -1167,6 +1202,11 @@ fn launch_question(
             sidekick: sidekick.filter(|_| ctx.may_delegate && stop.scout_failure.is_none()),
         });
     }
+    // An answer without the session's own sidekick holds only until it can run.
+    let lost = ctx
+        .session_sidekick()
+        .flatten()
+        .filter(|m| ctx.may_delegate && ctx.check_folder(m, available).is_err());
     for candidate in candidates {
         // A history cannot be replayed at another destination: `/model` compares the
         // provider and, on OpenRouter, the upstream vendor, and so does this.
@@ -1176,7 +1216,16 @@ fn launch_question(
         {
             continue;
         }
-        if let Some(detail) = candidate.detail(prices, ctx.selection) {
+        if let Some(mut detail) = candidate.detail(prices, ctx.selection) {
+            if candidate.sidekick.is_none()
+                && let Some(m) = &lost
+            {
+                detail.push_str(&format!(
+                    ". {} comes back on a resume where it can run. To keep None, use /model \
+                     sidekick none in the chat.",
+                    model_name(m)
+                ));
+            }
             add(
                 format!("Use {} for this session", candidate.name()),
                 Some(fusor_tui::shown_safely(&detail)),
@@ -1262,6 +1311,7 @@ mod tests {
                 sidekick_refusal: None,
                 scout_only: false,
                 recorded: None,
+                recorded_sidekick: None,
                 draws: false,
             },
             &keys.iter().copied().collect(),
@@ -1490,6 +1540,7 @@ mod tests {
         lead: Option<&'static str>,
         sidekick: Option<&'static str>,
         recorded: Option<ModelRef>,
+        recorded_sidekick: Option<&'static str>,
         prices: Result<PriceTable, String>,
         draws: bool,
         selection: Selection,
@@ -1526,6 +1577,7 @@ mod tests {
                 lead: None,
                 sidekick: None,
                 recorded: None,
+                recorded_sidekick: None,
                 draws: true,
                 selection: access::tests::scripted(
                     Snapshot::missing(),
@@ -1567,6 +1619,7 @@ mod tests {
                 scout_only: self.scout_only,
                 selection: &self.selection,
                 recorded: self.recorded.as_ref(),
+                recorded_sidekick: self.recorded_sidekick,
                 draws: self.draws,
             };
             with_defaults(
@@ -2392,6 +2445,7 @@ mod tests {
                 sidekick_refusal: None,
                 scout_only: false,
                 recorded: None,
+                recorded_sidekick: None,
                 draws: self.draws,
             };
             let mut notes = vec![];
@@ -3217,6 +3271,79 @@ mod tests {
         let (models, _) = chat.run().await.unwrap();
         assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
         assert_eq!(chat.io.questions.len(), 1);
+    }
+
+    /// The history says what that session used, whatever an earlier chat was answered.
+    #[tokio::test]
+    async fn a_resumed_sessions_own_sidekick_replaces_an_earlier_answer() {
+        const HAIKU: &str = "anthropic:claude-haiku-5-5";
+        for (row, last) in [(0, "none"), (1, HAIKU)] {
+            let mut chat = answered(row).await;
+            chat.lead = Some("anthropic:claude-opus-5-5");
+            chat.recorded = Some(ModelRef {
+                provider: Anthropic,
+                model: "claude-opus-5-5".into(),
+            });
+            chat.recorded_sidekick = Some(last);
+            let (models, _) = chat.run().await.unwrap();
+            let sidekick = models.sidekick.map_or("none".into(), |m| m.to_string());
+            assert_eq!(sidekick, last);
+            assert_eq!(chat.io.questions.len(), 1);
+            // One that cannot run is asked about, not dropped for the answer.
+            chat.recorded_sidekick = Some(LUNA);
+            chat.io.answer = Some(Answer::Row(0));
+            chat.run().await.unwrap();
+            assert_eq!(chat.io.questions.len(), 2);
+            assert_eq!(
+                chat.io.questions[1].text,
+                [
+                    "This session's sidekick is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found."
+                ]
+            );
+            // /clear starts a session without a choice of its own.
+            chat.recorded = None;
+            chat.recorded_sidekick = None;
+            chat.lead = None;
+            chat.run().await.unwrap();
+            assert_eq!(chat.io.questions.len(), 2);
+        }
+    }
+
+    /// Under a plan as for a lead: chat asks, and a launch that cannot ask stops.
+    #[tokio::test]
+    async fn a_last_sidekick_the_plan_dropped_or_no_price_names_asks_or_stops() {
+        for (last, reason) in [
+            (
+                "openai:gpt-6.3-astra",
+                "your ChatGPT plan does not list it.",
+            ),
+            (
+                "anthropic:claude-unpriced-9",
+                "it has no price row, so Fusor cannot price its turns.",
+            ),
+        ] {
+            for draws in [true, false] {
+                let mut chat = on_plan(&[Anthropic], signed_in(), &[SIDEKICK]);
+                chat.draws = draws;
+                chat.lead = Some("anthropic:claude-opus-5-5");
+                chat.recorded = Some(ModelRef {
+                    provider: Anthropic,
+                    model: "claude-opus-5-5".into(),
+                });
+                chat.recorded_sidekick = Some(last);
+                chat.io.answer = Some(Answer::Esc);
+                assert_eq!(chat.run().await.err(), Some(2));
+                assert_eq!(chat.io.questions.len(), usize::from(draws));
+                if let Some(q) = chat.io.questions.first() {
+                    assert!(
+                        q.text[0].starts_with("This session's sidekick is "),
+                        "{:?}",
+                        q.text
+                    );
+                    assert!(q.text[0].ends_with(reason), "{:?}", q.text);
+                }
+            }
+        }
     }
 
     #[tokio::test]

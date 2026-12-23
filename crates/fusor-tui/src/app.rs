@@ -578,8 +578,9 @@ impl App {
             let on_plan = |m| ctl.access_for(&m) == fusor_protocol::Access::Plan;
             ctl.sidekick_stays().is_none() && ctl.sidekick().is_some_and(on_plan)
         });
+        let dropped = self.ctl.as_ref().is_some_and(|ctl| ctl.dropped_sidekick());
         self.transcript
-            .aside_note(&plan_prompt::note(&raised, sidekick));
+            .aside_note(&plan_prompt::note(&raised, sidekick, dropped));
         if matches!(raised, plan_prompt::Raised::New(..)) && self.has_overlay() {
             // Its row is under the screen that is open, so it comes up over it. A key on
             // its way to that screen must not answer it.

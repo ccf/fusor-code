@@ -15,6 +15,8 @@ impl Controls {
             let pair = (self.pair)(&self.model, sidekick).sidekick_effort;
             return Some(self.chosen_effort.unwrap_or(pair));
         }
+        // With None in force no attempt asks for one.
+        self.sidekick()?;
         Some(self.sup.as_ref()?.sidekick_effort())
     }
 
@@ -73,10 +75,15 @@ pub(crate) fn scale(ctl: &Controls, answered: bool) -> Scale {
 }
 
 /// Whose effort a question changes, for its row. `rereads` names the lead that has a
-/// conversation to read again.
-pub(crate) fn effort_change(ctl: &Controls, effort: Effort, rereads: Option<String>) -> String {
+/// conversation to read again. `delegates` is whether there is a sidekick once it is answered.
+pub(crate) fn effort_change(
+    ctl: &Controls,
+    effort: Effort,
+    rereads: Option<String>,
+    delegates: bool,
+) -> String {
     let lead = ctl.fixed.lead_effort.is_none();
-    let sidekick = ctl.sidekick_effort().is_some() && ctl.fixed.sidekick_effort.is_none();
+    let sidekick = delegates && ctl.fixed.sidekick_effort.is_none();
     let whose = match (lead, sidekick) {
         (true, true) => "the lead and sidekick",
         (false, true) => "the sidekick",

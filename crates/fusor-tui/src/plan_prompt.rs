@@ -93,8 +93,9 @@ pub enum Raised {
     Left(TaskId, PlanCause),
 }
 
-/// `sidekick` is whether the sidekick is on the plan and this chat can change it.
-pub fn note(raised: &Raised, sidekick: bool) -> String {
+/// `sidekick` is whether the sidekick is on the plan and this chat can change it, and
+/// `dropped` whether the person chose to have none.
+pub fn note(raised: &Raised, sidekick: bool, dropped: bool) -> String {
     let lead = if matches!(raised, Raised::New(_, true, _)) {
         "The lead is paused."
     } else {
@@ -107,6 +108,13 @@ pub fn note(raised: &Raised, sidekick: bool) -> String {
                 PlanLimit => "ChatGPT plan limit reached",
                 SignInEnded => "ChatGPT sign-in ended",
             };
+            // None waits for every task, so this one is over.
+            if dropped {
+                return format!(
+                    "Task {id} stopped on your ChatGPT plan before you chose no sidekick \
+                     ({why}). New tasks are refused until you pick a sidekick."
+                );
+            }
             let new = match raised {
                 Raised::Left(..) => "New tasks run on the sidekick you chose since.",
                 _ => "New tasks use your API key.",
@@ -535,7 +543,7 @@ pub fn run(app: &mut App, act: Act) {
 
 pub fn status_lines(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
-    if app.ctl.as_ref().is_some_and(|c| c.plan_hooks.is_some()) {
+    if let Some(ctl) = app.ctl.as_ref().filter(|c| c.plan_hooks.is_some()) {
         let p = &app.plan_prompt;
         if p.key_chosen() {
             return vec![
@@ -545,6 +553,7 @@ pub fn status_lines(app: &App) -> Vec<String> {
         }
         for (cause, label) in [(PlanLimit, "limit reached"), (SignInEnded, "sign-in ended")] {
             let answer = match p.slots.iter().find(|s| s.cause == cause) {
+                Some(s) if !p.counts(s) && ctl.dropped_sidekick() => "and there is no sidekick",
                 Some(s) if !p.counts(s) => "and the sidekick has left the plan",
                 Some(s) if s.dismissed => "not now",
                 Some(_) => "not answered",

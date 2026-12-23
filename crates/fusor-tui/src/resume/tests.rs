@@ -42,7 +42,10 @@ fn resumed(
 ) -> crate::TuiLaunch {
     let mut l = launch(e, fake, None);
     l.deps.session = Some(CreatedSession::reopen(&e.store, id).unwrap());
-    l.resume = Some(Resumed { reconciled });
+    l.resume = Some(Resumed {
+        reconciled,
+        ..Resumed::default()
+    });
     l
 }
 
@@ -363,6 +366,118 @@ fn the_last_lead_is_the_newest_that_took_effect() {
     }
 }
 
+#[test]
+fn the_last_sidekick_is_only_one_chosen_in_chat() {
+    let none = |role| LogEvent::RoleDisabled {
+        role,
+        from: None,
+        unavailable: false,
+    };
+    let sonnet = "anthropic:claude-sonnet-5-5";
+    for (events, last) in [
+        (vec![], None),
+        (vec![switch(AgentRole::Lead, LUNA)], None),
+        (vec![none(AgentRole::Lead)], None),
+        (vec![switch(AgentRole::Sidekick, LUNA)], Some(LUNA)),
+        (
+            vec![switch(AgentRole::Sidekick, LUNA), none(AgentRole::Sidekick)],
+            Some("none"),
+        ),
+        (
+            vec![
+                none(AgentRole::Sidekick),
+                switch(AgentRole::Sidekick, sonnet),
+                switch(AgentRole::Lead, LUNA),
+            ],
+            Some(sonnet),
+        ),
+    ] {
+        let log = records(events);
+        let found = last_sidekick(&log).map(|l| l.model.map_or("none".into(), |m| m.to_string()));
+        assert_eq!(found.as_deref(), last);
+    }
+    // One the person only went on without is still the one chosen.
+    let LogEvent::ModelSwitch { to: luna, .. } = switch(AgentRole::Sidekick, LUNA) else {
+        unreachable!()
+    };
+    for unavailable in [false, true] {
+        let log = records(vec![LogEvent::RoleDisabled {
+            role: AgentRole::Sidekick,
+            from: Some(luna.clone()),
+            unavailable,
+        }]);
+        let last = LastSidekick {
+            model: unavailable.then(|| luna.clone()),
+            unavailable,
+        };
+        assert_eq!(last_sidekick(&log), Some(last));
+    }
+}
+
+/// A session whose log names a sidekick, or an answer at launch, while the chat runs without
+/// one, as after `--sidekick-model none`.
+#[tokio::test]
+async fn none_typed_in_a_chat_without_a_sidekick_is_kept_for_a_resume() {
+    let lost = LogEvent::RoleDisabled {
+        role: AgentRole::Sidekick,
+        from: None,
+        unavailable: true,
+    };
+    let none = LogEvent::RoleDisabled {
+        role: AgentRole::Sidekick,
+        from: None,
+        unavailable: false,
+    };
+    let kept = "A resume of this session now starts without a sidekick.";
+    let why = "t1 is not finished. To keep None, resume with --sidekick-model NAME.";
+    let held = format!("It holds for this chat only, as {why}");
+    for (last, recoverable) in [
+        (switch(AgentRole::Sidekick, LUNA), false),
+        (lost, false),
+        // Recorded already, in a chat that is alone for another reason.
+        (none.clone(), false),
+        (switch(AgentRole::Sidekick, LUNA), true),
+    ] {
+        let e = env();
+        let id = one_exchange(&e, "done").await;
+        let lock = e.store.lock_session(&id).unwrap().unwrap();
+        e.store.append(&lock, &last).unwrap();
+        drop(lock);
+        let mut l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+        l.delegation_off = Some("--sidekick-model none".into());
+        l.resume.as_mut().unwrap().recoverable = recoverable.then(|| why.into());
+        let mut c = chat(l);
+        for _ in 0..2 {
+            c.send("/model sidekick none");
+        }
+        c.draw().unwrap();
+        // Rows break inside words.
+        let bare = |text: &str| text.split_whitespace().collect::<String>();
+        let text = bare(&c.committed().join(" "));
+        let times = |note: &str| text.matches(&bare(note)).count();
+        assert_eq!(times("sidekick: already None"), 2, "{text}");
+        let says = !recoverable && last != none;
+        assert_eq!(times(kept), usize::from(says), "{text}");
+        assert_eq!(times(&held), if recoverable { 2 } else { 0 }, "{text}");
+        // The person chose it, so `/model save` offers it.
+        let ctl = c.app.ctl.as_ref().unwrap();
+        assert_eq!(ctl.sidekick_choice().as_deref(), Some("none"));
+        c.quit().await;
+        let log = e.store.read_log(&id).unwrap();
+        let from = match &last {
+            LogEvent::ModelSwitch { to, .. } => Some(to.clone()),
+            _ => None,
+        };
+        let none = LogEvent::RoleDisabled {
+            role: AgentRole::Sidekick,
+            from,
+            unavailable: false,
+        };
+        let made = log.iter().filter(|r| r.event == none).count();
+        assert_eq!(made, usize::from(!recoverable));
+    }
+}
+
 #[tokio::test]
 async fn resume_shows_the_changed_working_directory() {
     let e = env();
@@ -378,7 +493,7 @@ async fn resume_shows_the_changed_working_directory() {
 }
 
 #[tokio::test]
-async fn resume_without_a_supervisor_reports_tasks_left_parked() {
+async fn resume_without_a_supervisor_names_the_unfinished_tasks() {
     let e = env();
     let id = one_exchange(&e, "done").await;
     let report = ReconcileReport {
@@ -396,12 +511,13 @@ async fn resume_without_a_supervisor_reports_tasks_left_parked() {
             .map(|s| format!("reconciled session {}: parked t1, t2", s.session))
             .collect()
     };
+    let note = "t1 and t2 are not finished, and delegation is off.";
+    l.resume.as_mut().unwrap().unfinished = Some(note.into());
     let mut c = chat(l);
     c.draw().unwrap();
     let lines = c.committed();
     assert!(has(&lines, "parked t1, t2"), "{}", c.screen());
-    assert!(has(&lines, "delegation is off"), "{}", c.screen());
-    assert!(has(&lines, "2 tasks remain parked"), "{}", c.screen());
+    assert!(has(&lines, note), "{}", c.screen());
     assert!(!has(&lines, "this build does not restart"));
     c.quit().await;
 }

@@ -13,6 +13,7 @@ use fusor_protocol::{
 };
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 use fusor_provider::{Provider, ProviderError};
+use fusor_store::SessionId;
 use fusor_supervisor::Supervisor;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -53,13 +54,24 @@ pub(crate) async fn launched(
     side: Arc<dyn Provider>,
     openai: Arc<FakeProvider>,
 ) -> (TuiLaunch, Arc<Supervisor>) {
+    launched_on(fx, lead, side, openai, None).await
+}
+
+async fn launched_on(
+    fx: &Fx,
+    lead: Script,
+    side: Arc<dyn Provider>,
+    openai: Arc<FakeProvider>,
+    resume: Option<SessionId>,
+) -> (TuiLaunch, Arc<Supervisor>) {
     let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
     let lead = Arc::new(FakeProvider::new(lead));
     let table = prices.clone();
-    let (mut l, sup) = delegating_with(fx, lead, side, None, None, |d| d.prices = table).await;
+    let (mut l, sup) = delegating_with(fx, lead, side, None, resume, |d| d.prices = table).await;
     l.deps.prices = prices;
     l.providers.add_fake(l.deps.provider.clone());
     l.providers.add_fake(openai);
+    l.solo = Arc::new(|_| "alone".into());
     l.pair = Arc::new(|lead, side| PairProfile {
         label: format!("{}+{}@1/max", lead.model, side.model),
         sidekick_effort: Effort::High,
@@ -145,7 +157,12 @@ pub(crate) fn attempts(fx: &Fx, c: &TestChat) -> Vec<SessionMeta> {
 
 fn records(fx: &Fx, c: &TestChat) -> Vec<LogEvent> {
     let log = fx.store.read_log(&c.id).unwrap();
-    let switch = |e: &LogEvent| matches!(e, LogEvent::ModelSwitch { .. });
+    let switch = |e: &LogEvent| {
+        matches!(
+            e,
+            LogEvent::ModelSwitch { .. } | LogEvent::RoleDisabled { .. }
+        )
+    };
     log.into_iter().map(|r| r.event).filter(switch).collect()
 }
 
@@ -469,10 +486,6 @@ async fn an_unpriced_or_unlisted_sidekick_is_refused_before_the_question() {
         ("nowhere:x", ""),
         // No key was found for it, so no client can be built.
         ("openrouter:openai/gpt-6-luna", "set OPENROUTER_API_KEY to"),
-        (
-            "none",
-            "a running chat keeps its sidekick. For a lead alone, start with --no-delegate.",
-        ),
     ] {
         c.send(&format!("/model sidekick {typed}"));
         let notice = c.app.notice.clone().unwrap_or_default();
@@ -615,7 +628,7 @@ async fn a_pair_with_one_bad_name_changes_nothing() {
         "nowhere:x+luna",
         "fable+",
         "+luna",
-        "fable+none",
+        "none+luna",
         "fable+openrouter:openai/gpt-6-luna",
         "openrouter:openai/gpt-6-luna+luna",
     ] {
@@ -1056,4 +1069,277 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
     assert!(text.contains(refused), "{}", text.0);
     assert_eq!(plan.requests().len(), 1);
     c.quit().await;
+}
+
+const NONE_SAID: &str = "sidekick: None. The lead does the work itself, and new tasks are refused \
+                         until you pick a sidekick.";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn none_works_alone_until_a_sidekick_is_picked() {
+    let fx = fixture();
+    let (mut c, sup) = idle_chat(&fx).await;
+    // Picked on the screen, it asks nothing: no code goes anywhere new.
+    c.send("/model sidekick");
+    pick(&mut c, "None");
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none() && c.app.warning.is_none());
+    assert_eq!(sup.sidekick(), None);
+    assert!(said(&mut c).contains(NONE_SAID));
+    assert!(matches!(
+        records(&fx, &c).as_slice(),
+        [LogEvent::RoleDisabled {
+            role: AgentRole::Sidekick,
+            from: Some(from),
+            unavailable: false,
+        }] if *from == haiku()
+    ));
+    let line = c.app.status_line();
+    assert!(line.contains("Delegation: Off"), "{line}");
+    assert!(!line.contains("Sidekick:"), "{line}");
+
+    for command in ["/status", "/cost"] {
+        let before = said(&mut c);
+        c.send(command);
+        let text = said(&mut c).0.split_off(before.0.len());
+        assert!(text.contains("profile:alone"), "{command}: {text}");
+        assert!(text.contains("sidekick:None"), "{command}: {text}");
+        if command == "/status" {
+            let text = Said(text);
+            assert!(text.contains(
+                "delegation: off (you chose no sidekick; /model sidekick NAME turns it on)"
+            ));
+            assert!(!text.contains("haiku"), "{}", text.0);
+        }
+    }
+    c.send("/model sidekick none");
+    assert!(said(&mut c).contains("sidekick: already None"));
+    assert_eq!(records(&fx, &c).len(), 1);
+
+    // The screen marks it, and any row can take its place.
+    c.send("/model sidekick");
+    let screen = c.live_region();
+    assert!(screen.contains("❯✓ None"), "{screen}");
+    pick(&mut c, "GPT-6 Luna");
+    assert!(c.live_region().contains("new destination"));
+    press(&mut c, KeyCode::Enter);
+    let asked = question(&mut c);
+    assert_eq!(
+        asked,
+        "\
+Change the sidekick to GPT-6 Luna?
+  Sent to    OpenAI, using your API key: new task briefs and the files they name
+  When       from the next attempt
+Enter change · Esc keep None"
+    );
+    press(&mut c, KeyCode::Esc);
+    c.app.pause();
+    press(&mut c, KeyCode::Esc);
+    assert_eq!(sup.sidekick(), None);
+
+    // The one there was before, at the lead's destination, needs no answer.
+    c.send("/model sidekick haiku");
+    assert!(c.app.warning.is_none());
+    assert_eq!(sup.sidekick(), Some(haiku()));
+    let back = "sidekick: anthropic:claude-haiku-5-5. The lead can delegate again.";
+    assert!(said(&mut c).contains(back));
+    assert!(c.app.status.delegating);
+    c.quit().await;
+}
+
+/// A sidekick that ran away from the lead before None is asked about again after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_none_the_leads_destination_decides_what_is_asked() {
+    let fx = fixture();
+    let (mut c, sup) = idle_chat(&fx).await;
+    c.send("/model sidekick luna");
+    confirm(&mut c);
+    c.send("/model sidekick none");
+    c.send("/model sidekick luna");
+    assert!(question(&mut c).ends_with("Esc keep None"));
+    confirm(&mut c);
+    assert_eq!(sup.sidekick(), Some(luna()));
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn none_waits_until_no_task_is_unfinished() {
+    let fx = fixture();
+    let (mut c, sup, _side) = busy(&fx, openai(vec![])).await;
+    let why = "t1 (running, paused: out of credits) and t2 (running) are not finished. Ask the \
+               lead to finish or cancel them, then choose None.";
+    c.send("/model sidekick none");
+    assert_eq!(c.app.notice, Some(format!("sidekick not changed: {why}")));
+    c.send("/model fable+none");
+    assert_eq!(c.app.notice, Some(format!("nothing changed: {why}")));
+    assert!(waiting(&c).is_none());
+
+    c.send("/model sidekick");
+    for _ in 0..4 {
+        press(&mut c, KeyCode::Down);
+    }
+    let screen = c.live_region();
+    assert!(screen.contains("❯  None          busy"), "{screen}");
+    let squeezed: String = screen.split_whitespace().collect();
+    assert!(squeezed.contains(&why.split_whitespace().collect::<String>()));
+    press(&mut c, KeyCode::Char(' '));
+    assert!(!c.live_region().contains("✓ None  "), "{screen}");
+    press(&mut c, KeyCode::Esc);
+    assert_eq!(sup.sidekick(), Some(haiku()));
+    assert!(records(&fx, &c).is_empty());
+    c.quit().await;
+}
+
+/// `/model A+none`, with a lead that asks nothing and one that does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_can_leave_the_lead_alone() {
+    let fx = fixture();
+    let (mut c, sup) = idle_chat(&fx).await;
+    c.send("/model luna+none");
+    let asked = question(&mut c);
+    assert!(asked.contains("Turn the sidekick off?"), "{asked}");
+    assert!(asked.ends_with("esc change nothing"), "{asked}");
+    press(&mut c, KeyCode::Esc);
+    assert_eq!((waiting(&c), sup.sidekick()), (None, Some(haiku())));
+
+    c.send("/model luna+none");
+    confirm(&mut c);
+    assert_eq!(waiting(&c).as_deref(), Some("gpt-6-luna"));
+    assert_eq!(sup.sidekick(), None);
+    c.send("/model luna+none");
+    let already = "models: already openai:gpt-6-luna with no sidekick";
+    assert!(said(&mut c).contains(already));
+    // The lead in use is what code goes to now, so its destination asks nothing.
+    c.send("/model fable+haiku");
+    assert!(c.app.warning.is_none(), "{}", question(&mut c));
+    assert_eq!(waiting(&c).as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(sup.sidekick(), Some(haiku()));
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effort_chosen_with_none_is_the_leads_and_a_later_sidekick_takes_it() {
+    let fx = fixture();
+    let (mut c, sup) = idle_chat(&fx).await;
+    let before = sup.sidekick_effort();
+    assert_ne!(before, Effort::Low);
+    c.send("/model sidekick none");
+    c.send("/effort low");
+    let text = said(&mut c);
+    assert!(
+        text.contains("effort: low from the lead's next request."),
+        "{}",
+        text.0
+    );
+    assert_eq!(sup.sidekick_effort(), before);
+    c.send("/model sidekick haiku");
+    assert_eq!(sup.sidekick_effort(), Effort::Low);
+    c.quit().await;
+}
+
+/// A resume with `--sidekick-model haiku` of a session whose last choice was None. The flag
+/// holds for that launch only, until the person picks Haiku.
+#[tokio::test(flavor = "multi_thread")]
+async fn picking_the_sidekick_in_use_keeps_it_for_a_resume() {
+    const ALREADY: &str = "sidekick: already anthropic:claude-haiku-5-5";
+    const KEPT: &str = "A resume of this session now starts on the sidekick \
+                        anthropic:claude-haiku-5-5.";
+    for how in ["typed", "screen", "pair", "question"] {
+        let fx = fixture();
+        let (mut c, sup) = idle_chat(&fx).await;
+        c.send("/model sidekick none");
+        let id = c.quit().await.id;
+        drop(sup);
+        wait_until("the lock is free", || !fx.store.is_live(&id).unwrap()).await;
+        let side = Arc::new(FakeProvider::default());
+        let (mut l, sup) = launched_on(&fx, vec![], side, openai(vec![]), Some(id)).await;
+        l.resume = Some(crate::Resumed::default());
+        let mut c = chat_sized(l, 80, 40);
+        assert_eq!(sup.sidekick(), Some(haiku()), "{how}");
+        match how {
+            "typed" => c.send("/model sidekick haiku"),
+            "screen" => {
+                c.send("/model sidekick");
+                pick(&mut c, "Haiku 5.5");
+                press(&mut c, KeyCode::Enter);
+                assert!(c.app.picker.is_none());
+            }
+            "pair" => c.send("/model opus+haiku"),
+            _ => {
+                // One answer decides, so Esc records nothing.
+                c.send("/model luna+haiku");
+                question(&mut c);
+                press(&mut c, KeyCode::Esc);
+                assert_eq!(records(&fx, &c).len(), 1);
+                c.send("/model luna+haiku");
+                confirm(&mut c);
+            }
+        }
+        assert!(c.app.warning.is_none(), "{how}");
+        let text = said(&mut c);
+        assert_eq!(text.times(KEPT), 1, "{how}: {}", text.0);
+        let alone = usize::from(matches!(how, "typed" | "screen"));
+        assert_eq!(text.times(ALREADY), alone, "{how}: {}", text.0);
+        assert!(!text.contains("The lead can delegate again."), "{how}");
+        let made = records(&fx, &c);
+        assert!(
+            matches!(&made[1..], [LogEvent::ModelSwitch {
+                role: AgentRole::Sidekick, from: None, to, ..
+            }] if *to == haiku()),
+            "{how}: {made:?}"
+        );
+        // It is the session's own choice now, so picking it once more changes nothing.
+        c.send("/model sidekick haiku");
+        let text = said(&mut c);
+        assert_eq!((text.times(ALREADY), text.times(KEPT)), (alone + 1, 1));
+        assert_eq!(records(&fx, &c).len(), 2);
+        c.quit().await;
+    }
+}
+
+/// None is saved where a person chose it, in this chat or in the one it resumes. A chat that
+/// is solo for another reason leaves the saved sidekick alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn save_writes_none_only_when_a_person_chose_it() {
+    let saved_by = async |c: &mut TestChat, saved: &Arc<Mutex<Vec<String>>>| {
+        c.send("/model save");
+        c.app.pause();
+        press(c, KeyCode::Enter);
+        std::mem::take(&mut *saved.lock().unwrap()).join("\n")
+    };
+    let roles = |saved: &Arc<Mutex<Vec<String>>>| {
+        Arc::new(TestRoles {
+            saved: saved.clone(),
+            ..Default::default()
+        })
+    };
+    let fx = fixture();
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let side = Arc::new(FakeProvider::default());
+    let (mut l, _sup) = launched(&fx, vec![], side, openai(vec![])).await;
+    l.roles = roles(&saved);
+    let mut c = chat_sized(l, 80, 40);
+    c.send("/model sidekick none");
+    let text = saved_by(&mut c, &saved).await;
+    assert!(text.contains("/ Some(\"none\") /"), "{text}");
+    c.send("/model sidekick haiku");
+    let text = saved_by(&mut c, &saved).await;
+    assert!(text.contains("claude-haiku-5-5"), "{text}");
+    c.quit().await;
+
+    for none_chosen in [false, true] {
+        let e = crate::tests::env();
+        let mut l = crate::tests::launch(&e, Arc::new(FakeProvider::default()), None);
+        l.roles = roles(&saved);
+        l.delegation_off = Some("--no-delegate".into());
+        l.none_chosen = none_chosen;
+        let mut c = chat_sized(l, 80, 40);
+        let text = saved_by(&mut c, &saved).await;
+        let expected = if none_chosen {
+            "/ Some(\"none\") /"
+        } else {
+            "/ None /"
+        };
+        assert!(text.contains(expected), "{none_chosen}: {text}");
+        c.quit().await;
+    }
 }

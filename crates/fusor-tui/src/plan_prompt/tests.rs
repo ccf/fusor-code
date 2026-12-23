@@ -102,7 +102,7 @@ fn a_stop_raises_its_prompt_once_per_cause() {
     assert!(late.on_stops(&stops(&[PlanLimit; 2]), None).is_empty());
     let change = next(&mut p, Some(SignInCause::OtherAccount));
     assert_eq!(change.len(), 1);
-    assert!(note(&change[0], true).starts_with("ChatGPT is now"));
+    assert!(note(&change[0], true, false).starts_with("ChatGPT is now"));
     assert!(next(&mut p, None).is_empty());
     assert!(p.row().unwrap().contains("another account"));
     hit(&mut p, Tab);
@@ -193,7 +193,7 @@ fn the_sign_in_ended_prompt_offers_not_now_and_names_fusor_login_until_the_chat_
             _ => "Run fusor login in another terminal.",
         };
         let mut p = PlanPrompt::default();
-        assert!(note(&p.on_stops(&stops(&[SignInEnded]), why)[0], true).contains(line));
+        assert!(note(&p.on_stops(&stops(&[SignInEnded]), why)[0], true, false).contains(line));
         assert_eq!(
             p.row().unwrap(),
             format!("ChatGPT sign-in ended. {line}  Tab: [n]ot now")
@@ -213,6 +213,7 @@ fn a_paused_lead_changes_the_second_sentence() {
         let text = note(
             &PlanPrompt::default().on_lead_stop(cause, None).unwrap(),
             true,
+            false,
         );
         assert!(text.contains("The lead is paused."));
         assert!(!text.contains("carrying on"));
@@ -594,13 +595,15 @@ async fn sidekick_brings_back_a_dismissed_prompt_only_with_plan_hooks() {
 async fn the_plan_stop_names_the_sidekick_command() {
     let task = PlanPrompt::default().on_stops(&stops(&[PlanLimit]), None);
     let lead = PlanPrompt::default().on_lead_stop(PlanLimit, None).unwrap();
-    let words = note(&task[0], true);
+    let words = note(&task[0], true, false);
     assert!(words.contains("type /model sidekick NAME. It changes this chat"));
     assert!(words.contains("/model save keeps it for new ones."));
-    assert!(note(&lead, true).contains("/model NAME for another lead and /model sidekick NAME"));
+    assert!(
+        note(&lead, true, false).contains("/model NAME for another lead and /model sidekick NAME")
+    );
     // Where the sidekick cannot be changed, nothing offers to.
     for raised in [&task[0], &lead] {
-        assert!(!note(raised, false).contains("sidekick NAME"));
+        assert!(!note(raised, false, false).contains("sidekick NAME"));
     }
     assert_eq!(
         pending().row().unwrap(),
@@ -627,8 +630,16 @@ fn a_sidekick_off_the_plan_ends_the_stop_until_it_goes_back() {
     // A task that was still on the plan closes nothing.
     let late = p.on_stops(&stops(&[PlanLimit; 2]), None);
     assert!(matches!(late[..], [Raised::Left(..)]));
-    let words = note(&late[0], true);
+    let words = note(&late[0], true, false);
     assert!(words.contains("New tasks run on the sidekick you chose since."));
+    // With None chosen there is no sidekick for them, and none to use the API key.
+    for late in [&late[0], &Raised::Late(TaskId(2), PlanLimit)] {
+        assert_eq!(
+            note(late, false, true),
+            "Task t2 stopped on your ChatGPT plan before you chose no sidekick (ChatGPT plan \
+             limit reached). New tasks are refused until you pick a sidekick."
+        );
+    }
     assert!(p.row().is_none());
     // The lead's own stop is still asked about.
     let lead = p.on_lead_stop(PlanLimit, None);

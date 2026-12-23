@@ -112,6 +112,7 @@ fn change(model: ModelRef) -> SidekickChange {
     SidekickChange {
         cache_intent: fusor_provider::cache::default_intent(&model),
         model,
+        lead: common::sup::model(),
         provider: None,
         effort: Effort::Medium,
         fusion: None,
@@ -143,12 +144,17 @@ fn ran_on(h: &H) -> Vec<ModelRef> {
     attempts(h).into_iter().map(|m| m.model).collect()
 }
 
-/// The `model_switch` records of the lead's log.
+/// The records in the lead's log of a change of the sidekick, None included.
 fn records(h: &H) -> Vec<LogEvent> {
     let log = h.repo.store.read_log(h.lead.id()).unwrap();
     log.into_iter()
         .map(|r| r.event)
-        .filter(|e| matches!(e, LogEvent::ModelSwitch { .. }))
+        .filter(|e| {
+            matches!(
+                e,
+                LogEvent::ModelSwitch { .. } | LogEvent::RoleDisabled { .. }
+            )
+        })
         .collect()
 }
 
@@ -1309,4 +1315,270 @@ async fn limits_and_routing_stay_as_launched_after_a_switch() {
     start(&h).await;
     h.until_state_within(1, TaskState::Takeover, 60).await;
     assert_eq!(ran_on(&h), [haiku(), haiku()]);
+}
+
+// ---- none ----
+
+const NONE: &str = "The person chose no sidekick for this chat. Do the work yourself.";
+
+async fn texts(h: &H) -> Vec<String> {
+    let point = h.inbox.at_safe_point().await;
+    point.events.into_iter().map(|e| e.text).collect()
+}
+
+fn disabled(from: ModelRef) -> LogEvent {
+    LogEvent::RoleDisabled {
+        role: AgentRole::Sidekick,
+        from: Some(from),
+        unavailable: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn none_stops_new_tasks_and_a_later_pick_opens_them_again() {
+    let h = H::new(Opts {
+        limits: Limits {
+            routing: RoutingRules {
+                keep_on_lead: vec!["src/auth/**".into()],
+                max_files: None,
+            },
+            ..Limits::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("done"));
+    start(&h).await;
+    h.until_state_within(1, TaskState::Review, 60).await;
+    cancel(&h, 1).await;
+    texts(&h).await;
+    assert_eq!(h.sup.sidekick(), Some(model()));
+
+    h.sup.choose_no_sidekick().unwrap();
+    assert_eq!(h.sup.sidekick(), None);
+    assert!(!h.sup.accepting_tasks());
+    assert_eq!(records(&h), [disabled(model())]);
+    let told = "<fusor_event kind=\"delegation\" status=\"closed\">\nthe person chose no \
+                sidekick for this chat: new tasks are refused. Do the work yourself. Fusor says \
+                when tasks are accepted again\n</fusor_event>";
+    assert_eq!(texts(&h).await, [told]);
+    // Chosen again it is no change: nothing is written or said.
+    h.sup.choose_no_sidekick().unwrap();
+    assert_eq!(records(&h).len(), 1);
+    assert!(texts(&h).await.is_empty());
+
+    // Every way to start sidekick work gives the reason, before any other advice.
+    let before = h.journal().len();
+    let step = h.add_step("more").await;
+    let kept = common::brief(&["src/auth/login.rs"], &["test -f done.txt"], false);
+    let mut query = common::brief(&["done.txt"], &[], false);
+    query.kind = fusor_protocol::task::TaskKind::Query;
+    for brief in [done_brief(), kept, query] {
+        let out = h.start(&step, &brief).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, format!("Delegate start refused: {NONE}"));
+    }
+    let brief = serde_json::to_value(done_brief()).unwrap();
+    for (action, input) in [
+        ("rebrief", json!({"brief": brief})),
+        ("split", json!({"briefs": [brief, brief]})),
+    ] {
+        let mut input = input;
+        input["action"] = json!(action);
+        input["task"] = json!("t1");
+        let out = h.tool("TaskReview", input).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, format!("TaskReview {action} refused: {NONE}"));
+    }
+    assert_eq!(h.sup.task_rows().len(), 1);
+    assert_eq!(h.journal().len(), before + 1, "only the step is journalled");
+
+    // The same model is a change now, and opens delegation.
+    h.sup.change_sidekick(change(model())).unwrap();
+    assert_eq!(h.sup.sidekick(), Some(model()));
+    assert!(h.sup.accepting_tasks());
+    assert!(
+        matches!(&records(&h)[1], LogEvent::ModelSwitch { role: AgentRole::Sidekick, from: None, to, .. } if *to == model())
+    );
+    let open = texts(&h).await;
+    assert_eq!(open.len(), 1);
+    assert!(
+        open[0].contains("new tasks are accepted again, on the sidekick"),
+        "{open:?}"
+    );
+    h.router.sidekick("t2", writes_done("done"));
+    start(&h).await;
+    h.until_state_within(2, TaskState::Review, 60).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_none_a_pick_away_from_the_lead_needs_an_answer() {
+    let new = openai(vec![]);
+    // The sidekick already ran at OpenAI. After None only the lead's destination counts.
+    let h = H::new(Opts {
+        providers: vec![new.clone()],
+        sidekick_model: Some(luna()),
+        ..Opts::default()
+    })
+    .await;
+    h.sup.choose_no_sidekick().unwrap();
+    let unconfirmed = |model| SidekickChange {
+        confirmed: false,
+        ..change(model)
+    };
+    assert_eq!(
+        h.sup.change_sidekick(unconfirmed(luna())),
+        Err(ChangeRefused::Unconfirmed)
+    );
+    assert_eq!(h.sup.sidekick(), None);
+    assert_eq!(records(&h).len(), 1);
+    h.sup.change_sidekick(unconfirmed(haiku())).unwrap();
+    h.sup.choose_no_sidekick().unwrap();
+    h.sup
+        .change_sidekick(SidekickChange {
+            lead: luna(),
+            ..unconfirmed(luna())
+        })
+        .unwrap();
+    assert_eq!(h.sup.sidekick(), Some(luna()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn none_is_refused_while_a_task_is_unfinished() {
+    let h = H::new(Opts::default()).await;
+    let none = Arc::new(Mutex::new(None));
+    // From inside the first attempt, then in review.
+    let (sup, saw) = (Arc::downgrade(&h.sup), none.clone());
+    h.router.sidekick("t1", writes_done("done"));
+    h.router.before("t1", 1, move || {
+        *saw.lock().unwrap() = sup.upgrade().map(|s| s.choose_no_sidekick());
+    });
+    start(&h).await;
+    h.until_state_within(1, TaskState::Review, 60).await;
+    let busy = ChangeRefused::Busy(vec![TaskId(1)]);
+    assert_eq!(none.lock().unwrap().take(), Some(Err(busy.clone())));
+    assert_eq!(h.sup.choose_no_sidekick(), Err(busy.clone()));
+    assert_eq!(busy.to_string(), "t1 is not finished");
+    assert_eq!(h.sup.unfinished(), [TaskId(1)]);
+    assert_eq!(h.sup.sidekick(), Some(model()));
+    assert_eq!(records(&h), []);
+    assert!(h.sup.accepting_tasks());
+
+    // A start and None at the same moment: one of them wins, never both.
+    cancel(&h, 1).await;
+    assert!(h.sup.unfinished().is_empty());
+    for n in 2..12 {
+        h.router.sidekick(&format!("t{n}"), vec![]);
+        let step = h.add_step("race").await;
+        let (sup, brief) = (h.sup.clone(), done_brief());
+        let (out, none) = tokio::join!(
+            h.start(&step, &brief),
+            tokio::spawn(async move { sup.choose_no_sidekick() })
+        );
+        match none.unwrap() {
+            Ok(()) => {
+                assert_eq!(out.content, format!("Delegate start refused: {NONE}"));
+                h.sup.change_sidekick(change(model())).unwrap();
+            }
+            Err(ChangeRefused::Busy(tasks)) => {
+                assert!(!out.is_error, "{}", out.content);
+                assert_eq!(tasks, h.sup.unfinished());
+                cancel(&h, tasks[0].0).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_none_whose_record_cannot_be_written_changes_nothing() {
+    let h = H::new(Opts::default()).await;
+    drop(h.lead_session());
+    let path = h.repo.store.log_path(h.lead.id());
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut f, b"x").unwrap();
+    drop(f);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    let refused = h.sup.choose_no_sidekick();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(refused, Err(ChangeRefused::Record(_))),
+        "{refused:?}"
+    );
+    unchanged(&h).await;
+    assert!(h.sup.accepting_tasks());
+    h.sup.choose_no_sidekick().unwrap();
+}
+
+/// The lead's own tools, prompt, roots, grants, questions and refusals are the same with None
+/// as with a sidekick.
+#[tokio::test(flavor = "multi_thread")]
+async fn none_never_widens_the_leads_permissions() {
+    let approver = Scripted::answering(fusor_agent::Answer::No { comment: None });
+    let h = H::new(Opts {
+        approver: Some(approver.clone()),
+        ..Opts::default()
+    })
+    .await;
+    // Outside the folder, inside it, in a task's directory, and in Fusor's own.
+    let tries = || {
+        let write = |path| json!({"file_path": path, "content": "x"});
+        vec![
+            call("w1", "Write", write(h.repo.root.join("outside.txt"))),
+            call("w2", "Bash", json!({"command": "touch made.txt"})),
+            call("w3", "Write", write(h.repo.tasks.join("t1/x.txt"))),
+            call("w4", "Write", write(h.repo.fusor.join("settings.json"))),
+        ]
+    };
+    let mut script = tries();
+    script.extend(tries());
+    script.push(end("done"));
+    let fake = h.router.lead_script(script);
+    let policy = || {
+        let p = h.overlay.apply(&h.policy, None);
+        let (roots, grants) = (h.overlay.write_roots(), h.overlay.grants());
+        (p.mode, p.unattended, roots, grants)
+    };
+    let before = policy();
+    let sup = h.sup.clone();
+    h.router
+        .before("lead", 5, move || sup.choose_no_sidekick().unwrap());
+    let outcome = h.lead_session().run("go".into(), h.cancel.clone()).await;
+    assert!(matches!(
+        outcome,
+        fusor_agent::TurnOutcome::Completed { .. }
+    ));
+    assert_eq!(h.sup.sidekick(), None);
+
+    let requests = fake.requests();
+    let (first, last) = (&requests[0], &requests[8]);
+    let sent = |r: &fusor_provider::ModelRequest| {
+        let system: Vec<_> = r.system.iter().map(|b| b.text.clone()).collect();
+        (system, serde_json::to_value(&r.tools).unwrap())
+    };
+    assert_eq!(sent(first), sent(last));
+    let results: Vec<String> = last
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            fusor_protocol::ContentBlock::ToolResult { content, .. } => {
+                Some(serde_json::to_string(content).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[..4], results[4..]);
+    let asked: Vec<_> = approver
+        .asked()
+        .into_iter()
+        .map(|a| (a.tool, a.input, a.reason, a.class))
+        .collect();
+    let (with, without) = asked.split_at(asked.len() / 2);
+    assert!(!with.is_empty());
+    assert_eq!(with, without);
+    assert_eq!(before, policy());
+    assert!(!h.repo.user.join("made.txt").exists());
+    assert!(!h.repo.root.join("outside.txt").exists());
 }

@@ -1363,7 +1363,8 @@ pub(crate) async fn delegating_with(
         roles: Arc::new(crate::tests::TestRoles::default()),
         fixed: Default::default(),
         critic: crate::CriticChoice::Off("built-in default".into()),
-        profile: "generic@2/standard".into(),
+        solo: Arc::new(|_| "generic@2/standard".into()),
+        none_chosen: false,
         pair: Arc::new(|_, _| crate::PairProfile {
             label: "generic@2/standard".into(),
             sidekick_effort: Effort::Medium,
@@ -1870,6 +1871,7 @@ async fn the_task_panel_shows_each_tasks_own_model() {
     .await;
     sup.change_sidekick(fusor_supervisor::SidekickChange {
         model: model(LEAD),
+        lead: model(LEAD),
         provider: None,
         effort: Effort::Medium,
         cache_intent: CacheIntent::Long,
