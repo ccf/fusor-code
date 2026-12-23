@@ -100,34 +100,29 @@ jobs:
           FUSOR_VERSION=0.1.0 FUSOR_INSTALL_DIR="$RUNNER_TEMP/fusor-bin" sh install.sh
           "$RUNNER_TEMP/fusor-bin/fusor" --version | grep -F 'fusor 0.1.0 '
 
-  check:
-    # The name is a required status check on main, so it stays the same whichever machine
-    # runs the Linux leg.
-    name: check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The repository variable CI_RUNNER_LINUX names a self-hosted runner class, for
-          # example `superci/cpu=16`. Unset, the job runs on GitHub's runner. Delete the
-          # variable to fall back; the next run uses the change.
-          - os: ubuntu-24.04
-            runner: ${{ inputs.linux_runner || vars.CI_RUNNER_LINUX || 'ubuntu-24.04' }}
-          - os: macos-latest
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
+  linux:
+    # The names of this job and of `macos` below are required status checks on main, so they
+    # stay the same whichever machines do the work.
+    name: check (ubuntu-24.04)
+    # The repository variable CI_RUNNER_LINUX names a self-hosted runner class, for example
+    # `superci/cpu=16`. Unset, the job runs on GitHub's runner, which is free for a public
+    # repository. The next run uses a change.
+    runs-on: ${{ inputs.linux_runner || vars.CI_RUNNER_LINUX || 'ubuntu-24.04' }}
     needs: changes
     env:
-      # FULL: the whole suite. PROSE: a change to prose only, for which the Linux leg runs
-      # just the tests that read prose files, and the macOS leg runs nothing.
+      # FULL: the whole suite. PROSE: a change to prose only, for which this job runs just
+      # the tests that read prose files, and the macOS jobs run nothing.
       FULL: ${{ needs.changes.outputs.code }}
-      PROSE: ${{ needs.changes.outputs.code != 'true' && matrix.os == 'ubuntu-24.04' }}
-    steps:
+      PROSE: ${{ needs.changes.outputs.code != 'true' }}
+      # One share of the tests, or all of them. LINTS: lints and what else runs only once.
+      SHARE: ""
+      LINTS: "true"
+    steps: &check
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Scope
-        run: echo "full suite=$FULL, prose tests only=$PROSE"
+        run: echo "full suite=$FULL, prose tests only=$PROSE, share=${SHARE:-all}"
       - name: Terminal-Bench adapter
         if: env.FULL == 'true' && runner.os == 'Linux'
         run: |
@@ -165,7 +160,7 @@ jobs:
       - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         if: (env.FULL == 'true' || env.PROSE == 'true')
       - uses: taiki-e/install-action@0abfcd587b70a713fdaa7fb502c885e2112acb15 # v2.75.7
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' && env.LINTS == 'true'
         with:
           tool: cargo-deny
       # Some tests read prose files: the README's startup picture must end on the chat's
@@ -190,21 +185,33 @@ jobs:
             exit 1
           fi
       - name: Format
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' && env.LINTS == 'true'
         run: cargo fmt --all --check
       - name: Clippy
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' && env.LINTS == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (terminal rig)
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' && env.LINTS == 'true'
         run: >-
           cargo clippy --locked -p fusor-tui -p fusor-code
           --features fusor-tui/test-rig,fusor-code/test-rig --all-targets -- -D warnings
       - name: Test
         if: env.FULL == 'true'
-        run: cargo test --locked --workspace
+        shell: bash
+        run: |
+          if [ -z "$SHARE" ]; then
+            cargo test --locked --workspace
+            exit
+          fi
+          targets="$(python3 .github/test-share.py "$SHARE")"
+          echo "$targets"
+          # shellcheck disable=SC2086 # one flag for each word
+          cargo test --locked --workspace $targets
+          if [ "$LINTS" = true ]; then
+            cargo test --locked --workspace --doc
+          fi
       - name: Plan launches
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' && env.LINTS == 'true'
         shell: bash
         run: |
           log="$RUNNER_TEMP/plan-launches.log"
@@ -214,7 +221,7 @@ jobs:
             grep -Fqx "test signin::plan_process_$case ... ok" "$log"
           done
       - name: Terminal rig
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' && env.LINTS == 'true'
         run: cargo test --locked -p fusor-tui --features test-rig --test terminal
       # Task 32 (Ruling S26): the cgroup tests on the real path. Where the Test step's runner
       # cannot make a cgroup they skip there; this step makes one, hands it to the runner user
@@ -246,10 +253,38 @@ jobs:
             a_task_cgroup_with_a_member_survives_cleanup 2>&1 | tee "$RUNNER_TEMP/cleanup.log"
           grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/cleanup.log"
       - name: Dependency checks
-        if: env.FULL == 'true'
+        if: env.FULL == 'true' && env.LINTS == 'true'
         # As intended, a newly published advisory fails every open pull request
         # until it is fixed or ignored in deny.toml with a reason.
         run: cargo deny check
       - name: Disk left
         if: always()
         run: df -h / || true
+
+  macos-share:
+    name: macos (${{ matrix.share }}/3)
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3]
+    runs-on: macos-latest
+    needs: changes
+    env:
+      FULL: ${{ needs.changes.outputs.code }}
+      PROSE: "false"
+      SHARE: ${{ matrix.share }}/3
+      LINTS: ${{ matrix.share == 1 }}
+    steps: *check
+
+  macos:
+    name: check (macos-latest)
+    runs-on: ubuntu-24.04
+    needs: macos-share
+    # A skipped required check counts as passed, so this always runs and looks.
+    if: always()
+    steps:
+      - env:
+          RESULT: ${{ needs.macos-share.result }}
+        run: |
+          echo "macOS shares: $RESULT"
+          [ "$RESULT" = success ]
