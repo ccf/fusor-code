@@ -63,7 +63,10 @@ pub use crate::ask::{shown_rule, shown_rule_noting, shown_safely};
 pub use crate::banner::{Banner, true_colour};
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
-pub use crate::models::{name as model_name, sent_to};
+pub use crate::models::{
+    Choice as ModelChoice, FirstAnswer, FirstCritic, FirstModels, FirstPicks, FirstRole,
+    FirstScreen, Refusal, first_models, name as model_name, sent_to,
+};
 use crate::panel::Watcher;
 pub use crate::quit::PendingWork;
 #[cfg(test)]
@@ -224,6 +227,8 @@ pub struct FirstRun {
     pub notes: Vec<String>,
     /// Notices from a policy rebuild after the chat opens.
     pub told: Option<mpsc::UnboundedReceiver<String>>,
+    /// The effort picked on the model screen, which `/model save` keeps as one set in chat.
+    pub chosen_effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1010,7 +1015,7 @@ impl<B: Backend + Clone> Chat<B> {
             plan_hooks,
             switch: session.model_switch(),
             effort: session.effort_switch(),
-            chosen_effort: None,
+            chosen_effort: first_run.chosen_effort,
             access: session.access_switch(),
             openai_key: None,
             providers,

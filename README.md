@@ -65,7 +65,8 @@ Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, wi
   quote what it finds, even without Git.
 - **Changes you can hold and undo.** The sidekick makes edits in a private copy. You can
   hold or revert what lands.
-- **One command to start.** `fusor` offers the pairs you can run and shows their prices.
+- **One command to start.** `fusor` shows the models you can run, their list prices and who
+  pays, and suggests a set.
 - **Your Claude Code setup carries over.** Fusor keeps reading your instructions
   and permissions in place. You can [bring your defaults across once](#coming-from-claude-code).
 - **Cost per model, waste included.** `fusor stats last` shows metered costs and what
@@ -86,9 +87,9 @@ fusor
 Answer the folder trust question if it appears. With no key or usable sign-in,
 Fusor marks **Continue with ChatGPT** first unless a setting blocks it. Wait
 for a quiet second, then press Enter to sign in, or use ↑ ↓ or a number and
-Enter to choose one provider's key. With a pair available and either default
-unset, you can save both models or choose **Not now**. The chat opens in
-the same terminal.
+Enter to choose one provider's key. With either default unset, one screen then
+[shows the models you can use](docs/setup.md#choosing-default-models) and marks a
+suggestion. Enter saves it. The chat opens in the same terminal.
 
 ## How it works
 
@@ -189,8 +190,8 @@ Fusor recommends a pair.
 | OpenRouter, without both direct providers | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-With only an OpenAI key and no lead named, chat offers GPT-6.3 Astra with GPT-6.1
-Terra, or GPT-6 Luna alone.
+With only OpenAI access and no lead named, chat suggests GPT-6.3 Astra with GPT-6.1
+Terra and waits for your answer.
 For either role you can name GPT-6.3 Astra (`astra`), GPT-6.2 Sol (`sol`),
 GPT-6.1 Terra (`terra`) or GPT-6 Luna (`luna`). Run `fusor --model astra --no-delegate`
 to start Astra alone, or `fusor --model astra --sidekick-model terra` to give it a sidekick.

@@ -12,7 +12,7 @@ use fusor_provider::catalogue::{MODELS, Tier};
 use fusor_provider::models::{same_model, upstream};
 use fusor_secrets::Scanner;
 use fusor_store::LogRecord;
-use fusor_tui::model_name;
+use fusor_tui::{FirstCritic, FirstRole, ModelChoice, Refusal, model_name};
 
 use crate::headless::{
     CriticArgs, CriticControls, CriticDepth, ModelChoices, ModelSource, ProviderKeys,
@@ -98,6 +98,28 @@ pub(crate) struct Refused {
     pub why: String,
 }
 
+impl Refused {
+    /// Only the person's own choice can be replaced by an answer.
+    fn replaceable(&self) -> bool {
+        matches!(
+            self.source,
+            ModelSource::File(Scope::FusorUser, _) | ModelSource::Session
+        )
+    }
+
+    pub fn reason(&self, paths: &ConfigPaths, scanner: &Scanner) -> String {
+        let why = self.model.as_ref().map_or_else(
+            || self.why.clone(),
+            |m| format!("{} {}", model_name(&m.model), self.why),
+        );
+        let (_, file) = model_label(None, &self.source, paths);
+        safe_line(
+            &format!("Critic from {file}: {}.", why.trim_end_matches('.')),
+            scanner,
+        )
+    }
+}
+
 /// Keep the last choice, never the previous payer, depth or round allowance.
 pub(crate) fn recorded(log: &[LogRecord]) -> Option<&str> {
     log.iter().rev().find_map(|r| match &r.event {
@@ -107,7 +129,7 @@ pub(crate) fn recorded(log: &[LogRecord]) -> Option<&str> {
 }
 
 /// One usable route per row, in catalogue order. Within a row try direct first.
-fn alternatives<'a>(
+pub(crate) fn alternatives<'a>(
     lead: &'a ModelRef,
     check: &'a impl Fn(&ModelRef) -> Result<(), String>,
 ) -> impl Iterator<Item = ModelRef> + 'a {
@@ -151,6 +173,55 @@ pub(crate) fn explain(lead: &ModelRef, chosen: Option<&ModelRef>) -> String {
         vendor(model),
         vendor(lead)
     )
+}
+
+/// The critic that a launch led by one model would start with, for the model screen.
+pub(crate) fn beside(
+    chosen: Result<(RoleChoice, bool), Refused>,
+    skipped: &[String],
+    paths: &ConfigPaths,
+    scanner: &Scanner,
+) -> FirstCritic {
+    let skipped = skipped.iter();
+    let skipped = skipped.map(|s| safe_line(&format!("Critic not used: {s}"), scanner));
+    let mut notes: Vec<_> = skipped.collect();
+    let by = |source: &ModelSource| safe_line(&model_label(None, source, paths).1, scanner);
+    let (choice, by, refusal) = match chosen {
+        Ok((choice, _)) if choice.source == ModelSource::Default => {
+            let role = FirstRole::Free(ModelChoice::None);
+            return FirstCritic {
+                role,
+                refusal: None,
+                notes,
+            };
+        }
+        Ok((choice, automatic)) => {
+            let model = choice.model.map(|m| ModelChoice::Model(m.model));
+            let named = if automatic {
+                ModelChoice::Auto
+            } else {
+                model.unwrap_or(ModelChoice::None)
+            };
+            (named, by(&choice.source), None)
+        }
+        Err(refused) => {
+            let refusal = if refused.replaceable() {
+                let reason = refused.reason(paths, scanner);
+                notes.push(format!("{reason} Fusor asks for another one next."));
+                Refusal::Asks
+            } else {
+                Refusal::Stops
+            };
+            let by = by(&refused.source);
+            let model = refused.model.map(|m| ModelChoice::Model(m.model));
+            (model.unwrap_or(ModelChoice::Open), by, Some(refusal))
+        }
+    };
+    FirstCritic {
+        role: FirstRole::Set { choice, by },
+        refusal,
+        notes,
+    }
 }
 
 fn resolved(model: ModelRef) -> ResolvedModel {
@@ -247,21 +318,9 @@ impl Interactive<'_> {
         notes.extend(skipped.iter().map(|s| safe_line(s, scanner)));
         let (model, source, automatic) = match result {
             Ok((choice, automatic)) => (choice.model, choice.source, automatic),
-            Err(Refused { source, model, why }) => {
-                let why = model.map_or_else(
-                    || why.clone(),
-                    |m| format!("{} {why}", model_name(&m.model)),
-                );
-                let (_, file) = model_label(None, &source, &self.launch.paths);
-                let reason = safe_line(
-                    &format!("Critic from {file}: {}.", why.trim_end_matches('.')),
-                    scanner,
-                );
-                let replaceable = matches!(
-                    source,
-                    ModelSource::File(Scope::FusorUser, _) | ModelSource::Session
-                );
-                let Some(io) = io.filter(|_| self.draws && replaceable) else {
+            Err(refused) => {
+                let reason = refused.reason(&self.launch.paths, scanner);
+                let Some(io) = io.filter(|_| self.draws && refused.replaceable()) else {
                     return Err(reason);
                 };
                 let replacements = alternatives(lead, &check).collect();

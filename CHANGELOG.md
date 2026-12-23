@@ -7,6 +7,14 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
+- A new chat with no saved lead or sidekick opens with the `/model` screen: the
+  lead, sidekick and critic side by side, with list prices and an effort scale. It
+  opens with a suggestion marked, and names where each model sends code and who
+  pays. Enter saves your picks to `~/.fusor/settings.json` and starts the chat. `s`
+  uses them for this run only. Esc starts the chat as it is, or quits if it has no
+  lead to start with. It replaces the list of pairs and its **Not now** row, the
+  question about a new destination, and the question that offered GPT-6 Luna alone.
+  That question could also ask for an Anthropic key. Run `fusor setup` to add one.
 - Change the sidekick in a running chat, with `/model sidekick NAME` or from the
   Sidekick column of `/model`. Its next attempt uses the new model, and an attempt
   already running finishes on its own. Fusor asks first if code would go somewhere
@@ -81,14 +89,15 @@ Entries are written for people who use Fusor or script against it.
   While it does, a session last on another provider, or another upstream
   vendor on OpenRouter, cannot be resumed. That includes a session you moved
   there with `/model`.
-- With OpenAI as your only access, by API key or ChatGPT plan, chat now offers
-  GPT-6.3 Astra with GPT-6.1 Terra before GPT-6 Luna alone. You can save the pair
-  for new chats. Nothing runs until you answer, and `-p` still needs a named model
-  or a saved one.
+- With OpenAI as your only access, by API key or ChatGPT plan, chat now suggests
+  GPT-6.3 Astra with GPT-6.1 Terra instead of GPT-6 Luna alone. Nothing runs until
+  you answer, and `-p` still needs a named model or a saved one.
 - If you have an Anthropic key and a ChatGPT plan without GPT-6 Luna, a new chat
-  says so and offers GPT-6.1 Terra as the sidekick when the plan lists it.
-  Until you choose it, the lead works alone. Fusor does not replace the missing
-  model with one that an API key pays for.
+  says so and suggests GPT-6.1 Terra as the sidekick, or none when the plan lacks
+  Terra too. Until you choose, the lead works alone. Fusor does not replace the
+  missing model with one that an API key pays for.
+- After you replace a saved model that cannot run, chat starts at once. It used to
+  ask about defaults as well.
 
 ### Fixed
 

@@ -47,8 +47,8 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 | 10. Shared effort and `/effort` | Done | `/effort` and the scale, `tui/effort.rs` and `tui/models/board.rs`. The session reads `EffortSwitch` for each request, `agent/session.rs` |
 | 11a. Status and typed sidekick | Done | `/model sidekick NAME`, `tui/sidekick.rs`. `/status`, `/cost` and the status line read the supervisor |
 | 11b. Typed pair, one warning | Done | `/model A+B`, and one question for up to three roles, `tui/commands.rs` (`change`, `answer`) |
-| 12. The shared picker | In chat | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns |
-| 13a. First run | Not started | A single list of pairs, `code/defaults.rs:309` and `:336` |
+| 12. The shared picker | Done | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns. A new chat opens with the same board, `tui/models/first.rs`, in the loop of `tui/ask.rs` |
+| 13a. First run | Done | `ask_models` in `code/defaults.rs`, called from `with_defaults` and from `settle` in `code/launch_plan.rs` |
 | 13b. Setup | Not started | Typed names at a prompt, `code/setup.rs:1072-1079` |
 | 14a. Open from chat | Done | `/model`, `/model critic`, `/model sidekick`, `/effort` and `/model save` ship, with both places to save |
 | 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, sidekick or None, and critic from the log. The effort is resolved afresh |

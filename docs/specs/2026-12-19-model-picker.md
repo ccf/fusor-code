@@ -321,19 +321,20 @@ at a time and a way to divide one budget among streams. There is no design yet.
 
 ```text
 Choose models · List rates in USD per million tokens, input/output
-Enter saves to ~/.fusor/settings.json and uses these choices.
+Enter saves your picks to ~/.fusor/settings.json. s uses them for this run only.
 
-Lead                                      Sidekick
-   Fable 5.2      $8/$40       no key        Sonnet 5.5     $2/$10       no key
-❯✓ GPT-6.3 Astra  $8/$40                   ✓ GPT-6.1 Terra  $1/$5
-   Opus 5.5       $4/$20       no key        Haiku 5.5      $0.10/$0.50  no key
-   GPT-6.2 Sol    $2/$10                     GPT-6 Luna     $0.10/$0.50
-                                             None, lead works alone
+Lead                          Sidekick                 Critic
+   Fable 5.2     no key          Sonnet 5.5             ✓ None
+❯✓ GPT-6.3 Astra $8/$40        ✓ GPT-6.1 Terra            Auto
+   Opus 5.5      no key          Haiku 5.5                Fable 5.2
+   GPT-6.2 Sol   $2/$10          GPT-6 Luna               GPT-6.3 Astra
+                                 None                     Opus 5.5
+                                                          GPT-6.2 Sol
 
 Effort     low ───── [medium] ───── high
-Lead and sidekick · OpenAI API key · openai:gpt-6.3-astra
-
-↑↓ move · ←→ column · Tab next · Space pick · Enter save · Esc quit
+Sends code to OpenAI, your API key: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra
+openai:gpt-6.3-astra · OpenAI, your API key
+↑↓ move · Tab next · Space pick · Enter save · s just once · Esc quit
 ```
 
 **96 columns.** In chat, once the effort scale has shipped. The person has marked Astra as critic.
@@ -389,6 +390,7 @@ payer and destination before it can take an answer.
 | Tab, Shift+Tab | Cycle through Lead, Sidekick, Critic when present, and Effort, forwards or backwards |
 | Space | Mark the focused model or None. On the scale explicitly choose the marked stop. With none marked use an arrow first |
 | Enter | Confirm the marked choices together, after any warning. In chat they last for this chat and `/model save` keeps them. On first run, save and use them. In setup, save only |
+| `s` | On first run, use the marked choices for this run and save nothing |
 | Esc | Discard the draft. In a warning return to the draft. From a typed warning keep the current choices |
 | Ctrl+C | Keep the usual interrupt. Never confirm or save |
 

@@ -170,9 +170,9 @@ Run fusor to start.
 ```
 
 If you copy the settings URL, stop at `usage`. A plan alone gives no
-default pair. With no named lead, Fusor offers GPT-6.3 Astra with GPT-6.1
+default pair. With no named lead, Fusor suggests GPT-6.3 Astra with GPT-6.1
 Terra, or [what your plan lists](#choosing-default-models), and waits for
-your answer. You can also add an Anthropic key to get a choice of pairs.
+your answer. To use Claude models too, add an Anthropic key with `fusor setup`.
 The prices shown are list rates per million input and output tokens.
 Plan turns use your allowance and any credits you authorised in ChatGPT.
 They do not count towards a dollar budget. For an unattended run, pass
@@ -279,9 +279,7 @@ With a split index, Git can still update the modification time of
 If your personal lead needs a missing key, has no price, or uses a provider
 this build doesn't support, Fusor normally asks what to run. Each option
 shows where your code goes and the rates per million input and output tokens.
-With only an OpenAI key and no named lead, you can choose GPT-6.3 Astra with
-GPT-6.1 Terra, choose GPT-6 Luna alone or enter an Anthropic key. No row
-starts marked. Use ↑ or ↓ or a number to mark a row, then press Enter. Esc
+No row starts marked. Use ↑ or ↓ or a number to mark a row, then press Enter. Esc
 and Ctrl+C here quit with code 2.
 
 Choosing models here leaves your saved defaults unchanged. The choice lasts
@@ -715,39 +713,84 @@ unused names by file.
 
 ## Choosing default models
 
-When your personal `~/.fusor/settings.json` leaves a role unset, a new chat
-can offer the pairs your keys and plan can run. Either `model` or `lead.model`
-counts as a saved lead. A `sidekick.model` of `"none"` starts a solo chat
-without asking you to choose a pair.
-
-Each row shows the lead and sidekick, their list prices per million input
-and output tokens, and where your code goes, including the upstream vendors
-on OpenRouter. The recommended pair comes first. When you have
+When your personal `~/.fusor/settings.json` leaves the lead or the sidekick
+unset, a new chat opens with one screen for its models. Either `model` or
+`lead.model` counts as a saved lead. A `sidekick.model` of `"none"` starts a solo
+chat without the screen. When you have
 [Claude Code suggestions](#claude-code-settings), you review those defaults
-and choose the two roles separately instead.
+and choose the two roles there instead.
 
-Use ↑ or ↓ or a number to move the mark. Enter saves both models and uses
-them for this session. If the pair adds a destination, Fusor asks you to
-confirm first. Choose **Back** or press Esc there to return to the list.
-On the list, **Not now** or Esc keeps the current models and leaves the
-choice for next time. Ctrl+C exits with code 130 without saving a pair.
+With only an OpenAI key it looks like this:
 
-Even if the lead works alone here, you can save a pair for later.
+```text
+Choose models · List rates in USD per million tokens, input/output
+Enter saves your picks to ~/.fusor/settings.json. s uses them for this run only.
 
-Fusor skips the question if managed policy, a model flag, `--settings` or
-either repository Fusor file chooses a role. It also skips the question
-when no pair can run, on resume, after `/clear` and in print mode (`-p`).
-It is asked only on a terminal that can draw it: not when the error output
-is redirected, and not when `TERM` is unset, empty or `dumb`. There the chat
-starts with the pair your keys give. On such a terminal the
-question about a lead or required sidekick that cannot run is skipped too.
-Fusor prints the reason in one line and exits with code 2.
+Lead                          Sidekick                 Critic
+   Fable 5.2     no key          Sonnet 5.5             ✓ None
+❯✓ GPT-6.3 Astra $8/$40        ✓ GPT-6.1 Terra            Auto
+   Opus 5.5      no key          Haiku 5.5                Fable 5.2
+   GPT-6.2 Sol   $2/$10          GPT-6 Luna               GPT-6.3 Astra
+                                 None                     Opus 5.5
+                                                          GPT-6.2 Sol
 
-With OpenAI as your only access, Fusor has no default pair. It first asks what
-to use for this session and suggests GPT-6.3 Astra with GPT-6.1 Terra. Choose
-that pair and Fusor then offers to save it for new chats. GPT-6 Luna alone
-costs less. To make it your default, set `lead.model` to `openai:gpt-6-luna`
-in `~/.fusor/settings.json`. For a script, name the models, as in
+Effort     low ───── [medium] ───── high
+Sends code to OpenAI, your API key: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra
+openai:gpt-6.3-astra · OpenAI, your API key
+↑↓ move · Tab next · Space pick · Enter save · s just once · Esc quit
+```
+
+A ✓ marks the model each role will use, and the screen opens with a suggestion
+marked. Move with the arrow keys and Tab, and press Space to mark another model.
+You can start with one, two or three models. A dim row cannot run. Move to it to
+see why: it has no key or no price, your plan does not list it, or Fusor could not
+read your plan's list.
+
+The lines under the effort scale name every place the marked models send code to,
+including the upstream vendor on OpenRouter, and who pays there. Enter and `s`
+accept those places. They work only once the whole of those lines has been on
+screen for a moment.
+
+| Key | What it does |
+|---|---|
+| Enter | Saves the marked lead and sidekick to `~/.fusor/settings.json` and starts the chat with them |
+| `s` | Starts the chat with the marked models and saves nothing. They last through `/clear`, and Fusor asks again next time |
+| Esc | Starts the chat with the models it would use anyway, or quits with code 2 when it has no lead to start with. The last row says which |
+| Ctrl+C | Quits with code 130 and saves nothing |
+
+A critic is saved only if you press Space in its column, and an effort only if you
+choose a stop on the scale. A role, critic or effort that a file or a flag has
+already set is there to read, with its source. Enter never replaces it. It also
+saves nothing if the file has gained another value for one of your picks since the
+launch read it. A saved `default` or `opusplan` names no model, so Enter can replace it.
+
+If the sidekick in your personal file cannot run, the file keeps it. You can pick
+another one on the screen for this run.
+
+A model cannot review its own work, so a critic that is already set can clash with the
+lead you mark:
+
+- A critic from the repository's Fusor files is not used beside that lead. The screen says so.
+- For a critic from your personal file, Fusor asks for another one after the screen.
+- A critic from `--critic-model`, `--settings` or managed policy stays, and its model cannot
+  be marked as the lead. If no lead can start with it, Fusor prints the reason and exits
+  with code 2 without opening the screen.
+
+Where the lead works alone, for example without Git history or with this folder's
+files left out, the screen says so. You can still save a sidekick for other chats, and
+the screen shows where that one would send code on a line of its own.
+
+Fusor skips the screen if managed policy, a model flag, `--settings` or
+either repository Fusor file chooses a role. It also skips it on resume, after
+`/clear` and in print mode (`-p`). It opens only on a terminal that can draw it:
+not when the error output is redirected, and not when `TERM` is unset, empty or
+`dumb`. There the chat starts with the pair your keys give. With no such pair, or
+with a lead or required sidekick that cannot run, Fusor prints the reason in one
+line and exits with code 2. A window under 40 columns wide, or too short to show
+the places and payers, asks you to enlarge it. Until then only Esc and Ctrl+C work.
+
+With OpenAI as your only access, Fusor has no default pair. The screen then opens
+in every new chat until you save or name a lead. For a script, name the models, as in
 `fusor -p "..." --model astra --sidekick-model terra`.
 
 A ChatGPT plan may not list every model. Fusor checks its list before it
@@ -758,12 +801,13 @@ suggests anything.
 | No Astra | GPT-6.2 Sol as the lead |
 | No Terra | GPT-6 Luna as the sidekick, or none if Luna is missing too |
 | Only Terra or Luna | That model as the lead, with no sidekick. Terra comes first |
-| No Luna, and you have an Anthropic key | Opus 5.5 with Terra. If Terra is missing too, Opus starts alone and Fusor says why. A lead you saved stays |
-| The list cannot be read | No model on the plan. Fusor shows the reason |
+| No Luna, and you have an Anthropic key | Opus 5.5 with Terra, or alone if Terra is missing too. A lead you saved stays |
+| The list cannot be read | No model on the plan. Fusor shows the reason. With an Anthropic key the lead starts alone |
 
 An API key never pays for a suggestion that replaces a model your plan lacks.
-You can still choose another row that uses a key. Each row shows where your
-code goes.
+You can still mark another row that uses a key. If you have an Anthropic key and
+your plan has no Luna, the lead works alone until you choose. Fusor says why, also
+when a flag or a settings file names the lead.
 
 The chat and `fusor setup` both keep other settings and the file's existing
 permissions. They replace the file in one rename and never write through
@@ -771,8 +815,8 @@ a link into Claude Code's settings. A link that names no file is replaced by a
 new file. A new file gets mode 0600 in a directory created with mode 0700.
 The file is rewritten as plain JSON: its keys keep their values and their
 order, but not their spacing, a key written twice is kept once,
-and a number too large to hold exactly is rewritten. If `lead` or `sidekick`
-is there and is not an object, nothing is written and Fusor says which one,
+and a number too large to hold exactly is rewritten. If `lead`, `sidekick` or
+`critic` is there and is not an object, nothing is written and Fusor says which one,
 for example `Not saved: lead in ~/.fusor/settings.json is not an object.`
 If saving fails, the chat still uses your choice and tells you why it
 couldn't save it. Set `FUSOR_HOME` to use a directory other than `~/.fusor`.

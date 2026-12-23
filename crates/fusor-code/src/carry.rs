@@ -1377,6 +1377,7 @@ pub(crate) fn error(e: NotSaved) -> String {
     match e {
         NotSaved::NotAnObject(p) => format!("{} is not a JSON object", p.display()),
         NotSaved::KeyNotAnObject(p, k) => format!("{k} in {} is not an object", p.display()),
+        NotSaved::Taken(p, k) => format!("{} already sets {k}", p.display()),
         NotSaved::Io(p, e) => format!("{}: {e}", p.display()),
     }
 }

@@ -49,6 +49,43 @@ pub(crate) fn fixed(source: &ModelSource, process: &Process) -> Option<String> {
         .then(|| model_label(None, source, &process.paths).1)
 }
 
+/// Who pays for a model, or what it lacks: a price, a key or a place on the plan. `key` is
+/// whether OpenAI requests moved from the plan to the person's API key.
+pub(crate) fn usable(
+    model: &ModelRef,
+    prices: &Result<PriceTable, String>,
+    available: &BTreeSet<ProviderId>,
+    selection: &Selection,
+    key: bool,
+) -> Result<Access, Unusable> {
+    let no = |mark, why: String| Err(Unusable { mark, why });
+    if let Err(why) = check_candidate(model, prices, available) {
+        let priced = prices.as_ref().is_ok_and(|p| p.lookup_ref(model).is_some());
+        return if model.provider == ProviderId::Local {
+            no("unavailable", why)
+        } else if !priced {
+            no(
+                "no price",
+                format!("{why}. Add it to ~/.fusor/prices.json first"),
+            )
+        } else {
+            no("no key", format!("{why}. Add one with fusor setup"))
+        };
+    }
+    if key && model.provider == ProviderId::OpenAi {
+        return Ok(Access::Metered);
+    }
+    if let Err(why) = check_plan(selection, model) {
+        let mark = if selection.plan_omits(model) {
+            "not on plan"
+        } else {
+            "unavailable"
+        };
+        return no(mark, why);
+    }
+    Ok(selection.payer(model.provider))
+}
+
 impl ChatRoles {
     fn safe(&self, text: &str) -> String {
         safe_line(text, &self.scanner)
@@ -56,35 +93,7 @@ impl ChatRoles {
 
     /// `key` is whether the person moved OpenAI to their API key in this chat.
     fn usable(&self, model: &ModelRef, key: bool) -> Result<Access, Unusable> {
-        let no = |mark, why: String| Err(Unusable { mark, why });
-        if let Err(why) = check_candidate(model, &self.prices, &self.available) {
-            let priced = self
-                .prices
-                .as_ref()
-                .is_ok_and(|p| p.lookup_ref(model).is_some());
-            return if model.provider == ProviderId::Local {
-                no("unavailable", why)
-            } else if !priced {
-                no(
-                    "no price",
-                    format!("{why}. Add it to ~/.fusor/prices.json first"),
-                )
-            } else {
-                no("no key", format!("{why}. Add one with fusor setup"))
-            };
-        }
-        if key && model.provider == ProviderId::OpenAi {
-            return Ok(Access::Metered);
-        }
-        if let Err(why) = check_plan(&self.selection, model) {
-            let mark = if self.selection.plan_omits(model) {
-                "not on plan"
-            } else {
-                "unavailable"
-            };
-            return no(mark, why);
-        }
-        Ok(self.selection.payer(model.provider))
+        usable(model, &self.prices, &self.available, &self.selection, key)
     }
 
     /// `leaving` still leads until a change that waits.

@@ -58,7 +58,7 @@ use crate::stats::Summary;
 use crate::{exit, first_run, output};
 
 /// A resolved role model, including any context-window request.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedModel {
     /// The model at its provider, the id in full.
     pub model: ModelRef,
@@ -216,7 +216,7 @@ pub(crate) fn choose_from<'a, E: Display>(
         let Some(file) = source.folder() else {
             return resolve(Some(value), source.clone()).map_err(|e| (source, e));
         };
-        // The defaults question deliberately ignores every folder file.
+        // Without a check only the person's own files count.
         let Some(check) = check else { continue };
         let (name, why) = match resolve(Some(value), source) {
             Ok(choice) => {
@@ -363,7 +363,7 @@ impl ModelChoices<'_> {
     }
 
     /// Resolve the lead first, then only an active sidekick. With no folder
-    /// check, resolve personal defaults for the defaults question.
+    /// check, resolve the person's own defaults.
     pub fn choose_models(
         &self,
         delegate: bool,
@@ -568,7 +568,7 @@ pub(crate) enum CriticDepth {
 pub(crate) struct CriticArgs<const GLOBAL: bool = false> {
     /// Choose a critic by alias, provider:model, auto or none (default).
     #[arg(long, global = GLOBAL, value_name = "ID")]
-    critic_model: Option<String>,
+    pub(crate) critic_model: Option<String>,
     /// Use diff to review only the goal and redacted diff. The default context depth adds surrounding code, commands, eligible output and the draft.
     #[arg(long, global = GLOBAL, value_enum)]
     critic_depth: Option<CriticDepth>,

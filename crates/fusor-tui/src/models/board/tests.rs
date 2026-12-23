@@ -203,7 +203,8 @@ async fn every_width_and_height_keeps_the_focused_name_and_the_keys() {
                 for width in 24..=100u16 {
                     for height in PICKER_FLOOR..=PICKER_CAP {
                         let (w, h) = (usize::from(width.min(96)), usize::from(height));
-                        let lines = board.lines(&columns, &scale, w, h, Default::default());
+                        let lines =
+                            board.lines(&columns, &scale, vec![], (w, h), Default::default());
                         let lines: Vec<_> = lines.iter().map(ToString::to_string).collect();
                         let case = format!("{role:?} {} {width}x{height}", row.name);
                         assert!(lines.len() <= h, "{case} {lines:#?}");

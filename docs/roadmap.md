@@ -101,8 +101,8 @@ tool definitions on demand.
 - **[Personal instructions][first].** Set preferences for both models across projects
   in `~/.fusor/FUSOR.md`. List loaded files with `/instructions` and edit yours
   with `fusor config instructions`.
-- **[First-run picker][defaults].** Put the choice of models and effort on
-  one screen in a new chat and in `fusor setup`. Keep the existing review of
+- **[The model screen in setup][defaults].** Use the screen that a new chat opens with
+  in `fusor setup` too. Keep the existing review of
   [Claude Code defaults](setup.md#claude-code-settings), including
   [attribution opt-outs](setup.md#attribution), during the one-time import.
 - **[Project instructions][first].** In a trusted folder, fall back to `AGENTS.md`

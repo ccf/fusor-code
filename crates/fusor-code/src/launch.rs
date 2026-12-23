@@ -670,16 +670,19 @@ pub(crate) fn flag_mode(args: &RunArgs) -> Result<Option<PermissionMode>, u8> {
 }
 
 /// What a sidekick runs with beside a lead, at launch and for a change in chat. An effort the
-/// person set wins over the pair's profile.
-fn pair_profiles(settings: &MergedSettings, level: LevelName) -> fusor_tui::PairOf {
+/// person set wins over the pair's profile, and `picked` is one chosen before this chat.
+fn pair_profiles(
+    settings: &MergedSettings,
+    level: LevelName,
+    picked: Option<Effort>,
+) -> fusor_tui::PairOf {
     let settings = settings.clone();
     Arc::new(move |lead, sidekick| {
         let profile = profile::for_pairing(lead, sidekick);
         fusor_tui::PairProfile {
             label: profile.label(level),
-            sidekick_effort: settings
-                .sidekick_effort()
-                .map_or(profile.level(level).sidekick_effort, |s| s.value),
+            sidekick_effort: with_flag(settings.sidekick_effort(), picked)
+                .unwrap_or(profile.level(level).sidekick_effort),
             cache_intent: cache_intent(&settings, sidekick, false),
         }
     })
@@ -1344,17 +1347,31 @@ async fn assemble(
         result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
     let mut solo_note: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
+    // What the model screen settled beside the lead and the sidekick.
+    let (mut picked_critic, mut picked_effort) = (None, None);
     let mut models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
-        let (models, note) = crate::launch_plan::with_defaults(
+        let settled = crate::launch_plan::with_defaults(
             asker,
             ctx,
             &mut access,
             plan_for,
-            first_chat && !carried && can_save && alias_failure.is_none(),
+            crate::launch_plan::First {
+                chat: first_chat && !carried && can_save && alias_failure.is_none(),
+                critic: &args.critic,
+                refused_alias: &|name| proposal.refused_alias(name),
+                effort: args.effort.map(Effort::from),
+                level: args.level,
+                no_delegate: args.no_delegate,
+            },
         )
         .await?;
-        solo_note = note.map(|(status, line)| (status.into(), line.into()));
-        models
+        solo_note = settled
+            .note
+            .map(|(status, line)| (status.into(), line.into()));
+        picked_critic = settled.critic;
+        picked_effort = settled.effort;
+        left_out.extend(settled.said);
+        settled.models
     } else {
         use crate::launch_plan::Plan;
         let planned = plan_for(&access.0)?;
@@ -1507,7 +1524,7 @@ async fn assemble(
     let critic = ctx
         .critic(
             &model,
-            (&args.critic, recorded_critic),
+            (&args.critic, recorded_critic.or(picked_critic.as_deref())),
             (&keys, &scanner),
             |name| proposal.refused_alias(name),
             asker.as_mut(),
@@ -1536,9 +1553,9 @@ async fn assemble(
         &selection.available(&keys),
     );
     let level = profile.level(level_name);
-    let effort = with_flag(settings.lead_effort(), args.effort.map(Effort::from))
-        .unwrap_or(level.lead_effort);
-    let pair = pair_profiles(&settings, level_name);
+    let asked = args.effort.map(Effort::from).or(picked_effort);
+    let effort = with_flag(settings.lead_effort(), asked).unwrap_or(level.lead_effort);
+    let pair = pair_profiles(&settings, level_name, picked_effort);
     let solo: fusor_tui::SoloOf = {
         let (settings, available) = (settings.clone(), selection.available(&keys));
         let flag = args.level;
@@ -2350,6 +2367,7 @@ async fn assemble(
                 first_run.notes.splice(0..0, warning);
             }
             first_run.notes.extend(left_out);
+            first_run.chosen_effort = picked_effort;
             if !print {
                 first_run.notes.extend(plan_notice);
             }
@@ -2875,6 +2893,9 @@ pub(crate) mod tests {
         models: Option<launch_plan::Answered>,
         questions: Vec<Question>,
         answer: Option<usize>,
+        /// The answer to the model screen, as `defaults::tests::pressed` takes it.
+        keys: &'static str,
+        screens: Vec<String>,
         logins: usize,
         reads: usize,
     }
@@ -2890,6 +2911,8 @@ pub(crate) mod tests {
                 models: None,
                 questions: Vec::new(),
                 answer: None,
+                keys: "x",
+                screens: Vec::new(),
                 logins: 0,
                 reads: 0,
             }
@@ -2925,6 +2948,14 @@ pub(crate) mod tests {
                 Some(row) if self.questions.len() == 1 => Answer::Row(row),
                 Some(_) => Answer::Row(0),
             }
+        }
+        async fn pick_models(
+            &mut self,
+            models: fusor_tui::FirstModels<'_>,
+        ) -> fusor_tui::FirstAnswer {
+            let (screen, answer) = crate::defaults::tests::pressed(models, self.keys);
+            self.screens.push(screen);
+            answer
         }
         fn models(&mut self) -> &mut Option<launch_plan::Answered> {
             &mut self.models
@@ -2986,6 +3017,7 @@ pub(crate) mod tests {
         p.env.insert("TERM".into(), "xterm".into());
         let mut io = Screen::new(login);
         io.answer = Some(0);
+        io.keys = "s";
         let result = prepare_access(
             p,
             &args(&[]),
@@ -3179,6 +3211,48 @@ pub(crate) mod tests {
         run.cancel.cancel();
     }
 
+    /// What the model screen settles is what the chat's roles start with, saved or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_critic_and_an_effort_picked_before_the_chat_are_in_force_in_it() {
+        for (answer, saved) in [("!", true), ("s", false)] {
+            let f = Fixture::new();
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            let settings = p.paths.fusor_dir.join("settings.json");
+            let mut io = Screen::new(unexpected_login);
+            io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+            // Auto as the critic, then high.
+            io.keys = if saved { ">>v >u !" } else { ">>v >u s" };
+            let run = prepare_access(
+                p,
+                &args(&[]),
+                LaunchMode::Interactive,
+                None,
+                Some(&mut io),
+                |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(io.screens.len(), 1, "{answer}");
+            assert_eq!(run.cfg.effort, Effort::High);
+            assert_eq!(run.first_run.chosen_effort, Some(Effort::High));
+            let sidekick = run.sidekick().unwrap();
+            let pair = (run.pair)(&run.cfg.model, &sidekick);
+            assert_eq!(pair.sidekick_effort, Effort::High);
+            let sup = run.sup.as_ref().unwrap();
+            assert_eq!(sup.sidekick_effort(), Effort::High);
+            let fusor_tui::CriticChoice::Active(critic) = &run.critic else {
+                panic!("no critic");
+            };
+            assert_eq!(critic.model.model, "claude-fable-5-2");
+            assert_eq!(settings.exists(), saved);
+            let notes = run.first_run.notes.join("\n");
+            assert_eq!(notes.contains("Saved to "), saved, "{notes}");
+            run.cancel.cancel();
+        }
+    }
+
     #[tokio::test]
     async fn a_start_key_rejoins_with_fresh_access_and_cannot_switch_to_a_new_plan() {
         struct AfterKey(bool);
@@ -3212,6 +3286,7 @@ pub(crate) mod tests {
                 let settings = dir.join("settings.json");
                 let mut io = Screen::new(unexpected_login);
                 io.answer = Some(row + 1);
+                io.keys = "!";
                 let result = prepare_access(
                     p,
                     &args(&[]),
@@ -3225,16 +3300,14 @@ pub(crate) mod tests {
                 assert_eq!((io.starts().len(), io.reads, io.logins), (1, 1, 0));
                 if changed {
                     assert_eq!(result.err(), Some(exit::USAGE));
-                    assert_eq!(io.questions.len(), 1);
+                    assert_eq!((io.questions.len(), io.screens.len()), (1, 0));
                     assert!(!settings.exists());
                 } else {
                     let run = result.unwrap();
                     assert_eq!(run.cfg.model.provider, id);
-                    assert_eq!(io.questions.len(), 2);
+                    assert_eq!((io.questions.len(), io.screens.len()), (1, 1));
                     assert!(!run.deps.scanner.unwrap().known_hits(SWITCH_KEY).is_empty());
-                    if id != ProviderId::OpenAi {
-                        fs::remove_file(&settings).unwrap();
-                    }
+                    fs::remove_file(&settings).unwrap();
                 }
                 fs::remove_file(crate::credentials::path(&dir)).unwrap();
                 let p = f.process();

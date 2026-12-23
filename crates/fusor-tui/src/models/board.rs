@@ -1,6 +1,7 @@
 //! The model screen: a column each for the lead, the sidekick and the critic, and one effort
-//! scale under them. It knows only the rows and efforts it is given and what the person has
-//! picked, and nothing of the chat.
+//! scale under them. It knows only the rows and efforts it is given, what the person has
+//! picked and what its owner's keys do. A running chat and the screen before the first chat
+//! both use it.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::{Effort, ModelRef};
@@ -93,17 +94,83 @@ impl From<Role> for Focus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Choice {
+pub enum Choice {
+    /// Nothing yet: no row is marked, and the person has to pick one.
+    Open,
     None,
     Auto,
     Model(ModelRef),
 }
 
+/// Whose screen it is, which decides what its keys do and say.
+pub(super) enum Host {
+    /// Enter uses the picks in a running chat, and a question follows where one is due.
+    Chat,
+    /// Before the first chat Enter takes every marked model, picked or not.
+    First {
+        /// Where Enter saves.
+        file: String,
+        /// Esc starts the chat without an answer. Otherwise it quits.
+        starts: bool,
+    },
+}
+
+impl Host {
+    fn takes_marks(&self) -> bool {
+        matches!(self, Self::First { .. })
+    }
+
+    /// `lead` is whether the cursor is in a lead column that can be changed.
+    fn subtitle(&self, lead: bool, width: usize) -> String {
+        let file = match self {
+            Self::Chat => {
+                let typed = LEAD_SUBTITLES.iter().filter(|_| lead);
+                let typed = typed.copied().find(|form| form.width() <= width);
+                return typed
+                    .unwrap_or_else(|| first_fit(&SUBTITLES, width))
+                    .to_owned();
+            }
+            Self::First { file, .. } => file,
+        };
+        let forms = [
+            format!("Enter saves your picks to {file}. s uses them for this run only."),
+            format!("Enter saves to {file}. s: this run only."),
+            "Enter saves your picks. s: this run only.".to_owned(),
+        ];
+        let fits = forms.iter().position(|form| form.width() <= width);
+        forms[fits.unwrap_or(2)].clone()
+    }
+
+    /// What Enter and Esc do, for the keys' row.
+    fn hints(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Chat => ("Enter use", "Esc cancel"),
+            Self::First { starts: true, .. } => ("Enter save · s just once", "Esc start"),
+            Self::First { starts: false, .. } => ("Enter save · s just once", "Esc quit"),
+        }
+    }
+
+    fn nothing_picked(&self, row: &Row) -> String {
+        let name = &row.name;
+        match self {
+            Self::Chat => {
+                format!("Nothing is picked yet. Space picks {name}, then Enter uses it.")
+            }
+            Self::First { .. } if row.usable => {
+                format!("Enter takes the models marked ✓. Space picks {name}.")
+            }
+            Self::First { .. } => {
+                "Enter takes the models marked ✓. Move to one, then press Enter.".to_owned()
+            }
+        }
+    }
+}
+
 impl Choice {
     /// The name a typed command takes.
-    pub(super) fn typed(&self) -> String {
+    pub fn typed(&self) -> String {
         match self {
-            Self::None => "none".to_owned(),
+            Self::Open | Self::None => "none".to_owned(),
             Self::Auto => "auto".to_owned(),
             Self::Model(model) => model.to_string(),
         }
@@ -155,7 +222,12 @@ impl Column {
     /// The marked row's name, for a line that shows no more of the column.
     fn marked(&self) -> String {
         let row = self.rows.iter().find(|r| r.choice == self.mark);
-        let name = row.map_or("None", |r| &r.name);
+        let none = if self.mark == Choice::Open {
+            "not picked"
+        } else {
+            "None"
+        };
+        let name = row.map_or(none, |r| &r.name);
         match self.waits.filter(|_| self.mark == self.now) {
             Some(when) => format!("{name} ({when})"),
             None => name.to_owned(),
@@ -200,6 +272,7 @@ pub(super) enum Act {
 }
 
 pub(crate) struct Board {
+    host: Host,
     focus: Focus,
     /// The column last visited, which stays the one with prices while the scale has the keys.
     column: Role,
@@ -214,8 +287,13 @@ pub(crate) struct Board {
 
 impl Board {
     pub(crate) fn open(focus: impl Into<Focus>) -> Self {
+        Self::hosted(Host::Chat, focus)
+    }
+
+    pub(super) fn hosted(host: Host, focus: impl Into<Focus>) -> Self {
         let focus = focus.into();
         Self {
+            host,
             focus,
             column: match focus {
                 Focus::Column(role) => role,
@@ -339,19 +417,49 @@ impl Board {
                 self.cursors[at] = Some(row.choice.clone());
                 self.picks[at] = Some(row.choice.clone());
             }
-            KeyCode::Enter if row.usable => {
+            KeyCode::Enter if self.enters(row) => {
                 if row.choice == column.mark {
                     return Act::Close;
                 }
                 // Moving picks nothing, so closing here would look like a change.
-                self.refusal = Some(format!(
-                    "Nothing is picked yet. Space picks {}, then Enter uses it.",
-                    row.name
-                ));
+                self.refusal = Some(self.host.nothing_picked(row));
             }
             _ => {}
         }
         Act::Stay
+    }
+
+    /// Whether Enter does or says something on this row though nothing is picked.
+    fn enters(&self, row: &Row) -> bool {
+        row.usable || self.host.takes_marks()
+    }
+
+    /// The fewest rows that keep `facts` whole, with three rows of the list, the scale and
+    /// a row of detail.
+    pub(super) fn least(facts: usize, width: usize) -> usize {
+        5 + LEAST_ROWS + usize::from(width < SIDE_BY_SIDE) + facts
+    }
+
+    /// The rows it takes with nothing left out.
+    pub(super) fn rows(
+        &self,
+        columns: &Columns,
+        scale: &Scale,
+        facts: usize,
+        width: usize,
+    ) -> usize {
+        let all = columns.iter().map(|c| c.rows.len()).max().unwrap_or(1);
+        let widths = self.widths(width);
+        let details = columns.iter().enumerate().flat_map(|(i, column)| {
+            let priced = width >= EVERY_PRICE || i == self.column as usize;
+            let grid = Grid::new(column, widths[i], priced);
+            let rows = column.rows.iter();
+            rows.map(move |row| words(&grid.detail(row), width).len())
+        });
+        let details = details.chain([words(&scale.detail, width).len()]);
+        // The subtitle and two blank rows, and a row of detail counted by `least`.
+        let detail = details.max().unwrap_or(1).max(1);
+        Self::least(facts, width) - LEAST_ROWS - 1 + 3 + all + detail
     }
 
     fn widths(&self, width: usize) -> [usize; 3] {
@@ -369,12 +477,13 @@ impl Board {
         }
     }
 
+    /// `facts` are rows that stay whole, down to the height that [`Board::least`] gives.
     pub(super) fn lines(
         &self,
         columns: &Columns,
         scale: &Scale,
-        width: usize,
-        height: usize,
+        facts: Vec<String>,
+        (width, height): (usize, usize),
         style: Style,
     ) -> Vec<Line<'static>> {
         let widths = self.widths(width);
@@ -400,10 +509,12 @@ impl Board {
             None => words(&grids[focus].detail(row), width),
         };
         let others = usize::from(width < SIDE_BY_SIDE);
-        // The title, the headings, the other picks and the keys.
-        let frame = 3 + others;
-        // The scale gives way last, and only to a reason that would be cut to keep it.
-        let scaled = on_scale || frame + 2 + detail.len() <= height;
+        // The title, the headings, the other picks, the facts and the keys.
+        let frame = 3 + others + facts.len();
+        // The scale gives way last, and only to a reason that would be cut to keep it. A stop
+        // that the first Enter would save stays in view.
+        let kept = self.host.takes_marks() && self.effort.is_some();
+        let scaled = on_scale || kept || frame + 2 + detail.len() <= height;
         let frame = frame + usize::from(scaled);
         let most = height.saturating_sub(frame + LEAST_ROWS).max(1);
         let detail = cut(detail, height.saturating_sub(frame + 1).max(1), width);
@@ -434,10 +545,7 @@ impl Board {
             // A lead that policy fixes cannot be typed either.
             let open = self.focus == Focus::Column(Role::Lead)
                 && columns[focus].rows.iter().any(|r| r.usable);
-            let lead = LEAD_SUBTITLES.iter().filter(|_| open);
-            let lead = lead.copied().find(|form| form.width() <= width);
-            let text = lead.unwrap_or_else(|| first_fit(&SUBTITLES, width));
-            lines.push(Line::from(text).dim());
+            lines.push(Line::from(self.host.subtitle(open, width)).dim());
         }
         if blanks > 0 {
             lines.push(Line::default());
@@ -485,21 +593,56 @@ impl Board {
         if scaled {
             lines.push(self.scale_line(scale, width, style));
         }
-        lines.extend(detail.into_iter().map(Line::from));
+        lines.extend(facts.into_iter().chain(detail).map(Line::from));
         let changed = self.changed(columns);
-        lines.push(if on_scale {
-            Line::from(scale_footer(
-                scale.usable,
-                self.can_pick(scale),
-                changed,
-                width,
-            ))
-            .dim()
+        let enters = changed || self.host.takes_marks();
+        let footer = if on_scale {
+            self.scale_footer(scale.usable, self.can_pick(scale), enters, width)
         } else {
-            Line::from(footer(row.usable, changed, width)).dim()
-        });
+            let enters = changed || self.enters(row);
+            self.footer(row.usable, enters, width)
+        };
+        lines.push(Line::from(footer).dim());
         // Never cut silently: a line that does not fit ends in `…`.
         lines.into_iter().map(|line| fit(line, width)).collect()
+    }
+
+    /// Names only the keys that do something: Space on a row that can be picked, and Enter
+    /// there or once something is picked.
+    fn footer(&self, usable: bool, enters: bool, width: usize) -> String {
+        let (enter, esc) = self.host.hints();
+        let enter = format!("{enter} · ");
+        let enter = if usable || enters { &enter } else { "" };
+        let space = if usable { "Space pick · " } else { "" };
+        let mut forms = vec![
+            format!("↑↓ move · ←→ column · Tab next · {space}{enter}{esc}"),
+            // Tab reaches every column and the scale too.
+            format!("↑↓ move · Tab next · {space}{enter}{esc}"),
+            format!("Tab next · {space}{enter}{esc}"),
+            format!("{space}{enter}{esc}"),
+        ];
+        match self.host {
+            Host::Chat if usable => forms.push("Space · Enter · Esc".to_owned()),
+            Host::Chat => {}
+            Host::First { .. } => forms.push(format!("{enter}{esc}")),
+        }
+        shortest_fit(forms, width)
+    }
+
+    /// The scale's keys, by the same rule.
+    fn scale_footer(&self, usable: bool, pick: bool, enters: bool, width: usize) -> String {
+        let (enter, esc) = self.host.hints();
+        let enter = format!("{enter} · ");
+        let enter = if enters { &enter } else { "" };
+        let arrows = if usable { "←→ effort · " } else { "" };
+        let pick = if pick { "Space pick · " } else { "" };
+        let forms = vec![
+            format!("{arrows}Tab next · {pick}{enter}{esc}"),
+            format!("{arrows}{pick}{enter}{esc}"),
+            format!("{arrows}{enter}{esc}"),
+            format!("{enter}{esc}"),
+        ];
+        shortest_fit(forms, width)
     }
 
     /// The scale in the widest form that fits. Without a stop for the efforts in force it
@@ -572,62 +715,15 @@ fn cut(mut rows: Vec<String>, most: usize, width: usize) -> Vec<String> {
     rows
 }
 
+/// The first form that fits, or a word that always does.
+fn shortest_fit(forms: Vec<String>, width: usize) -> String {
+    let form = forms.into_iter().find(|form| form.width() <= width);
+    form.unwrap_or_else(|| "Esc".to_owned())
+}
+
 fn first_fit(forms: &[&'static str; 3], width: usize) -> &'static str {
     let fits = |form: &&&str| form.width() <= width;
     forms.iter().find(fits).unwrap_or(&forms[2])
-}
-
-/// Names only the keys that do something: Space on a row that can be picked, and Enter
-/// there or once something is picked.
-fn footer(usable: bool, changed: bool, width: usize) -> &'static str {
-    let forms: &[&str] = if usable {
-        &[
-            "↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel",
-            // Tab reaches every column and the scale too.
-            "↑↓ move · Tab next · Space pick · Enter use · Esc cancel",
-            "Tab next · Space pick · Enter use · Esc cancel",
-            "Space pick · Enter use · Esc cancel",
-            "Space · Enter · Esc",
-        ]
-    } else if changed {
-        &[
-            "↑↓ move · ←→ column · Tab next · Enter use · Esc cancel",
-            "↑↓ move · Tab next · Enter use · Esc cancel",
-            "Tab next · Enter use · Esc cancel",
-            "Enter use · Esc cancel",
-        ]
-    } else {
-        &[
-            "↑↓ move · ←→ column · Tab next · Esc cancel",
-            "↑↓ move · Tab next · Esc cancel",
-            "Tab next · Esc cancel",
-            "Esc cancel",
-        ]
-    };
-    let form = forms.iter().find(|form| form.width() <= width);
-    form.copied().unwrap_or("Esc")
-}
-
-/// The scale's keys, by the same rule.
-fn scale_footer(usable: bool, pick: bool, changed: bool, width: usize) -> String {
-    let hint = |shown: bool, text: &str| {
-        if shown {
-            text.to_owned()
-        } else {
-            String::new()
-        }
-    };
-    let arrows = hint(usable, "←→ effort · ");
-    let pick = hint(pick, "Space pick · ");
-    let enter = hint(changed, "Enter use · ");
-    let forms = [
-        format!("{arrows}Tab next · {pick}{enter}Esc cancel"),
-        format!("{arrows}{pick}{enter}Esc cancel"),
-        format!("{arrows}{enter}Esc cancel"),
-        format!("{enter}Esc cancel"),
-    ];
-    let form = forms.into_iter().find(|form| form.width() <= width);
-    form.unwrap_or_else(|| "Esc".to_owned())
 }
 
 /// How one column fits its width.

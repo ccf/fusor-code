@@ -2743,7 +2743,7 @@ impl Rig {
     }
 
     /// A launch with only the supplied flags, which can stop before the chat. Its home
-    /// has saved defaults (`Rig::seed`), so the defaults question is not part of it.
+    /// has saved defaults (`Rig::seed`), so the model screen is not part of it.
     fn bare(
         home: Arc<TempDir>,
         cwd: &Path,
