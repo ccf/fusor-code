@@ -113,11 +113,16 @@ pub(super) enum Host {
         /// Esc starts the chat without an answer. Otherwise it quits.
         starts: bool,
     },
+    /// In `fusor setup`, where no chat follows. Enter takes every marked model there too.
+    Setup {
+        /// Where Enter saves.
+        file: String,
+    },
 }
 
 impl Host {
     fn takes_marks(&self) -> bool {
-        matches!(self, Self::First { .. })
+        matches!(self, Self::First { .. } | Self::Setup { .. })
     }
 
     /// `lead` is whether the cursor is in a lead column that can be changed.
@@ -130,13 +135,21 @@ impl Host {
                     .unwrap_or_else(|| first_fit(&SUBTITLES, width))
                     .to_owned();
             }
-            Self::First { file, .. } => file,
+            Self::First { file, .. } | Self::Setup { file } => file,
         };
-        let forms = [
-            format!("Enter saves your picks to {file}. s uses them for this run only."),
-            format!("Enter saves to {file}. s: this run only."),
-            "Enter saves your picks. s: this run only.".to_owned(),
-        ];
+        let forms = if matches!(self, Self::Setup { .. }) {
+            [
+                format!("Enter only saves, to {file}. Esc leaves your models as they are."),
+                format!("Enter only saves, to {file}."),
+                "Enter only saves your picks.".to_owned(),
+            ]
+        } else {
+            [
+                format!("Enter saves your picks to {file}. s uses them for this run only."),
+                format!("Enter saves to {file}. s: this run only."),
+                "Enter saves your picks. s: this run only.".to_owned(),
+            ]
+        };
         let fits = forms.iter().position(|form| form.width() <= width);
         forms[fits.unwrap_or(2)].clone()
     }
@@ -147,21 +160,22 @@ impl Host {
             Self::Chat => ("Enter use", "Esc cancel"),
             Self::First { starts: true, .. } => ("Enter save · s just once", "Esc start"),
             Self::First { starts: false, .. } => ("Enter save · s just once", "Esc quit"),
+            Self::Setup { .. } => ("Enter save", "Esc leave as is"),
         }
     }
 
     fn nothing_picked(&self, row: &Row) -> String {
         let name = &row.name;
+        let takes = match self {
+            Self::Setup { .. } => "Enter takes",
+            _ => "Enter and s take",
+        };
         match self {
             Self::Chat => {
                 format!("Nothing is picked yet. Space picks {name}, then Enter uses it.")
             }
-            Self::First { .. } if row.usable => {
-                format!("Enter and s take the models marked ✓. Space picks {name}.")
-            }
-            Self::First { .. } => {
-                "Enter and s take the models marked ✓. Move to one first.".to_owned()
-            }
+            _ if row.usable => format!("{takes} the models marked ✓. Space picks {name}."),
+            _ => format!("{takes} the models marked ✓. Move to one first."),
         }
     }
 }
@@ -625,7 +639,7 @@ impl Board {
         match self.host {
             Host::Chat if usable => forms.push("Space · Enter · Esc".to_owned()),
             Host::Chat => {}
-            Host::First { .. } => forms.push(format!("{enter}{esc}")),
+            Host::First { .. } | Host::Setup { .. } => forms.push(format!("{enter}{esc}")),
         }
         shortest_fit(forms, width)
     }

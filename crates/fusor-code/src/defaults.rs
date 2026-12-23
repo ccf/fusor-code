@@ -6,11 +6,12 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use fusor_config::{ReadFs, Scope, Setting, StdFs};
+use fusor_config::{MergedSettings, ReadFs, Scope, Setting, StdFs};
 use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId};
 use fusor_provider::catalogue::{MODELS, Tier};
 use fusor_provider::pairing::suggest;
 use fusor_secrets::Scanner;
+use fusor_supervisor::profile::LevelName;
 use fusor_tui::{
     FirstAnswer, FirstModels, FirstPicks, FirstRole, ModelChoice, Refusal, Unusable, shown_safely,
 };
@@ -31,6 +32,8 @@ pub(crate) enum NotSaved {
     /// The file has gained a value for this key that the person was not shown.
     Taken(PathBuf, &'static str),
     Io(PathBuf, io::Error),
+    /// The settings are saved. Only the record of what was carried over is not.
+    Record(PathBuf, io::Error),
 }
 
 /// The choices to save. The file keeps what it says about each one left `None`.
@@ -260,7 +263,7 @@ fn all_models() -> impl Iterator<Item = ModelRef> {
     [Tier::Lead, Tier::Sidekick].into_iter().flat_map(tier)
 }
 
-fn tier(tier: Tier) -> impl Iterator<Item = ModelRef> {
+pub(crate) fn tier(tier: Tier) -> impl Iterator<Item = ModelRef> {
     let rows = MODELS.iter().filter(move |m| m.tier == tier);
     rows.flat_map(|row| row.references())
         .map(|(provider, id)| ModelRef {
@@ -329,7 +332,8 @@ pub(crate) async fn ask_models(
     let critic = |lead: &ModelRef| {
         let mut skipped = vec![];
         let chosen = choose_critic(lead, &mut skipped);
-        critic::beside(lead, chosen, &skipped, paths, scanner)
+        let asks = "next, and at each launch";
+        critic::beside(lead, chosen, &skipped, asks, paths, scanner)
     };
     let suggested = suggest(available, ctx.selection.plan_models(), prices);
     // The leads this launch could start with, the first to mark before the rest.
@@ -442,17 +446,9 @@ pub(crate) async fn ask_models(
         critic: Box::new(critic),
         usable: Box::new(can_run),
         auto: Box::new(|lead| critic::alternatives(lead, &check).next()),
-        efforts: Box::new(|lead, sidekick| {
-            let (profile, level) = run_profile(first.level, settings, lead, sidekick, available);
-            let level = profile.level(level);
-            let lead = with_flag(settings.lead_effort(), first.effort);
-            let own = settings.sidekick_effort().map(|s| s.value);
-            (
-                lead.unwrap_or(level.lead_effort),
-                sidekick.map(|_| own.unwrap_or(level.sidekick_effort)),
-            )
-        }),
+        efforts: Box::new(efforts(settings, first.level, first.effort, available)),
         effort_by: effort_by.as_ref().map(by),
+        effort_left: None,
         prices,
         notes,
         alone: (!ctx.may_delegate).then(|| {
@@ -466,6 +462,7 @@ pub(crate) async fn ask_models(
         keeps_sidekick: repick,
         file: path.clone(),
         starts: running.is_some() && stop.is_none(),
+        setup: false,
     };
     let (picks, save) = match io.pick_models(screen).await {
         FirstAnswer::Interrupt => return Err(exit::INTERRUPTED),
@@ -561,35 +558,58 @@ pub(crate) async fn ask_models(
     }))
 }
 
+/// What the lead and the sidekick of a new chat ask for. `lead` is an effort for the lead
+/// alone, which only managed policy comes before.
+pub(crate) fn efforts<'a>(
+    settings: &'a MergedSettings,
+    level: Option<LevelName>,
+    lead: Option<Effort>,
+    available: &'a BTreeSet<ProviderId>,
+) -> impl Fn(&ModelRef, Option<&ModelRef>) -> (Effort, Option<Effort>) + 'a {
+    let asked = with_flag(settings.lead_effort(), lead);
+    let own = settings.sidekick_effort().map(|s| s.value);
+    move |lead, sidekick| {
+        let (profile, level) = run_profile(level, settings, lead, sidekick, available);
+        let level = profile.level(level);
+        (
+            asked.unwrap_or(level.lead_effort),
+            sidekick.map(|_| own.unwrap_or(level.sidekick_effort)),
+        )
+    }
+}
+
+impl Personal<'_> {
+    /// `lead opus, sidekick none`, for a line about a save.
+    pub fn named(&self) -> String {
+        let parts = [
+            ("lead", self.lead.map(ToString::to_string)),
+            ("sidekick", self.sidekick.map(str::to_owned)),
+            ("critic", self.critic.map(str::to_owned)),
+            ("effort", self.pair_effort.map(|e| e.as_str().to_owned())),
+        ];
+        let parts = parts.into_iter();
+        let parts = parts.filter_map(|(role, value)| Some(format!("{role} {}", value?)));
+        parts.collect::<Vec<_>>().join(", ")
+    }
+}
+
 /// Save what the person chose, and say what was saved or why nothing was.
 fn save_picks(dir: &Path, path: &str, picks: &FirstPicks) -> Result<String, String> {
     let sidekick = picks.sidekick.as_ref().and_then(ModelChoice::typed);
     let critic = picks.critic.as_ref().and_then(ModelChoice::typed);
-    let saved = write_unset(
-        dir,
-        &Personal {
-            lead: picks.lead.as_ref(),
-            sidekick: sidekick.as_deref(),
-            critic: critic.as_deref(),
-            pair_effort: picks.effort,
-        },
-    );
+    let picks = Personal {
+        lead: picks.lead.as_ref(),
+        sidekick: sidekick.as_deref(),
+        critic: critic.as_deref(),
+        pair_effort: picks.effort,
+    };
+    let saved = write_unset(dir, &picks);
     let again = "Your picks are in use for this run, and Fusor will ask again next time.";
     match saved {
-        Ok(()) => {
-            let parts = [
-                ("lead", picks.lead.as_ref().map(ToString::to_string)),
-                ("sidekick", sidekick),
-                ("critic", critic),
-                ("effort", picks.effort.map(|e| e.as_str().to_owned())),
-            ];
-            let parts = parts.into_iter();
-            let parts = parts.filter_map(|(role, value)| Some(format!("{role} {}", value?)));
-            let parts = parts.collect::<Vec<_>>().join(", ");
-            Ok(format!(
-                "Saved to {path}: {parts}. /model changes them in a chat."
-            ))
-        }
+        Ok(()) => Ok(format!(
+            "Saved to {path}: {}. /model changes them in a chat.",
+            picks.named()
+        )),
         Err(NotSaved::NotAnObject(_)) => Err(format!(
             "Not saved: {path} is not a JSON object. Fix it. {again}"
         )),
@@ -602,7 +622,9 @@ fn save_picks(dir: &Path, path: &str, picks: &FirstPicks) -> Result<String, Stri
         Err(NotSaved::Io(_, e)) if e.kind() == io::ErrorKind::TimedOut => {
             Err(format!("Not saved: {e}. {again}"))
         }
-        Err(NotSaved::Io(_, e)) => Err(format!("Not saved: {path}: {e}. {again}")),
+        Err(NotSaved::Io(_, e) | NotSaved::Record(_, e)) => {
+            Err(format!("Not saved: {path}: {e}. {again}"))
+        }
     }
 }
 

@@ -1117,6 +1117,13 @@ struct Mock {
 }
 
 fn mock(hold: bool) -> Mock {
+    mock_with(hold, &["a-model"])
+}
+
+/// Its key's model list names these.
+fn mock_with(hold: bool, models: &[&str]) -> Mock {
+    let models: Vec<_> = models.iter().map(|id| json!({"id":id})).collect();
+    let body = json!({"data":models}).to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (seen, requests) = mpsc::channel();
@@ -1137,7 +1144,6 @@ fn mock(hold: bool) -> Mock {
             if hold && held.recv().is_err() {
                 break;
             }
-            let body = r#"{"data":[{"id":"a-model"}]}"#;
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
@@ -1776,12 +1782,22 @@ fn held_open(
     env: &[(&str, &str)],
     first: &str,
 ) -> (Rig, impl Fn(&Rig) -> bool + use<>, fs::File) {
-    let pair = open(100);
+    cmd.args(args);
+    held_in(open(100), home, cmd, env, first)
+}
+
+/// [`held_open`] on this terminal, with the arguments already in `cmd`.
+fn held_in(
+    pair: PtyPair,
+    home: Arc<TempDir>,
+    cmd: CommandBuilder,
+    env: &[(&str, &str)],
+    first: &str,
+) -> (Rig, impl Fn(&Rig) -> bool + use<>, fs::File) {
     let original = pair.master.get_termios().unwrap();
     let tty = fs::File::open(pair.master.tty_name().unwrap()).unwrap();
     let before = stty_of(tty.try_clone().unwrap());
     let project = home.path().join("project");
-    cmd.args(args);
     let rig = Rig::start_command(pair, None, home, project, cmd, env, first);
     // The settings themselves, and as `stty -a` prints them.
     // Its first line is the speed and the window's size, which no launch sets.
@@ -3396,5 +3412,146 @@ fn without_the_folders_files_the_model_screen_opens_and_enter_saves() {
         assert_eq!(fs::read_to_string(&folders).unwrap(), theirs, "{way}");
         assert!(anthropic.got_nothing() && others.got_nothing(), "{way}");
         assert!(!rig.output.contains("sk-FOLDER"), "{way}");
+    }
+}
+
+/// The end of the keys on the model screen in `fusor setup`, which has no `s`.
+const SETUP_MODELS: &str = "Enter save · Esc leave as is";
+const OPENROUTER_KEY: &str = "OpenRouter API key (Enter to skip):";
+
+/// `fusor setup` in a window of this width, with a typed Anthropic key that its mock takes.
+fn setup_at_models(
+    cols: u16,
+    home: Arc<TempDir>,
+    anthropic: &Mock,
+) -> (Rig, impl Fn(&Rig) -> bool, fs::File) {
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("setup");
+    let env = [NO_PAUSE, NO_BURST];
+    let (mut rig, restored, tty) = held_in(open_size(cols, 40), home, cmd, &env, FIRST_KEY);
+    rig.send("sk-FAKE-typed\r");
+    rig.see("OpenAI API key (Enter to skip):");
+    assert!(anthropic.request().contains("x-api-key: sk-FAKE-typed"));
+    rig.send("\r");
+    rig.see(OPENROUTER_KEY);
+    rig.send("\r");
+    (rig, restored, tty)
+}
+
+fn setup_mocks() -> (Mock, Mock) {
+    let models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+    (mock_with(false, &models), mock(false))
+}
+
+/// The whole path: a typed key, the screen, Enter, the saved file and exit code 0.
+#[test]
+fn setup_saves_from_the_model_screen_and_starts_no_chat() {
+    for cols in [100, 60] {
+        let (anthropic, others) = setup_mocks();
+        let home = home_with_mocks(json!({"output":{"capChars":1234}}), &anthropic, &others);
+        let (mut rig, restored, _tty) = setup_at_models(cols, home, &anthropic);
+        rig.see(SETUP_MODELS);
+        rig.see("Saved 1 key(s) to");
+        rig.see("❯✓ Opus 5.5");
+        rig.see("Sends code to Anthropic, your API key: lead Opus 5.5");
+        assert!(!rig.screen().contains("just once"), "{}", rig.screen());
+        assert!(settings_value(&rig).get("lead").is_none());
+        // There is no run to use the picks for, so `s` does nothing.
+        rig.send("s");
+        rig.send("\t");
+        rig.see("❯✓ Haiku 5.5");
+        rig.send("\r");
+        rig.see("Saved to ~/.fusor/settings.json: lead.model anthropic:claude-opus-5-5,");
+        exits(&mut rig, 0);
+        assert!(restored(&rig), "{}", stty(&rig));
+        rig.assert_no_chat();
+        assert!(
+            rig.output
+                .contains("Code goes to: anthropic (lead claude-opus-5-5,")
+        );
+        let saved = settings_value(&rig);
+        assert_eq!(saved["lead"], json!({"model":"anthropic:claude-opus-5-5"}));
+        assert_eq!(
+            saved["sidekick"],
+            json!({"model":"anthropic:claude-haiku-5-5"})
+        );
+        assert_eq!(saved["output"]["capChars"], 1234);
+        assert_eq!(stored(&rig), Some(json!({"anthropic":"sk-FAKE-typed"})));
+        assert!(!rig.output.contains("sk-FAKE"));
+        assert!(others.got_nothing());
+    }
+}
+
+/// Esc saves no model and keeps the key, and the other settings from Claude Code have their
+/// own answer first.
+#[test]
+fn esc_at_the_setup_screen_keeps_the_key_and_the_settings_already_saved() {
+    for cols in [100, 60] {
+        let (anthropic, others) = setup_mocks();
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let claude = home.path().join(".claude/settings.json");
+        fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        fs::write(
+            claude,
+            r#"{"model":"sonnet","effortLevel":"high","maxBudgetUsd":7}"#,
+        )
+        .unwrap();
+        let (mut rig, restored, _tty) = setup_at_models(cols, home, &anthropic);
+        rig.see("Save these settings? [y/N]");
+        rig.see("maxBudgetUsd  7");
+        assert!(!rig.screen().contains("lead.model"), "{}", rig.screen());
+        rig.send("y\r");
+        rig.see(SETUP_MODELS);
+        rig.see("❯✓ Sonnet 5.5");
+        rig.see("Suggested by Claude Code, from ~/.claude/settings.json:");
+        rig.send("\x1b");
+        rig.see("Your models stay as they are.");
+        exits(&mut rig, 1);
+        assert!(restored(&rig), "{}", stty(&rig));
+        let saved = settings_value(&rig);
+        assert_eq!(saved["maxBudgetUsd"], 7);
+        assert!(saved.get("lead").is_none() && saved.get("effortLevel").is_none());
+        assert_eq!(stored(&rig), Some(json!({"anthropic":"sk-FAKE-typed"})));
+    }
+}
+
+#[test]
+fn a_signal_or_ctrl_c_at_the_setup_screen_restores_the_terminal_and_saves_no_model() {
+    for (signal, code) in [(None, 130), (Some("-TERM"), 130), (Some("-HUP"), 129)] {
+        let (anthropic, others) = setup_mocks();
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let (mut rig, restored, _tty) = setup_at_models(100, home, &anthropic);
+        rig.see(SETUP_MODELS);
+        assert!(!restored(&rig));
+        match signal {
+            Some(signal) => rig.process.signal(signal),
+            None => rig.send("\x03"),
+        }
+        exits(&mut rig, code);
+        assert!(restored(&rig), "{}", stty(&rig));
+        assert!(settings_value(&rig).get("lead").is_none());
+    }
+}
+
+/// A terminal that can type but not draw: one question about the pair setup would mark.
+#[test]
+fn setup_on_a_dumb_terminal_asks_about_its_suggestion_and_enter_saves_nothing() {
+    for yes in [false, true] {
+        let (anthropic, others) = setup_mocks();
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let project = home.path().join("project");
+        let env = [("TERM", "dumb"), ("ANTHROPIC_API_KEY", "sk-FAKE-env")];
+        let first = "OpenAI API key (Enter to skip):";
+        let mut rig = Rig::bare_fresh(home, &project, &["setup"], &env, first);
+        rig.send("\r");
+        rig.see(OPENROUTER_KEY);
+        rig.send("\r");
+        rig.see("Code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)");
+        rig.see("Save these models? [y/N]");
+        rig.send(if yes { "y\r" } else { "\r" });
+        exits(&mut rig, u32::from(!yes));
+        let saved = settings_value(&rig);
+        assert_eq!(saved.get("lead").is_some(), yes, "{}", rig.output);
+        assert!(!rig.output.contains(CHOOSE), "{}", rig.output);
     }
 }

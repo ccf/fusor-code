@@ -101,10 +101,6 @@ tool definitions on demand.
 - **[Personal instructions][first].** Set preferences for both models across projects
   in `~/.fusor/FUSOR.md`. List loaded files with `/instructions` and edit yours
   with `fusor config instructions`.
-- **[The model screen in setup][defaults].** Use the screen that a new chat opens with
-  in `fusor setup` too. Keep the existing review of
-  [Claude Code defaults](setup.md#claude-code-settings), including
-  [attribution opt-outs](setup.md#attribution), during the one-time import.
 - **[Project instructions][first].** In a trusted folder, fall back to `AGENTS.md`
   if the search up the directory tree finds no `CLAUDE.md` variant.
 - **[Memory across sessions][memory] (proposal).** Keep personal and project notes
@@ -239,7 +235,6 @@ These are in priority order. Several ideas here draw on Perplexity's
 [models]: specs/2026-12-19-model-picker.md#settings-flags-and-commands
 [startup]: specs/2026-12-17-first-run.md#3-every-other-stop
 [first]: specs/2026-12-17-first-run.md#4-fusorfusormd
-[defaults]: specs/2026-12-19-model-picker.md#defaults
 [memory]: specs/2026-12-17-first-run.md#5-memory-a-sketch-not-for-this-build
 [tiers]: specs/2026-12-14-provider-cache-tiers.md#7-what-a-person-sees
 [lifetimes]: specs/2026-12-14-provider-cache-tiers.md#what-the-providers-offer

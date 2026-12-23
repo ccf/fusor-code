@@ -272,9 +272,10 @@ To choose your own:
 - On first launch or in `fusor setup`, you can [bring over Claude Code defaults](setup.md#claude-code-settings)
   once. The suggested lead comes from your personal `model`. You choose the sidekick
   separately.
-- `fusor setup` tests your keys and keeps a saved model that can still run. For
-  a role you leave open, setup suggests the recommended model. Setup asks before
-  replacing an unavailable saved model if that would send code somewhere new.
+- `fusor setup` tests your keys and then shows the same screen. Enter saves your picks and
+  starts no chat, and Esc leaves your models as they are. A saved model stays unless you
+  pick another, even if it cannot run. Without a terminal that can draw the screen, setup
+  [goes by the recommended pair](setup.md#without-the-screen).
 - In a trusted repository, `.fusor/settings.local.json` overrides the shared
   `.fusor/settings.json`. Either file can override your personal choice for one or
   both roles. Use `"sidekick": {"model": "none"}` to run the lead alone.

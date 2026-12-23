@@ -1,6 +1,7 @@
 //! `fusor setup`: finds the provider keys in the environment and the credentials file, asks
 //! for each missing one with hidden input, tests every key against its provider's free model
-//! list and offers personal defaults, including any one-time suggestions from Claude Code.
+//! list and shows the model screen, with any one-time suggestions from Claude Code. Without a
+//! person, or a terminal that can draw the screen, it goes by the recommended pair instead.
 //! It saves only keys typed in, never the environment's (Ruling P8).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,13 +9,15 @@ use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+use std::sync::Arc;
 
-use fusor_config::{MergedSettings, Scope, Setting, TrustState, load_settings};
-use fusor_protocol::{AgentRole, ErrorClass, ModelRef, ProviderId};
+use fusor_config::{MergedSettings, Setting, TrustState, load_settings};
+use fusor_protocol::{AgentRole, Effort, ErrorClass, ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_provider::models::retired_replacement;
-use fusor_provider::pairing::default_pairing;
+use fusor_provider::pairing::{Pairing, default_pairing, suggest};
 use fusor_provider::pricing::PriceTable;
+use fusor_secrets::Scanner;
 use secrecy::SecretString;
 
 use crate::carry::Proposal;
@@ -23,6 +26,8 @@ use crate::defaults::{NotSaved, is_claude_path};
 use crate::headless::{ModelChoices, ModelSource, built, destinations, key_var};
 use crate::launch::build_provider;
 use crate::{Launch, access, exit, output, stats};
+
+mod screen;
 
 /// The providers setup asks about, in order.
 pub(crate) const PROVIDERS: [ProviderId; 3] = [
@@ -512,6 +517,7 @@ pub fn run(non_interactive: bool) -> u8 {
         settings: &settings,
         stopped: None,
     };
+    let mut keys = Keys(stored.0.clone());
     let mut outcome = check_keys(
         &mut io,
         (&launch.env, &stored),
@@ -535,12 +541,33 @@ pub fn run(non_interactive: bool) -> u8 {
                 return exit::FAILED;
             }
         };
+    keys.0.extend(outcome.typed.0.clone());
+    // A person at a terminal that cannot draw the screen confirms what it would have shown.
+    let mut asks = !non_interactive && io::stdin().is_terminal();
+    let reach = |keys: &Keys, available: BTreeSet<ProviderId>| {
+        Reach::new(&launch, &settings, keys, available, &rt)
+    };
+    if !non_interactive
+        && screen::draws(&launch)
+        && prices.is_ok()
+        && let Ok(reach) = reach(&keys, available.clone())
+    {
+        let providers = std::mem::take(&mut outcome.providers);
+        let screen = screen::Screen::new(&launch, &settings, &prices, &providers, reach, proposal);
+        if screen.any_model() {
+            // The keys stay, whatever the answer on the screen is.
+            outcome.save(&mut io, KeyStep::All, fusor_dir, broken);
+            if outcome.save_failed {
+                return exit::FAILED;
+            }
+            return screen.run(&rt);
+        }
+        proposal = screen.into_proposal();
+        outcome.providers = providers;
+    }
     // A previous `default` or `opusplan` import must not turn into a
-    // hard-coded pairing on the next unattended setup. Review lets a
-    // person explicitly choose either role on a later interactive setup.
+    // hard-coded pairing on the next unattended setup.
     if !proposal.is_empty() || proposal.leave_lead_unset() {
-        let mut keys = stored;
-        keys.0.extend(outcome.typed.0.clone());
         let review = Review {
             launch: &launch,
             settings: &settings,
@@ -573,8 +600,8 @@ pub fn run(non_interactive: bool) -> u8 {
         if outcome.save_failed {
             return exit::FAILED;
         }
-        if choices.solo {
-            proposal.solo();
+        if choices.alone {
+            proposal.lead_alone();
         }
         let wrote = match proposal.save(
             choices.write_lead.then_some(&choices.lead),
@@ -584,7 +611,7 @@ pub fn run(non_interactive: bool) -> u8 {
             Ok(wrote) => wrote,
             Err(e) => return save_failed(e),
         };
-        show_prices(prices, &choices.lead, choices.sidekick.as_ref(), fusor_dir);
+        show_prices(&prices, &choices.lead, choices.sidekick.as_ref(), fusor_dir);
         if wrote {
             println!("Saved defaults to {}", file.display());
         }
@@ -622,7 +649,7 @@ pub fn run(non_interactive: bool) -> u8 {
         }
         false
     };
-    let not_saved = || {
+    let unavailable = || {
         println!(
             "The pairing was not saved; set lead.model and sidekick.model in {} instead.",
             file.display()
@@ -636,7 +663,7 @@ pub fn run(non_interactive: bool) -> u8 {
         }
     }
     if missing {
-        return not_saved();
+        return unavailable();
     }
 
     // The recommended pair fills a role that is not saved, and stands in for a saved
@@ -646,6 +673,15 @@ pub fn run(non_interactive: bool) -> u8 {
     } else {
         match default_pairing(&available) {
             Ok(p) => Some(p),
+            // OpenAI alone gives no pair to run unasked, but has one to offer.
+            Err(_)
+                if !non_interactive
+                    && roles.iter().all(Option::is_none)
+                    && let Some(pair) = offered_pair(&prices, reach(&keys, available.clone())) =>
+            {
+                asks = true;
+                Some(pair)
+            }
             Err(e) => {
                 for saved in roles.iter().flatten() {
                     if let State::Cannot { why, .. } = &saved.state {
@@ -679,7 +715,7 @@ pub fn run(non_interactive: bool) -> u8 {
         }
     }
     if missing {
-        return not_saved();
+        return unavailable();
     }
 
     // A replacement that sends code somewhere the saved model did not is the person's to
@@ -788,11 +824,27 @@ pub fn run(non_interactive: bool) -> u8 {
             unchecked: true,
         } = &saved.state
         {
-            println!(
-                "Your saved {} was not checked, because {} could not be reached.",
-                saved.role,
-                display_name(model.provider)
-            );
+            println!("{}", not_checked(saved.role, model));
+        }
+    }
+    // Say what was chosen. The label describes the recommended pair as a whole.
+    let label = recommended
+        .as_ref()
+        .and_then(|p| p.label)
+        .filter(|_| write_lead && write_sidekick)
+        .map(|l| format!(" ({l})"))
+        .unwrap_or_default();
+    let side = sidekick
+        .as_ref()
+        .map_or_else(|| "none".into(), ToString::to_string);
+    let pairing = format!("Pairing: lead {lead}, sidekick {side}{label}");
+    // A replacement at another destination was confirmed above.
+    let confirms = asks && moves.is_empty() && (write_lead || write_sidekick);
+    if confirms {
+        println!("{pairing}\nCode goes to: {where_to}");
+        if !confirm("Save these models? [y/N] ") {
+            println!("No models saved.");
+            return exit::FAILED;
         }
     }
     // Only a role setup changes is written. A kept one stays as it is stored.
@@ -809,54 +861,117 @@ pub fn run(non_interactive: bool) -> u8 {
     ) {
         return save_failed(e);
     }
-    if !wrote.is_empty() {
-        // Say what was chosen. The label describes the recommended pair as a whole.
-        let label = recommended
-            .and_then(|p| p.label)
-            .filter(|_| write_lead && write_sidekick)
-            .map(|l| format!(" ({l})"))
-            .unwrap_or_default();
-        let side = sidekick
-            .as_ref()
-            .map_or_else(|| "none".into(), ToString::to_string);
-        println!("Pairing: lead {lead}, sidekick {side}{label}");
+    if !wrote.is_empty() && !confirms {
+        println!("{pairing}");
     }
 
     // Say where code goes.
-    println!("Code goes to: {where_to}");
-    show_prices(prices, &lead, sidekick.as_ref(), fusor_dir);
+    if !confirms {
+        println!("Code goes to: {where_to}");
+    }
+    show_prices(&prices, &lead, sidekick.as_ref(), fusor_dir);
     if !wrote.is_empty() {
         println!("Saved {wrote} to {}", file.display());
     }
     exit::OK
 }
 
+/// Before what an answer saves in place of the default pairing.
+const NO_DEFAULT_PAIRING: &str = "There is no default pairing with this access, so";
+
+/// The pair to offer where [`default_pairing`] has none.
+fn offered_pair(
+    prices: &Result<PriceTable, String>,
+    reach: Result<Reach, String>,
+) -> Option<Pairing> {
+    let (reach, prices) = (reach.ok()?, prices.as_ref().ok()?);
+    let suggested = suggest(&reach.available, reach.selection.plan_models(), prices)?;
+    Some(Pairing {
+        lead: suggested.lead,
+        sidekick: suggested.sidekick?,
+        label: None,
+    })
+}
+
 fn save_failed(error: NotSaved) -> u8 {
+    println!("{}", not_saved(error));
+    exit::FAILED
+}
+
+fn not_saved(error: NotSaved) -> String {
     match error {
-        NotSaved::NotAnObject(file) => println!(
+        NotSaved::NotAnObject(file) => format!(
             "Could not save the pairing: {} is not a JSON object; fix it and run fusor setup again",
             file.display()
         ),
-        NotSaved::KeyNotAnObject(file, key) => println!(
+        NotSaved::KeyNotAnObject(file, key) => format!(
             "Could not save the pairing: {key} in {} is not an object; fix or remove it \
                      and run fusor setup again",
             file.display()
         ),
-        NotSaved::Taken(file, key) => println!(
+        NotSaved::Taken(file, key) => format!(
             "Could not save the pairing: {} already sets {key}",
             file.display()
         ),
         NotSaved::Io(_, error) if error.kind() == io::ErrorKind::TimedOut => {
-            println!(
+            format!(
                 "Could not save the pairing: {}",
                 fusor_tui::shown_safely(&error.to_string())
             )
         }
         NotSaved::Io(file, error) => {
-            println!("Could not save the pairing: {}: {error}", file.display())
+            format!("Could not save the pairing: {}: {error}", file.display())
         }
+        NotSaved::Record(file, error) => format!(
+            "Could not update the import record: {}: {error}. Your settings were saved.",
+            file.display()
+        ),
     }
-    exit::FAILED
+}
+
+/// What a launch with these keys can use. A selected plan has had its list read, or says why
+/// not.
+struct Reach {
+    selection: access::Selection,
+    available: BTreeSet<ProviderId>,
+    scanner: Arc<Scanner>,
+}
+
+impl Reach {
+    /// `available` is the providers whose key works.
+    fn new(
+        launch: &Launch,
+        settings: &MergedSettings,
+        stored: &Keys,
+        mut available: BTreeSet<ProviderId>,
+        rt: &tokio::runtime::Runtime,
+    ) -> Result<Self, String> {
+        let paths = &launch.paths;
+        let keys = crate::headless::provider_keys(&launch.env, stored);
+        let scanner = Arc::new(Scanner::new(fusor_secrets::KnownSecrets::from_env(
+            &launch.env,
+            &keys.secrets(),
+        )));
+        let mut selection =
+            access::for_launch(paths, &keys, &scanner, || settings.openai_settings())?;
+        if selection.uses_plan(ProviderId::OpenAi) {
+            available.insert(ProviderId::OpenAi);
+            let backend = access::installed().ok_or("No OpenAI access backend installed.")?;
+            rt.block_on(async {
+                let opened = selection
+                    .open_checked(backend.as_ref(), &paths.fusor_dir, &scanner)
+                    .await;
+                if let Some(opened) = opened {
+                    crate::headless::finish_plan(Some(opened.source)).await;
+                }
+            });
+        }
+        Ok(Self {
+            selection,
+            available,
+            scanner,
+        })
+    }
 }
 
 struct Review<'a> {
@@ -878,8 +993,8 @@ struct Choices {
     sidekick: Option<ModelRef>,
     write_lead: bool,
     write_sidekick: bool,
-    // Only an explicit choice to turn off delegation writes "none".
-    solo: bool,
+    /// The lead was offered without a sidekick.
+    alone: bool,
     effort: Option<String>,
 }
 
@@ -887,13 +1002,12 @@ impl Review<'_> {
     /// Review the personal settings only. A checked key's list is irrelevant for
     /// a plan role, which needs the list for the account the next launch will use.
     fn choose(
-        mut self,
+        self,
         proposal: &Proposal,
         stored: Keys,
         rt: &tokio::runtime::Runtime,
         non_interactive: bool,
     ) -> Result<Decision, String> {
-        let paths = &self.launch.paths;
         let keys = crate::headless::provider_keys(&self.launch.env, &stored);
         let scanner = std::sync::Arc::new(fusor_secrets::Scanner::new(
             fusor_secrets::KnownSecrets::from_env(&self.launch.env, &keys.secrets()),
@@ -910,22 +1024,10 @@ impl Review<'_> {
         if let Some(reason) = deferred {
             return Ok(Decision::DeferLead(safe(reason)));
         }
-        let mut selection =
-            access::for_launch(paths, &keys, &scanner, || self.settings.openai_settings())?;
-        if selection.uses_plan(ProviderId::OpenAi) {
-            self.available.insert(ProviderId::OpenAi);
-            let backend = access::installed().ok_or("No OpenAI access backend installed.")?;
-            rt.block_on(async {
-                if let Some(opened) = selection
-                    .open_checked(backend.as_ref(), &paths.fusor_dir, &scanner)
-                    .await
-                {
-                    crate::headless::finish_plan(Some(opened.source)).await;
-                }
-            });
-        }
+        let reach = Reach::new(self.launch, self.settings, &stored, self.available, rt)?;
+        let (selection, available) = (reach.selection, reach.available);
         let check = |role, model: &ModelRef| {
-            crate::launch_plan::check_candidate(model, self.prices, &self.available)?;
+            crate::launch_plan::check_candidate(model, self.prices, &available)?;
             if selection.uses_plan(model.provider) {
                 selection.check_role(role, model)?;
             } else if let Some(KeyStatus::Usable(Some(list))) = self.providers.get(&model.provider)
@@ -941,18 +1043,24 @@ impl Review<'_> {
             env: &self.launch.env,
             flags: (None, None),
             resuming: false,
-            available: &self.available,
-        };
-        let resolve = |role, name: &str| {
-            let source = ModelSource::File(Scope::FusorUser, paths.fusor_dir.join("settings.json"));
-            choices
-                .resolve(role, Some(name), source)
-                .map(|choice| choice.model.map(|m| m.model))
-                .map_err(|e| safe(&e.to_string()))
+            available: &available,
         };
         let [saved_lead, saved_sidekick] =
             saved_roles(self.settings, &choices, self.providers, self.prices);
-        let defaults = default_pairing(&self.available).ok();
+        let defaults = default_pairing(&available).ok();
+        // OpenAI alone gives no pair to run unasked, but has models to offer.
+        let offered = (!non_interactive
+            && defaults.is_none()
+            && saved_lead.is_none()
+            && saved_sidekick.is_none())
+        .then(|| {
+            suggest(
+                &available,
+                selection.plan_models(),
+                self.prices.as_ref().ok()?,
+            )
+        })
+        .flatten();
         let suggested = if let Some(model) = proposal.lead() {
             match check("lead", model) {
                 Ok(()) => Some(model),
@@ -968,14 +1076,21 @@ impl Review<'_> {
         } else {
             None
         };
-        let (mut lead, edit_lead) = initial_choice(
+        let (lead, edit_lead) = initial_choice(
             saved_lead.as_ref(),
-            suggested.or_else(|| defaults.as_ref().map(|pair| &pair.lead)),
+            suggested
+                .or(defaults.as_ref().map(|pair| &pair.lead))
+                .or(offered.as_ref().map(|models| &models.lead)),
         );
-        let (mut sidekick, edit_sidekick) = initial_choice(
+        let (sidekick, edit_sidekick) = initial_choice(
             saved_sidekick.as_ref(),
-            defaults.as_ref().map(|pair| &pair.sidekick),
+            defaults
+                .as_ref()
+                .map(|pair| &pair.sidekick)
+                .or(offered.as_ref().and_then(|models| models.sidekick.as_ref()))
+                .filter(|sidekick| offered.is_none() || Some(*sidekick) != lead.as_ref()),
         );
+        let alone = offered.is_some() && sidekick.is_none();
 
         // Show any repair before confirmation. The normal setup rule
         // against moving a saved role unattended still applies.
@@ -1010,121 +1125,104 @@ impl Review<'_> {
         }
 
         // The pairing behind `default` or `opusplan` depends on the keys at
-        // launch. Show it here, but only save a role the person actually edits.
-        let mut write_lead = edit_lead && (saved_lead.is_some() || !proposal.leave_lead_unset());
-        let mut write_sidekick =
-            edit_sidekick && (saved_sidekick.is_some() || !proposal.leave_lead_unset());
-        let mut solo = false;
-        let mut effort = proposal.effort().map(str::to_owned);
+        // launch. Show it here, but save neither role. Without such a pairing
+        // only a saved lead can start a chat, so an offered one is saved.
+        let unset = proposal.leave_lead_unset() && offered.is_none();
+        let write_lead = edit_lead && (saved_lead.is_some() || !unset);
+        let write_sidekick = edit_sidekick && (saved_sidekick.is_some() || !unset);
         let checked = |role, model: &ModelRef| {
             check(role, model).map_err(|why| safe(&format!("{role} {model} {why}.")))
         };
-        loop {
-            let ready = lead
-                .as_ref()
-                .ok_or_else(|| "No recommended lead is available with these keys.".to_owned())
-                .and_then(|m| {
-                    checked("lead", m)?;
-                    if let Some(sidekick) = &sidekick {
-                        checked("sidekick", sidekick)?;
-                    } else if saved_sidekick.is_some() && edit_sidekick && !solo {
-                        return Err("No replacement sidekick is available with these keys.".into());
-                    }
-                    Ok(m)
-                });
-            match ready {
-                Ok(model) => {
-                    let where_to = destinations(model, sidekick.as_ref(), selection.label(), None);
-                    println!("Code goes to: {}", safe(&where_to));
-                    if proposal.effort().is_some() {
-                        println!("Shared effort: {}", effort.as_deref().unwrap_or("unset"));
-                    }
-                    let answer = if non_interactive {
-                        "y".into()
-                    } else {
-                        response("Save these defaults? [y/N, or e to edit] ").to_ascii_lowercase()
-                    };
-                    match answer.as_str() {
-                        "y" | "yes" => {
-                            return Ok(Decision::Save(Choices {
-                                lead: model.clone(),
-                                sidekick,
-                                write_lead,
-                                write_sidekick,
-                                solo,
-                                effort,
-                            }));
-                        }
-                        "e" | "edit" => {}
-                        _ => return Ok(Decision::Cancel),
-                    }
+        let ready = lead
+            .ok_or_else(|| "No recommended lead is available with these keys.".to_owned())
+            .and_then(|m| {
+                checked("lead", &m)?;
+                if let Some(sidekick) = &sidekick {
+                    checked("sidekick", sidekick)?;
+                } else if saved_sidekick.is_some() && edit_sidekick {
+                    return Err("No replacement sidekick is available with these keys.".into());
                 }
-                Err(why)
-                    if non_interactive
-                        || self.available.is_empty()
-                        || (!edit_lead && !edit_sidekick) =>
-                {
-                    return Err(why);
-                }
-                Err(why) => {
-                    println!("{why}");
-                    let answer = response("Choose other models? [e to edit, Enter to cancel] ");
-                    if !matches!(answer.to_ascii_lowercase().as_str(), "e" | "edit") {
-                        return Ok(Decision::Cancel);
-                    }
-                }
+                Ok(m)
+            });
+        let lead = match ready {
+            Ok(lead) => lead,
+            Err(why) if non_interactive => return Err(why),
+            Err(why) => {
+                println!(
+                    "{why} To choose others, run fusor setup in a terminal that can show the \
+                     model screen."
+                );
+                return Ok(Decision::Cancel);
             }
-            if edit_lead {
-                let name = response("Lead (model name, Enter to keep): ");
-                if !name.is_empty() {
-                    lead = resolve(AgentRole::Lead, &name)?;
-                    write_lead = true;
-                }
-            }
-            if edit_sidekick {
-                let name = response("Sidekick (model name, none, Enter to keep): ");
-                if !name.is_empty() {
-                    sidekick = resolve(AgentRole::Sidekick, &name)?;
-                    write_sidekick = true;
-                    solo = sidekick.is_none();
-                }
-            }
-            if proposal.effort().is_some() {
-                let value = response("Shared effort (low, medium, high, unset, Enter to keep): ");
-                match value.as_str() {
-                    "" => {}
-                    "unset" => effort = None,
-                    "low" | "medium" | "high" => effort = Some(value),
-                    _ => return Err("Choose low, medium, high or unset.".into()),
-                }
-            }
+        };
+        let where_to = destinations(&lead, sidekick.as_ref(), selection.label(), None);
+        println!("Code goes to: {}", safe(&where_to));
+        if alone {
+            println!("No sidekick: the lead works alone.");
         }
+        if offered.is_some() && proposal.leave_lead_unset() {
+            println!("{NO_DEFAULT_PAIRING} yes saves these models.");
+        }
+        let effort = proposal.effort().map(str::to_owned);
+        if let Some(effort) = &effort {
+            println!("Shared effort: {effort}");
+        }
+        if !non_interactive && !confirm("Save these defaults? [y/N] ") {
+            return Ok(Decision::Cancel);
+        }
+        Ok(Decision::Save(Choices {
+            lead,
+            sidekick,
+            write_lead,
+            write_sidekick,
+            alone,
+            effort,
+        }))
     }
 }
 
+/// The lines about prices, and the two that every finished setup ends with.
+fn price_lines(
+    prices: &Result<PriceTable, String>,
+    lead: &ModelRef,
+    sidekick: Option<&ModelRef>,
+    fusor_dir: &Path,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    match prices {
+        Ok(prices) => {
+            lines.push(format!("Prices: {}", stats::prices_as_of(prices)));
+            for m in std::iter::once(lead).chain(sidekick) {
+                if prices.lookup_ref(m).is_none() {
+                    lines.push(format!(
+                        "Warning: {m} has no price, so runs refuse it; add it to {}",
+                        fusor_dir.join("prices.json").display()
+                    ));
+                }
+            }
+        }
+        Err(e) => lines.push(format!("Prices: {e}")),
+    }
+    lines.extend(NOT_AVAILABLE.map(str::to_owned));
+    lines
+}
+
 fn show_prices(
-    prices: Result<PriceTable, String>,
+    prices: &Result<PriceTable, String>,
     lead: &ModelRef,
     sidekick: Option<&ModelRef>,
     fusor_dir: &Path,
 ) {
-    match prices {
-        Ok(prices) => {
-            println!("Prices: {}", stats::prices_as_of(&prices));
-            for m in std::iter::once(lead).chain(sidekick) {
-                if prices.lookup_ref(m).is_none() {
-                    println!(
-                        "Warning: {m} has no price, so runs refuse it; add it to {}",
-                        fusor_dir.join("prices.json").display()
-                    );
-                }
-            }
-        }
-        Err(e) => println!("Prices: {e}"),
-    }
-    for line in NOT_AVAILABLE {
+    for line in price_lines(prices, lead, sidekick, fusor_dir) {
         println!("{line}");
     }
+}
+
+fn not_checked(role: &str, model: &ModelRef) -> String {
+    format!(
+        "Your saved {role} was not checked, because {} could not be reached.",
+        display_name(model.provider)
+    )
 }
 
 /// A model saved in the person's own settings, and what setup makes of it.
@@ -1142,6 +1240,8 @@ enum State {
     Runs { model: ModelRef, unchecked: bool },
     Cannot {
         why: String,
+        /// The model, when the name could be read as one.
+        model: Option<ModelRef>,
         place: Place,
         /// The variable for the key it lacks, when that is the reason.
         key: Option<&'static str>,
@@ -1212,7 +1312,7 @@ fn saved_roles(
 }
 
 /// Keep each working role as stored, including an explicit solo choice.
-/// Only missing or broken roles can use a suggestion or be edited.
+/// Only missing or broken roles can use a suggestion.
 fn initial_choice(saved: Option<&Saved>, suggested: Option<&ModelRef>) -> (Option<ModelRef>, bool) {
     match saved.map(|s| &s.state) {
         Some(State::Runs { model, .. }) => (Some(model.clone()), false),
@@ -1230,25 +1330,35 @@ fn judge(
     keys: &BTreeMap<ProviderId, KeyStatus>,
     prices: &Result<PriceTable, String>,
 ) -> State {
-    let cannot = |why: String, place, key| State::Cannot { why, place, key };
+    let unnamed = |why, place| State::Cannot {
+        why,
+        model: None,
+        place,
+        key: None,
+    };
     if matches!(setting.value, "default" | "opusplan") {
-        return cannot("it names no one model".into(), Place::AsRecommended, None);
+        return unnamed("it names no one model".into(), Place::AsRecommended);
     }
     let source = ModelSource::File(setting.scope, setting.file.into());
     let model = match models.resolve(AgentRole::Lead, Some(setting.value), source) {
         Ok(choice) => choice.model.expect("a named lead has a model").model,
-        Err(e) => return cannot(e.to_string(), Place::Unknown, None),
+        Err(e) => return unnamed(e.to_string(), Place::Unknown),
     };
-    let place = Place::At(Destination::of(&model));
+    let cannot = |why: String, key| State::Cannot {
+        why,
+        model: Some(model.clone()),
+        place: Place::At(Destination::of(&model)),
+        key,
+    };
     if built(&model).is_err() {
-        return cannot("its provider is not in this build".into(), place, None);
+        return cannot("its provider is not in this build".into(), None);
     }
     if prices
         .as_ref()
         .is_ok_and(|p| p.lookup_ref(&model).is_none())
     {
         let why = "it has no price row, so Fusor cannot price its turns";
-        return cannot(why.into(), place, None);
+        return cannot(why.into(), None);
     }
     match keys.get(&model.provider) {
         // Review includes the selected plan in available providers and
@@ -1263,7 +1373,6 @@ fn judge(
         },
         _ => cannot(
             format!("no working {} key was found", display_name(model.provider)),
-            place,
             Some(key_var(model.provider).0),
         ),
     }
@@ -1272,20 +1381,11 @@ fn judge(
 /// One visible yes or no, read as a line. Anything but `y` or `yes` is No, as is the end
 /// of the input.
 fn confirm(question: &str) -> bool {
-    matches!(
-        response(question).to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    )
-}
-
-fn response(question: &str) -> String {
     eprint!("{question}");
     let _ = io::stderr().flush();
     let mut line = String::new();
-    if io::stdin().lock().read_line(&mut line).is_err() {
-        return String::new();
-    }
-    line.trim().to_owned()
+    let read = io::stdin().lock().read_line(&mut line).is_ok();
+    read && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 #[cfg(test)]

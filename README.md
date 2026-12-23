@@ -294,6 +294,8 @@ short index and loads instructions on demand. Changes to `permissions.allow`,
 On first launch or in `fusor setup`, review [what to bring across](docs/setup.md#claude-code-settings)
 from `~/.claude/settings.json`. Your model becomes a suggested lead. You can also
 bring over effort, compaction, your dollar cap and four Claude model aliases.
+`fusor setup` also [changes your saved models](docs/setup.md#running-setup) later,
+on the same screen that a new chat opens with.
 
 **Upgrading?** Before the first request that depends on an old choice, Fusor
 shows what it used and saves it to `~/.fusor/settings.json`. In `-p` the notice
