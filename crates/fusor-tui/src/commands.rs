@@ -866,6 +866,11 @@ pub(crate) fn critic_cleared(app: &mut App, critic: &ModelRef, lead: &ModelRef) 
 /// What saves models without the list, for a window too short to show it.
 pub(crate) const SAVE_ELSEWHERE: &str = "fusor setup or fusor init";
 
+/// For a chat without a sidekick where the person did not choose that. The setting can be None
+/// already.
+const SIDEKICK_NOT_SAVED: &str =
+    "The sidekick setting stays as it is. To save None, first type /model sidekick none.";
+
 /// Shows every change before asking where to write it.
 fn save(app: &mut App) {
     let Some(ctl) = &app.ctl else {
@@ -892,6 +897,10 @@ fn save(app: &mut App) {
             "The change to {} has not happened yet, so it is not included.",
             crate::model_name(&next)
         ));
+    }
+    // Under managed policy None cannot be chosen here, and saving it would change nothing.
+    if ctl.sidekick_choice().is_none() && ctl.fixed.sidekick.is_none() {
+        lines.push(SIDEKICK_NOT_SAVED.into());
     }
     if !lines.is_empty() {
         app.transcript.aside_note(&lines.join("\n"));

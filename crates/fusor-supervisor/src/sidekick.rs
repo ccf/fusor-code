@@ -207,6 +207,7 @@ impl Supervisor {
             role: AgentRole::Sidekick,
             from: Some(self.sidekick_model()),
             unavailable: false,
+            at_start: false,
         };
         self.store
             .append(self.lead.lock(), &record)

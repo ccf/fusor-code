@@ -217,7 +217,9 @@ fn share(
         );
         return Ok(exit::UNTRUSTED);
     }
-    for line in preview.save(paths)? {
+    let (lines, ignored) = preview.save(paths)?;
+    ignored.map_err(|error| repo_settings::with_lines(error, &lines))?;
+    for line in lines {
         eprintln!("{}", safe(&line, scanner));
     }
     Ok(exit::OK)

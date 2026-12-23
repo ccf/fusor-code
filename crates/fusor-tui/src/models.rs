@@ -9,7 +9,7 @@ use fusor_protocol::{Access, CacheTier, Effort, ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_provider::catalogue::{self, MODELS, Tier};
 use fusor_provider::models::same_model;
-use fusor_provider::pricing::ModelPrice;
+use fusor_provider::pricing::{ModelPrice, PriceTable};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
@@ -27,10 +27,17 @@ use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 use crate::sidekick::{SidekickPick, SidekickTo, tasks_text};
 
 mod board;
+mod first;
 mod menu;
-use board::{Act, Choice, Column, Columns, IN_USE, Row};
+pub use board::Choice;
+use board::{Act, Column, Columns, Host, IN_USE, Row};
 pub(crate) use board::{Board, Focus, Role, STOPS, Scale};
+pub use first::{
+    FirstAnswer, FirstCritic, FirstModels, FirstPicks, FirstRole, FirstScreen, Refusal,
+    first_models,
+};
 pub(crate) use menu::Menu;
+use menu::words;
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
 /// The picker's area is never taller than this: a longer list scrolls. Closing the picker
@@ -130,11 +137,8 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             };
             let picks = Picks {
                 lead: model(lead),
-                sidekick: sidekick.change().map(|choice| match choice {
-                    Choice::Model(model) => Some(model.clone()),
-                    Choice::None | Choice::Auto => None,
-                }),
-                critic: critic.change().map(Choice::typed),
+                sidekick: sidekick.change().and_then(sidekick_pick),
+                critic: critic.change().and_then(Choice::typed),
                 effort,
             };
             commands::change(app, picks);
@@ -142,6 +146,15 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
                 app.close_overlay_by(key);
             }
         }
+    }
+}
+
+/// The sidekick to change to, or `Some(None)` for None. Nothing picked is no change.
+fn sidekick_pick(choice: &Choice) -> Option<Option<ModelRef>> {
+    match choice {
+        Choice::Model(model) => Some(Some(model.clone())),
+        Choice::None | Choice::Auto => Some(None),
+        Choice::Open => None,
     }
 }
 
@@ -194,8 +207,11 @@ fn columns(ctl: &Controls, board: &Board, waiting: Option<&ModelRef>) -> Columns
 
 /// A row for each model of the tier, by the route in use or else the first that works.
 /// Models in use from outside the tier, or by another route, come first.
-fn tier_models(ctl: &Controls, tier: Tier, in_use: &[&ModelRef]) -> Vec<ModelRef> {
-    let key = ctl.openai_key.is_some();
+fn tier_models(
+    tier: Tier,
+    in_use: &[&ModelRef],
+    usable: impl Fn(&ModelRef) -> bool,
+) -> Vec<ModelRef> {
     let mut models: Vec<_> = MODELS
         .iter()
         .filter(|row| row.tier == tier)
@@ -211,7 +227,7 @@ fn tier_models(ctl: &Controls, tier: Tier, in_use: &[&ModelRef]) -> Vec<ModelRef
                 .iter()
                 .copied()
                 .find(|m| routes.contains(m))
-                .or_else(|| routes.iter().find(|m| ctl.roles.usable(m, key).is_ok()));
+                .or_else(|| routes.iter().find(|m| usable(m)));
             route.unwrap_or(&routes[0]).clone()
         })
         .collect();
@@ -223,8 +239,8 @@ fn tier_models(ctl: &Controls, tier: Tier, in_use: &[&ModelRef]) -> Vec<ModelRef
     models
 }
 
-fn list_price(ctl: &Controls, model: &ModelRef) -> String {
-    let price = ctl.switch.prices().lookup_ref(model);
+fn list_price(prices: &PriceTable, model: &ModelRef) -> String {
+    let price = prices.lookup_ref(model);
     price.map_or_else(String::new, |p| {
         format!("{}/{}", rate(p.base.input), rate(p.base.output))
     })
@@ -259,7 +275,7 @@ fn lead_column(ctl: &Controls, pick: Option<&Choice>, waiting: Option<&ModelRef>
     let key = ctl.openai_key.is_some();
     let critic = ctl.critic.active().map(|c| &c.model);
     let in_use: Vec<_> = std::iter::once(&ctl.model).chain(waiting).collect();
-    let models = tier_models(ctl, Tier::Lead, &in_use).into_iter();
+    let models = tier_models(Tier::Lead, &in_use, |m| ctl.roles.usable(m, key).is_ok()).into_iter();
     let rows = models.map(|model| {
         // What runs now, or was already asked for, needs no check to stay.
         let access = if in_use.contains(&&model) {
@@ -304,7 +320,7 @@ fn lead_column(ctl: &Controls, pick: Option<&Choice>, waiting: Option<&ModelRef>
         };
         Row {
             name: name(&model),
-            price: list_price(ctl, &model),
+            price: list_price(ctl.switch.prices(), &model),
             choice: Choice::Model(model),
             reason,
             detail,
@@ -327,7 +343,10 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
     let key = ctl.openai_key.is_some();
     let sidekick = ctl.sidekick();
     let in_use: Vec<_> = sidekick.iter().collect();
-    let models = tier_models(ctl, Tier::Sidekick, &in_use).into_iter();
+    let models = tier_models(Tier::Sidekick, &in_use, |m| {
+        ctl.roles.usable(m, key).is_ok()
+    })
+    .into_iter();
     let mut rows: Vec<_> = models
         .map(|model| {
             let access = if in_use.contains(&&model) {
@@ -352,7 +371,7 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
             };
             Row {
                 name: name(&model),
-                price: list_price(ctl, &model),
+                price: list_price(ctl.switch.prices(), &model),
                 reason,
                 choice: Choice::Model(model),
                 detail,
@@ -379,6 +398,11 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
         again: pick == Some(&now) && !ctl.sidekick_kept(),
         ..Column::new(rows, now, pick)
     }
+}
+
+/// Why the critic column leaves out a model that leads, or is about to.
+fn own_work(name: &str, leads: &str) -> String {
+    format!("{name} {leads}, and a model cannot review its own work.")
 }
 
 fn plain_row(choice: Choice, name: &str, detail: String, usable: bool) -> Row {
@@ -458,7 +482,9 @@ fn critic_column(
             None => format!("{model} reviews until it leads. Pick None to turn it off now."),
         };
     }
-    let models = tier_models(ctl, Tier::Lead, current.as_slice());
+    let models = tier_models(Tier::Lead, current.as_slice(), |m| {
+        ctl.roles.usable(m, key).is_ok()
+    });
     let listed = MODELS.iter().filter(|m| m.tier == Tier::Lead).count();
     let outside = models.len() - listed;
     let mut rows: Vec<_> = models
@@ -478,8 +504,7 @@ fn critic_column(
             };
             let (reason, detail, usable) = match (leads, ctl.roles.usable(&model, key)) {
                 (Some(leads), _) => {
-                    let mut why =
-                        format!("{text} {leads}, and a model cannot review its own work.");
+                    let mut why = own_work(&text, &leads);
                     if stopped.is_none() && current.is_some_and(|c| same_model(c, &model)) {
                         why.push_str(" It is your critic until then.");
                     }
@@ -496,7 +521,7 @@ fn critic_column(
             };
             Row {
                 name: text,
-                price: list_price(ctl, &model),
+                price: list_price(ctl.switch.prices(), &model),
                 choice: Choice::Model(model),
                 reason,
                 detail,
@@ -1316,6 +1341,14 @@ pub(crate) fn close_answered(app: &mut App) {
     }
 }
 
+fn cursor_style(colour: bool, true_colour: bool) -> Style {
+    match (colour, true_colour) {
+        (false, _) => Style::new(),
+        (true, true) => Style::new().fg(banner::colour(banner::BLUE)),
+        (true, false) => Style::new().fg(Color::Blue),
+    }
+}
+
 pub(crate) fn render(app: &App, frame: &mut Frame) {
     let (Some(ctl), Some(height)) = (&app.ctl, app.overlay_rows()) else {
         return;
@@ -1354,13 +1387,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
         return;
     }
-    let style = if !app.colour_enabled {
-        Style::new()
-    } else if app.true_colour {
-        Style::new().fg(banner::colour(banner::BLUE))
-    } else {
-        Style::new().fg(Color::Blue)
-    };
+    let style = cursor_style(app.colour_enabled, app.true_colour);
     if let Some(menu) = &app.menu {
         let lines = menu.lines((rect.width, rect.height), style);
         Paragraph::new(lines).render(rect, frame.buffer_mut());
@@ -1368,9 +1395,9 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     }
     let Some(board) = &app.picker else { return };
     let columns = columns(ctl, board, waiting.as_ref());
-    let (width, height) = (usize::from(rect.width), usize::from(rect.height));
+    let size = (usize::from(rect.width), usize::from(rect.height));
     let scale = scale(ctl, app.has_answered);
-    let lines = board.lines(&columns, &scale, width, height, style);
+    let lines = board.lines(&columns, &scale, vec![], size, style);
     Paragraph::new(lines).render(rect, frame.buffer_mut());
 }
 

@@ -16,10 +16,14 @@ use fusor_tui::{BuildProvider, CriticPick, InUse, ModelRoles, SaveOffer, Unusabl
 use super::{Choice, Refused, Selected, alternatives, explain};
 use crate::access::Selection;
 use crate::headless::{CriticControls, ModelChoices, ModelSource};
+use crate::held::Held;
 use crate::launch::{model_label, safe_line};
 use crate::launch_plan::{check_candidate, check_plan, shown_path};
 use crate::repo_settings::{self, LOCAL};
 use crate::{Launch as Process, carry, defaults, first_run};
+
+/// The settings that a repository shares.
+const SHARED: &str = ".fusor/settings.json";
 
 type RefusedAlias = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type NewClient = Box<dyn Fn(&ModelRef, Arc<dyn Provider>) -> Arc<Client> + Send + Sync>;
@@ -41,12 +45,51 @@ pub(crate) struct ChatRoles {
     pub chosen: Option<String>,
     /// This folder's files are loaded, so its settings may be shared.
     pub loaded: bool,
+    /// What the run holds for its new chats, which a save in either place sets.
+    pub held: Held,
 }
 
 /// Managed policy stays in force for the whole run. A flag only sets where a chat starts.
 pub(crate) fn fixed(source: &ModelSource, process: &Process) -> Option<String> {
     matches!(source, ModelSource::File(Scope::Managed, _))
         .then(|| model_label(None, source, &process.paths).1)
+}
+
+/// Who pays for a model, or what it lacks: a price, a key or a place on the plan. `key` is
+/// whether OpenAI requests moved from the plan to the person's API key.
+pub(crate) fn usable(
+    model: &ModelRef,
+    prices: &Result<PriceTable, String>,
+    available: &BTreeSet<ProviderId>,
+    selection: &Selection,
+    key: bool,
+) -> Result<Access, Unusable> {
+    let no = |mark, why: String| Err(Unusable { mark, why });
+    if let Err(why) = check_candidate(model, prices, available) {
+        let priced = prices.as_ref().is_ok_and(|p| p.lookup_ref(model).is_some());
+        return if model.provider == ProviderId::Local {
+            no("unavailable", why)
+        } else if !priced {
+            no(
+                "no price",
+                format!("{why}. Add it to ~/.fusor/prices.json first"),
+            )
+        } else {
+            no("no key", format!("{why}. Add one with fusor setup"))
+        };
+    }
+    if key && model.provider == ProviderId::OpenAi {
+        return Ok(Access::Metered);
+    }
+    if let Err(why) = check_plan(selection, model) {
+        let mark = if selection.plan_omits(model) {
+            "not on plan"
+        } else {
+            "unavailable"
+        };
+        return no(mark, why);
+    }
+    Ok(selection.payer(model.provider))
 }
 
 impl ChatRoles {
@@ -56,35 +99,7 @@ impl ChatRoles {
 
     /// `key` is whether the person moved OpenAI to their API key in this chat.
     fn usable(&self, model: &ModelRef, key: bool) -> Result<Access, Unusable> {
-        let no = |mark, why: String| Err(Unusable { mark, why });
-        if let Err(why) = check_candidate(model, &self.prices, &self.available) {
-            let priced = self
-                .prices
-                .as_ref()
-                .is_ok_and(|p| p.lookup_ref(model).is_some());
-            return if model.provider == ProviderId::Local {
-                no("unavailable", why)
-            } else if !priced {
-                no(
-                    "no price",
-                    format!("{why}. Add it to ~/.fusor/prices.json first"),
-                )
-            } else {
-                no("no key", format!("{why}. Add one with fusor setup"))
-            };
-        }
-        if key && model.provider == ProviderId::OpenAi {
-            return Ok(Access::Metered);
-        }
-        if let Err(why) = check_plan(&self.selection, model) {
-            let mark = if self.selection.plan_omits(model) {
-                "not on plan"
-            } else {
-                "unavailable"
-            };
-            return no(mark, why);
-        }
-        Ok(self.selection.payer(model.provider))
+        usable(model, &self.prices, &self.available, &self.selection, key)
     }
 
     /// `leaving` still leads until a change that waits.
@@ -134,7 +149,15 @@ impl ChatRoles {
             } else {
                 ""
             };
-            let line = format!("{file} still sets {key} to {} here{under}.", first.value);
+            // Policy comes before a save in this run as well.
+            let when = match first.scope {
+                Scope::Managed => "",
+                _ => "After this run, ",
+            };
+            let line = format!(
+                "{when}{file} still sets {key} to {} here{under}.",
+                first.value
+            );
             // One `pairEffort` sets both roles.
             if !lines.contains(&line) {
                 lines.push(line);
@@ -177,7 +200,6 @@ impl ChatRoles {
     }
 
     fn for_repository(&self, in_use: &InUse, models: &Models) -> Option<SaveOffer> {
-        const FILE: &str = ".fusor/settings.json";
         let trust = trusted(&self.process);
         if !self.loaded || trust == Ok(false) {
             return None;
@@ -210,7 +232,7 @@ impl ChatRoles {
         let scanner = self.scanner.clone();
         Some(SaveOffer {
             label: "Save for this repository",
-            file: FILE.into(),
+            file: SHARED.into(),
             lines: lines.map(|l| l.iter().map(|l| self.safe(l)).collect()),
             save: Box::new(move || {
                 let Some(preview) = &preview else {
@@ -225,7 +247,11 @@ impl ChatRoles {
                     }
                 });
                 match saved {
-                    Ok(lines) => Ok(lines.iter().map(|l| safe_line(l, &scanner)).collect()),
+                    // The files have the models now, so this is no failed save.
+                    Ok((mut lines, ignored)) => {
+                        lines.extend(ignored.err());
+                        Ok(lines.iter().map(|l| safe_line(l, &scanner)).collect())
+                    }
                     Err(e) => Err(safe_line(&e, &scanner)),
                 }
             }),
@@ -349,9 +375,20 @@ impl ModelRoles for ChatRoles {
             ),
             ("critic", in_use.critic.clone()),
         ];
-        std::iter::once(self.for_me(in_use, &models))
-            .chain(self.for_repository(in_use, &models))
-            .collect()
+        let paths = &self.process.paths;
+        let shared = self.for_repository(in_use, &models);
+        let shared = shared.map(|offer| (offer, paths.project_root.join(SHARED)));
+        std::iter::once((
+            self.for_me(in_use, &models),
+            paths.fusor_dir.join("settings.json"),
+        ))
+        .chain(shared)
+        .map(|(offer, file)| {
+            let (save, held, in_use) = (offer.save, self.held.clone(), in_use.clone());
+            let save = Box::new(move || save().inspect(|_| held.saved(&in_use, &file)));
+            SaveOffer { save, ..offer }
+        })
+        .collect()
     }
 }
 

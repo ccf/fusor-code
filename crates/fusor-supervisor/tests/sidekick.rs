@@ -1331,6 +1331,7 @@ fn disabled(from: ModelRef) -> LogEvent {
         role: AgentRole::Sidekick,
         from: Some(from),
         unavailable: false,
+        at_start: false,
     }
 }
 
@@ -1391,7 +1392,20 @@ async fn none_stops_new_tasks_and_a_later_pick_opens_them_again() {
         assert_eq!(out.content, format!("TaskReview {action} refused: {NONE}"));
     }
     assert_eq!(h.sup.task_rows().len(), 1);
-    assert_eq!(h.journal().len(), before + 1, "only the step is journalled");
+    // The review packet of the cancelled task can still label its diff and gate log here.
+    let journal = h.journal();
+    let started: Vec<_> = journal[before..]
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                JournalEntry::TaskClaimed { .. }
+                    | JournalEntry::TaskMoved { .. }
+                    | JournalEntry::TaskRestarted { .. }
+            )
+        })
+        .collect();
+    assert!(started.is_empty(), "{started:?}");
 
     // The same model is a change now, and opens delegation.
     h.sup.change_sidekick(change(model())).unwrap();

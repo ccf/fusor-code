@@ -170,9 +170,9 @@ Run fusor to start.
 ```
 
 If you copy the settings URL, stop at `usage`. A plan alone gives no
-default pair. With no named lead, Fusor offers GPT-6.3 Astra with GPT-6.1
+default pair. With no named lead, Fusor suggests GPT-6.3 Astra with GPT-6.1
 Terra, or [what your plan lists](#choosing-default-models), and waits for
-your answer. You can also add an Anthropic key to get a choice of pairs.
+your answer. To use Claude models too, add an Anthropic key with `fusor setup`.
 The prices shown are list rates per million input and output tokens.
 Plan turns use your allowance and any credits you authorised in ChatGPT.
 They do not count towards a dollar budget. For an unattended run, pass
@@ -279,18 +279,15 @@ With a split index, Git can still update the modification time of
 If your personal lead needs a missing key, has no price, or uses a provider
 this build doesn't support, Fusor normally asks what to run. Each option
 shows where your code goes and the rates per million input and output tokens.
-With only an OpenAI key and no named lead, you can choose GPT-6.3 Astra with
-GPT-6.1 Terra, choose GPT-6 Luna alone or enter an Anthropic key. No row
-starts marked. Use ↑ or ↓ or a number to mark a row, then press Enter. Esc
+No row starts marked. Use ↑ or ↓ or a number to mark a row, then press Enter. Esc
 and Ctrl+C here quit with code 2.
 
-Choosing models here leaves your saved defaults unchanged. The choice lasts
-through `/clear` and `/resume`. A resumed session is offered only models at
-the provider it last used and, on OpenRouter, at the same upstream vendor. When
-`/resume` opens a session whose lead cannot run with your keys, or one at
-another destination than the lead you chose, Fusor asks again and keeps the
-sidekick, or the lead alone, that you chose before. If you had picked a sidekick or None
-with `/model` in that session, it keeps that choice instead. The key option asks only for the missing key and saves it if it passes the check.
+Choosing models here leaves your saved defaults unchanged. For a new chat, the
+choice holds [until you save others or Fusor exits](#how-long-your-picks-last). When Fusor
+asks because a session you resume cannot run its own lead or sidekick, the answer is for
+that session only. A resumed session is offered only models at
+the provider it last used and, on OpenRouter, at the same upstream vendor. The key
+option asks only for the missing key and saves it if it passes the check.
 
 ## Model names
 
@@ -452,17 +449,20 @@ it had stopped at the plan's limit, it starts again and Fusor says so.
 shows the sidekick in use and its effort, and any other destination that unfinished
 tasks still send code to.
 
-Type `/model save` to start new sessions with the models in use. Fusor lists
+Type `/model save` to start new sessions with the models in use. In this run
+[they come before flags and files](#how-long-your-picks-last). Fusor lists
 the changes, then offers **Save for me** in `~/.fusor/settings.json` and, in
 a repository you have trusted, **Save for this repository** in
 [`.fusor/settings.json`](#sharing-settings-with-a-repository). An effort you set in
-this chat is saved as `pairEffort`. If you set none, effort is left as it is. The list also
-names any other setting that will still win in this folder, such as one you imported
-from Claude Code. It leaves out
-a lead change that has not happened yet. It saves None for the sidekick only if you
-picked None in this chat, or resumed a session whose last choice was None. If the lead works
-alone for any other reason, such as `--no-delegate` or an answer at launch because the
-sidekick could not run, your saved sidekick stays.
+this chat, or on the screen before it, is saved as `pairEffort`. If you set none, effort is
+left as it is. The list also names any other setting that will still win in this folder
+after this run, such as one you imported from Claude Code. Managed policy wins during this
+run too. The list leaves out a lead change that has not happened yet. `/model save` saves None for the sidekick only if you
+picked None in this chat, or resumed a session where you last picked None with `/model`.
+If the lead works alone for any other reason, such as `--no-delegate`, None marked on the
+screen before the first chat, or an answer at launch because the sidekick could not run,
+your saved sidekick stays. The list says so. To save None there, type
+`/model sidekick none` first, then `/model save` again.
 
 ## Repository settings
 
@@ -551,7 +551,8 @@ settings, the first source that makes a choice wins.
 2. A specific flag (`--model`, `--sidekick-model`, `--critic-model`, `--effort`
    or `--level`), then the file passed with `--settings`.
 3. A lead, sidekick or critic chosen in chat with `/model`. In a running chat this replaces
-   a choice from any source except managed policy. When you resume, a flag wins.
+   a choice from any source except managed policy. When you resume, a flag wins unless you have
+   [picked or saved that role in this run](#how-long-your-picks-last).
 4. `.fusor/settings.local.json` in the repository.
 5. `.fusor/settings.json` in the repository.
 6. Your personal `~/.fusor/settings.json`.
@@ -601,7 +602,9 @@ no personal choice. It leaves the other role and the files alone.
 On resume, including `--continue` and `/resume`, the session starts with
 the last lead it used. If you changed the lead with `/model`, that is the
 one you changed to, unless Fusor had to go back. `--model` overrides the
-last lead, and managed policy overrides both. The conversation goes only
+last lead unless you have
+[picked or saved that role in this run](#how-long-your-picks-last).
+Managed policy overrides both. The conversation goes only
 where it was last sent, so a lead at another provider, or at another
 upstream vendor on OpenRouter, is refused. To move it, resume without
 `--model` and use `/model` in chat, which asks first. If managed policy sets
@@ -618,15 +621,21 @@ lead. If that model then refuses the conversation, resume in chat and use
 
 A resume also starts on the last sidekick, or None, that you picked with `/model` in that
 session. Managed policy, `--sidekick-model`, `--no-delegate` and a `--settings` file come
-first, for that launch only. To keep a flag's sidekick, or None, for later resumes too, pick
-it with `/model` in that chat, although it is already in use.
+first, for that launch only. If you have [picked or saved that role in this run](#how-long-your-picks-last),
+the flag and the `--settings` file no longer come before the session's own choice. To keep a
+flag's sidekick, or None, for later resumes too, pick it with `/model` in that chat, although it
+is already in use.
 
 If the sidekick has lost its key, price or place on your plan, chat asks what to run and `-p`
 stops. Another sidekick you choose there is the session's from then on. If you choose the
 lead alone, later resumes start alone without asking, `-p` included, until the sidekick can
 run again. Each one names the sidekick and says why it cannot run. To make None last, use
 `/model sidekick none` in the chat. In a folder where the sidekick can only scout, the lead
-starts alone instead. If you never picked one in chat, the sidekick comes from your settings.
+starts alone instead. A sidekick or None from the [screen before the first chat](#choosing-default-models)
+is the session's own too when your settings do not hold it, as after `s`. So is one you chose
+when Fusor asked what to run in a new chat, unless it is what your settings files already give.
+Otherwise the sidekick comes from
+[what you picked or saved in this run](#how-long-your-picks-last), then from your settings.
 
 If the lead starts alone while the session still has unfinished tasks, Fusor names them. It
 also says when resuming with `--sidekick-model NAME` would let you finish or cancel them.
@@ -715,39 +724,93 @@ unused names by file.
 
 ## Choosing default models
 
-When your personal `~/.fusor/settings.json` leaves a role unset, a new chat
-can offer the pairs your keys and plan can run. Either `model` or `lead.model`
-counts as a saved lead. A `sidekick.model` of `"none"` starts a solo chat
-without asking you to choose a pair.
-
-Each row shows the lead and sidekick, their list prices per million input
-and output tokens, and where your code goes, including the upstream vendors
-on OpenRouter. The recommended pair comes first. When you have
+When your personal `~/.fusor/settings.json` leaves the lead or the sidekick
+unset, a new chat opens with one screen for its models. Either `model` or
+`lead.model` counts as a saved lead. A `sidekick.model` of `"none"` starts a solo
+chat without the screen. When you have
 [Claude Code suggestions](#claude-code-settings), you review those defaults
-and choose the two roles separately instead.
+and choose the two roles there instead.
 
-Use ↑ or ↓ or a number to move the mark. Enter saves both models and uses
-them for this session. If the pair adds a destination, Fusor asks you to
-confirm first. Choose **Back** or press Esc there to return to the list.
-On the list, **Not now** or Esc keeps the current models and leaves the
-choice for next time. Ctrl+C exits with code 130 without saving a pair.
+With only an OpenAI key it looks like this:
 
-Even if the lead works alone here, you can save a pair for later.
+```text
+Choose models · List rates in USD per million tokens, input/output
+Enter saves your picks to ~/.fusor/settings.json. s uses them for this run only.
 
-Fusor skips the question if managed policy, a model flag, `--settings` or
-either repository Fusor file chooses a role. It also skips the question
-when no pair can run, on resume, after `/clear` and in print mode (`-p`).
-It is asked only on a terminal that can draw it: not when the error output
-is redirected, and not when `TERM` is unset, empty or `dumb`. There the chat
-starts with the pair your keys give. On such a terminal the
-question about a lead or required sidekick that cannot run is skipped too.
-Fusor prints the reason in one line and exits with code 2.
+Lead                          Sidekick                 Critic
+   Fable 5.2     no key          Sonnet 5.5             ✓ None
+❯✓ GPT-6.3 Astra $8/$40        ✓ GPT-6.1 Terra            Auto
+   Opus 5.5      no key          Haiku 5.5                Fable 5.2
+   GPT-6.2 Sol   $2/$10          GPT-6 Luna               GPT-6.3 Astra
+                                 None                     Opus 5.5
+                                                          GPT-6.2 Sol
 
-With OpenAI as your only access, Fusor has no default pair. It first asks what
-to use for this session and suggests GPT-6.3 Astra with GPT-6.1 Terra. Choose
-that pair and Fusor then offers to save it for new chats. GPT-6 Luna alone
-costs less. To make it your default, set `lead.model` to `openai:gpt-6-luna`
-in `~/.fusor/settings.json`. For a script, name the models, as in
+Effort     low ───── [medium] ───── high
+Sends code to OpenAI, your API key: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra
+openai:gpt-6.3-astra · OpenAI, your API key
+↑↓ move · Tab next · Space pick · Enter save · s just once · Esc quit
+```
+
+A ✓ marks the model each role will use, and the screen opens with a suggestion
+marked. Move with the arrow keys and Tab, and press Space to mark another model.
+You can start with one, two or three models. A dim row cannot run. Move to it to
+see why: it has no key or no price, your plan does not list it, or Fusor could not
+read your plan's list.
+
+The lines under the effort scale name every place the marked models send code to,
+including the upstream vendor on OpenRouter, and who pays there. Enter and `s`
+accept those places. They work only once the whole of those lines has been on
+screen for a moment.
+
+| Key | What it does |
+|---|---|
+| Enter | Saves the marked lead and sidekick to `~/.fusor/settings.json` and starts the chat with them |
+| `s` | Starts the chat with the marked models and saves nothing. They hold [until you save others or Fusor exits](#how-long-your-picks-last), and Fusor asks again the next time you launch it |
+| Esc | Starts the chat with the models it would use anyway, or quits with code 2 when it has no lead to start with or a critic that is set would stop it. The last row says which |
+| Ctrl+C | Quits with code 130 and saves nothing |
+
+A critic is saved only if you press Space in its column, and an effort only if you
+choose a stop on the scale. A role, critic or effort that a file or a flag has
+already set is there to read, with its source. Enter never replaces it. It also
+saves nothing if the file has gained another value for one of your picks since the
+launch read it. A saved `default` or `opusplan` names no model, so Enter can replace it.
+It can also replace a value that Fusor skips, such as a misspelt effort.
+
+If the sidekick in your personal file cannot run, the file keeps it. You can pick
+another one on the screen [for this run](#how-long-your-picks-last). If you save a
+lead, new chats start with it alone until the saved sidekick can run or you change
+`sidekick.model`.
+
+Where Fusor has no sidekick to suggest, it marks None, and Enter saves that too. The screen
+says so. New chats then start without a sidekick until you change `sidekick.model`.
+
+A model cannot review its own work, so a critic that is already set can clash with the
+lead you mark:
+
+- A critic from the repository's Fusor files is not used beside that lead. The screen says so.
+- For a critic from your personal file, Fusor suggests another lead if it can. If you keep
+  the clash, it asks for another critic after the screen, and at each launch until you
+  change `critic.model` or the lead.
+- A critic from `--critic-model`, `--settings` or managed policy stays, and its model cannot
+  be marked as the lead. If the chat would have started on that model, Esc prints the reason
+  and quits with code 2. If no lead can start with it, Fusor does the same without opening
+  the screen.
+
+Where the lead works alone, for example without Git history or with this folder's
+files left out, the screen says so. You can still save a sidekick for other chats, and
+the screen shows where that one would send code on a line of its own.
+
+Fusor skips the screen if managed policy, a model flag, `--settings` or
+either repository Fusor file chooses a role. It also skips it on resume, after
+`/clear` and in print mode (`-p`). It opens only on a terminal that can draw it:
+not when the error output is redirected, and not when `TERM` is unset, empty or
+`dumb`. There the chat starts with the pair your keys give. With no such pair, or
+with a lead or required sidekick that cannot run, Fusor prints the reason in one
+line and exits with code 2. A window under 40 columns wide, or too short to show
+the places and payers, asks you to enlarge it. Until then only Esc and Ctrl+C work.
+
+With OpenAI as your only access, Fusor has no default pair. The screen then opens
+each time you launch a new chat, until you save or name a lead. For a script, name the models, as in
 `fusor -p "..." --model astra --sidekick-model terra`.
 
 A ChatGPT plan may not list every model. Fusor checks its list before it
@@ -758,12 +821,13 @@ suggests anything.
 | No Astra | GPT-6.2 Sol as the lead |
 | No Terra | GPT-6 Luna as the sidekick, or none if Luna is missing too |
 | Only Terra or Luna | That model as the lead, with no sidekick. Terra comes first |
-| No Luna, and you have an Anthropic key | Opus 5.5 with Terra. If Terra is missing too, Opus starts alone and Fusor says why. A lead you saved stays |
-| The list cannot be read | No model on the plan. Fusor shows the reason |
+| No Luna, and you have an Anthropic key | Opus 5.5 with Terra, or alone if Terra is missing too. A lead you saved stays |
+| The list cannot be read | No model on the plan. Fusor shows the reason. With an Anthropic key the lead starts alone |
 
 An API key never pays for a suggestion that replaces a model your plan lacks.
-You can still choose another row that uses a key. Each row shows where your
-code goes.
+You can still mark another row that uses a key. If you have an Anthropic key and
+your plan has no Luna, the lead works alone until you choose. Fusor says why, also
+when a flag or a settings file names the lead.
 
 The chat and `fusor setup` both keep other settings and the file's existing
 permissions. They replace the file in one rename and never write through
@@ -771,11 +835,41 @@ a link into Claude Code's settings. A link that names no file is replaced by a
 new file. A new file gets mode 0600 in a directory created with mode 0700.
 The file is rewritten as plain JSON: its keys keep their values and their
 order, but not their spacing, a key written twice is kept once,
-and a number too large to hold exactly is rewritten. If `lead` or `sidekick`
-is there and is not an object, nothing is written and Fusor says which one,
+and a number too large to hold exactly is rewritten. If `lead`, `sidekick` or
+`critic` is there and is not an object, nothing is written and Fusor says which one,
 for example `Not saved: lead in ~/.fusor/settings.json is not an object.`
 If saving fails, the chat still uses your choice and tells you why it
 couldn't save it. Set `FUSOR_HOME` to use a directory other than `~/.fusor`.
+
+### How long your picks last
+
+The last models that you picked for new chats, or saved, are the ones every new chat of this run
+starts with: the first one and each one that `/clear` starts. A pick is an answer on the screen,
+with Enter or `s`, or to Fusor's question about what to run or which critic to use. For a role
+you have not picked or saved, new chats read your flags and settings as usual.
+
+- Your picks come before `--model`, `--sidekick-model`, `--critic-model`, `--effort`, a
+  `--settings` file and every settings file. Only managed policy comes first. Fusor
+  asks once, and then uses your answer, if the sidekick that policy sets cannot run, or if policy
+  sets the lead to `default` or `opusplan` and your keys give no pair. Any other lead or critic
+  from policy that cannot run stops the launch.
+- `/model save`, in either place, does the same for every model it saves. It also counts for a
+  sidekick of None that the file has already. If the save fails or you close the list, nothing
+  changes.
+- A change you make in a chat with `/model` and do not save is for that chat only.
+- Fusor does not ask the same question again unless your answer can no longer run.
+- When Fusor exits, unsaved picks are gone. The next launch reads your flags, then your files.
+
+A session you resume starts on its own lead, sidekick and critic. For a role you have picked or
+saved in this run, they come before the flag and the `--settings` file too. If the session has no
+sidekick or None of its own, it uses the one you picked or saved, because you may have left out a
+provider on purpose. That is not recorded in its log. It never uses a lead, critic or effort
+picked for new chats. If your saved critic cannot run and you have answered that already, a
+resumed session without a critic of its own has none, and Fusor says so.
+
+The log of a new chat records the sidekick or None you picked or saved, so a later resume keeps
+it. It does not if the first settings file that sets the sidekick has the same one: that session
+follows the file.
 
 ## Running setup
 

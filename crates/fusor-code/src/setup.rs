@@ -842,6 +842,10 @@ fn save_failed(error: NotSaved) -> u8 {
                      and run fusor setup again",
             file.display()
         ),
+        NotSaved::Taken(file, key) => println!(
+            "Could not save the pairing: {} already sets {key}",
+            file.display()
+        ),
         NotSaved::Io(_, error) if error.kind() == io::ErrorKind::TimedOut => {
             println!(
                 "Could not save the pairing: {}",

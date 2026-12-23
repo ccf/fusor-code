@@ -6,11 +6,11 @@ use fusor_supervisor::SidekickChange;
 
 const PLAIN: &[&str] = &["--trust"];
 
-fn haiku() -> ModelRef {
+pub(super) fn haiku() -> ModelRef {
     model(ProviderId::Anthropic, "claude-haiku-5-5")
 }
 
-fn both_keys(f: &Fixture) -> Process {
+pub(super) fn both_keys(f: &Fixture) -> Process {
     let mut process = f.process();
     let key = SWITCH_KEY.into();
     process.env.insert("OPENAI_API_KEY".into(), key);
@@ -18,7 +18,7 @@ fn both_keys(f: &Fixture) -> Process {
 }
 
 /// The person's own settings.
-fn save(f: &Fixture, settings: serde_json::Value) {
+pub(super) fn save(f: &Fixture, settings: serde_json::Value) {
     let dir = f.process().paths.fusor_dir;
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
@@ -513,7 +513,7 @@ async fn a_last_sidekick_without_its_key_asks_in_chat_and_stops_in_print() {
                 role: AgentRole::Sidekick, from: Some(from), to: now, ..
             } if *from == luna() && now == to)),
             None => assert!(matches!(&last, LogEvent::RoleDisabled {
-                role: AgentRole::Sidekick, from: Some(from), unavailable: true,
+                role: AgentRole::Sidekick, from: Some(from), unavailable: true, ..
             } if *from == luna())),
         }
         // Nothing is asked again, in chat or in print.
@@ -563,4 +563,441 @@ async fn a_sidekick_changed_during_launch_stops_the_resume() {
     let stale = reopen(&store, &id, &prices, &meter, Some(&planned));
     assert_eq!(stale.err(), Some(exit::USAGE));
     assert!(reopen(&store, &id, &prices, &meter, Some(&now)).is_ok());
+}
+
+/// Starts the session as a chat does, and leaves it for a resume.
+pub(super) async fn begin(run: Launch) -> SessionId {
+    let store = run.store.clone();
+    run.cancel.cancel();
+    drop(run.sup);
+    let session = Session::new(run.deps, run.cfg).unwrap();
+    let id = *session.id();
+    drop(session);
+    wait_for_lead_lock(&store, &id).await;
+    id
+}
+
+/// No file holds what `s` picks, so the session does. `/clear` starts another with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_keeps_the_sidekick_or_none_picked_for_one_run() {
+    let sonnet = model(ProviderId::Anthropic, "claude-sonnet-5-5");
+    // Haiku is marked, so neither is what a launch would take unasked.
+    for (keys, picked) in [(">vv s", None), (">^^ s", Some(sonnet))] {
+        for flags in [&[][..], &["--no-delegate"]] {
+            let f = Fixture::new();
+            let mut io = Screen::new(unexpected_login);
+            io.keys = keys;
+            for first in [true, false] {
+                io.first = first;
+                let run = asked(&f, flags, None, &mut io).await;
+                assert_eq!(run.sidekick(), picked.clone().filter(|_| flags.is_empty()));
+                assert!(run.own_sidekick && !run.none_chosen);
+                let id = begin(run).await;
+                let store = SessionStore::open(&f.process().paths.fusor_dir).unwrap();
+                let log = store.read_log(&id).unwrap();
+                assert!(matches!(log[0].event, LogEvent::SessionStarted { .. }));
+                // Twice, as a resume records nothing of its own.
+                for _ in 0..2 {
+                    let mut later = Screen::new(unexpected_login);
+                    let run = asked(&f, &[], Some(id), &mut later).await;
+                    assert!(later.screens.is_empty() && later.questions.is_empty());
+                    assert_eq!(run.sidekick(), picked, "{flags:?} {first}");
+                    assert!(side_row(&run).contains("session"), "{}", run.role_lines);
+                    // `/model save` leaves this None out here as well.
+                    assert!(run.own_sidekick && !run.none_chosen);
+                    close(run, &id).await;
+                }
+                assert_eq!(store.read_log(&id).unwrap(), log);
+            }
+            assert_eq!(io.screens.len(), 1);
+        }
+    }
+}
+
+/// Enter saved it, so the session reads the file as it is at the resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_pick_is_not_the_sessions_own() {
+    let f = Fixture::new();
+    let mut io = Screen::new(unexpected_login);
+    io.keys = ">vv !";
+    let run = asked(&f, &[], None, &mut io).await;
+    assert!(!run.own_sidekick);
+    let id = begin(run).await;
+    save(&f, json!({"sidekick": {"model": "sonnet"}}));
+    let mut later = Screen::new(unexpected_login);
+    let run = asked(&f, &[], Some(id), &mut later).await;
+    let sonnet = model(ProviderId::Anthropic, "claude-sonnet-5-5");
+    assert_eq!(run.sidekick(), Some(sonnet.clone()));
+    close(run, &id).await;
+    // The run holds it for its new chats. No file does now, so such a session keeps it.
+    io.first = false;
+    let run = asked(&f, &[], None, &mut io).await;
+    assert_eq!(run.sidekick(), None);
+    assert!(run.own_sidekick);
+    run.cancel.cancel();
+}
+
+/// Saves with `/model save`, in the personal file, the lead in use and these.
+fn save_in_chat(run: &Launch, sidekick: &str, critic: Option<&str>) -> Result<(), String> {
+    save_at(run, "Save for me", sidekick, critic)
+}
+
+fn save_at(run: &Launch, place: &str, sidekick: &str, critic: Option<&str>) -> Result<(), String> {
+    let in_use = fusor_tui::InUse {
+        lead: run.cfg.model.clone(),
+        sidekick: Some(sidekick.into()),
+        critic: critic.map(str::to_owned),
+        effort: None,
+    };
+    let offers = run.roles.save(&in_use);
+    let offer = offers.iter().find(|offer| offer.label == place);
+    (offer.expect(place).save)().map(drop)
+}
+
+/// The sidekick choices in a session's log.
+pub(super) fn sidekick_records(f: &Fixture, id: &SessionId) -> Vec<LogEvent> {
+    let store = SessionStore::open(&f.process().paths.fusor_dir).unwrap();
+    let log = store.read_log(id).unwrap().into_iter().map(|r| r.event);
+    let role = |e: &LogEvent| {
+        matches!(
+            e,
+            LogEvent::ModelSwitch {
+                role: AgentRole::Sidekick,
+                ..
+            } | LogEvent::RoleDisabled {
+                role: AgentRole::Sidekick,
+                ..
+            }
+        )
+    };
+    log.filter(role).collect()
+}
+
+/// `/clear` after a `/model save` starts on what it saved, whatever the first screen picked and
+/// whether Enter had saved that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_chat_after_a_save_starts_on_what_was_saved() {
+    // Luna is marked, and one row up is Haiku.
+    for keys in [">^ s", ">^ !"] {
+        let f = Fixture::new();
+        let mut io = Screen::new(unexpected_login);
+        io.keys = keys;
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        assert_eq!(run.sidekick(), Some(haiku()), "{keys}");
+        run.sup.as_ref().unwrap().choose_no_sidekick().unwrap();
+        save_in_chat(&run, "none", None).unwrap();
+        begin(run).await;
+
+        io.first = false;
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        assert_eq!(run.sidekick(), None, "{keys}");
+        assert!(!run.own_sidekick);
+        let id = begin(run).await;
+        assert_eq!(sidekick_records(&f, &id), []);
+        // Another process finds nothing held, and the same None.
+        let mut later = Screen::new(unexpected_login);
+        let run = asked_with(both_keys(&f), &[], Some(id), &mut later).await;
+        let run = run.unwrap();
+        assert_eq!(run.sidekick(), None, "{keys}");
+        close(run, &id).await;
+        assert_eq!(io.screens.len() + later.screens.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_chat_after_a_save_for_the_repository_starts_on_what_was_saved() {
+    // The settings file is written though .gitignore cannot be.
+    for ignore in [true, false] {
+        let f = Fixture::new();
+        if !ignore {
+            fs::create_dir(f.repo_path().join(".gitignore")).unwrap();
+        }
+        let mut store = first_run::load_store(&f.process().paths).unwrap();
+        store.remember(&f.repo_path(), &Default::default()).unwrap();
+        let mut io = Screen::new(unexpected_login);
+        io.keys = ">^ s";
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        assert_eq!(run.sidekick(), Some(haiku()));
+        save_at(&run, "Save for this repository", "none", None).unwrap();
+        begin(run).await;
+        io.first = false;
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        assert_eq!(run.sidekick(), None);
+        assert!(!run.own_sidekick);
+        run.cancel.cancel();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_chat_after_a_save_has_the_saved_critic() {
+    for keys in [">>v s", ">>v !"] {
+        let f = Fixture::new();
+        let mut io = Screen::new(unexpected_login);
+        // Auto as the critic.
+        io.keys = keys;
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        assert!(run.critic.active().is_some(), "{keys}");
+        save_in_chat(&run, "none", Some("anthropic:claude-sonnet-5-5")).unwrap();
+        begin(run).await;
+        io.first = false;
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        let critic = run.critic.active().unwrap();
+        assert_eq!(critic.model.model, "claude-sonnet-5-5", "{keys}");
+        run.cancel.cancel();
+    }
+}
+
+/// A save that is declined or fails writes no file, so the picks still hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_did_not_happen_keeps_the_picks() {
+    for fails in [false, true] {
+        let f = Fixture::new();
+        let mut io = Screen::new(unexpected_login);
+        io.keys = ">^ >v s";
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        if fails {
+            let dir = f.process().paths.fusor_dir;
+            fs::create_dir_all(dir.join(format!(".settings.json.{}", std::process::id()))).unwrap();
+            save_in_chat(&run, "none", Some("none")).unwrap_err();
+        }
+        begin(run).await;
+        io.first = false;
+        let run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        assert_eq!(run.sidekick(), Some(haiku()), "{fails}");
+        assert!(run.critic.active().is_some(), "{fails}");
+        let id = begin(run).await;
+        assert_eq!(sidekick_records(&f, &id).len(), 1);
+        assert_eq!(io.screens.len(), 1);
+    }
+}
+
+/// The question was about the resumed session, so its answer is that session's alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_for_a_resumed_session_leaves_the_picks_for_new_chats() {
+    let sonnet = model(ProviderId::Anthropic, "claude-sonnet-5-5");
+    for held in [true, false] {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        choose(&f, id, Some(luna())).await;
+        let mut io = Screen::new(unexpected_login);
+        if held {
+            // Only the lead's key is left, so Haiku is marked.
+            io.keys = "s";
+            begin(asked(&f, &[], None, &mut io).await).await;
+        } else {
+            let lead = "anthropic:claude-opus-5-5";
+            save(
+                &f,
+                json!({"lead": {"model": lead}, "sidekick": {"model": "sonnet"}}),
+            );
+        }
+        io.first = false;
+        let (_, questions) = ask(&f, id, None).await;
+        let mut rows = questions[0].rows.iter();
+        io.answer = rows.position(|r| r.label == "Use Opus 5.5 alone for this session");
+        assert!(io.answer.is_some());
+        let run = asked(&f, &[], Some(id), &mut io).await;
+        assert_eq!((run.sidekick(), io.questions.len()), (None, 1));
+        close(run, &id).await;
+
+        let run = asked(&f, &[], None, &mut io).await;
+        let expected = if held { haiku() } else { sonnet.clone() };
+        assert_eq!(run.sidekick(), Some(expected), "{held}");
+        assert_eq!(run.own_sidekick, held);
+        let id = begin(run).await;
+        let records = sidekick_records(&f, &id);
+        assert_eq!(records.len(), usize::from(held), "{records:?}");
+        if let [record] = &records[..] {
+            assert!(matches!(record, LogEvent::ModelSwitch { to, .. } if *to == haiku()));
+        }
+        assert_eq!(io.questions.len(), 1);
+    }
+}
+
+/// The person may have left a destination out, so what they picked holds here as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_session_without_a_choice_uses_the_held_sidekick_unrecorded() {
+    // Down from Luna is None.
+    for (keys, picked) in [(">^ s", Some(haiku())), (">v s", None)] {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let mut io = Screen::new(unexpected_login);
+        io.keys = keys;
+        begin(asked_with(both_keys(&f), &[], None, &mut io).await.unwrap()).await;
+        io.first = false;
+        let run = asked_with(both_keys(&f), &[], Some(id), &mut io).await;
+        let run = run.unwrap();
+        assert_eq!(run.sidekick(), picked);
+        assert!(!run.own_sidekick);
+        close(run, &id).await;
+        assert_eq!(sidekick_records(&f, &id), []);
+    }
+}
+
+/// No pair starts with OpenAI alone, so the lead that was picked has to last, though a file
+/// or policy that comes first sets the sidekick.
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_keeps_a_picked_lead_beside_a_sidekick_that_is_set() {
+    for policy in [false, true] {
+        let f = Fixture::new();
+        let team = f.repo_path().join("team.json");
+        let sidekick = r#"{"sidekick":{"model":"openai:gpt-6-luna"}}"#;
+        fs::write(&team, sidekick).unwrap();
+        let managed = f.home.path().join("managed");
+        fs::create_dir(&managed).unwrap();
+        fs::write(managed.join("managed-settings.json"), sidekick).unwrap();
+        let flags: &[&str] = if policy {
+            &[]
+        } else {
+            &["--settings", "team.json"]
+        };
+        let mut io = Screen::new(unexpected_login);
+        io.keys = "s";
+        for first in [true, false] {
+            io.first = first;
+            let mut p = both_keys(&f);
+            p.env.remove("ANTHROPIC_API_KEY");
+            p.paths.managed_dir = policy.then(|| managed.clone());
+            let run = asked_with(p, flags, None, &mut io).await.unwrap();
+            let lead = model(ProviderId::OpenAi, "gpt-6.3-astra");
+            assert_eq!(run.cfg.model, lead, "{policy} {first}");
+            assert_eq!(run.sidekick(), Some(luna()));
+            assert!(!run.own_sidekick);
+            assert_eq!(io.screens.len(), 1, "{policy}");
+            run.cancel.cancel();
+        }
+    }
+}
+
+/// An answer that a new chat asked for is held like the screen's picks: `/clear` starts on it
+/// and each of its sessions records it. A save replaces it, and the flag that the answer
+/// replaced does not come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_for_a_new_chat_is_held_and_recorded() {
+    let sonnet = model(ProviderId::Anthropic, "claude-sonnet-5-5");
+    for (flag, pair, picked) in [
+        ("--sidekick-model", "\u{2726} Haiku 5.5", Some(haiku())),
+        ("--sidekick-model", "alone", None),
+        ("--model", "\u{2726} Haiku 5.5", Some(haiku())),
+    ] {
+        let f = Fixture::new();
+        // The person's own None must not cost the held sidekick its private copy.
+        if flag == "--sidekick-model" && picked.is_some() {
+            save(&f, json!({"sidekick": {"model": "none"}}));
+        }
+        let flags = [flag, "openai:gpt-6-luna"];
+        let mut quit = Screen::new(unexpected_login);
+        let stopped = asked_with(f.process(), &flags, None, &mut quit).await;
+        assert_eq!(stopped.err(), Some(exit::USAGE));
+        let mut io = Screen::new(unexpected_login);
+        let label = format!("Use Opus 5.5 {pair} for this session");
+        let mut rows = quit.questions[0].rows.iter();
+        io.answer = rows.position(|r| r.label == label);
+        assert!(io.answer.is_some(), "{label}");
+        let run_args = args(&flags);
+        let mut said = Vec::new();
+        let mut resumed = None;
+        for first in [true, false] {
+            io.first = first;
+            let run = asked_as(f.process(), &run_args, None, &mut io).await;
+            let run = run.unwrap();
+            assert_eq!(run.cfg.model.model, "claude-opus-5-5");
+            assert_eq!(run.sidekick(), picked, "{flag} {first}");
+            said.push(run.role_lines.clone());
+            if !first {
+                save_in_chat(&run, "anthropic:claude-sonnet-5-5", None).unwrap();
+            }
+            let id = begin(run).await;
+            assert_eq!(sidekick_records(&f, &id).len(), 1, "{flag} {first}");
+            resumed = Some(id);
+        }
+        assert_eq!(said[0], said[1]);
+        let run = asked_as(f.process(), &run_args, None, &mut io).await;
+        let run = run.unwrap();
+        assert_eq!(run.cfg.model.model, "claude-opus-5-5");
+        assert_eq!(run.sidekick(), Some(sonnet.clone()), "{flag}");
+        assert!(!run.own_sidekick);
+        run.cancel.cancel();
+        // Nor does it come before what a resumed session recorded.
+        let run = asked_as(f.process(), &run_args, resumed, &mut io).await;
+        let run = run.unwrap();
+        assert_eq!(run.cfg.model.model, "claude-opus-5-5");
+        assert_eq!(run.sidekick(), picked, "{flag}");
+        close(run, &resumed.unwrap()).await;
+        assert_eq!(io.questions.len(), 1);
+    }
+}
+
+/// The question about a critic is asked for a new chat too, so its answer lasts as long.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_about_the_critic_is_held_for_new_chats_until_a_save() {
+    let f = Fixture::new();
+    let old = delegated_session(&f, &[]).await;
+    let critic = "openai:gpt-6.3-astra";
+    save(
+        &f,
+        json!({
+            "lead": {"model": "opus"}, "sidekick": {"model": "haiku"},
+            "critic": {"model": critic},
+        }),
+    );
+    // Asked for a resumed session, it is not held.
+    let mut io = Screen::new(unexpected_login);
+    io.answer = Some(0);
+    let run = asked(&f, &[], Some(old), &mut io).await;
+    close(run, &old).await;
+    assert!(io.models.is_empty());
+
+    let mut io = Screen::new(unexpected_login);
+    io.answer = Some(0);
+    let mut picked = None;
+    for first in [true, false] {
+        io.first = first;
+        let run = asked(&f, &[], None, &mut io).await;
+        let model = run.critic.active().unwrap().model.clone();
+        assert_eq!(*picked.get_or_insert(model.clone()), model);
+        assert_eq!(run.sidekick(), Some(haiku()));
+        assert_eq!(io.questions.len(), 1, "{first}");
+        if !first {
+            save_in_chat(&run, "haiku", Some("none")).unwrap();
+        }
+        begin(run).await;
+    }
+    let run = asked(&f, &[], None, &mut io).await;
+    assert!(run.critic.active().is_none());
+    assert_eq!(io.questions.len(), 1);
+    run.cancel.cancel();
+
+    // None is an answer as well.
+    save(
+        &f,
+        json!({"lead": {"model": "opus"}, "critic": {"model": critic}}),
+    );
+    let mut io = Screen::new(unexpected_login);
+    io.first = false;
+    asked_with(f.process(), &[], None, &mut io).await.err();
+    let mut rows = io.questions[0].rows.iter();
+    let none = rows.position(|r| r.label == "None for this session");
+    let mut io = Screen::new(unexpected_login);
+    (io.first, io.answer) = (false, none);
+    for _ in 0..2 {
+        let run = asked(&f, &[], None, &mut io).await;
+        assert!(run.critic.active().is_none());
+        assert_eq!(io.questions.len(), 1);
+        run.cancel.cancel();
+    }
+}
+
+/// Nobody was asked about a sidekick here, so none is recorded as chosen.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_about_the_lead_alone_records_no_sidekick_choice() {
+    let f = Fixture::new();
+    save(&f, json!({"lead": {"model": "openai:gpt-6-luna"}}));
+    let mut io = Screen::new(unexpected_login);
+    io.answer = Some(0);
+    let run = asked(&f, &["--no-delegate"], None, &mut io).await;
+    assert_eq!(io.questions.len(), 1);
+    assert!(!run.own_sidekick);
+    let id = begin(run).await;
+    assert_eq!(sidekick_records(&f, &id), []);
 }

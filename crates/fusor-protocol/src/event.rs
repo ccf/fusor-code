@@ -523,6 +523,10 @@ pub enum LogEvent {
         /// is the role's model again once it can run.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unavailable: bool,
+        /// The answer to the model screen that opened before the session, not a choice made in
+        /// it. The session keeps it, and saving its models leaves it out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        at_start: bool,
     },
 }
 

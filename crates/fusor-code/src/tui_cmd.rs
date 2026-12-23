@@ -112,7 +112,7 @@ pub fn run(mut args: RunArgs, bare: bool) -> u8 {
     let mut key_before = false;
     let loaded = matches!(pre.folder, Some(crate::first_run::Folder::With(_)));
     let code = loop {
-        let resume = match rt.block_on(find(target, &args, loaded, &mut input)) {
+        let resume = match rt.block_on(find(target, &args, &pre, loaded, &mut input)) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
             // The picker was cancelled, or offered nothing. No launch follows, so the
@@ -166,6 +166,7 @@ pub fn run(mut args: RunArgs, bare: bool) -> u8 {
 async fn find(
     target: Target,
     args: &RunArgs,
+    pre: &Prechat,
     loaded: bool,
     input: &mut Input,
 ) -> Result<Option<SessionId>, u8> {
@@ -176,7 +177,7 @@ async fn find(
             find_in(
                 &Process::here()?,
                 target,
-                args.model.as_deref(),
+                pre.models.resume_flag(args.model.as_deref()),
                 args.openai_auth,
                 loaded,
                 input,

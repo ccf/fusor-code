@@ -47,9 +47,10 @@ use crate::access::{self, Selection};
 use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
-    DelegationIn, Land, LoadOptions, ModelChoices, ModelSource, ProviderKeys, RunArgs, Skipped,
-    built, cache_intent, cancel_on_signals, destinations, key_var, model_sources, policy_loader,
-    provider_keys, run_limits, run_profile, start_delegation, stored_keys, with_flag,
+    DelegationIn, Land, LoadOptions, ModelChoices, ModelSource, OwnChoice, ProviderKeys, RunArgs,
+    Skipped, built, cache_intent, cancel_on_signals, destinations, key_var, model_sources,
+    policy_loader, provider_keys, run_limits, run_profile, start_delegation, stored_keys,
+    with_flag,
 };
 use crate::prechat::Asker;
 use crate::{Launch as Process, critic, exit, first_run, login, stats};
@@ -670,19 +671,53 @@ pub(crate) fn flag_mode(args: &RunArgs) -> Result<Option<PermissionMode>, u8> {
 }
 
 /// What a sidekick runs with beside a lead, at launch and for a change in chat. An effort the
-/// person set wins over the pair's profile.
-fn pair_profiles(settings: &MergedSettings, level: LevelName) -> fusor_tui::PairOf {
+/// person set wins over the pair's profile, and `picked` is one chosen before this chat.
+fn pair_profiles(
+    settings: &MergedSettings,
+    level: LevelName,
+    picked: Option<Effort>,
+) -> fusor_tui::PairOf {
     let settings = settings.clone();
     Arc::new(move |lead, sidekick| {
         let profile = profile::for_pairing(lead, sidekick);
         fusor_tui::PairProfile {
             label: profile.label(level),
-            sidekick_effort: settings
-                .sidekick_effort()
-                .map_or(profile.level(level).sidekick_effort, |s| s.value),
+            sidekick_effort: with_flag(settings.sidekick_effort(), picked)
+                .unwrap_or(profile.level(level).sidekick_effort),
             cache_intent: cache_intent(&settings, sidekick, false),
         }
     })
+}
+
+/// Whether a resume that follows the files keeps to this sidekick, or None: it has to be what the
+/// first file that sets the role names, even if that one cannot run now. A `--settings` file is for
+/// one run.
+fn in_a_file(
+    settings: &MergedSettings,
+    env: &std::collections::BTreeMap<String, String>,
+    available: &std::collections::BTreeSet<ProviderId>,
+    sidekick: &Option<ModelRef>,
+) -> bool {
+    let choices = ModelChoices {
+        session_sidekick: None,
+        resuming: false,
+        flags: (None, None),
+        settings,
+        env,
+        available,
+    };
+    let names = |s: fusor_config::Setting<'_, &str>| {
+        let source = ModelSource::File(s.scope, s.file.into());
+        match sidekick {
+            None => s.value == "none",
+            Some(pick) => choices
+                .named(s.value, &source)
+                .is_ok_and(|named| named.model == *pick),
+        }
+    };
+    let files = settings.model_choices(AgentRole::Sidekick);
+    let mut files = files.filter(|s| s.scope != Scope::Flag);
+    files.next().is_some_and(names)
 }
 
 /// The managed policy that sets an effort, as [`critic::chat::fixed`] names one for a model.
@@ -1046,12 +1081,20 @@ async fn assemble(
             )
         });
     let may_delegate = candidate && settings_off.is_none();
-    let lead_flag = args.model.as_deref().or(last_lead.as_deref());
-    let sidekick_flag = args.sidekick_model.as_deref();
     // Use one price table throughout planning and launch.
     let prices = stats::prices(&paths.fusor_dir);
     let mut asker = asker;
     let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
+    let held = asker.as_ref().map(|a| a.models().clone());
+    let held = held.unwrap_or_default();
+    let mut model_flag = args.model.as_deref();
+    if resume.is_some() {
+        model_flag = held.resume_flag(model_flag);
+    }
+    let lead_flag = model_flag.or(last_lead.as_deref());
+    let sidekick_flag = args.sidekick_model.as_deref();
+    let recorded_critic = recorded_critic.map(|name| held.own_critic(name));
+    let recorded_sidekick = recorded_sidekick.map(|name| held.own_sidekick(name));
     // Interactive launches already require terminal stdin and stdout.
     // The hidden prompts also need the person to be able to see stderr.
     let can_ask = !print && asker.as_ref().is_some_and(LaunchPrompts::stderr_terminal);
@@ -1236,7 +1279,7 @@ async fn assemble(
                 })
         });
     let recorded_sidekick = if went_without.is_some() {
-        Some("none")
+        Some(held.own_sidekick("none"))
     } else {
         recorded_sidekick
     };
@@ -1249,11 +1292,6 @@ async fn assemble(
         recorded_sidekick,
     )
     .next();
-    let wants_sidekick = may_delegate && first_sidekick.is_none_or(|(name, _)| name != "none");
-    let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
-    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
-    // Keep the existing solo fallback for a missing sidekick before the first commit.
-    let scout_only = wants_sidekick && user_repo.as_ref().is_none_or(UserRepo::is_private);
     let ctx = crate::launch_plan::Interactive {
         launch: &launch,
         selection: &selection,
@@ -1262,11 +1300,22 @@ async fn assemble(
         prices: &prices,
         may_delegate,
         sidekick_refusal: None,
-        scout_only,
+        scout_only: false,
         recorded: recorded.as_ref().map(|r| &r.lead),
         recorded_sidekick,
         draws,
     };
+    let picks = held.picks(&ctx);
+    let wants_sidekick = may_delegate
+        && match &picks.sidekick {
+            Some(pick) => pick.is_some(),
+            None => first_sidekick.is_none_or(|(name, _)| name != "none"),
+        };
+    let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
+    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    // Keep the existing solo fallback for a missing sidekick before the first commit.
+    let scout_only = wants_sidekick && user_repo.as_ref().is_none_or(UserRepo::is_private);
+    let ctx = crate::launch_plan::Interactive { scout_only, ..ctx };
     if selection.launch_sub().is_some() && state == TrustState::Trusted {
         // A plan can decline a folder's lead even with a valid price.
         proposal = import
@@ -1278,7 +1327,13 @@ async fn assemble(
     // A refused alias must never silently turn into the built-in model. A
     // sidekick-only refusal leaves the lead's own alias checks in force.
     let mut alias_failure = None;
-    if let Err(refusal) = proposal.check_aliases(ctx, &available) {
+    let (lead, sidekick) = picks.flags();
+    let flags = (
+        lead.as_deref().or(lead_flag),
+        sidekick.as_deref().or(sidekick_flag),
+    );
+    let chosen = crate::launch_plan::Interactive { flags, ..ctx };
+    if let Err(refusal) = proposal.check_aliases(chosen, &available) {
         if refusal.role == AgentRole::Lead || (!ctx.optional_sidekick() && !draws) {
             return Err(fail(refusal.message));
         }
@@ -1319,7 +1374,7 @@ async fn assemble(
             }
         }
     };
-    let mut plan_for = |keys: &ProviderKeys| {
+    let mut plan_for = |ctx: &crate::launch_plan::Interactive<'_>, keys: &ProviderKeys| {
         skipped = Skipped::default();
         let available = selection.available(keys);
         #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -1328,7 +1383,7 @@ async fn assemble(
         } else {
             available
         };
-        let result = crate::launch_plan::plan(&ctx, &available, &mut skipped, |p| {
+        let result = crate::launch_plan::plan(ctx, &available, &mut skipped, |p| {
             #[cfg(all(feature = "test-rig", debug_assertions))]
             if skip {
                 return Ok(());
@@ -1344,20 +1399,35 @@ async fn assemble(
         result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
     let mut solo_note: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
+    // What the model screen settled beside the lead and the sidekick.
+    let (mut picked_critic, mut picked_effort, mut picked_sidekick) = (None, None, None);
     let mut models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
-        let (models, note) = crate::launch_plan::with_defaults(
+        let settled = crate::launch_plan::with_defaults(
             asker,
             ctx,
             &mut access,
             plan_for,
-            first_chat && !carried && can_save && alias_failure.is_none(),
+            crate::launch_plan::First {
+                chat: first_chat && !carried && can_save && alias_failure.is_none(),
+                critic: &args.critic,
+                refused_alias: &|name| proposal.refused_alias(name),
+                effort: args.effort.map(Effort::from),
+                level: args.level,
+                no_delegate: args.no_delegate,
+            },
         )
         .await?;
-        solo_note = note.map(|(status, line)| (status.into(), line.into()));
-        models
+        solo_note = settled
+            .note
+            .map(|(status, line)| (status.into(), line.into()));
+        picked_critic = settled.critic;
+        picked_effort = settled.effort;
+        picked_sidekick = settled.picked_sidekick;
+        left_out.extend(settled.said);
+        settled.models
     } else {
         use crate::launch_plan::Plan;
-        let planned = plan_for(&access.0)?;
+        let planned = plan_for(&ctx, &access.0)?;
         let usage = |e: &str| stop(safe_line(e, &access.1));
         match planned {
             Plan::Run(models) => models,
@@ -1383,7 +1453,7 @@ async fn assemble(
                     .model
                     .as_ref()
                     .and_then(|m| match c.which {
-                        Which::Lead if args.model.is_none() && ctx.recorded == Some(m) => {
+                        Which::Lead if model_flag.is_none() && ctx.recorded == Some(m) => {
                             Some(("lead", m))
                         }
                         Which::Sidekick if ctx.session_sidekick().flatten().as_ref() == Some(m) => {
@@ -1407,7 +1477,7 @@ async fn assemble(
     let refused_alias = proposal.refusals();
     proposal.credit_unsaved_lead(&mut models.lead_source, saved);
     report_skipped(&skipped, Some(&models));
-    if resume.is_some() && args.model.is_none() && !settings.managed_lead() {
+    if resume.is_some() && model_flag.is_none() && !settings.managed_lead() {
         models.lead_source = ModelSource::Session;
     }
     if args.no_delegate || args.no_trust {
@@ -1462,10 +1532,16 @@ async fn assemble(
                 .into(),
         ));
     }
-    let none_chosen = alone && lost.is_none();
+    // Nor is None picked before the session began.
+    let at_start = recorded.as_ref().is_some_and(|r| r.sidekick_at_start);
+    let none_chosen = alone && lost.is_none() && !at_start;
     let answered_sidekick = session_sidekick
         .filter(|last| *last != models.sidekick)
-        .map(|last| sidekick_event(last, models.sidekick.clone()));
+        .map(|last| sidekick_event(last, models.sidekick.clone(), false));
+    // The new session holds a pick that the files do not. Any other follows them.
+    let start_sidekick = picked_sidekick
+        .filter(|picked| !in_a_file(&settings, &launch.env, &selection.available(&keys), picked))
+        .map(|picked| sidekick_event(None, picked, true));
     // Whether --sidekick-model would give this session a sidekick again.
     let flag_delegates = may_delegate
         && models.sidekick.is_none()
@@ -1504,10 +1580,14 @@ async fn assemble(
         return Err(exit::USAGE);
     }
     let mut critic_notes = Vec::new();
+    // Held for a new chat, so it comes before the flag as well.
+    let picked_critic = picked_critic
+        .as_deref()
+        .map(|name| OwnChoice { name, first: true });
     let critic = ctx
         .critic(
             &model,
-            (&args.critic, recorded_critic),
+            (&args.critic, recorded_critic.or(picked_critic)),
             (&keys, &scanner),
             |name| proposal.refused_alias(name),
             asker.as_mut(),
@@ -1536,9 +1616,9 @@ async fn assemble(
         &selection.available(&keys),
     );
     let level = profile.level(level_name);
-    let effort = with_flag(settings.lead_effort(), args.effort.map(Effort::from))
-        .unwrap_or(level.lead_effort);
-    let pair = pair_profiles(&settings, level_name);
+    let asked = picked_effort.or(args.effort.map(Effort::from));
+    let effort = with_flag(settings.lead_effort(), asked).unwrap_or(level.lead_effort);
+    let pair = pair_profiles(&settings, level_name, picked_effort);
     let solo: fusor_tui::SoloOf = {
         let (settings, available) = (settings.clone(), selection.available(&keys));
         let flag = args.level;
@@ -1551,9 +1631,9 @@ async fn assemble(
     // screen clears what was printed before it.
     let cost_lines = folder_cost_lines(
         &settings,
-        args.effort.is_some(),
+        asked.is_some(),
         args.level.is_some(),
-        models.sidekick.is_some(),
+        models.sidekick.is_some() && picked_effort.is_none(),
     );
     for line in &cost_lines {
         eprintln!("fusor: {line}");
@@ -2120,6 +2200,12 @@ async fn assemble(
         Some(event) => lead_session.with_critic_choice(event),
         None => lead_session,
     };
+    let own_sidekick =
+        start_sidekick.is_some() || recorded.as_ref().is_some_and(|r| r.sidekick.is_some());
+    let lead_session = match start_sidekick {
+        Some(event) => lead_session.with_sidekick_choice(event),
+        None => lead_session,
+    };
     let mut deps = SessionDeps {
         provider,
         tools,
@@ -2266,6 +2352,7 @@ async fn assemble(
         fixed: critic::chat::fixed(&critic.source, &launch),
         chosen: critic_asked,
         loaded,
+        held,
     };
     Ok(Launch {
         critic: critic.role(paths, &scanner),
@@ -2298,7 +2385,7 @@ async fn assemble(
         profile: profile.label(level_name),
         solo,
         none_chosen,
-        own_sidekick: recorded.is_some_and(|r| r.sidekick.is_some()),
+        own_sidekick,
         recoverable: none_held(&recoverable, flag_delegates),
         unfinished,
         unfinished_note,
@@ -2350,6 +2437,7 @@ async fn assemble(
                 first_run.notes.splice(0..0, warning);
             }
             first_run.notes.extend(left_out);
+            first_run.chosen_effort = picked_effort;
             if !print {
                 first_run.notes.extend(plan_notice);
             }
@@ -2370,6 +2458,8 @@ pub(crate) struct Recorded {
     pub sidekick: Option<String>,
     /// It could not run at a later launch, which went on without it.
     pub sidekick_unavailable: bool,
+    /// It is `none`, as picked before the session began.
+    pub sidekick_at_start: bool,
     /// The last choice of critic, if one was recorded.
     pub critic: Option<String>,
 }
@@ -2424,14 +2514,16 @@ fn none_held(recoverable: &[TaskId], flag_delegates: bool) -> Option<String> {
 }
 
 /// The record of an answer at launch that replaces the session's `last` sidekick, which cannot
-/// run, with another or with none.
-fn sidekick_event(last: Option<ModelRef>, next: Option<ModelRef>) -> LogEvent {
+/// run, with another or with none. `at_start` is for a pick made before a new session, which
+/// replaces nothing.
+fn sidekick_event(last: Option<ModelRef>, next: Option<ModelRef>, at_start: bool) -> LogEvent {
     let role = AgentRole::Sidekick;
     match next {
         None => LogEvent::RoleDisabled {
             role,
             from: last,
-            unavailable: true,
+            unavailable: !at_start,
+            at_start,
         },
         Some(to) => LogEvent::ModelSwitch {
             role,
@@ -2462,6 +2554,7 @@ impl Recorded {
         Ok(Self {
             lead,
             sidekick_unavailable: sidekick.as_ref().is_some_and(|s| s.unavailable),
+            sidekick_at_start: sidekick.as_ref().is_some_and(|s| s.at_start),
             sidekick: sidekick.map(|s| s.model.map_or("none".to_owned(), |m| m.to_string())),
             critic: critic::recorded(&log).map(str::to_owned),
         })
@@ -2489,12 +2582,10 @@ pub(crate) fn reopen(
         if now != *planned {
             let role = if now.lead != planned.lead {
                 "lead"
-            } else if (&now.sidekick, now.sidekick_unavailable)
-                != (&planned.sidekick, planned.sidekick_unavailable)
-            {
-                "sidekick"
-            } else {
+            } else if now.critic != planned.critic {
                 "critic"
+            } else {
+                "sidekick"
             };
             eprintln!("fusor: the session's {role} changed during launch. Resume again.");
             return Err(exit::USAGE);
@@ -2750,6 +2841,7 @@ fn print_prompt(given: Option<String>) -> Result<String, u8> {
 pub(crate) mod tests {
     mod chat_roles;
     mod critic_clients;
+    mod held;
     mod last_sidekick;
     mod skills;
     use std::collections::BTreeMap;
@@ -2859,7 +2951,7 @@ pub(crate) mod tests {
         tests::{scripted, signed_in},
     };
 
-    use crate::launch_plan::{self, Prompts};
+    use crate::launch_plan::Prompts;
     use crate::login::{LoginArgs, LoginContext};
     use crate::setup::{KeyOutcome, KeyStep};
     use fusor_tui::ask::{Answer, Question};
@@ -2872,9 +2964,12 @@ pub(crate) mod tests {
         first: bool,
         stderr: bool,
         folder: first_run::Folder,
-        models: Option<launch_plan::Answered>,
+        models: crate::held::Held,
         questions: Vec<Question>,
         answer: Option<usize>,
+        /// The answer to the model screen, as `defaults::tests::pressed` takes it.
+        keys: &'static str,
+        screens: Vec<String>,
         logins: usize,
         reads: usize,
     }
@@ -2887,9 +2982,11 @@ pub(crate) mod tests {
                 first: true,
                 stderr: true,
                 folder: first_run::Folder::Without,
-                models: None,
+                models: Default::default(),
                 questions: Vec::new(),
                 answer: None,
+                keys: "x",
+                screens: Vec::new(),
                 logins: 0,
                 reads: 0,
             }
@@ -2926,8 +3023,16 @@ pub(crate) mod tests {
                 Some(_) => Answer::Row(0),
             }
         }
-        fn models(&mut self) -> &mut Option<launch_plan::Answered> {
-            &mut self.models
+        async fn pick_models(
+            &mut self,
+            models: fusor_tui::FirstModels<'_>,
+        ) -> fusor_tui::FirstAnswer {
+            let (screen, answer) = crate::defaults::tests::pressed(models, self.keys);
+            self.screens.push(screen);
+            answer
+        }
+        fn models(&self) -> &crate::held::Held {
+            &self.models
         }
         async fn keys(
             &mut self,
@@ -2986,6 +3091,7 @@ pub(crate) mod tests {
         p.env.insert("TERM".into(), "xterm".into());
         let mut io = Screen::new(login);
         io.answer = Some(0);
+        io.keys = "s";
         let result = prepare_access(
             p,
             &args(&[]),
@@ -3179,6 +3285,154 @@ pub(crate) mod tests {
         run.cancel.cancel();
     }
 
+    /// What the model screen settles is what the chat's roles start with, saved or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_critic_and_an_effort_picked_before_the_chat_are_in_force_in_it() {
+        for (answer, saved) in [("!", true), ("s", false)] {
+            let f = Fixture::new();
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            let settings = p.paths.fusor_dir.join("settings.json");
+            let mut io = Screen::new(unexpected_login);
+            io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+            // Auto as the critic, then high.
+            io.keys = if saved { ">>v >u !" } else { ">>v >u s" };
+            let run = prepare_access(
+                p,
+                &args(&[]),
+                LaunchMode::Interactive,
+                None,
+                Some(&mut io),
+                |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(io.screens.len(), 1, "{answer}");
+            assert_eq!(run.cfg.effort, Effort::High);
+            assert_eq!(run.first_run.chosen_effort, Some(Effort::High));
+            let sidekick = run.sidekick().unwrap();
+            let pair = (run.pair)(&run.cfg.model, &sidekick);
+            assert_eq!(pair.sidekick_effort, Effort::High);
+            let sup = run.sup.as_ref().unwrap();
+            assert_eq!(sup.sidekick_effort(), Effort::High);
+            let fusor_tui::CriticChoice::Active(critic) = &run.critic else {
+                panic!("no critic");
+            };
+            assert_eq!(critic.model.model, "claude-fable-5-2");
+            assert_eq!(settings.exists(), saved);
+            let notes = run.first_run.notes.join("\n");
+            assert_eq!(notes.contains("Saved to "), saved, "{notes}");
+            run.cancel.cancel();
+        }
+    }
+
+    /// A launch in a trusted folder with the Anthropic key alone.
+    async fn asked<L>(
+        f: &Fixture,
+        flags: &[&str],
+        resume: Option<SessionId>,
+        io: &mut Screen<L>,
+    ) -> Launch
+    where
+        L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
+    {
+        asked_with(f.process(), flags, resume, io).await.unwrap()
+    }
+
+    /// The same with the keys of this process.
+    async fn asked_with<L>(
+        p: Process,
+        flags: &[&str],
+        resume: Option<SessionId>,
+        io: &mut Screen<L>,
+    ) -> Result<Launch, u8>
+    where
+        L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
+    {
+        asked_as(p, &args(flags), resume, io).await
+    }
+
+    /// The same with one set of flags for all the chats of a run, as `tui_cmd` keeps it.
+    async fn asked_as<L>(
+        mut p: Process,
+        args: &RunArgs,
+        resume: Option<SessionId>,
+        io: &mut Screen<L>,
+    ) -> Result<Launch, u8>
+    where
+        L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
+    {
+        p.env.insert("TERM".into(), "xterm".into());
+        io.folder = first_run::unattended(&p, &super::tests::args(&["--trust"])).unwrap();
+        let kind = LaunchMode::Interactive;
+        let key = p.env.contains_key("OPENAI_API_KEY");
+        let select = |_: &_, _: &_, _: &_, _: &_| Ok(scripted(Snapshot::missing(), key, &[]));
+        prepare_access(p, args, kind, resume, Some(&mut *io), select, None).await
+    }
+
+    /// Picks made with `s` hold for the run's new sessions. One it resumes keeps its own
+    /// critic, or takes it from settings, as it does the effort.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picks_for_one_run_leave_a_resumed_sessions_own_critic() {
+        let f = Fixture::new();
+        let mut ids = Vec::new();
+        // The last session's lead is the critic that Auto picks below.
+        for flags in [
+            &["--model", "opus", "--critic-model", "none"][..],
+            &["--model", "opus"],
+            &["--model", "fable"],
+        ] {
+            let flags = [flags, &["--no-delegate"]].concat();
+            let run = asked(&f, &flags, None, &mut Screen::new(unexpected_login)).await;
+            let store = run.store.clone();
+            let session = Session::new(run.deps, run.cfg).unwrap();
+            ids.push(*session.id());
+            drop(session);
+            wait_for_lead_lock(&store, ids.last().unwrap()).await;
+        }
+        let mut io = Screen::new(unexpected_login);
+        // Auto as the critic, then high.
+        io.keys = ">>v >u s";
+        asked(&f, &[], None, &mut io).await.cancel.cancel();
+        io.first = false;
+        let resumes = ids.iter().copied().map(Some);
+        for resume in resumes.chain([None]) {
+            let run = asked(&f, &["--no-delegate"], resume, &mut io).await;
+            let reviews = resume.is_none();
+            assert_eq!(run.critic.active().is_some(), reviews, "{resume:?}");
+            let effort = [Effort::Medium, Effort::High][usize::from(reviews)];
+            assert_eq!(run.cfg.effort, effort, "{resume:?}");
+            let store = run.store.clone();
+            let session = Session::new(run.deps, run.cfg).unwrap();
+            let id = *session.id();
+            drop(session);
+            wait_for_lead_lock(&store, &id).await;
+            let log = store.read_log(&id).unwrap();
+            let picked = |c: &str| c != "none";
+            assert_eq!(critic::recorded(&log).is_some_and(picked), reviews);
+        }
+        assert_eq!(io.screens.len(), 1);
+        assert!(io.questions.is_empty());
+    }
+
+    /// `/model save` writes None only when it was picked in the chat.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn none_picked_before_the_chat_is_not_one_picked_in_it() {
+        for keys in [">vv !", ">vv s"] {
+            let f = Fixture::new();
+            let mut io = Screen::new(unexpected_login);
+            io.keys = keys;
+            let run = asked(&f, &[], None, &mut io).await;
+            assert!(run.sidekick().is_none());
+            assert!(!run.none_chosen);
+            let settings = f.process().paths.fusor_dir.join("settings.json");
+            let saved = fs::read_to_string(settings).unwrap_or_default();
+            assert_eq!(saved.contains(r#""none""#), keys.ends_with('!'), "{saved}");
+            run.cancel.cancel();
+        }
+    }
+
     #[tokio::test]
     async fn a_start_key_rejoins_with_fresh_access_and_cannot_switch_to_a_new_plan() {
         struct AfterKey(bool);
@@ -3212,6 +3466,7 @@ pub(crate) mod tests {
                 let settings = dir.join("settings.json");
                 let mut io = Screen::new(unexpected_login);
                 io.answer = Some(row + 1);
+                io.keys = "!";
                 let result = prepare_access(
                     p,
                     &args(&[]),
@@ -3225,16 +3480,14 @@ pub(crate) mod tests {
                 assert_eq!((io.starts().len(), io.reads, io.logins), (1, 1, 0));
                 if changed {
                     assert_eq!(result.err(), Some(exit::USAGE));
-                    assert_eq!(io.questions.len(), 1);
+                    assert_eq!((io.questions.len(), io.screens.len()), (1, 0));
                     assert!(!settings.exists());
                 } else {
                     let run = result.unwrap();
                     assert_eq!(run.cfg.model.provider, id);
-                    assert_eq!(io.questions.len(), 2);
+                    assert_eq!((io.questions.len(), io.screens.len()), (1, 1));
                     assert!(!run.deps.scanner.unwrap().known_hits(SWITCH_KEY).is_empty());
-                    if id != ProviderId::OpenAi {
-                        fs::remove_file(&settings).unwrap();
-                    }
+                    fs::remove_file(&settings).unwrap();
                 }
                 fs::remove_file(crate::credentials::path(&dir)).unwrap();
                 let p = f.process();

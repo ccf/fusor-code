@@ -325,7 +325,7 @@ async fn saving_for_me_writes_only_the_models_in_use() {
         &[
             r#"lead.model: "anthropic:claude-opus-5-5""#,
             r#"critic.model: "none" -> "openai:gpt-6.3-astra""#,
-            ".fusor/settings.local.json still sets critic.model to fable here.",
+            "After this run, .fusor/settings.local.json still sets critic.model to fable here.",
         ]
     );
     let before = fs::read_to_string(&file).unwrap();
@@ -542,7 +542,7 @@ async fn saving_writes_the_effort_a_person_set_and_no_other() {
         ..in_use(None)
     };
     let offers = run.roles.save(&set);
-    let still = ".fusor/settings.local.json still sets pairEffort to low here.";
+    let still = "After this run, .fusor/settings.local.json still sets pairEffort to low here.";
     for (offer, line) in offers
         .iter()
         .zip([r#"pairEffort: "medium" -> "high""#, r#"pairEffort: "high""#])
@@ -584,9 +584,8 @@ async fn a_save_names_what_an_import_or_a_file_under_a_flag_still_sets() {
         run.roles.save(&set)[0].lines.clone().unwrap()
     };
     let run = chat(process, SOLO).await;
-    let effort =
-        "~/.fusor/settings.json still sets effortLevel to max here, under importedFolders.";
-    let lead = "~/.fusor/settings.json still sets lead.model to fable here, under importedFolders.";
+    let effort = "After this run, ~/.fusor/settings.json still sets effortLevel to max here, under importedFolders.";
+    let lead = "After this run, ~/.fusor/settings.json still sets lead.model to fable here, under importedFolders.";
     let shown = lines(&run, Effort::Low);
     assert_eq!(shown[shown.len() - 2..], [lead, effort], "{shown:?}");
     assert!(!lines(&run, Effort::Max).contains(&effort.to_owned()));
@@ -601,10 +600,32 @@ async fn a_save_names_what_an_import_or_a_file_under_a_flag_still_sets() {
     let flags = [SOLO, &["--settings", team.to_str().unwrap()]].concat();
     let run = chat(with_openai(&f), &flags).await;
     let shown = lines(&run, Effort::Low);
-    let local = ".fusor/settings.local.json still sets";
+    let local = "After this run, .fusor/settings.local.json still sets";
     let expected = [
         format!("{local} lead.model to astra here."),
         format!("{local} pairEffort to high here."),
     ];
     assert_eq!(shown[shown.len() - 2..], expected, "{shown:?}");
+}
+
+/// Policy comes before a save in this run too.
+#[tokio::test]
+async fn a_save_does_not_say_that_it_holds_before_managed_policy() {
+    let f = Fixture::new();
+    let mut process = with_openai(&f);
+    let dir = f.home.path().join("managed");
+    write(
+        &dir.join("managed-settings.json"),
+        r#"{"critic":{"model":"fable"}}"#,
+    );
+    process.paths.managed_dir = Some(dir);
+    let run = chat(process, SOLO).await;
+    let lines = run.roles.save(&in_use(Some("none")))[0].lines.clone();
+    let lines = lines.unwrap();
+    let line = lines.last().unwrap();
+    assert!(!line.contains("After this run"), "{line}");
+    assert!(
+        line.ends_with("still sets critic.model to fable here."),
+        "{line}"
+    );
 }

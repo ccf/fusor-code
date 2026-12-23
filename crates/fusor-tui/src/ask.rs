@@ -1,4 +1,4 @@
-//! The list reader shared by questions before the chat.
+//! The reader shared by the questions before the chat and the model screen there.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -7,7 +7,7 @@ use std::os::fd::AsFd;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::Size;
@@ -198,6 +198,33 @@ pub enum Step {
     Done(Answer),
 }
 
+/// What the reader has on screen. It gets a key only once the screen has been still for a
+/// moment, and never while part of what an answer confirms is out of view.
+pub trait Ask {
+    /// Every line, for a window that has at least [`Ask::least`] rows.
+    fn lines(&self, width: u16, height: u16, waiting: bool) -> Vec<Line<'static>>;
+    /// How many rows it wants in a window `width` columns wide.
+    fn rows(&self, width: u16) -> u16;
+    /// The fewest rows that show all that an answer confirms.
+    fn least(&self, width: u16) -> u16 {
+        self.rows(width)
+    }
+    /// How many of its first rows stay on screen when the answer is in.
+    fn kept(&self, _width: u16) -> u16 {
+        0
+    }
+    /// Said in its place in a window that is too narrow, or else too short.
+    fn too_small(&self, narrow: bool) -> String {
+        if narrow { WIDER } else { TALLER }.to_owned()
+    }
+    /// Whether this key confirms what is on screen. Pressed before the last draw, it was
+    /// meant for what that draw replaced, so it is dropped.
+    fn confirms(&self, _key: KeyCode) -> bool {
+        false
+    }
+    fn on_key(&mut self, key: KeyEvent) -> Step;
+}
+
 impl Question {
     fn offered(&self, index: usize) -> bool {
         self.rows
@@ -263,9 +290,54 @@ impl Question {
     }
 }
 
+impl Ask for Question {
+    fn lines(&self, width: u16, _height: u16, waiting: bool) -> Vec<Line<'static>> {
+        self.layout(usize::from(width), waiting)
+    }
+
+    /// Counted with the footer that says keys wait, the longer of the two, so the count
+    /// does not change when the wait ends.
+    fn rows(&self, width: u16) -> u16 {
+        u16::try_from(self.layout(usize::from(width), true).len()).unwrap_or(u16::MAX)
+    }
+
+    /// The text and the blank line under it.
+    fn kept(&self, width: u16) -> u16 {
+        u16::try_from(self.intro(usize::from(width)).len()).unwrap_or(u16::MAX)
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Step {
+        let next = match key.code {
+            KeyCode::Esc => return Step::Done(Answer::Esc),
+            KeyCode::Enter => {
+                return self
+                    .marked
+                    .map_or(Step::Wait, |i| Step::Done(Answer::Row(i)));
+            }
+            KeyCode::Down => {
+                (self.marked.map_or(0, |i| i + 1)..self.rows.len()).find(|&i| self.offered(i))
+            }
+            KeyCode::Up => (0..self.marked.unwrap_or(self.rows.len()))
+                .rev()
+                .find(|&i| self.offered(i)),
+            KeyCode::Char(digit) => digit
+                .to_digit(10)
+                .and_then(|d| (d as usize).checked_sub(1))
+                .filter(|&i| self.offered(i)),
+            _ => None,
+        };
+        if next.is_some() && next != self.marked {
+            self.marked = next;
+            Step::Redraw
+        } else {
+            Step::Wait
+        }
+    }
+}
+
 /// Key handling with the clock and the events supplied by the caller.
-pub struct Asking {
-    question: Question,
+pub struct Asking<Q = Question> {
+    question: Q,
     // The pause runs from here: the draw that first showed the rows, or the last key
     // that arrived inside the pause.
     quiet: Instant,
@@ -273,17 +345,20 @@ pub struct Asking {
     burst: Duration,
     last: Option<Instant>,
     // A second isolated key can arrive before the tick that applies the first.
-    held: VecDeque<(Instant, KeyCode)>,
+    held: VecDeque<(Instant, KeyEvent)>,
     // Answer only while the last draw showed the whole question, its text included.
     fits: Cell<bool>,
     // The question reappeared after it did not fit or a cursor query timed out.
     restart_pause: Cell<bool>,
     // The window is under `NARROW` columns.
     narrow: Cell<bool>,
-    // The width the last `fits` was asked about. Lines are wrapped to it.
-    width: Cell<u16>,
+    // The size the last `fits` was asked about. Lines are wrapped to its width.
+    size: Cell<(u16, u16)>,
     // The footer says that keys wait.
     waits: bool,
+    // When the last draw ended. Nothing since the last change is on screen while it is
+    // `None`.
+    shown: Option<Instant>,
 }
 
 #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -297,6 +372,18 @@ fn rig_duration(name: &str, default: Duration) -> Duration {
 impl Asking {
     pub fn new(mut question: Question, drawn: Instant) -> Self {
         question.marked = question.marked.filter(|&i| question.offered(i));
+        Self::over(question, drawn)
+    }
+}
+
+impl<Q> Asking<Q> {
+    pub(crate) fn into_inner(self) -> Q {
+        self.question
+    }
+}
+
+impl<Q: Ask> Asking<Q> {
+    pub(crate) fn over(question: Q, drawn: Instant) -> Self {
         let pause = PAUSE;
         let burst = Duration::from_millis(50);
         #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -313,8 +400,9 @@ impl Asking {
             fits: Cell::new(true),
             restart_pause: Cell::new(false),
             narrow: Cell::new(false),
-            width: Cell::new(u16::MAX),
+            size: Cell::new((u16::MAX, u16::MAX)),
             waits: false,
+            shown: Some(drawn),
         }
     }
 
@@ -365,7 +453,7 @@ impl Asking {
                 self.quiet = now;
             }
             Event::Key(key) if !close && (self.fits.get() || key.code == KeyCode::Esc) => {
-                self.held.push_back((now, key.code));
+                self.held.push_back((now, *key));
             }
             _ => {}
         }
@@ -374,33 +462,29 @@ impl Asking {
 
     pub fn on_tick(&mut self, now: Instant) -> Step {
         self.settle(now);
-        let Some((_, key)) = self
+        let Some((pressed, key)) = self
             .held
             .pop_front_if(|(t, _)| now.duration_since(*t) >= self.burst)
         else {
             return Step::Wait;
         };
-        let q = &mut self.question;
-        let next = match key {
-            KeyCode::Esc => return Step::Done(Answer::Esc),
-            _ if !self.fits.get() => return Step::Wait,
-            KeyCode::Enter => return q.marked.map_or(Step::Wait, |i| Step::Done(Answer::Row(i))),
-            KeyCode::Down => (q.marked.map_or(0, |i| i + 1)..q.rows.len()).find(|&i| q.offered(i)),
-            KeyCode::Up => (0..q.marked.unwrap_or(q.rows.len()))
-                .rev()
-                .find(|&i| q.offered(i)),
-            KeyCode::Char(digit) => digit
-                .to_digit(10)
-                .and_then(|d| (d as usize).checked_sub(1))
-                .filter(|&i| q.offered(i)),
-            _ => None,
-        };
-        if next.is_some() && next != q.marked {
-            q.marked = next;
-            Step::Redraw
-        } else {
-            Step::Wait
+        if key.code != KeyCode::Esc && !self.fits.get() {
+            return Step::Wait;
         }
+        let seen = self.shown.is_some_and(|shown| shown <= pressed);
+        if self.question.confirms(key.code) && !seen {
+            return Step::Wait;
+        }
+        let step = self.question.on_key(key);
+        if step == Step::Redraw {
+            self.shown = None;
+        }
+        step
+    }
+
+    /// The change that a key made is on screen from here.
+    pub(crate) fn shown(&mut self, now: Instant) {
+        self.shown = Some(now);
     }
 
     /// Whether keys still wait at `now`: the quiet second is not over.
@@ -416,11 +500,9 @@ impl Asking {
     }
 
     /// How many lines the question takes in a window `width` columns wide: its text, its
-    /// rows and its footer. Counted with the footer that says keys wait, the longer of
-    /// the two, so the count does not change when the wait ends.
+    /// rows and its footer.
     pub fn height(&self, width: u16) -> u16 {
-        let lines = self.question.layout(usize::from(width.max(NARROW)), true);
-        u16::try_from(lines.len()).unwrap_or(u16::MAX)
+        self.question.rows(width.max(NARROW))
     }
 
     /// How many lines the reader draws in a window `width` columns wide: the question,
@@ -429,17 +511,18 @@ impl Asking {
         if width >= NARROW {
             return self.height(width);
         }
-        let lines = wrap(WIDER, "", usize::from(width)).len();
+        let lines = wrap(&self.question.too_small(true), "", usize::from(width)).len();
         u16::try_from(lines).unwrap_or(u16::MAX)
     }
 
-    /// Whether a window of this size shows every line whole, the text above the rows
-    /// included. Lines are wrapped to the width and never clipped, so only the height
-    /// can be short, but for a window under `NARROW` columns, which is asked to be wider.
+    /// Whether a window of this size shows all that an answer confirms, and for a question
+    /// that is every line. Lines are wrapped to the width and never clipped, so only the
+    /// height can be short, but for a window under `NARROW` columns, which is asked to be
+    /// wider.
     pub fn fits(&self, width: u16, height: u16) -> bool {
-        self.width.set(width);
+        self.size.set((width, height));
         self.narrow.set(width < NARROW);
-        width >= NARROW && height >= self.height(width)
+        width >= NARROW && height >= self.question.least(width)
     }
 
     /// Draw the live region and remember whether the person can see the whole question.
@@ -447,22 +530,21 @@ impl Asking {
         if !self.fits.replace(fits) && fits {
             self.restart_pause.set(true);
         }
-        let width = usize::from(self.width.get());
+        let (width, height) = self.size.get();
         if fits {
-            return self.question.layout(width, self.waits);
+            return self.question.lines(width, height, self.waits);
         }
-        let floor = if self.narrow.get() { WIDER } else { TALLER };
-        wrap(floor, "", width).into_iter().map(Line::from).collect()
+        let floor = self.question.too_small(self.narrow.get());
+        let lines = wrap(&floor, "", usize::from(width));
+        lines.into_iter().map(Line::from).collect()
     }
 
-    /// How many of the lines last drawn are the question's text and the blank line under
-    /// it. They stay on screen when the answer is in.
+    /// How many of the lines last drawn stay on screen when the answer is in.
     fn kept(&self) -> u16 {
         if !self.fits.get() {
             return 0;
         }
-        let lines = self.question.intro(usize::from(self.width.get())).len();
-        u16::try_from(lines).unwrap_or(u16::MAX)
+        self.question.kept(self.size.get().0)
     }
 }
 
@@ -516,20 +598,26 @@ fn erase(term: &mut Screen<'_>, keep: u16) -> io::Result<()> {
 
 /// The live region for this question in a window of this size: as tall as its wrapped
 /// lines, and never taller than the window.
-fn wanted(asking: &Asking, size: Size) -> u16 {
+fn wanted<Q: Ask>(asking: &Asking<Q>, size: Size) -> u16 {
     asking.wanted(size.width).min(size.height).max(1)
 }
 
 /// One draw. Returns the window's size as the draw saw it.
-fn draw(term: &mut Screen<'_>, asking: &mut Asking, built: &mut Size) -> io::Result<Size> {
+fn draw<Q: Ask>(
+    term: &mut Screen<'_>,
+    asking: &mut Asking<Q>,
+    built: &mut Size,
+) -> io::Result<Size> {
     let already_timed_out = term.backend().timed_out();
     // A window that changed size has moved or rewrapped what was drawn, and where to
     // is the terminal's own business. So nothing drawn before is trusted: the window
     // is cleared and everything the reader owns, the question's text too, is drawn
     // again from the top.
+    // The same goes for a question that a key has made taller than its area.
     let size = term.size()?;
-    if size != *built {
-        crate::tty::rebuild(term, wanted(asking, size))?;
+    let rows = wanted(asking, size);
+    if size != *built || rows > term.get_frame().area().height {
+        crate::tty::rebuild(term, rows)?;
         *built = size;
     }
     loop {
@@ -550,14 +638,15 @@ fn draw(term: &mut Screen<'_>, asking: &mut Asking, built: &mut Size) -> io::Res
         // Rows this draw showed for the first time start their pause now, and the
         // footer has to say so.
         if !asking.mark_waiting(Instant::now()) {
+            asking.shown(Instant::now());
             return Ok(size);
         }
     }
 }
 
-async fn read_answer(
+async fn read_answer<Q: Ask>(
     term: &mut Screen<'_>,
-    asking: &mut Asking,
+    asking: &mut Asking<Q>,
     built: &mut Size,
     input: &mut Input,
 ) -> io::Result<Answer> {
@@ -604,6 +693,11 @@ pub fn can_ask(term: Option<&str>) -> bool {
 /// Ask on this process's terminal. When the answer is in, the rows and the footer are
 /// erased and the question's text stays. The caller treats an error like an interrupt.
 pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
+    read(&mut Asking::new(question, Instant::now()), input).await
+}
+
+/// `ask` for anything the reader can show.
+pub(crate) async fn read<Q: Ask>(asking: &mut Asking<Q>, input: &mut Input) -> io::Result<Answer> {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return Ok(Answer::Interrupt);
     }
@@ -612,11 +706,10 @@ pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
     async {
         crate::enter()?;
         drain(input)?;
-        let mut asking = Asking::new(question, Instant::now());
         let mut built: Size = crossterm::terminal::size()?.into();
         let stdout = io::stdout();
-        let mut term = crate::inline_terminal(input.backend(&stdout), wanted(&asking, built))?;
-        let result = read_answer(&mut term, &mut asking, &mut built, input).await;
+        let mut term = crate::inline_terminal(input.backend(&stdout), wanted(asking, built))?;
+        let result = read_answer(&mut term, asking, &mut built, input).await;
         // Erase the rows even if reading or drawing failed.
         erase(&mut term, asking.kept())?;
         io::stdout().flush()?;

@@ -978,7 +978,7 @@ fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
             ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
             ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
         ],
-        "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 2 move.",
+        "Enter save · s just once · Esc start",
     );
     rig.send("\x1b");
     rig.see(READY);
@@ -1429,8 +1429,8 @@ fn two_enters_start_a_fresh_repository_and_neither_is_asked_again() {
         let mut rig = launch(FOOTER);
         rig.see(YES);
         rig.send("\r");
-        rig.see("Enter saves the marked row to ~/.fusor/settings.json.");
-        rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+        rig.see("Enter save · s just once · Esc start");
+        rig.see("lead Opus 5.5, sidekick Haiku 5.5");
         rig.send("\r");
         rig.see(READY);
         assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
@@ -1440,7 +1440,7 @@ fn two_enters_start_a_fresh_repository_and_neither_is_asked_again() {
             assert!(!run.output.contains("ChatGPT"), "{}", run.output);
             assert!(!run.output.contains("start?"), "{}", run.output);
         }
-        for word in ["Yes,", "delegated", "Enter saves", "gained rules"] {
+        for word in ["Yes,", "Choose", "Enter saves", "gained rules"] {
             assert!(!again.output.contains(word), "{}", again.output);
         }
         again.quit();

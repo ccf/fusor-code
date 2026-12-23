@@ -35,8 +35,8 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 |---|---|---|
 | 1. Models and tiers | Done | One table of eight rows in `provider/catalogue.rs:36`, with tier and `highest_effort` at `:19-20`. `effort_for` reads it at `provider/openai/request.rs:81`. Tests in `provider/tests/models.rs:49` and `provider/tests/pricing.rs:35`. Astra leads from the list or by ID, `tui/models/tests.rs:3062` |
 | 2. Repository models and effort | Done | Per-role choices at `config/settings.rs:809`, efforts at `:913` and `:918`. Each file is tried in turn at `code/headless.rs:205`. Efforts resolve apart at `code/launch.rs:1386-1391`. Test at `code/tests/delegation.rs:2756` |
-| 3. Suggested choices | Not started | `pairings` knows three pairs and none for OpenAI alone, `provider/pairing.rs:76`. The Luna check is still at `code/launch_plan.rs:158-161`. A failed plan list and a short one are already told apart, `code/access.rs:269` and `:293` |
-| 4. Save solo and shared effort | Partly | Both are read. `fusor init` writes both for a repository, `code/repo_settings.rs:34` and `:43`. The personal writer takes a model or `"none"` for the sidekick and writes `pairEffort`, `code/defaults.rs`. Only `/model save` passes those two |
+| 3. Suggested choices | Done | `suggest` in `provider/pairing.rs` reads the plan's list and the prices, OpenAI alone included. `ask_models` in `code/defaults.rs` marks what it returns. A failed plan list suggests nothing on the plan |
+| 4. Save solo and shared effort | Done | Both are read. `fusor init` writes both for a repository, `code/repo_settings.rs`. The personal writer in `code/defaults.rs` takes `"none"` and `pairEffort`, from `/model save` and from Enter on the first-run screen. |
 | 5a. Pair names and usage tally | Not started | No table of names and no tally. `A+B` reads two model names, `tui/commands.rs` (`named_pair`). The usage summary already splits tokens by role, `code/stats.rs:234` |
 | 5b. Starting record and replay | Not started | The record has a role, `protocol/event.rs:501`. Only the lead's is written, `agent/session.rs:1388` |
 | 6. Replaceable sidekick | Done | `change_sidekick` in `supervisor/sidekick.rs` |
@@ -47,11 +47,11 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 | 10. Shared effort and `/effort` | Done | `/effort` and the scale, `tui/effort.rs` and `tui/models/board.rs`. The session reads `EffortSwitch` for each request, `agent/session.rs` |
 | 11a. Status and typed sidekick | Done | `/model sidekick NAME`, `tui/sidekick.rs`. `/status`, `/cost` and the status line read the supervisor |
 | 11b. Typed pair, one warning | Done | `/model A+B`, and one question for up to three roles, `tui/commands.rs` (`change`, `answer`) |
-| 12. The shared picker | In chat | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns |
-| 13a. First run | Not started | A single list of pairs, `code/defaults.rs:309` and `:336` |
+| 12. The shared picker | Done | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns. A new chat opens with the same board, `tui/models/first.rs`, in the loop of `tui/ask.rs` |
+| 13a. First run | Done | `ask_models` in `code/defaults.rs`, called from `with_defaults` and from `settle` in `code/launch_plan.rs` |
 | 13b. Setup | Not started | Typed names at a prompt, `code/setup.rs:1072-1079` |
 | 14a. Open from chat | Done | `/model`, `/model critic`, `/model sidekick`, `/effort` and `/model save` ship, with both places to save |
-| 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, sidekick or None, and critic from the log. The effort is resolved afresh |
+| 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, the last sidekick or None picked in chat or on the first-run screen without a save, whether that sidekick could not run, and the last critic. Policy, flags and `--settings` come first for the sidekick. The effort is resolved afresh |
 | 15. The critic | Done | Typed, picked in its column, saved and restored |
 
 ## Where the spec gives way
@@ -421,10 +421,32 @@ An answer that goes on without a sidekick that cannot run is a `role_disabled` w
 set. Resumes then start alone without asking, until that sidekick can run again. It is no choice of
 None, so `/model save` leaves the sidekick out.
 
+A sidekick or None that was answered or saved before a new chat is recorded right after the session
+starts, so a resume keeps it. It is not recorded if the first file that sets the sidekick,
+`--settings` aside, has the same one. That None has `at_start` set, and `/model save` leaves it out
+as well.
+
+For each role and the effort, what the person last answered before a chat or saved in this run
+comes first in new chats: the first and those `/clear` starts (`code/held.rs`). Only managed policy
+comes before it. Flags, a `--settings` file and all settings files come after it. An answer on the
+first-run screen, or to a question asked for a new chat, sets the roles it was about and no other. An
+answer given during a resume is for that session only. A successful `/model save` sets each role it
+wrote, and the None in use where the file has that already. A failed or declined save, and a change
+made in a chat, set nothing.
+
+A resumed session reads its own record first, also before the flag and the `--settings` file of a
+role that is held. If it has no sidekick or None of its own it uses the held one, and its log does
+not get it. The held lead, critic and effort are never used there. Where the person has answered about
+a saved critic that cannot run, a resumed session without its own has no critic and is not asked.
+A question about a sidekick from managed policy that cannot run, or a managed lead that names no
+model where no pair can run, is also asked once. The later chats use that answer as it was given: a
+saved sidekick that the screen left out because it cannot run is not turned into None.
+
 A launch without a supervisor names every unfinished task. It suggests `--sidekick-model` only for
 those a supervisor could still finish or cancel, not for one that only recovery can settle.
 
-`/model save` then writes `"none"` when the person chose None. A chat that was forced solo still
+`/model save` then writes `"none"` when the person chose None, and otherwise says that the
+sidekick setting stays as it is and how to save None. A chat that was forced solo still
 leaves the saved sidekick alone (`tui/lib.rs:131`).
 
 **Tests**

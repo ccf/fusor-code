@@ -265,10 +265,10 @@ When the launch still needs a key, chat can ask for it and save it to
 
 To choose your own:
 
-- In a new chat with no saved pair, Fusor can [offer defaults](setup.md#choosing-default-models)
-  with their list prices and where each sends code. The one you pick is saved to `lead.model` and
-  `sidekick.model` in `~/.fusor/settings.json`. **Not now** saves nothing, and Fusor asks
-  again next time.
+- In a new chat with no saved pair, Fusor [shows the models you can use](setup.md#choosing-default-models)
+  with their list prices, where each sends code and who pays. Enter saves your picks to
+  `lead.model` and `sidekick.model` in `~/.fusor/settings.json`, with a critic and an effort if
+  you pick them. `s` uses them once and saves nothing. Fusor then asks again next time.
 - On first launch or in `fusor setup`, you can [bring over Claude Code defaults](setup.md#claude-code-settings)
   once. The suggested lead comes from your personal `model`. You choose the sidekick
   separately.

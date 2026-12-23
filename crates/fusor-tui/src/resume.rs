@@ -91,6 +91,8 @@ pub struct LastSidekick {
     pub model: Option<ModelRef>,
     /// It could not run at a later launch, and the person went on without it.
     pub unavailable: bool,
+    /// No sidekick, as answered before the session began and not in it.
+    pub at_start: bool,
 }
 
 /// The last sidekick chosen in chat or in answer to a launch question, or `None` when there
@@ -104,14 +106,17 @@ pub fn last_sidekick(records: &[LogRecord]) -> Option<LastSidekick> {
         } => Some(LastSidekick {
             model: Some(to.clone()),
             unavailable: false,
+            at_start: false,
         }),
         LogEvent::RoleDisabled {
             role: AgentRole::Sidekick,
             from,
             unavailable,
+            at_start,
         } => Some(LastSidekick {
             model: from.clone().filter(|_| *unavailable),
             unavailable: *unavailable,
+            at_start: *at_start,
         }),
         _ => None,
     })

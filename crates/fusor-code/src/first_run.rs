@@ -280,7 +280,7 @@ impl Folder {
             return FirstRun {
                 trust: "none (this folder's files are not loaded)".into(),
                 notes: vec![TrustAnswer::Without.line(folder)],
-                told: None,
+                ..FirstRun::default()
             };
         };
         // As `fusor config report` names them: a tree `fusor trust` saved is `listed`.
@@ -292,7 +292,7 @@ impl Folder {
         FirstRun {
             trust: trust.into(),
             notes: trusted.notes.clone(),
-            told: None,
+            ..FirstRun::default()
         }
     }
 }

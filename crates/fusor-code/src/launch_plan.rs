@@ -5,18 +5,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fusor_config::{MergedSettings, Scope};
-use fusor_protocol::{AgentRole, ModelRef, ProviderId};
+use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId};
 use fusor_provider::Destination;
+use fusor_provider::models::parse_model_ref;
 use fusor_provider::pairing::{PlanModels, SIDEKICK, pairings, suggest};
 use fusor_provider::pricing::PriceTable;
+use fusor_supervisor::profile::LevelName;
 use fusor_tui::ask::{Answer, Question, Row};
-use fusor_tui::{model_name, sent_to};
+use fusor_tui::{FirstAnswer, FirstModels, model_name, sent_to};
 
 use crate::access::{Access, Selection, SignIn, Stop};
 use crate::headless::{
-    ModelChoices, ModelError, ModelSource, Models, ProviderKeys, ResolvedModel, RoleChoice,
-    Skipped, built, has_price,
+    CriticArgs, ModelChoices, ModelError, ModelSource, Models, OwnChoice, ProviderKeys,
+    ResolvedModel, RoleChoice, Skipped, built, has_price,
 };
+use crate::held::{Answered, Held, sidekick_name};
 use crate::setup::{self, KeyOutcome, KeyStatus, KeyStep};
 use crate::{credentials, exit, launch};
 
@@ -287,7 +290,10 @@ pub(crate) fn check_plan(selection: &Selection, model: &ModelRef) -> Result<(), 
 /// The terminal and provider operations that tests script.
 pub(crate) trait Prompts {
     async fn question(&mut self, question: Question) -> Answer;
-    fn models(&mut self) -> &mut Option<Answered>;
+    /// The model screen. No key prompt follows it, so typing is not hidden.
+    async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer;
+    /// What the run holds for its new chats.
+    fn models(&self) -> &Held;
     async fn keys(
         &mut self,
         dir: &Path,
@@ -312,12 +318,20 @@ impl Prompts for crate::prechat::Asker<'_> {
         self.pre.ask(question, self.input).await
     }
 
+    async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer {
+        let answer = fusor_tui::first_models(models, self.input).await;
+        answer.unwrap_or_else(|e| {
+            eprintln!("fusor: cannot show the models: {e}");
+            FirstAnswer::Interrupt
+        })
+    }
+
     fn show_typing(&mut self) {
         self.pre.show_typing();
     }
 
-    fn models(&mut self) -> &mut Option<Answered> {
-        &mut self.pre.models
+    fn models(&self) -> &Held {
+        &self.pre.models
     }
 
     async fn keys(
@@ -443,6 +457,36 @@ const PLAN_ALONE: &str = "With a ChatGPT plan alone, no default fusion can run."
 const PLAN_LISTS_NONE: &str = "Your ChatGPT plan lists no model Fusor can use.";
 
 impl Cannot {
+    /// The answer that the person gave to this in an earlier chat of the run, if it can run.
+    /// Only a model from managed policy gets here again: an answer comes before any other. A
+    /// resumed session goes on with its own sidekick or None, if it has one. Beside a lead, the
+    /// sidekick is the one that planning kept.
+    fn answered(
+        &self,
+        held: &Answered,
+        ctx: &Interactive<'_>,
+        available: &BTreeSet<ProviderId>,
+    ) -> Option<Pair> {
+        let runs = |m: &ModelRef| ctx.check_folder(m, available).is_ok();
+        let kept = self.kept.as_ref();
+        let own = kept.and_then(|k| Some(k.model.as_ref()?.model.clone()));
+        if self.which == Which::Sidekick {
+            let recorded = ctx.recorded_sidekick.filter(|own| own.first);
+            let sidekick = match recorded.map(|own| own.name) {
+                None => held.sidekick.clone(),
+                Some("none") => Some(None),
+                Some(name) => parse_model_ref(name, &|_| None).ok().map(Some),
+            };
+            let sidekick = sidekick.filter(|pick| pick.as_ref().is_none_or(runs))?;
+            let lead = own?;
+            return Some(Pair { lead, sidekick });
+        }
+        Some(Pair {
+            lead: held.lead.clone().filter(runs)?,
+            sidekick: own.filter(runs),
+        })
+    }
+
     pub fn remedy(self, selection: &Selection, no_delegate: bool) -> String {
         if self.which != Which::NoFusion || !selection.uses_plan(ProviderId::OpenAi) {
             return self.today;
@@ -502,51 +546,80 @@ pub(crate) fn shown_path(path: &Path, home: &Path) -> String {
     fusor_tui::shown_safely(&path.to_string_lossy())
 }
 
-/// Offer defaults only after the key step and any choice of a replacement model.
+/// What the model screen needs besides [`Interactive`].
+#[derive(Clone, Copy)]
+pub(crate) struct First<'a> {
+    /// This launch may offer defaults to save.
+    pub chat: bool,
+    pub critic: &'a CriticArgs,
+    /// Why a critic's name cannot be used, when the importer refused its alias.
+    pub refused_alias: &'a dyn Fn(&str) -> Option<String>,
+    pub effort: Option<Effort>,
+    pub level: Option<LevelName>,
+    pub no_delegate: bool,
+}
+
+/// The models a chat starts with, and what the person chose beside them.
+pub(crate) struct Settled {
+    pub models: Models,
+    pub note: Option<DelegationNote>,
+    /// Lines the chat has to repeat, as it clears what was printed before it.
+    pub said: Vec<String>,
+    /// As the settings spell it.
+    pub critic: Option<String>,
+    pub effort: Option<Effort>,
+    /// The sidekick, or None, that a new session starts on because the person chose it in this
+    /// run. Its log gets one that no file has. It can differ from `models`, as where this chat
+    /// cannot delegate.
+    pub picked_sidekick: Option<Option<ModelRef>>,
+    /// The person answered in this launch, so it asks for no other models.
+    pub answered: bool,
+}
+
+impl Settled {
+    fn new(
+        ctx: &Interactive<'_>,
+        models: Models,
+        note: Option<DelegationNote>,
+        picks: Answered,
+    ) -> Self {
+        Self {
+            models,
+            note,
+            said: vec![],
+            critic: picks.critic,
+            effort: picks.effort,
+            picked_sidekick: picks.sidekick.filter(|_| ctx.recorded.is_none()),
+            answered: false,
+        }
+    }
+}
+
+/// Offer the model screen only after the key step and any choice of a replacement model.
 pub(crate) async fn with_defaults(
     io: &mut impl Prompts,
     ctx: Interactive<'_>,
     access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
-    plan_for: impl FnMut(&ProviderKeys) -> Result<Plan, u8>,
-    first_chat: bool,
-) -> Result<(Models, Option<DelegationNote>), u8> {
-    let (models, note) = settle(io, ctx, access, plan_for).await?;
+    plan_for: impl FnMut(&Interactive<'_>, &ProviderKeys) -> Result<Plan, u8>,
+    first: First<'_>,
+) -> Result<Settled, u8> {
+    let settled = settle(io, ctx, access, plan_for, first).await?;
+    let models = &settled.models;
     let available = ctx.selection.available(&access.0);
-    // The lead starts alone when the plan cannot run its default sidekick. Another model
-    // on that plan can still be offered. With none, say why the lead has no sidekick.
+    // The lead starts alone when the plan cannot run its default sidekick.
     let no_default_sidekick = models.scout_failure.is_some()
         && ctx.flags.1.is_none()
         && ctx.settings.sidekick_choice().is_none();
-    let another_sidekick = no_default_sidekick
-        && plan_lacks_luna(ctx.selection, &available)
-        && ctx.prices.as_ref().is_ok_and(|prices| {
-            suggest(&available, ctx.selection.plan_models(), prices)
-                .and_then(|s| s.sidekick)
-                .is_some_and(|m| m != models.lead.model)
-        });
-    if first_chat
-        && no_default_sidekick
-        && !another_sidekick
-        && let Some(why) = plan_note(ctx.selection, &available)
-    {
-        let line = format!("{why} {} works alone.", model_name(&models.lead.model));
-        io.say(&fusor_tui::shown_safely(&access.1.redact(&line).text));
-    }
-    if (models.scout_failure.is_some() && !another_sidekick)
-        || !first_chat
-        || !ctx.draws
-        || ctx.recorded.is_some()
-        || ctx.flags != (None, None)
-        || ctx
-            .settings
+    let settings = ctx.settings;
+    let chosen = ctx.flags != (None, None)
+        || settings
             .sidekick_choice()
             .is_some_and(|s| s.value == "none")
-        || (ctx
-            .settings
+        || (settings
             .personal_lead_choice()
             .is_some_and(|s| s.scope == Scope::FusorUser)
-            && ctx.settings.personal_sidekick_choice().is_some())
-        || [ctx.settings.lead_choice(), ctx.settings.sidekick_choice()]
+            && settings.personal_sidekick_choice().is_some())
+        || [settings.lead_choice(), settings.sidekick_choice()]
             .into_iter()
             .flatten()
             .any(|s| {
@@ -554,33 +627,28 @@ pub(crate) async fn with_defaults(
                     s.scope,
                     Scope::Managed | Scope::Flag | Scope::FusorLocal | Scope::FusorProject
                 )
-            })
+            });
+    let can_choose = models.scout_failure.is_none()
+        || no_default_sidekick && plan_lacks_luna(ctx.selection, &available);
+    if first.chat
+        && ctx.draws
+        && ctx.recorded.is_none()
+        && !chosen
+        && can_choose
+        && !settled.answered
     {
-        return Ok((models, note));
+        let picked =
+            crate::defaults::ask_models(io, &ctx, &first, Some(models), &available, &access.1);
+        return Ok(picked.await?.unwrap_or(settled));
     }
-    // Nothing settles without the price table, so it is there. If it were not, there
-    // would be no rates to show and so no question.
-    let Ok(prices) = ctx.prices.as_ref() else {
-        return Ok((models, note));
-    };
-    let Some(pair) = crate::defaults::ask_defaults(io, &ctx, &models, &available, prices).await?
-    else {
-        return Ok((models, note));
-    };
-    // A folder's lead remains in effect. The pick was for future sessions only.
-    if models.lead_source.folder().is_some() {
-        return Ok((models, note));
+    if first.chat
+        && no_default_sidekick
+        && let Some(why) = plan_note(ctx.selection, &available)
+    {
+        let line = format!("{why} {} works alone.", model_name(&models.lead.model));
+        io.say(&fusor_tui::shown_safely(&access.1.redact(&line).text));
     }
-    let answer = Answered {
-        lead: pair.lead,
-        sidekick: Some(pair.sidekick),
-    };
-    let (mut picked, note) = answer.selected(&ctx);
-    if models.lead.model == picked.lead.model {
-        picked.lead = models.lead;
-    }
-    *io.models() = Some(answer);
-    Ok((picked, note))
+    Ok(settled)
 }
 
 /// Settle the interactive launch before any chat client or session is built.
@@ -588,106 +656,64 @@ async fn settle(
     io: &mut impl Prompts,
     ctx: Interactive<'_>,
     access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
-    mut plan_for: impl FnMut(&ProviderKeys) -> Result<Plan, u8>,
-) -> Result<(Models, Option<DelegationNote>), u8> {
+    mut plan_for: impl FnMut(&Interactive<'_>, &ProviderKeys) -> Result<Plan, u8>,
+    first: First<'_>,
+) -> Result<Settled, u8> {
     let launch = ctx.launch;
     let dir = &launch.paths.fusor_dir;
-    // The sidekick of an earlier answer that this launch cannot reuse as it stands.
-    let mut preferred = None;
-    // A previous answer cannot overrule policy or a file selected by
-    // --settings on a later /clear or /resume. The session's own lead
-    // comes before that file, but not before policy.
-    let lead = ctx
-        .settings
-        .lead_choice()
-        .filter(|s| ctx.recorded.is_none() || s.scope == Scope::Managed);
-    // So does the session's own sidekick, which is planned afresh when it cannot run, for
-    // the question or the stop that names it.
-    let session_sidekick = ctx.session_sidekick();
-    let lost = ctx.may_delegate
-        && session_sidekick.iter().flatten().any(|m| {
-            ctx.check_folder(m, &ctx.selection.available(&access.0))
-                .is_err()
-        });
-    let fixed = lost
-        || ctx.sidekick_refusal.is_some()
-        || [lead, ctx.settings.sidekick_choice()]
-            .into_iter()
-            .flatten()
-            .any(|s| matches!(s.scope, Scope::Managed | Scope::Flag));
-    // The answer may itself be a replacement for an unavailable --sidekick-model.
-    if !fixed && let Some(previous) = io.models() {
-        // The answer itself is kept as given, for the chats after this one.
-        let mut restored = Answered {
-            lead: previous.lead.clone(),
-            sidekick: session_sidekick.unwrap_or_else(|| previous.sidekick.clone()),
-        };
-        // A later /resume keeps the chosen sidekick or solo answer, unless that session
-        // chose its own in chat. Unless --model overrides it, the history supplies its lead.
-        if let Some(recorded) = ctx.recorded
-            && ctx.flags.0 == Some(&recorded.to_string())
-        {
-            restored.lead.clone_from(recorded);
-        }
-        // The answer was checked for the launch that asked. This one may resume a
-        // session elsewhere, so it passes what a fresh launch passes: a key, a price,
-        // and on a resume the recorded destination.
-        let same_place = ctx
-            .recorded
-            .is_none_or(|m| Destination::of(m) == Destination::of(&restored.lead));
-        let mut check = |role, m: &ModelRef| {
-            ctx.check_plan(role, m).map_err(|e| {
-                io.say(&format!("fusor: {e}"));
-                exit::USAGE
-            })
-        };
-        // The question below offers another model if the plan dropped the session's lead.
-        let dropped = ctx.draws
-            && ctx.recorded == Some(&restored.lead)
-            && ctx.selection.plan_omits(&restored.lead);
-        if same_place && !dropped {
-            check("lead", &restored.lead)?;
-        }
-        if ctx.may_delegate
-            && let Some(m) = &restored.sidekick
-        {
-            if ctx.optional_sidekick() {
-                if let Err(reason) = ctx.check_folder(m, &ctx.selection.available(&access.0)) {
-                    if same_place && can_run(&restored.lead, &ctx, &access.0) {
-                        let (mut models, _) = restored.selected(&ctx);
-                        models.without_scout(format!("{m} {reason}"));
-                        return Ok((models, None));
-                    }
-                    restored.sidekick = None;
-                }
-            } else {
-                check("sidekick", m)?;
-                restored.sidekick.take_if(|m| !can_run(m, &ctx, &access.0));
-            }
-        }
-        if same_place && can_run(&restored.lead, &ctx, &access.0) {
-            return Ok(restored.selected(&ctx));
-        }
-        // Plan afresh, keeping the sidekick, or the lead alone, that was chosen.
-        preferred = Some(restored.sidekick);
-    }
+    let picks = io.models().picks(&ctx);
+    let asked = ctx;
     loop {
-        let planned = plan_for(&access.0)?;
-        if let (Plan::Run(models), Some(sidekick)) = (&planned, &preferred) {
-            let kept = Answered {
-                lead: models.lead.model.clone(),
-                sidekick: sidekick.clone(),
-            };
-            return Ok(kept.selected(&ctx));
+        let available = asked.selection.available(&access.0);
+        // A pick is planned like a model that a flag names. Only a picked sidekick that cannot
+        // run does not stop the lead.
+        let (lead, mut sidekick) = picks.flags();
+        let mut lost = None;
+        if let Some(Some(model)) = &picks.sidekick
+            && let Err(why) = asked.check_folder(model, &available)
+        {
+            lost = Some(format!("{model} {why}"));
+            sidekick = Some(sidekick_name(&None));
         }
-        let available = ctx.selection.available(&access.0);
+        let ctx = Interactive {
+            flags: (
+                lead.as_deref().or(asked.flags.0),
+                sidekick.as_deref().or(asked.flags.1),
+            ),
+            ..asked
+        };
+        let lost = lost.filter(|_| ctx.may_delegate);
+        let planned = plan_for(&ctx, &access.0)?;
+        let before = match &planned {
+            Plan::Cannot(c) => c.answered(&io.models().for_launch(&ctx), &ctx, &available),
+            _ => None,
+        };
         let step = match planned {
-            Plan::Run(models) => return Ok((models, None)),
+            Plan::Run(mut models) => {
+                let note = credit(&picks, &ctx, &mut models);
+                if let Some(why) = lost {
+                    models.without_scout(why);
+                    return Ok(Settled::new(&ctx, models, None, picks));
+                }
+                return Ok(Settled::new(&ctx, models, note, picks));
+            }
             // The question cannot be drawn here, so the launch stops as one that cannot
             // ask does, with the same line.
             Plan::Cannot(c) if !available.is_empty() && !ctx.draws => {
                 io.say(&format!("fusor: {}", c.remedy(ctx.selection, false)));
                 return Err(exit::USAGE);
+            }
+            // Nothing can start until the person picks a lead. A resumed session has had one,
+            // and its history limits the choice, so the question below asks.
+            Plan::Cannot(c)
+                if c.which == Which::NoFusion
+                    && before.is_none()
+                    && ctx.recorded.is_none()
+                    && crate::defaults::any_model(&asked, &available) =>
+            {
+                let picked =
+                    crate::defaults::ask_models(io, &asked, &first, None, &available, &access.1);
+                return picked.await?.ok_or(exit::USAGE);
             }
             Plan::Cannot(mut c) if !available.is_empty() => {
                 let prices = ctx.prices.as_ref().map_err(|e| {
@@ -698,46 +724,80 @@ async fn settle(
                 let can_save = credentials::load(dir).is_ok();
                 let failed = c.which;
                 let kept = c.kept.take();
-                let scout_failure = c.scout_failure.clone();
-                let (mut q, choices) =
-                    launch_question(&ctx, c, &available, prices, can_save, kept.as_ref());
-                for line in &mut q.text {
-                    *line = access.1.redact(line).text;
+                let mut scout_failure = c.scout_failure.clone();
+                let replayed = before.is_some();
+                if replayed && failed != Which::Sidekick && ctx.may_delegate {
+                    let missing = || {
+                        let none = "no default sidekick is available with this access";
+                        kept.is_none().then(|| none.to_owned())
+                    };
+                    let why = ctx.no_sidekick(&available).or_else(missing);
+                    scout_failure = scout_failure.or(why);
                 }
-                let choice = match io.question(q).await {
-                    Answer::Row(index) => choices.into_iter().nth(index),
-                    _ => None,
+                let choice = if let Some(row) = before {
+                    Some(Choice::Run(row))
+                } else {
+                    let (mut q, choices) =
+                        launch_question(&ctx, c, &available, prices, can_save, kept.as_ref());
+                    for line in &mut q.text {
+                        *line = access.1.redact(line).text;
+                    }
+                    match io.question(q).await {
+                        Answer::Row(index) => choices.into_iter().nth(index),
+                        _ => None,
+                    }
                 };
                 if !matches!(choice, Some(Choice::Key(_))) {
                     io.show_typing();
                 }
                 match choice {
                     Some(Choice::Run(row)) => {
-                        let mut selected = row.selected(&ctx);
-                        if let Some(reason) = scout_failure {
-                            selected.0.without_scout(reason);
-                            selected.1 = None;
-                        }
-                        if let Some(kept) = kept {
-                            if failed == Which::Sidekick {
-                                if let Some(lead) = kept.model
-                                    && lead.model == row.lead
-                                {
-                                    selected.0.lead = lead;
-                                    selected.0.lead_source = kept.source;
-                                }
-                            } else if !matches!(kept.source, ModelSource::Default) {
-                                selected.0.sidekick_source = kept.source;
+                        let (mut models, mut note) = row.selected(&ctx);
+                        let mut picks = picks.clone();
+                        // A role that the question kept is no new pick.
+                        let kept_lead = kept.as_ref().filter(|_| failed == Which::Sidekick);
+                        let kept_lead = kept_lead.and_then(|k| {
+                            Some((k.model.clone().filter(|m| m.model == row.lead)?, &k.source))
+                        });
+                        match kept_lead {
+                            Some((lead, source)) => {
+                                models.lead = lead;
+                                models.lead_source = source.clone();
                             }
+                            None => picks.lead = Some(row.lead.clone()),
                         }
-                        if selected.1.is_none() {
+                        let kept_sidekick = kept.as_ref().filter(|k| {
+                            failed != Which::Sidekick
+                                && (replayed || !matches!(k.source, ModelSource::Default))
+                        });
+                        match kept_sidekick {
+                            Some(kept) => models.sidekick_source = kept.source.clone(),
+                            None if ctx.may_delegate && scout_failure.is_none() => {
+                                picks.sidekick = Some(row.sidekick.clone());
+                            }
+                            None => {}
+                        }
+                        credit(&picks, &ctx, &mut models);
+                        // Not where the answer has just replaced it.
+                        let lost = lost.filter(|_| kept_sidekick.is_some());
+                        if let Some(reason) = scout_failure.or(lost) {
+                            models.without_scout(reason);
+                            note = None;
+                        }
+                        if note.is_none() {
                             io.say(&format!(
                                 "Using {} for this session.",
                                 fusor_tui::shown_safely(&row.name())
                             ));
                         }
-                        *io.models() = Some(row);
-                        return Ok(selected);
+                        // An earlier answer is held as it was given.
+                        if !replayed {
+                            io.models().answer(&ctx, picks.clone());
+                        }
+                        return Ok(Settled {
+                            answered: true,
+                            ..Settled::new(&ctx, models, note, picks)
+                        });
                     }
                     Some(Choice::Key(p)) => KeyStep::One(p),
                     _ => return Err(exit::USAGE),
@@ -750,6 +810,17 @@ async fn settle(
         enter_keys(io, launch, ctx.settings, step).await?;
         launch::reload_keys(launch, access, None)?;
     }
+}
+
+/// Names the session, not a flag, as the source of what the person picked. The note is for a
+/// chat that works alone because they picked that.
+fn credit(picks: &Answered, ctx: &Interactive<'_>, models: &mut Models) -> Option<DelegationNote> {
+    if picks.lead.as_ref() == Some(&models.lead.model) {
+        models.lead_source = ModelSource::Session;
+    }
+    let sidekick = picks.sidekick.as_ref()?;
+    models.sidekick_source = ModelSource::Session;
+    (ctx.may_delegate && sidekick.is_none()).then_some(ALONE)
 }
 
 // A file that cannot be read cannot be added to. Launch already reported the remedy.
@@ -810,14 +881,6 @@ pub(crate) async fn enter_keys(
     Err(exit::USAGE)
 }
 
-/// Whether this model has what a launch needs of it: a provider in this build, a price
-/// row and access.
-fn can_run(model: &ModelRef, ctx: &Interactive<'_>, keys: &ProviderKeys) -> bool {
-    built(model).is_ok()
-        && ctx.eligible(model)
-        && ctx.selection.available(keys).contains(&model.provider)
-}
-
 /// Inputs held fixed while a question or key prompt is on screen.
 #[derive(Clone, Copy)]
 pub(crate) struct Interactive<'a> {
@@ -834,28 +897,27 @@ pub(crate) struct Interactive<'a> {
     pub scout_only: bool,
     pub recorded: Option<&'a ModelRef>,
     /// The sidekick, or `none`, that the session being resumed last chose in chat.
-    pub recorded_sidekick: Option<&'a str>,
+    pub recorded_sidekick: Option<OwnChoice<'a>>,
     /// Whether this terminal can draw a question (`first_run::can_ask`). Where it cannot,
-    /// neither the launch question nor the defaults question is asked. The key step
+    /// neither the launch question nor the model screen is shown. The key step
     /// draws nothing and is still offered.
     pub draws: bool,
 }
 
 impl Interactive<'_> {
-    /// The session's own last sidekick, or its None, when no flag or policy comes first.
+    /// The session's own last sidekick, or its None, when nothing comes before it.
     pub(crate) fn session_sidekick(&self) -> Option<Option<ModelRef>> {
-        let outranked = self.flags.1.is_some()
-            || self
-                .settings
-                .sidekick_choice()
-                .is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag));
-        let recorded = self.recorded_sidekick.filter(|_| !outranked)?;
-        if recorded == "none" {
+        let own = self.recorded_sidekick?;
+        let scope = self.settings.sidekick_choice().map(|s| s.scope);
+        let outranked = scope == Some(Scope::Managed)
+            || !own.first && (self.flags.1.is_some() || scope == Some(Scope::Flag));
+        if outranked {
+            return None;
+        }
+        if own.name == "none" {
             return Some(None);
         }
-        fusor_provider::models::parse_model_ref(recorded, &|_| None)
-            .ok()
-            .map(Some)
+        parse_model_ref(own.name, &|_| None).ok().map(Some)
     }
 
     /// Only a command-line or managed sidekick, or the one a resumed session chose, is
@@ -869,6 +931,33 @@ impl Interactive<'_> {
                     .settings
                     .sidekick_choice()
                     .is_none_or(|s| s.scope != Scope::Managed))
+    }
+
+    /// Why the sidekick that a flag or a file sets cannot run.
+    pub(crate) fn no_sidekick(&self, available: &BTreeSet<ProviderId>) -> Option<String> {
+        if let Some(why) = self.sidekick_refusal {
+            return Some(why.to_owned());
+        }
+        let check = |m: &ModelRef| self.check_folder(m, available);
+        let choices = ModelChoices {
+            session_sidekick: self.recorded_sidekick,
+            resuming: self.recorded.is_some(),
+            flags: self.flags,
+            settings: self.settings,
+            env: &self.launch.env,
+            available,
+        };
+        match choices.choose_role(AgentRole::Sidekick, Some(&check), &mut vec![]) {
+            Ok(choice) => {
+                let set = choice
+                    .model
+                    .filter(|_| choice.source != ModelSource::Default)?;
+                let why = check(&set.model).err()?;
+                Some(format!("{} {why}", model_name(&set.model)))
+            }
+            Err(ModelError::NoPairing(_) | ModelError::NoSidekick { .. }) => None,
+            Err(e) => Some(e.to_string()),
+        }
     }
 
     pub(crate) fn check_folder(
@@ -996,39 +1085,27 @@ impl Interactive<'_> {
         }
         Ok(Some(retained))
     }
-
-    pub fn eligible(&self, model: &ModelRef) -> bool {
-        has_price(self.prices, model) && self.selection.check_role("model", model).is_ok()
-    }
-
-    // Unlike an optional row, a selected plan role must stop even if only its price is missing.
-    fn check_plan(&self, role: &str, model: &ModelRef) -> Result<(), String> {
-        self.selection.check_role(role, model)?;
-        if self.selection.uses_plan(model.provider) {
-            self.prices
-                .as_ref()
-                .map_err(String::clone)?
-                .require_ref(model)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
 }
 
-/// The actual models offered in one row, kept across chats.
-#[derive(PartialEq)]
-pub(crate) struct Answered {
-    lead: ModelRef,
-    sidekick: Option<ModelRef>,
+const ALONE: DelegationNote = (
+    "lead alone for this session",
+    "the lead works alone for this session.",
+);
+
+/// The actual models offered in one row.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Pair {
+    pub lead: ModelRef,
+    pub sidekick: Option<ModelRef>,
 }
 
 enum Choice {
-    Run(Answered),
+    Run(Pair),
     Key(ProviderId),
     Quit,
 }
 
-impl Answered {
+impl Pair {
     fn name(&self) -> String {
         let lead = model_name(&self.lead);
         match &self.sidekick {
@@ -1037,12 +1114,9 @@ impl Answered {
         }
     }
 
-    fn selected(&self, ctx: &Interactive<'_>) -> (Models, Option<DelegationNote>) {
+    pub fn selected(&self, ctx: &Interactive<'_>) -> (Models, Option<DelegationNote>) {
         let sidekick = self.sidekick.clone().filter(|_| ctx.may_delegate);
-        let note = (ctx.may_delegate && sidekick.is_none()).then_some((
-            "lead alone for this session",
-            "the lead works alone for this session.",
-        ));
+        let note = (ctx.may_delegate && sidekick.is_none()).then_some(ALONE);
         (
             Models {
                 lead: ResolvedModel {
@@ -1159,7 +1233,7 @@ fn launch_question(
     let mut candidates = Vec::new();
     let own = kept.and_then(|k| k.model.as_ref()).map(|m| &m.model);
     let fixed = kept.is_some_and(|k| !matches!(k.source, ModelSource::Default));
-    let mut offer = |mut candidate: Answered| {
+    let mut offer = |mut candidate: Pair| {
         if fixed {
             if stop.which == Which::Sidekick {
                 if let Some(lead) = own {
@@ -1197,10 +1271,8 @@ fn launch_question(
         pairs.splice(0..0, suggested);
     }
     for (lead, sidekick) in pairs {
-        offer(Answered {
-            lead,
-            sidekick: sidekick.filter(|_| ctx.may_delegate && stop.scout_failure.is_none()),
-        });
+        let sidekick = sidekick.filter(|_| ctx.may_delegate && stop.scout_failure.is_none());
+        offer(Pair { lead, sidekick });
     }
     // An answer without the session's own sidekick holds only until it can run.
     let lost = ctx
@@ -1475,7 +1547,10 @@ mod tests {
         lines: Vec<String>,
         questions: Vec<Question>,
         answer: Option<Answer>,
-        models: Option<Answered>,
+        /// The answer to the model screen, as `defaults::tests::pressed` takes it.
+        keys: Option<&'static str>,
+        screens: Vec<String>,
+        models: Held,
     }
 
     impl KeyIo for Script {
@@ -1506,8 +1581,16 @@ mod tests {
             self.questions.push(q);
             self.answer.take().expect("unexpected question")
         }
-        fn models(&mut self) -> &mut Option<Answered> {
-            &mut self.models
+
+        async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer {
+            let keys = self.keys.take().expect("unexpected screen");
+            let (screen, answer) = crate::defaults::tests::pressed(models, keys);
+            self.screens.push(screen);
+            answer
+        }
+
+        fn models(&self) -> &Held {
+            &self.models
         }
 
         async fn keys(
@@ -1529,6 +1612,14 @@ mod tests {
 
         fn say(&mut self, line: &str) {
             self.lines.push(line.into());
+        }
+    }
+
+    fn picked(lead: ModelRef, sidekick: Option<ModelRef>) -> Answered {
+        Answered {
+            lead: Some(lead),
+            sidekick: Some(sidekick),
+            ..Answered::default()
         }
     }
 
@@ -1619,16 +1710,20 @@ mod tests {
                 scout_only: self.scout_only,
                 selection: &self.selection,
                 recorded: self.recorded.as_ref(),
-                recorded_sidekick: self.recorded_sidekick,
+                recorded_sidekick: self
+                    .recorded_sidekick
+                    .map(|name| self.io.models.own_sidekick(name)),
                 draws: self.draws,
             };
-            with_defaults(
+            let critic = CriticArgs::default();
+            let mut stop = None;
+            let settled = with_defaults(
                 &mut self.io,
                 ctx,
                 &mut self.access,
-                |keys| {
+                |ctx, keys| {
                     plan(
-                        &ctx,
+                        ctx,
                         &ctx.selection.available(keys),
                         &mut Skipped::default(),
                         |p| {
@@ -1637,11 +1732,31 @@ mod tests {
                                 .ok_or_else(|| format!("missing {p}"))
                         },
                     )
-                    .map_err(|_| 2)
+                    .map_err(|e| {
+                        stop = Some(format!("fusor: {e}"));
+                        2
+                    })
                 },
-                self.first_chat,
+                First {
+                    chat: self.first_chat,
+                    critic: &critic,
+                    refused_alias: &|_| None,
+                    effort: None,
+                    level: None,
+                    no_delegate: false,
+                },
             )
-            .await
+            .await;
+            self.io.lines.extend(stop);
+            settled.map(|settled| (settled.models, settled.note))
+        }
+
+        /// The model screen of a launch that cannot start without an answer.
+        async fn screen(mut self) -> String {
+            self.io.keys = Some("x");
+            assert_eq!(self.run().await.err(), Some(2));
+            assert!(self.io.questions.is_empty());
+            self.io.screens.remove(0)
         }
 
         async fn stopped(&mut self, last: &str) {
@@ -2028,87 +2143,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_alone_offers_astra_with_terra_and_uses_nothing_without_an_answer() {
-        let suggested = |detail: &str| {
-            [
-                (
-                    "Use GPT-6.3 Astra ✦ GPT-6.1 Terra for this session",
-                    format!("sent to {detail} · $8/$40 ✦ $1/$5 per million tokens, list rates"),
-                ),
-                (
-                    "Use GPT-6 Luna alone for this session",
-                    format!("sent to {detail} · $0.10/$0.50 per million tokens, list rates"),
-                ),
-            ]
-        };
+    async fn openai_alone_uses_nothing_without_an_answer_and_keeps_the_one_it_gets() {
         for plan in [false, true] {
-            for (answer, lead, sidekick) in [
-                (Answer::Row(0), Some("gpt-6.3-astra"), Some("gpt-6.1-terra")),
-                (Answer::Row(1), Some(SIDEKICK), None),
-                (Answer::Esc, None, None),
-            ] {
-                let mut chat = if plan {
+            let open = || {
+                if plan {
                     let list = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", SIDEKICK];
                     on_plan(&[], signed_in(), &list)
                 } else {
                     Chat::new(&[OpenAi], &[])
-                };
-                chat.io.answer = Some(answer);
-                let result = chat.run().await;
-                let q = &chat.io.questions[0];
-                assert_eq!(q.marked, None);
-                assert!(q.text[0].ends_with("Choose what to use."));
-                assert_eq!(q.rows.len(), 4);
-                let place = if plan {
-                    "OpenAI · ChatGPT plan"
-                } else {
-                    "OpenAI"
-                };
-                for (row, (label, detail)) in q.rows.iter().zip(suggested(place)) {
-                    assert_eq!(row.label, label);
-                    assert_eq!(row.detail.as_deref(), Some(&*detail));
                 }
-                assert_eq!(q.rows[2].label, "Enter an Anthropic key");
+            };
+            assert!(open().screen().await.contains("Esc quit"));
+            for (keys, sidekick) in [("s", Some("gpt-6.1-terra")), (">vvv s", None)] {
+                let mut chat = open();
+                chat.io.keys = Some(keys);
+                let first = chat.run().await.unwrap().0;
                 assert!(!chat.launch.paths.home.join(SAVED).exists());
-                let Some(lead) = lead else {
-                    assert_eq!(result.err(), Some(2));
-                    assert!(chat.io.models.is_none());
-                    continue;
-                };
-                for models in [result.unwrap().0, chat.run().await.unwrap().0] {
-                    assert_eq!(models.lead.model.model, lead);
+                for models in [first, chat.run().await.unwrap().0] {
+                    assert_eq!(models.lead.model.model, "gpt-6.3-astra");
                     assert_eq!(models.sidekick.map(|m| m.model).as_deref(), sidekick);
                 }
-                assert_eq!(chat.io.questions.len(), 1);
             }
         }
     }
 
     #[tokio::test]
     async fn a_saved_role_or_a_solo_folder_changes_only_the_other_part_of_the_suggestion() {
-        for (saved, delegate, label) in [
+        for (saved, delegate, sent) in [
             (
                 json!({"sidekick":{"model":LUNA}}),
                 true,
-                "Use GPT-6.3 Astra ✦ GPT-6 Luna for this session",
+                "lead GPT-6.3 Astra, sidekick GPT-6 Luna",
             ),
             (
                 json!({"sidekick":{"model":"none"}}),
                 true,
-                "Use GPT-6.3 Astra alone for this session",
+                "lead GPT-6.3 Astra\nNo sidekick: the lead works alone.",
             ),
-            (json!({}), false, "Use GPT-6.3 Astra alone for this session"),
             (
-                json!({"lead":{"model":"fable"}}),
-                true,
-                "Use GPT-6.3 Astra ✦ GPT-6.1 Terra for this session",
+                json!({}),
+                false,
+                "lead GPT-6.3 Astra\nThis folder runs the lead alone.",
             ),
         ] {
             let mut chat = Chat::new(&[OpenAi], &[]);
             chat.delegate = delegate;
             chat.file(SAVED, saved);
-            assert_eq!(chat.question().await.rows[0].label, label);
+            let screen = chat.screen().await;
+            assert!(screen.contains(sent), "{screen}");
         }
+        // A saved lead that cannot run is replaced for this session.
+        let chat = Chat::new(&[OpenAi], &[]);
+        chat.file(SAVED, json!({"lead":{"model":"fable"}}));
+        assert_eq!(
+            chat.question().await.rows[0].label,
+            "Use GPT-6.3 Astra ✦ GPT-6.1 Terra for this session"
+        );
         // Only the sidekick failed, so the lead stays.
         let mut chat = Chat::new(&[OpenAi], &[]);
         chat.file(SAVED, json!({"lead":{"model":"sol"}}));
@@ -2133,16 +2223,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plan_with_astra_and_no_luna_reaches_the_question() {
+    async fn a_plan_with_astra_and_no_luna_reaches_the_screen() {
         let mut chat = on_plan(&[OpenAi], signed_in(), &["gpt-6.3-astra"]);
         chat.draws = false;
         chat.stopped("fusor: With a ChatGPT plan alone, no default fusion can run. Name a lead with --model openai:gpt-6.3-astra and pass --no-delegate, or add an Anthropic key.").await;
-        let q = on_plan(&[OpenAi], signed_in(), &["gpt-6.3-astra"])
-            .question()
-            .await;
-        assert_eq!(q.rows[0].label, "Use GPT-6.3 Astra alone for this session");
-        assert_eq!(q.rows[1].label, "Enter an Anthropic key");
-        assert_eq!(q.rows.len(), 3);
+        let chat = on_plan(&[OpenAi], signed_in(), &["gpt-6.3-astra"]);
+        let screen = chat.screen().await;
+        assert!(
+            screen.contains("your ChatGPT plan: lead GPT-6.3 Astra\nNo sidekick:"),
+            "{screen}"
+        );
     }
 
     #[tokio::test]
@@ -2236,15 +2326,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_launch_question_ignores_claude_models_outside_the_import() {
+    async fn the_model_screen_ignores_claude_models_outside_the_import() {
         let chat = Chat::new(&[OpenAi], &[]);
         chat.file(".claude/settings.json", json!({"model":"fable"}));
         chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
-        let q = chat.question().await;
-        assert_eq!(
-            q.text,
-            ["With an OpenAI key alone, no default fusion can run. Choose what to use."]
-        );
+        assert!(chat.screen().await.contains("❯✓ GPT-6.3 Astra"));
     }
 
     #[tokio::test]
@@ -2649,10 +2735,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_later_key_entry_keeps_the_checked_scanner() {
-        let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
+        let mut chat = on_plan(&[], signed_in(), &["other"]);
+        chat.io.typed = [KEY].into();
         let scanner = chat.access.1.clone();
         scanner.learn("chatgpt refresh token", "fake-old-refresh");
-        chat.io.answer = Some(Answer::Row(1));
+        chat.io.answer = Some(Answer::Row(0));
         chat.run().await.unwrap();
         assert!(Arc::ptr_eq(&scanner, &chat.access.1));
         for value in [KEY, "fake-old-refresh"] {
@@ -2676,8 +2763,8 @@ mod tests {
                         chat.lead = Some(LUNA);
                     }
                     if restored {
-                        chat.io.models = Some(Answered {
-                            lead: if lead {
+                        chat.io.models.fill(picked(
+                            if lead {
                                 luna()
                             } else {
                                 ModelRef {
@@ -2685,8 +2772,8 @@ mod tests {
                                     model: "claude-opus-5-5".into(),
                                 }
                             },
-                            sidekick: (!lead).then(luna),
-                        });
+                            (!lead).then(luna),
+                        ));
                     }
                     let result = chat.run().await;
                     if lead {
@@ -2697,7 +2784,7 @@ mod tests {
                         assert!(models.sidekick.is_none() && models.scout_failure.is_some());
                     }
                     assert!(chat.io.questions.is_empty() && chat.io.prompts.is_empty());
-                    assert_eq!(chat.io.models.is_some(), restored);
+                    assert_eq!(!chat.io.models.is_empty(), restored);
                 }
             }
         }
@@ -2727,10 +2814,7 @@ mod tests {
             s.plan_usage = usable;
             let mut chat = on_plan(&[Anthropic], s, &[SIDEKICK]);
             chat.delegate = false;
-            chat.io.models = Some(Answered {
-                lead: luna(),
-                sidekick: None,
-            });
+            chat.io.models.fill(picked(luna(), None));
             if usable {
                 assert_eq!(chat.run().await.unwrap().0.lead.model, luna());
             } else {
@@ -2753,10 +2837,9 @@ mod tests {
                 provider: OpenAi,
                 model: "gpt-6.3-astra".into(),
             });
-            chat.io.models = answered.then(|| Answered {
-                lead: luna(),
-                sidekick: None,
-            });
+            if answered {
+                chat.io.models.fill(picked(luna(), None));
+            }
             chat.io.answer = Some(Answer::Row(0));
             let result = chat.run().await;
             if !draws {
@@ -2822,46 +2905,16 @@ mod tests {
         assert!(chat.run().await.unwrap().0.sidekick.is_none());
     }
 
-    fn assert_solo_rows(q: &Question, detail: &str) {
-        assert_eq!(q.marked, None);
-        assert_eq!(q.rows.len(), 3);
-        assert_eq!(q.rows[0].label, "Use GPT-6 Luna alone for this session");
-        assert_eq!(q.rows[0].detail.as_deref(), Some(detail));
-        assert_eq!(q.rows[1].label, "Enter an Anthropic key");
-        assert_eq!(q.rows[2].label, "Quit");
-        assert_eq!(
-            q.footer,
-            "No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
-        );
-    }
-
     #[tokio::test]
-    async fn a_sign_in_alone_gets_the_solo_question_without_a_key_prompt() {
-        for row in 0..4 {
+    async fn a_sign_in_alone_gets_the_screen_without_a_key_prompt() {
+        for first_chat in [true, false] {
             let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
-            chat.first_chat = row == 0;
-            chat.io.answer = Some(if row < 3 {
-                Answer::Row(row)
-            } else {
-                Answer::Esc
-            });
-            let result = chat.run().await;
-            let q = &chat.io.questions[0];
-            assert_eq!(
-                q.text,
-                ["With a ChatGPT plan alone, no default fusion can run. Choose what to use."]
-            );
-            assert_solo_rows(
-                q,
-                "sent to OpenAI · ChatGPT plan · $0.10/$0.50 per million tokens, list rates",
-            );
+            chat.first_chat = first_chat;
+            chat.io.keys = Some("s");
+            assert_eq!(chat.run().await.unwrap().0.lead.model, luna());
+            assert!(chat.io.screens[0].contains("OpenAI, your ChatGPT plan: lead GPT-6 Luna"));
             assert!(!chat.launch.paths.home.join(SAVED).exists());
-            assert_eq!(chat.io.prompts, if row == 1 { vec![FIRST] } else { vec![] });
-            match row {
-                0 => assert_eq!(result.unwrap().0.lead.model, luna()),
-                1 => assert_eq!(result.unwrap().0.sidekick, Some(luna())),
-                _ => assert_eq!(result.err(), Some(2)),
-            }
+            assert!(chat.io.prompts.is_empty() && chat.io.questions.is_empty());
         }
         let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
         chat.draws = false;
@@ -2871,12 +2924,6 @@ mod tests {
             chat.run().await.unwrap().0.scout_failure.as_deref(),
             Some("no default sidekick is available with this access")
         );
-        let chat = on_plan(&[], signed_in(), &[SIDEKICK]);
-        chat.file(".fusor/credentials.json", json!(false));
-        let q = chat.question().await;
-        assert_eq!(q.rows.len(), 2);
-        assert_eq!(q.rows[1].label, "Quit");
-        assert!(q.footer.contains("1 to 2"));
     }
 
     #[tokio::test]
@@ -2904,6 +2951,28 @@ mod tests {
             models.lead_source,
             ModelSource::File(Scope::Managed, _)
         ));
+    }
+
+    /// Policy decides its own role only, also when it comes while the run holds picks.
+    #[tokio::test]
+    async fn a_managed_lead_leaves_the_picked_sidekick() {
+        for (sidekick, resumed) in [(None, false), (None, true), (Some(luna()), false)] {
+            let mut chat = Chat::new(&[Anthropic, OpenAi], &[]);
+            chat.io.models.fill(picked(luna(), sidekick.clone()));
+            chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+            let policy = json!({"lead":{"model":"sonnet"}});
+            chat.file("managed/managed-settings.json", policy);
+            if resumed {
+                chat.lead = Some("anthropic:claude-opus-5-5");
+                chat.recorded = Some(ModelRef {
+                    provider: Anthropic,
+                    model: "claude-opus-5-5".into(),
+                });
+            }
+            let (models, _) = chat.run().await.unwrap();
+            assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
+            assert_eq!(models.sidekick, sidekick);
+        }
     }
 
     #[tokio::test]
@@ -3060,10 +3129,7 @@ mod tests {
             provider: Anthropic,
             model: "claude-sonnet-5-5".into(),
         };
-        chat.io.models = Some(Answered {
-            lead: lead.clone(),
-            sidekick: Some(luna()),
-        });
+        chat.io.models.fill(picked(lead.clone(), Some(luna())));
         let (models, _) = chat.run().await.unwrap();
         assert_eq!(models.lead.model, lead);
         assert!(models.sidekick.is_none());
@@ -3105,12 +3171,12 @@ mod tests {
             }
         }
         let mut chat = on_plan(&[Anthropic], signed_in(), &[SIDEKICK]);
-        chat.io.models = Some(Answered {
-            lead: luna(),
-            sidekick: None,
-        });
+        chat.io.models.fill(picked(luna(), None));
         chat.prices.as_mut().unwrap().models.remove(LUNA);
+        chat.io.answer = Some(Answer::Esc);
         assert_eq!(chat.run().await.err(), Some(2));
+        let text = &chat.io.questions[0].text[0];
+        assert!(text.contains("it has no price row"), "{text}");
         let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
         let prices = &mut chat.prices.as_mut().unwrap().models;
         prices.insert("openai:other".into(), prices[LUNA].clone());
@@ -3126,35 +3192,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_only_planning_is_equivalent() {
-        for row in 1..4 {
-            let mut chat = Chat::new(&[OpenAi], &[KEY]);
-            chat.io.answer = Some(Answer::Row(row));
-            let result = chat.run().await;
-            let q = &chat.io.questions[0];
-            assert_eq!(
-                q.text,
-                ["With an OpenAI key alone, no default fusion can run. Choose what to use."]
-            );
-            assert_eq!(q.rows.len(), 4);
-            if row == 3 {
-                assert_eq!(result.err(), Some(2));
-                continue;
-            }
-            let (m, note) = result.unwrap();
-            assert_eq!(m.sidekick, (row == 2).then(luna));
-            assert_eq!(
-                m.lead.model.provider,
-                if row == 1 { OpenAi } else { Anthropic }
-            );
-            assert_eq!(chat.io.prompts, if row == 2 { vec![FIRST] } else { vec![] });
-            let (again, said) = chat.run().await.unwrap();
-            assert_eq!(
-                (again.lead.model, again.sidekick, said),
-                (m.lead.model, m.sidekick, note)
-            );
-            assert_eq!(chat.io.questions.len(), 1);
-        }
+    async fn without_a_screen_openai_alone_stops_with_its_reason() {
         let mut chat = Chat::new(&[OpenAi], &[]);
         chat.draws = false;
         assert_eq!(chat.run().await.err(), Some(2));
@@ -3271,6 +3309,32 @@ mod tests {
         let (models, _) = chat.run().await.unwrap();
         assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
         assert_eq!(chat.io.questions.len(), 1);
+    }
+
+    /// Policy that names no model leaves a resume without a lead of its own to start on.
+    #[tokio::test]
+    async fn a_resume_never_opens_the_model_screen() {
+        for first_chat in [true, false] {
+            let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
+            chat.first_chat = first_chat;
+            chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+            chat.file("managed/managed-settings.json", json!({"model":"default"}));
+            chat.lead = Some(LUNA);
+            chat.recorded = Some(luna());
+            chat.io.keys = Some("x");
+            chat.io.answer = Some(Answer::Esc);
+            assert_eq!(chat.run().await.err(), Some(2));
+            assert!(chat.io.screens.is_empty());
+            let [question] = &chat.io.questions[..] else {
+                panic!("{} questions", chat.io.questions.len());
+            };
+            assert_eq!(
+                question.rows[0].label,
+                "Use GPT-6 Luna alone for this session"
+            );
+            let text = question.text.join("\n");
+            assert!(!text.contains(PLAN_LISTS_NONE), "{text}");
+        }
     }
 
     /// The history says what that session used, whatever an earlier chat was answered.

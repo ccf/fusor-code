@@ -772,6 +772,7 @@ fn log_events_match_golden_lines() {
                 model: "gpt-6-luna".into(),
             }),
             unavailable: false,
+            at_start: false,
         },
         LogEvent::RoleDisabled {
             role: AgentRole::Sidekick,
@@ -780,6 +781,13 @@ fn log_events_match_golden_lines() {
                 model: "gpt-6-luna".into(),
             }),
             unavailable: true,
+            at_start: false,
+        },
+        LogEvent::RoleDisabled {
+            role: AgentRole::Sidekick,
+            from: None,
+            unavailable: false,
+            at_start: true,
         },
         LogEvent::CriticChanged {
             choice: "auto".into(),
