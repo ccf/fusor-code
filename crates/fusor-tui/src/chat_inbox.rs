@@ -860,7 +860,7 @@ mod tests {
         let mut created = None;
         let commands = fx.home.join(".claude/commands");
         std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("shell.md"), "Now: !`date`").unwrap();
+        std::fs::write(commands.join("shell.md"), "Now: !`date").unwrap();
         std::fs::write(commands.join("ship.md"), "Ship it.").unwrap();
         let (mut launch, sup) = delegating_with(fx, lead, side, None, None, |d| {
             let files = fusor_config::StdFs::new(&Default::default());

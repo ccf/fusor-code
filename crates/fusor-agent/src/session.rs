@@ -15,10 +15,11 @@ use fusor_protocol::critic::{Call, Depth, LandingMark, Ran};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, Billing, CacheIntent, CacheTier, CompactionDisposition, CompactionLink,
+    AgentRole, AskClass, Billing, CacheIntent, CacheTier, CompactionDisposition, CompactionLink,
     CompactionReason, ContentBlock, Decision, Effort, ErrorClass, InstructionPlacement, LogEvent,
     Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome,
-    SkillPlacement, StopReason, Timestamp, ToolSpec, UndeliveredEvent, Usage, timestamp,
+    SkillActivation, SkillPlacement, StopReason, Timestamp, ToolSpec, UndeliveredEvent, Usage,
+    timestamp,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::cache::family;
@@ -42,7 +43,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
+use crate::approval::{Answer, Answered, ApprovalRequest, Approver, Asker};
 use crate::changes::{self, Tracker};
 use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::critic::task_of;
@@ -57,6 +58,7 @@ use crate::skill_history::SkillHistory;
 
 mod compaction;
 mod review;
+mod skill_shell;
 mod skills;
 #[cfg(test)]
 use compaction::Preparation;
@@ -736,6 +738,9 @@ pub struct Session {
     pending_system: Vec<(String, InstructionPlacement)>,
     /// What the person's messages in `events` ran, to follow them into history.
     typed: Vec<(SkillPlacement, String)>,
+    /// The start of the next request, once a command of its message, or of one refused
+    /// before it, has run.
+    early: Option<skill_shell::EarlyStart>,
     /// The first prompt passed [`Session::accept_prompt`].
     accepted: bool,
     approver: Arc<dyn Approver>,
@@ -1059,6 +1064,7 @@ impl Session {
             events: Vec::new(),
             pending_system: Vec::new(),
             typed: Vec::new(),
+            early: None,
             accepted: false,
             approver: deps.approver,
             overlay: deps.overlay,
@@ -1510,6 +1516,7 @@ impl Session {
         self.background.run = run.clone();
         self.arm(&run);
         let result = self.drive(prompt, &run).await;
+        self.early = None;
         self.release_request().await;
         let cleanup = self.stop_compaction().await;
         let mut outcome = match cleanup.and(result) {
@@ -1641,6 +1648,13 @@ impl Session {
 
     async fn begin_request(&mut self) -> Option<&'static str> {
         self.adopt_critic();
+        match self.early.take() {
+            Some(early) => early.notice.filter(|_| self.changes.is_some()),
+            None => self.capture_start().await,
+        }
+    }
+
+    async fn capture_start(&mut self) -> Option<&'static str> {
         if let Some(changes) = &mut self.changes
             && changes
                 .start(
@@ -1661,7 +1675,10 @@ impl Session {
     }
 
     async fn release_request(&mut self) {
-        if let Some(changes) = &mut self.changes {
+        // The start of the next request stays, whatever ends before that begins.
+        if self.early.is_none()
+            && let Some(changes) = &mut self.changes
+        {
             changes.release(&mut self.ctx).await;
         }
         self.reviews.cover_request(false);
@@ -2266,8 +2283,9 @@ impl Session {
                         skills.put_limits(limits);
                     }
                     let new_request = matches!(why, Pause::Interrupted)
-                        || matches!(why, Pause::EndTurn)
-                            && ev.iter().any(|e| e.human && !e.steering);
+                        || ev
+                            .iter()
+                            .any(|e| skill_shell::starts_request(Some(&why), e));
                     if asked && skills::still_waits(&why, &ev) {
                         // Their messages went back to them, and anything else waits for the
                         // next one. That wait is a new one.
@@ -2561,40 +2579,7 @@ impl Session {
                 ..out
             };
             let skill_activation = self.save_skill_activation(first_pending)?;
-            // Without a record, a resume reports that a command is missing. An
-            // interrupted command leaves its own record once it has started.
-            let unseen = std::mem::take(&mut self.unseen);
-            let call = self
-                .called
-                .take()
-                .or_else(|| (name == "Bash" && !unseen).then_some(Call::Unrelated));
-            if let Some(call) = call
-                && self.reviewer().is_some_and(|c| c.depth == Depth::Context)
-            {
-                self.log(&LogEvent::CriticCall {
-                    id: id.clone(),
-                    call,
-                })?;
-            }
-            self.log(&LogEvent::ToolResult {
-                id: id.clone(),
-                content: out.content.clone(),
-                skill_activation,
-                pointer: out.pointer.clone(),
-                // A plain result can point to bytes already labelled by the supervisor.
-                pointer_source: out
-                    .pointer
-                    .as_ref()
-                    .and_then(|r| self.stored.get(&r.sha256))
-                    .and_then(|(_, source)| source),
-                is_error: out.is_error,
-                duration_ms: millis(self.clock.now(), started),
-            })?;
-            self.show(LiveEvent::ToolResult {
-                id: id.clone(),
-                content: out.content.clone(),
-                is_error: out.is_error,
-            });
+            self.record_result(id, name, &out, skill_activation, started)?;
             results.push(ContentBlock::ToolResult {
                 tool_use_id: id.clone(),
                 content: out.content,
@@ -2632,6 +2617,52 @@ impl Session {
             (false, Some(r)) => Answers::Reported(r),
             (false, None) => Answers::Done,
         })
+    }
+
+    /// Record what a call returned, for the log, a later resume and the chat.
+    fn record_result(
+        &mut self,
+        id: &str,
+        name: &str,
+        out: &ToolOutput,
+        skill_activation: Option<SkillActivation>,
+        started: Instant,
+    ) -> Result<(), StoreError> {
+        // Without a record, a resume reports that a command is missing. An
+        // interrupted command leaves its own record once it has started.
+        let unseen = std::mem::take(&mut self.unseen);
+        let call = self
+            .called
+            .take()
+            .or_else(|| (name == "Bash" && !unseen).then_some(Call::Unrelated));
+        if let Some(call) = call
+            && self.reviewer().is_some_and(|c| c.depth == Depth::Context)
+        {
+            self.log(&LogEvent::CriticCall {
+                id: id.to_owned(),
+                call,
+            })?;
+        }
+        self.log(&LogEvent::ToolResult {
+            id: id.to_owned(),
+            content: out.content.clone(),
+            skill_activation,
+            pointer: out.pointer.clone(),
+            // A plain result can point to bytes already labelled by the supervisor.
+            pointer_source: out
+                .pointer
+                .as_ref()
+                .and_then(|r| self.stored.get(&r.sha256))
+                .and_then(|(_, source)| source),
+            is_error: out.is_error,
+            duration_ms: millis(self.clock.now(), started),
+        })?;
+        self.show(LiveEvent::ToolResult {
+            id: id.to_owned(),
+            content: out.content.clone(),
+            is_error: out.is_error,
+        });
+        Ok(())
     }
 
     /// Decides and runs one tool call, logging the decision. `None` if `cancel` fired while
@@ -2726,42 +2757,23 @@ impl Session {
                 ))));
             }
             Decision::Ask { reason, class } => {
-                let req = ApprovalRequest {
-                    tool: name.to_owned(),
-                    input: input.clone(),
-                    cwd: cwd.clone(),
-                    reason: reason.clone(),
-                    asker: self.asker(),
-                    class: *class,
+                let Some(answered) = self
+                    .ask_person(name, input, &cwd, reason.clone(), *class, cancel)
+                    .await
+                else {
+                    return Ok(None);
                 };
-                let approver = self.approver.clone();
-                let answered = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Ok(None),
-                    a = approver.ask(req) => a,
-                };
-                match answered.answer {
-                    Answer::Yes => {}
-                    Answer::YesRule { scope } => {
-                        // Only a command can be granted exactly; any other call runs once.
-                        let command = (name == "Bash")
-                            .then(|| input.get("command").and_then(Value::as_str))
-                            .flatten();
-                        if let Some(c) = command
-                            && let Err(e) = self.overlay.add_exact(c, scope)
-                        {
-                            tracing::warn!(error = %e, "the approved rule was not added");
-                        }
-                    }
-                    Answer::No { comment } => {
-                        return Ok(Some(ToolOutput::error(refusal(answered.source, comment))));
-                    }
+                if let Answer::No { comment } = answered.answer {
+                    return Ok(Some(ToolOutput::error(refusal(answered.source, comment))));
                 }
             }
         }
         if let Some(call) = skill {
             let out = match call {
-                Ok(call) => self.run_skill(call_seq, call)?,
+                Ok(call) => match self.run_skill(call_seq, call, cancel).await? {
+                    Some(out) => out,
+                    None => return Ok(None),
+                },
                 Err(why) => ToolOutput::error(why),
             };
             return Ok(Some(self.finish_tool(name, out, false)?));
@@ -2774,6 +2786,60 @@ impl Session {
             let out = self.review_action(input);
             return Ok(Some(self.finish_tool(name, out, false)?));
         }
+        self.execute(name, input, &cwd, (policy, plan), &decision, cancel)
+            .await
+    }
+
+    /// Put a call to the approver, and add the rule a person chose with their yes. `None`
+    /// if `cancel` fired first.
+    async fn ask_person(
+        &self,
+        name: &str,
+        input: &Value,
+        cwd: &Path,
+        reason: String,
+        class: AskClass,
+        cancel: &CancellationToken,
+    ) -> Option<Answered> {
+        let req = ApprovalRequest {
+            tool: name.to_owned(),
+            input: input.clone(),
+            cwd: cwd.to_owned(),
+            reason,
+            asker: self.asker(),
+            class,
+        };
+        let approver = self.approver.clone();
+        let answered = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            a = approver.ask(req) => a,
+        };
+        if let Answer::YesRule { scope } = answered.answer {
+            // Only a command can be granted exactly; any other call runs once.
+            let command = (name == "Bash")
+                .then(|| input.get("command").and_then(Value::as_str))
+                .flatten();
+            if let Some(c) = command
+                && let Err(e) = self.overlay.add_exact(c, scope)
+            {
+                tracing::warn!(error = %e, "the approved rule was not added");
+            }
+        }
+        Some(answered)
+    }
+
+    /// Run a call that passed its decision, and any question, under the `policy` that made
+    /// it. `plan` is a live scout's. `None` if `cancel` fired while it ran.
+    async fn execute(
+        &mut self,
+        name: &str,
+        input: &Value,
+        cwd: &Path,
+        (policy, plan): (Policy, Option<Policy>),
+        decision: &Decision,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ToolOutput>, StoreError> {
         let Some(tool) = self.tools.get(name) else {
             return Ok(Some(ToolOutput::error(format!(
                 "there is no tool named {name}"
@@ -2798,9 +2864,9 @@ impl Session {
                     let root = ToolCall {
                         tool: name,
                         input,
-                        cwd: &cwd,
+                        cwd,
                     };
-                    apply_search_approval(&mut plan, &root, &decision);
+                    apply_search_approval(&mut plan, &root, decision);
                 }
                 self.ctx.set_scout_search_policy(plan);
             }
@@ -3128,6 +3194,7 @@ impl Session {
                     }
                 }
                 if starting && let Some(work) = changes.work() {
+                    self.early = None;
                     // HistoryMessage is already durable. A review-only failure
                     // cannot undo it or keep this message out of live history.
                     let (baseline, checkpoint) = changes.baseline(&self.store, &self.lock);
@@ -3602,6 +3669,7 @@ mod tests {
 
     mod compaction_log;
     mod skill_history;
+    mod skill_shell;
     mod skills;
     mod typed_skills;
 

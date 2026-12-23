@@ -278,7 +278,7 @@ async fn permissions_and_visibility_gate_each_file_and_exact_invocation() {
     let mut s = Session::new(d, cfg).unwrap();
     assert!(invoke(&mut s, "a", json!({"name":"manual"})).await.is_error);
     let shell = invoke(&mut s, "b", json!({"name":"unsafe"})).await;
-    assert!(shell.is_error && shell.content.contains("substitution"));
+    assert!(shell.is_error && shell.content.contains("permission denied"));
     assert!(!root.join("marker").exists());
     s.policy.deny.push(rule(root, "Read(**/secret.md)"));
     for bad in ["references/secret.md", "../unsafe/SKILL.md", "/etc/passwd"] {

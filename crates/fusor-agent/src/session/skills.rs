@@ -1,12 +1,14 @@
 //! The lead's one fixed operation. Resolution does no body or supporting-file I/O.
 //! Both the operation and the selected file must pass the live policy before use.
 
+use super::skill_shell::{Stopped, starts_request};
 use super::*;
+use crate::changes::TYPED_PREFIX;
 use crate::extensions::{Extensions, safe, typed_command};
 use crate::skill_index::{SkillIndex, SkillRows, insert_listing};
-use crate::{skill_template, tag_escaped};
+use crate::tag_escaped;
 use fusor_config::skills::{Skill, SkillCatalog, SkillPin};
-use fusor_protocol::{BlobRef, SkillActivation};
+use fusor_protocol::BlobRef;
 use fusor_tools::envelope::untrusted;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -50,6 +52,13 @@ pub(super) struct Resolved {
     target: Option<PathBuf>,
     /// The definition to run, or whose file to read.
     skill: Option<Skill>,
+}
+
+/// A checked use of the operation.
+enum Used {
+    Done(ToolOutput),
+    /// The definition to expand, and its arguments.
+    Expand(Box<Skill>, String),
 }
 
 /// What became of a message the person typed.
@@ -151,6 +160,13 @@ pub(super) struct Limits {
 }
 
 impl Limits {
+    /// What `skill` alone sets.
+    pub(super) fn of(skill: &Skill) -> Self {
+        let mut limits = Self::default();
+        limits.add(skill.allowed_tools.as_deref(), &skill.disallowed_tools);
+        limits
+    }
+
     fn add(&mut self, allow: Option<&[String]>, deny: &[String]) {
         if let Some(names) = allow {
             if let Some(current) = &mut self.allow {
@@ -162,7 +178,7 @@ impl Limits {
         self.deny.extend(deny.iter().cloned());
     }
 
-    fn permits(&self, tool: &str) -> bool {
+    pub(super) fn permits(&self, tool: &str) -> bool {
         !self.deny.contains(tool) && self.allow.as_ref().is_none_or(|a| a.contains(tool))
     }
 }
@@ -173,7 +189,7 @@ pub(super) struct LeadSkills {
     rows: SkillRows,
     dirty: bool,
     limits: Limits,
-    nonces: Arc<Nonces>,
+    pub(super) nonces: Arc<Nonces>,
 }
 
 /// Whether the wait for `why` goes on once messages of the person were refused and `kept` is
@@ -522,13 +538,43 @@ impl Session {
         }
     }
 
-    pub(super) fn run_skill(
+    /// `None` if `cancel` fired while a command of the skill ran or waited for an answer.
+    pub(super) async fn run_skill(
         &mut self,
         call_seq: u64,
         call: Resolved,
-    ) -> Result<ToolOutput, StoreError> {
+        cancel: &CancellationToken,
+    ) -> Result<Option<ToolOutput>, StoreError> {
+        let (skill, arguments) = match self.use_skill(call)? {
+            Used::Done(out) => return Ok(Some(out)),
+            Used::Expand(skill, arguments) => (skill, arguments),
+        };
+        // Provider call ids can repeat. Log sequence numbers are unique
+        // across all turns of the session, including after a restart.
+        let id = format!("skill-{call_seq}");
+        let expanded = self.expand_skill(&skill, &arguments, id, false, cancel);
+        Ok(Some(match expanded.await? {
+            Ok((placement, body)) => {
+                self.queue_skill(placement, body);
+                ToolOutput::ok(skill.name)
+            }
+            Err(Stopped::Refused { why, output }) => ToolOutput::error(if output.is_empty() {
+                why
+            } else {
+                format!(
+                    "{why}, so the {} was not loaded.\n{output}",
+                    skill.kind.name()
+                )
+            }),
+            Err(Stopped::Interrupted { .. }) => return Ok(None),
+        }))
+    }
+
+    /// Everything but an expansion, whose commands can take a while.
+    fn use_skill(&mut self, call: Resolved) -> Result<Used, StoreError> {
+        let done = |out| Ok(Used::Done(out));
         let Some(skills) = &mut self.skills else {
-            return Ok(ToolOutput::error("skills unavailable"));
+            return done(ToolOutput::error("skills unavailable"));
         };
         let fs = self.fs.as_ref();
         let shared = skills.shared.clone();
@@ -539,12 +585,12 @@ impl Session {
             .as_ref()
             .is_some_and(|name| catalog.disabled(fs, name))
         {
-            return Ok(ToolOutput::error("skill disabled"));
+            return done(ToolOutput::error("skill disabled"));
         }
         if let (Some(path), Some(target)) = (&call.path, &call.target)
             && fs.canonicalize(path).as_ref().ok() != Some(target)
         {
-            return Ok(ToolOutput::error(
+            return done(ToolOutput::error(
                 "skill file changed while awaiting permission",
             ));
         }
@@ -553,7 +599,7 @@ impl Session {
                 let mut rows = skills.rows.clone();
                 let disabled = catalog.disabled_names(fs);
                 rows.retain(|name, _| disabled.as_ref().is_some_and(|d| !d.contains(name)));
-                Ok(ToolOutput::ok(skills.index.search(&rows, &query)))
+                done(ToolOutput::ok(skills.index.search(&rows, &query)))
             }
             Operation::Recall { invocation_id } => {
                 let Some((
@@ -565,88 +611,76 @@ impl Session {
                     body,
                 )) = self.skill_history.get(&invocation_id)
                 else {
-                    return Ok(ToolOutput::error("unknown skill invocation"));
+                    return done(ToolOutput::error("unknown skill invocation"));
                 };
                 skills
                     .limits
                     .add(allowed_tools.as_deref(), disallowed_tools);
-                Ok(ToolOutput::ok(body))
+                done(ToolOutput::ok(body))
             }
             Operation::Support { file, .. } => {
                 let Some(skill) = call.skill else {
-                    return Ok(ToolOutput::error("skill unavailable"));
+                    return done(ToolOutput::error("skill unavailable"));
                 };
                 let Ok(path) = skill.support_path(fs, Path::new(&file)) else {
-                    return Ok(ToolOutput::error("supporting file no longer available"));
+                    return done(ToolOutput::error("supporting file no longer available"));
                 };
                 let Some(target) = call.target else {
-                    return Ok(ToolOutput::error("missing supporting file"));
+                    return done(ToolOutput::error("missing supporting file"));
                 };
                 if Some(&path) != call.path.as_ref()
                     || fs.canonicalize(&path).as_ref().ok() != Some(&target)
                 {
-                    return Ok(ToolOutput::error("supporting file changed"));
+                    return done(ToolOutput::error("supporting file changed"));
                 }
                 let Ok(bytes) =
                     fs.read_bounded(&target, fusor_config::MAX_INSTRUCTION_BYTES as u64)
                 else {
-                    return Ok(ToolOutput::error(
+                    return done(ToolOutput::error(
                         "cannot read bounded regular supporting file",
                     ));
                 };
                 let Ok(text) = String::from_utf8(bytes) else {
-                    return Ok(ToolOutput::error("expected a UTF-8 supporting file"));
+                    return done(ToolOutput::error("expected a UTF-8 supporting file"));
                 };
                 let redacted = self.scanner.redact(&text).text;
                 let Ok(data) = untrusted(&skills.nonces, "Skill", &[], &redacted) else {
-                    return Ok(ToolOutput::error(withheld_notice("Skill")));
+                    return done(ToolOutput::error(withheld_notice("Skill")));
                 };
-                Ok(ToolOutput {
+                done(ToolOutput {
                     untrusted: Some("Skill".into()),
                     ..ToolOutput::ok(data.text)
                 })
             }
-            Operation::Invoke { name, arguments } => {
-                let Some(skill) = call.skill else {
-                    return Ok(ToolOutput::error("skill unavailable"));
-                };
-                drop(catalog);
-                // Provider call ids can repeat. Log sequence numbers are unique
-                // across all turns of the session, including after a restart.
-                match self.expand_skill(&skill, &arguments, format!("skill-{call_seq}"))? {
-                    Ok((placement, body)) => {
-                        self.queue_skill(placement, body);
-                        Ok(ToolOutput::ok(name))
-                    }
-                    Err(why) => Ok(ToolOutput::error(why)),
-                }
-            }
+            Operation::Invoke { arguments, .. } => match call.skill {
+                Some(skill) => Ok(Used::Expand(Box::new(skill), arguments)),
+                None => done(ToolOutput::error("skill unavailable")),
+            },
         }
     }
 
-    fn expansion(&self, skill: &Skill, arguments: &str) -> Result<String, String> {
-        let skills = self.skills.as_ref().ok_or("skills unavailable")?;
-        let dir = skill.source.parent().ok_or("missing skill directory")?;
-        let body = skill.body(self.fs.as_ref())?;
-        let project = skills.shared.catalog().paths().project_root.clone();
-        let session = self.lock.id().to_string();
-        skill_template::expand(&body, arguments, &skill.arguments, dir, &session, &project)
-    }
-
-    /// Read and expand a body that passed the policy, and put its restrictions in force.
-    fn expand_skill(
+    /// Read and expand a body that passed the policy, and put its restrictions in force
+    /// once all its commands have run. `starts`: a new request begins with it.
+    async fn expand_skill(
         &mut self,
         skill: &Skill,
         arguments: &str,
         id: String,
-    ) -> Result<Result<(SkillPlacement, String), String>, StoreError> {
-        let expanded = self.expansion(skill, arguments);
-        let Some(skills) = &mut self.skills else {
-            return Ok(Err("skills unavailable".into()));
+        starts: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Result<(SkillPlacement, String), Stopped>, StoreError> {
+        let body = match self.expansion(skill, arguments) {
+            Ok(expansion) => {
+                let run = self.fill_in(skill, expansion, &id, starts, cancel);
+                match run.await? {
+                    Ok(body) => body,
+                    Err(stopped) => return Ok(Err(stopped)),
+                }
+            }
+            Err(why) => return Ok(Err(why.into())),
         };
-        let expanded = match expanded {
-            Ok(text) => text,
-            Err(why) => return Ok(Err(why)),
+        let Some(skills) = &mut self.skills else {
+            return Ok(Err("skills unavailable".to_owned().into()));
         };
         let placement = SkillPlacement::Invocation {
             id: id.clone(),
@@ -659,8 +693,6 @@ impl Session {
         skills
             .limits
             .add(skill.allowed_tools.as_deref(), &skill.disallowed_tools);
-        let body = self.redact(expanded, false)?;
-        let body = body.lines().map(tag_escaped).collect::<Vec<_>>().join("\n");
         let instructions = format!(
             "<skill name=\"{}\" invocation=\"{}\">\n{body}\n</skill>",
             tag_escaped(&skill.name),
@@ -671,8 +703,12 @@ impl Session {
 
     /// Run the skill or command that `text` names, when the person typed it. It passes the
     /// same checks as the lead's own call and asks the same questions. Nothing of it enters
-    /// the history until the message itself does.
-    pub(super) async fn run_typed(&mut self, text: &str) -> Result<Typed, StoreError> {
+    /// the history until the message itself does. `starts`: the message begins a request.
+    pub(super) async fn run_typed(
+        &mut self,
+        text: &str,
+        starts: bool,
+    ) -> Result<Typed, StoreError> {
         let (Some((name, arguments)), Some(skills)) = (typed_command(text), &self.skills) else {
             return Ok(Typed::Message);
         };
@@ -719,19 +755,10 @@ impl Session {
                 if let Some(Err(why)) = call.skill.as_ref().map(|s| self.expansion(s, arguments)) {
                     return refused(&self.scanner.redact(&why).text);
                 }
-                let req = ApprovalRequest {
-                    tool: "Skill".into(),
-                    input,
-                    cwd,
-                    reason: format!("you typed /{name}, and {reason}"),
-                    asker: self.asker(),
-                    class,
-                };
-                let approver = self.approver.clone();
-                let answered = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return refused("interrupted"),
-                    a = approver.ask(req) => a,
+                let reason = format!("you typed /{name}, and {reason}");
+                let asked = self.ask_person("Skill", &input, &cwd, reason, class, &cancel);
+                let Some(answered) = asked.await else {
+                    return refused("interrupted");
                 };
                 if let Answer::No { .. } = answered.answer {
                     return refused("you did not allow it");
@@ -749,11 +776,11 @@ impl Session {
             return refused("it changed or was turned off meanwhile");
         }
         // Counted over the whole session, compacted and resumed parts included.
-        let id = format!("chat-{}", 1 + self.invocations());
-        let arguments = arguments.to_owned();
-        Ok(match self.expand_skill(&skill, &arguments, id)? {
+        let id = format!("{TYPED_PREFIX}{}", 1 + self.invocations());
+        let expanded = self.expand_skill(&skill, arguments, id, starts, &cancel);
+        Ok(match expanded.await? {
             Ok((placement, body)) => Typed::Ran(placement, body),
-            Err(why) => return refused(&self.scanner.redact(&why).text),
+            Err(stopped) => return refused(&self.scanner.redact(&stopped.line()).text),
         })
     }
 
@@ -783,7 +810,8 @@ impl Session {
         let mut refused = Vec::new();
         for event in events {
             let typed = if event.human {
-                self.run_typed(&event.text).await?
+                let starts = starts_request(pause, &event);
+                self.run_typed(&event.text, starts).await?
             } else {
                 Typed::Message
             };

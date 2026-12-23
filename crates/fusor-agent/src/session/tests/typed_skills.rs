@@ -12,15 +12,15 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::fs;
 
-fn command(root: &Path, name: &str, text: &str) {
+pub(super) fn command(root: &Path, name: &str, text: &str) {
     put(root, &format!(".claude/commands/{name}.md"), text);
 }
 
 /// Hands out the scripted events, then ends the session.
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
     safe: Mutex<VecDeque<Vec<LeadEvent>>>,
-    waits: Mutex<VecDeque<Vec<LeadEvent>>>,
+    pub(super) waits: Mutex<VecDeque<Vec<LeadEvent>>>,
     accepted: Arc<Mutex<Vec<String>>>,
     /// What comes before a review, which clears the closing mark as the chat's inbox does.
     reviews: Mutex<VecDeque<Vec<LeadEvent>>>,
@@ -60,19 +60,19 @@ impl Inbox for Script {
     }
 }
 
-struct Chat {
-    session: Session,
-    fake: Arc<FakeProvider>,
+pub(super) struct Chat {
+    pub(super) session: Session,
+    pub(super) fake: Arc<FakeProvider>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
 }
 
 impl Chat {
     /// A chat with an allow rule for `Skill`, whose lead answers `replies` times.
-    fn new(root: &Path, replies: usize, script: Script) -> Self {
+    pub(super) fn new(root: &Path, replies: usize, script: Script) -> Self {
         Self::with(root, replies, script, |_| {})
     }
 
-    fn with(
+    pub(super) fn with(
         root: &Path,
         replies: usize,
         script: Script,
@@ -95,12 +95,12 @@ impl Chat {
         }
     }
 
-    async fn run(&mut self, prompt: &str) -> TurnOutcome {
+    pub(super) async fn run(&mut self, prompt: &str) -> TurnOutcome {
         let cancel = CancellationToken::new();
         self.session.run(prompt.into(), cancel).await
     }
 
-    fn refused(&mut self) -> Vec<(Vec<String>, String, bool)> {
+    pub(super) fn refused(&mut self) -> Vec<(Vec<String>, String, bool)> {
         let mut out = Vec::new();
         while let Ok(event) = self.live.try_recv() {
             if let LiveEvent::Refused {
@@ -117,7 +117,7 @@ impl Chat {
     }
 }
 
-fn repo(temp: &tempfile::TempDir) -> PathBuf {
+pub(super) fn repo(temp: &tempfile::TempDir) -> PathBuf {
     temp.path().canonicalize().unwrap().join("repo")
 }
 
@@ -185,7 +185,7 @@ async fn a_typed_command_follows_the_message_once_and_keeps_the_prefix() {
 async fn a_refused_command_sends_nothing_and_the_session_waits() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
-    command(root, "shell", "Look: !`touch marker`");
+    command(root, "shell", "Look: !`touch marker");
     skill(
         root,
         "lead",
@@ -207,15 +207,14 @@ async fn a_refused_command_sends_nothing_and_the_session_waits() {
     let refused = chat.refused();
     let why: Vec<_> = refused.iter().map(|(_, why, _)| why.as_str()).collect();
     for (why, part) in why.iter().zip([
-        "/shell: shell substitution is unavailable",
-        "/shell: shell substitution is unavailable",
+        "/shell: a shell substitution has no closing backtick",
+        "/shell: a shell substitution has no closing backtick",
         "/lead: only the lead can use this skill",
         "/off: it is turned off",
         "/missing: nothing has that name",
     ]) {
         assert!(why.starts_with(part), "{why}");
     }
-    assert!(why[0].contains("not supported yet"));
     assert_eq!(refused[0].0, ["/shell now"]);
     assert!(refused.len() == 5 && refused.iter().all(|(_, _, waiting)| *waiting));
     let requests = chat.fake.requests();
@@ -234,7 +233,7 @@ async fn a_typed_command_asks_like_the_leads_own_call() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
     command(root, "ship", "Ship $ARGUMENTS.");
-    command(root, "shell", "!`date`");
+    command(root, "shell", "!`date");
     for allow in [true, false] {
         let (approver, mut asks) = ChannelApprover::new();
         let script = Script::default();

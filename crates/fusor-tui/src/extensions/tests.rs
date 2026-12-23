@@ -245,14 +245,17 @@ async fn the_extensions_screen_needs_its_rows_and_can_be_empty() {
 async fn a_first_command_shows_once_and_a_refused_one_returns_to_the_editor() {
     let e = env();
     files(&e);
-    put(&e.base, "home/.claude/commands/shell.md", "Now: !`date`");
+    put(&e.base, "home/.claude/commands/shell.md", "Now: !`date");
     let fake = Arc::new(FakeProvider::new(vec![end("noted"), end("done")]));
     let mut c = chat_sized(with_skills(&e, fake.clone(), true), 100, 30);
     c.send("/shell");
     c.idle().await;
     assert_eq!(c.app.editor.text(), "/shell");
     let notice = c.app.notice.clone().unwrap();
-    assert!(notice.contains("not supported yet"), "{notice}");
+    assert!(
+        notice.contains("/shell: a shell substitution has no closing backtick"),
+        "{notice}"
+    );
     assert!(!has(&c.committed(), "› /shell"));
     c.app.editor.take();
     c.send("/review:links  now");
@@ -297,6 +300,45 @@ async fn a_message_after_a_refused_first_command_is_sent_and_shown() {
     assert!(!format!("{:?}", fake.requests()).contains("<skill name="));
     c.app.editor.take();
     c.quit().await;
+}
+
+#[tokio::test]
+async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
+    for cols in [100, 60] {
+        let e = env();
+        let text = "Look at:\n!`git log --oneline -5 $0`";
+        put(&e.base, "project/.claude/commands/review.md", text);
+        let fake = Arc::new(FakeProvider::new(vec![end("looks fine")]));
+        let mut c = chat_sized(with_skills(&e, fake.clone(), true), cols, 30);
+        c.send("/review docs");
+        c.pump_until(|c| c.app.approvals.current().is_some()).await;
+        let screen = c.screen();
+        let joined = |s: &str| s.split_whitespace().collect::<String>();
+        for part in [
+            "Allow Bash? · lead · 1 of 1",
+            "git log --oneline -5 'docs'",
+            "why: its output goes into the command review, from .claude/commands/review.md.",
+            "This project's command is new or changed. Yes approves it until that file changes",
+            "with any values in `git log --oneline -5 $0`",
+            "in: /",
+        ] {
+            assert!(joined(&screen).contains(&joined(part)), "{part}: {screen}");
+        }
+        assert!(fake.requests().is_empty());
+        c.app.pause();
+        press(&mut c, KeyCode::Char('n'));
+        press(&mut c, KeyCode::Enter);
+        c.idle().await;
+        assert_eq!(c.app.editor.text(), "/review docs");
+        let notice = c.app.notice.clone().unwrap();
+        assert!(
+            notice.contains("did not run, denied by the user"),
+            "{notice}"
+        );
+        assert!(fake.requests().is_empty());
+        c.app.editor.take();
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

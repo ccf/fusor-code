@@ -190,7 +190,9 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
   to enforce what an executable actually does.
 - **Your own skills and commands.** Type `/name` in a chat to run
   [one of yours](setup.md#lead-skills), or let the lead use it. Both ask first unless a
-  rule allows it. The lead gets its text only when it is used. `/extensions` shows which
+  rule allows it. The lead gets its text only when it is used. Any
+  [shell commands in it](setup.md#shell-substitutions) run first, under your `Bash`
+  permissions, and their output becomes part of the text. `/extensions` shows which
   are on and turns them off or on for you.
 - **Where your code is sent.** A trusted repository can choose a different provider
   or OpenRouter vendor without asking. Check both models and who pays in the

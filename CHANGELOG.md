@@ -12,7 +12,13 @@ Entries are written for people who use Fusor or script against it.
   yours and the project's, and the lead can use them like skills. They appear
   in the slash menu, <kbd>Tab</kbd> completion and `/help` after the built-in
   commands, which always win. Without an allow rule for `Skill`, Fusor asks
-  first. One with a shell substitution is not supported yet and sends nothing.
+  first.
+- Skills and commands can include the output of shell commands, written as
+  `` !`git log --oneline -5` `` or as a block that opens with ```` ```! ````. Each
+  runs before anything is sent, as an ordinary `Bash` call with your permission
+  rules. One from a project also needs your approval once and after each change
+  to its file. If a command is refused or fails, nothing is sent. Set
+  `extensions.skillShell` to `false` to turn this off.
 - `/extensions` lists skills and commands by source, with what is on, overridden
   or skipped and why. Turn one off or on for yourself, or press `r` to pick up new
   and changed files without a new session.

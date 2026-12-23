@@ -157,8 +157,43 @@ permission rules still apply. Fusor asks before you or the lead use one,
 unless a rule allows `Skill`. File reads also follow `Read` rules. An active
 skill can further restrict tools for the rest of the request. One you type
 while the lead works waits its turn, and if it cannot run it comes back to the
-input line with the reason. Shell substitutions and hooks are unavailable in
-this release, so a skill or command that needs one does not run.
+input line with the reason. A skill that needs hooks does not run in this
+release.
+
+### Shell substitutions
+
+A skill or command can include the output of shell commands. Write
+`` !`command` `` at the start of a line or after a space:
+
+```markdown
+Review the last commits to $0.
+!`git log --oneline -5 $0`
+```
+
+For several lines, open a code block with ```` ```! ````. The commands run in
+order in the current folder before anything is sent, and their output takes
+their place. Each is an ordinary `Bash` call with the same permission rules,
+limits and question. If one is refused, stopped or exits with an error, nothing
+is sent. Add `|| true` where an error is fine. What earlier commands changed
+stays, and a critic sees it with your next request. In plan mode none of them run,
+so a skill or command that needs one is refused.
+
+A command from the project's files also needs your approval the first time and
+whenever its file changes. The question shows the command, its folder and the
+file it comes from. One yes covers both the approval and that run. The approval
+covers the skill or command file, not a script that its command runs. If such a
+script changes, Fusor does not ask for approval again.
+
+Values such as `$0` and `${CLAUDE_SKILL_DIR}` go into a command as quoted
+words, so do not put quotes around them. Inside quotes, `$(...)`, a comment or a
+here-document, Fusor refuses the file. `$ARGUMENTS` becomes one word for each
+word you type, so it can only be a separate argument of a command. For a file
+name after `>`, a variable or part of a word, use `$0`. A block of several lines, a quoted value
+that holds a quote and other complex commands always ask, whatever rule you have.
+
+To turn this off for yourself, set `"extensions": {"skillShell": false}` in
+`~/.fusor/settings.json`. `disableSkillShellExecution` in Claude Code settings
+does the same. Fusor then refuses files that need it and says which setting did.
 
 ## Signing in with ChatGPT
 

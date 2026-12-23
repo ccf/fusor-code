@@ -79,15 +79,71 @@ come later.
 
 ## Second half: shell substitutions
 
-A body with a substitution is refused until then, before anything is sent.
+### What a person sees
 
-- A personal body runs its substitutions through the shell tool, with its
-  permission check, limits, sandbox and redaction. A project's body first needs
-  approval by content hash, kept in the trust store under `SkillCommand`. A
-  changed body asks again.
-- The question shows the source and the exact commands. A template cannot
-  supply its own approval, and arguments never become shell text unquoted.
-- Every substitution finishes before the message is sent. If one is refused or
-  fails, nothing is sent and the text returns. Unattended runs never ask.
-- The saved expansion is replayed on resume and after a summary. No command
-  runs twice.
+- `` !`git log --oneline -5` `` at the start of a line or after a space, or a
+  block that opens with ```` ```! ````, runs before the text is sent. Its
+  output takes its place. It works the same for `/name`, `-p` and the lead's
+  own call.
+- Each command is an ordinary `Bash` call. It shows in the chat, and asks if
+  no rule allows it. The question shows the command with its values, the
+  folder, and the skill or command and file it comes from.
+- A command that a project supplies also needs approval once. The same
+  question covers both. Yes approves it until the file changes.
+  A script that the command runs is not covered.
+- If one is refused, fails, times out or is stopped with Esc, nothing is sent.
+  The reason names the command, and the message returns to the input line. For
+  the lead the reason is the result of its call.
+
+### Rules
+
+- Only the original body holds substitutions. Arguments, paths and output are
+  never read for more. Any exit code but zero is a failure.
+- A value enters a command as a quoted word, and `$ARGUMENTS` as one quoted
+  word for each of its words. It has to be a separate argument of a command,
+  because after an assignment or a redirect its second word would name a program.
+  A missing name adds nothing. The parser behind
+  the permission rules has to see each value as text of a plain word.
+  Otherwise, as inside quotes or a here-document, the body is refused.
+- Plan mode runs none, not even one that only reads.
+- Before the first command runs, all of them are checked. A deny, a
+  tool limit of this or an active skill, a secret in the command or a switch
+  that is off stops the whole body. Each one is decided again when its turn
+  comes, in the folder the last one left.
+- An approval is a hash of the project root, the file's path, header and body,
+  and the command as written. Any change to the file asks again. Arguments are
+  not part of it, because a new one would ask forever. They can only be quoted
+  words, and the permission rules judge the full command each time. Personal
+  and managed files need no approval.
+- A run without a person refuses a command that has no rule or no approval, and
+  names what is missing. `dontAsk` mode refuses one without an approval too.
+- Output is labelled as data and redacted. All outputs of a body share the size
+  limit of one result, and the rest can be read with `ReadStored`. The log
+  holds the finished text, so a resume, a summary or a recall runs nothing.
+- A new request starts before its first command, so a review sees what the
+  command changed. If the message is refused, that start stays for the next
+  request, whose review then shows what the refused one left behind. A resumed
+  review lists the commands too.
+
+### Files
+
+- `fusor-agent/src/skill_template.rs`: finds commands and quotes values.
+- `fusor-agent/src/session/skill_shell.rs`: checks, asks, runs and records them
+  through the lead's `Bash` path in `session.rs`.
+- `fusor-config/src/skills.rs`: the hash and the two switches.
+
+### Tests
+
+- Agent: `a_value_where_quoting_is_unclear_is_refused`,
+  `the_argument_text_is_refused_where_only_one_word_fits`,
+  `commands_fill_in_the_body_before_the_message_is_sent`,
+  `a_projects_command_is_approved_once_until_its_file_changes`,
+  `one_question_covers_the_approval_and_the_call`,
+  `each_command_takes_the_ordinary_bash_decision`,
+  `later_uses_read_the_log_and_run_nothing`,
+  `an_unattended_run_names_the_missing_rule_or_approval`,
+  `a_review_sees_what_the_commands_of_a_request_changed`,
+  `a_landing_after_a_refused_command_keeps_its_changes_for_the_next_review`,
+  `a_resumed_review_lists_the_commands_that_ran_before_the_message`.
+- Terminal:
+  `a_projects_shell_substitution_asks_once_and_fills_in_the_request`.
