@@ -23,7 +23,8 @@ come later.
   mode keeps its limits. Restrictions of a skill already in use hold until the
   request ends. A refused one returns to the input line with the reason, and
   nothing of it is sent. It starts no request, lifts no restriction and does not
-  count as something the person said.
+  count as something the person said. A landing result that was already
+  waiting in an idle chat can still reach the lead then.
 - Built-in commands always win, and the skill's entry says so. An entry with
   `user-invocable: false` is only for the lead. One that the lead may not call
   can still be run by the person. An unknown name offers the nearest one and

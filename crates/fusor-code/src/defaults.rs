@@ -87,7 +87,7 @@ pub(crate) fn switch_extension(fusor_dir: &Path, name: &str, on: bool) -> Result
         NotSaved::KeyNotAnObject(file, key) | NotSaved::Taken(file, key) => {
             format!("{key} in {} is not as Fusor writes it", file.display())
         }
-        NotSaved::Io(file, e) => format!("{}: {e}", file.display()),
+        NotSaved::Io(file, e) | NotSaved::Record(file, e) => format!("{}: {e}", file.display()),
     })
 }
 
