@@ -40,8 +40,9 @@ code, including other top-level Markdown files and the Markdown under `crates/`,
 compiled in.
 
 The Linux job runs on GitHub's Ubuntu 24.04 runner unless the repository variable
-`CI_RUNNER_LINUX` names a self-hosted runner class. The release workflow always uses
-GitHub's runners.
+`CI_RUNNER_LINUX` names a self-hosted runner class. The macOS tests are split over three
+jobs that run side by side, and `check (macos-latest)` passes when all three do. The
+release workflow always uses GitHub's runners.
 
 Dependencies must be licensed under Apache-2.0, MIT, BSD-2-Clause,
 BSD-3-Clause, ISC, Unicode-3.0 or Zlib. `deny.toml` rejects anything else.
