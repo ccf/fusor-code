@@ -97,7 +97,8 @@ With just an OpenAI key and `--model openai:gpt-6-luna`, Luna works alone
 because there is no default pair. In a supported Git checkout with history,
 a sidekick named by `--sidekick-model` or managed policy is required, and so
 is one you picked in chat in the session `--resume` names. If
-that sidekick cannot run, `-p` exits 2. In a folder without history or where
+that sidekick cannot run, `-p` exits 2, unless you already chose in chat to go on
+without the session's sidekick until it can run. In a folder without history or where
 only scouting is available, the lead can still run alone.
 
 Outside a Git repository, or before its first commit, a pair starts with

@@ -11,6 +11,7 @@ use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
 use fusor_protocol::task::TaskId;
 use fusor_provider::{Access, Provider};
 
+use crate::sidekick::OPEN;
 use crate::supervisor::{State, Supervisor, lock};
 
 /// A snapshot for the chat. Each stop advances `seq`, including a late stop
@@ -224,9 +225,12 @@ impl Supervisor {
         } else {
             ""
         };
-        self.queue(st, LeadEvent::runtime(format!(
-            "<fusor_event kind=\"delegation\" status=\"open\">\nthe person acted: new tasks are accepted again{on}{note}\n</fusor_event>"
-        )));
+        self.queue(
+            st,
+            LeadEvent::runtime(format!(
+                "{OPEN}\nthe person acted: new tasks are accepted again{on}{note}\n</fusor_event>"
+            )),
+        );
     }
 }
 

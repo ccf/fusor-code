@@ -632,12 +632,14 @@ fn a_sidekick_off_the_plan_ends_the_stop_until_it_goes_back() {
     assert!(matches!(late[..], [Raised::Left(..)]));
     let words = note(&late[0], true, false);
     assert!(words.contains("New tasks run on the sidekick you chose since."));
-    // With None chosen there is no sidekick for them.
-    assert_eq!(
-        note(&late[0], false, true),
-        "Task t2 stopped on your ChatGPT plan before you chose no sidekick (ChatGPT plan limit \
-         reached). New tasks are refused until you pick a sidekick."
-    );
+    // With None chosen there is no sidekick for them, and none to use the API key.
+    for late in [&late[0], &Raised::Late(TaskId(2), PlanLimit)] {
+        assert_eq!(
+            note(late, false, true),
+            "Task t2 stopped on your ChatGPT plan before you chose no sidekick (ChatGPT plan \
+             limit reached). New tasks are refused until you pick a sidekick."
+        );
+    }
     assert!(p.row().is_none());
     // The lead's own stop is still asked about.
     let lead = p.on_lead_stop(PlanLimit, None);

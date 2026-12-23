@@ -1202,6 +1202,11 @@ fn launch_question(
             sidekick: sidekick.filter(|_| ctx.may_delegate && stop.scout_failure.is_none()),
         });
     }
+    // An answer without the session's own sidekick holds only until it can run.
+    let lost = ctx
+        .session_sidekick()
+        .flatten()
+        .filter(|m| ctx.may_delegate && ctx.check_folder(m, available).is_err());
     for candidate in candidates {
         // A history cannot be replayed at another destination: `/model` compares the
         // provider and, on OpenRouter, the upstream vendor, and so does this.
@@ -1211,7 +1216,16 @@ fn launch_question(
         {
             continue;
         }
-        if let Some(detail) = candidate.detail(prices, ctx.selection) {
+        if let Some(mut detail) = candidate.detail(prices, ctx.selection) {
+            if candidate.sidekick.is_none()
+                && let Some(m) = &lost
+            {
+                detail.push_str(&format!(
+                    ". {} comes back on a resume where it can run. To keep None, use /model \
+                     sidekick none in the chat.",
+                    model_name(m)
+                ));
+            }
             add(
                 format!("Use {} for this session", candidate.name()),
                 Some(fusor_tui::shown_safely(&detail)),

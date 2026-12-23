@@ -1330,6 +1330,7 @@ fn disabled(from: ModelRef) -> LogEvent {
     LogEvent::RoleDisabled {
         role: AgentRole::Sidekick,
         from: Some(from),
+        unavailable: false,
     }
 }
 

@@ -20,7 +20,8 @@ use fusor_supervisor::{ModeSwitch, Supervisor};
 use crate::app::App;
 use crate::effort::{self, use_effort};
 use crate::models::{Board, CriticChange, Focus, Menu, PICKER_FLOOR, Role, RoleChanges, Warning};
-use crate::sidekick::{Made, SidekickTo, use_no_sidekick, use_sidekick};
+use crate::resume::LastSidekick;
+use crate::sidekick::{Made, SidekickTo, keep_sidekick, use_no_sidekick, use_sidekick};
 use crate::status::SANDBOX;
 use crate::{
     CriticChoice, CriticPick, CriticRole, FixedRoles, InUse, ModelRoles, OpenAiLabel, TuiText,
@@ -63,8 +64,13 @@ pub struct Controls {
     pub roles: Arc<dyn ModelRoles>,
     pub fixed: FixedRoles,
     pub delegation_off: Option<String>,
-    /// The person chose None in an earlier run of this session, which has no supervisor now.
+    /// The person chose None in this session, which has no supervisor now.
     pub none_chosen: bool,
+    /// The session's last recorded choice of sidekick, which a resume starts on.
+    pub(crate) last_sidekick: Option<LastSidekick>,
+    /// Why None is not kept for a resume, in a chat without a supervisor for the tasks an
+    /// earlier run left.
+    pub(crate) recoverable: Option<String>,
     pub solo: crate::SoloOf,
     pub pair: crate::PairOf,
     pub text: TuiText,
@@ -508,7 +514,8 @@ pub(crate) fn change(app: &mut App, mut picks: Picks) {
     ];
     let several = several.into_iter().filter(|p| *p).count() > 1;
     // Only a choice of one role is told that it is in use already.
-    if picks.sidekick == Some(ctl.sidekick()) {
+    let keep = picks.sidekick == Some(ctl.sidekick());
+    if keep {
         let sidekick = picks.sidekick.take();
         let lead = picks.lead.take_if(|_| picks.critic.is_none());
         let chosen = ctl.waiting().unwrap_or_else(|| ctl.model.clone());
@@ -527,7 +534,12 @@ pub(crate) fn change(app: &mut App, mut picks: Picks) {
             }
             _ => None,
         };
-        if let Some(note) = note {
+        if let Some(mut note) = note {
+            match keep_sidekick(app) {
+                Ok(None) => {}
+                Ok(Some(kept)) => note.push_str(&format!(". {kept}")),
+                Err(why) => return refuse_sidekick(app, why),
+            }
             app.transcript.aside_note(&note);
             app.close_overlay();
             return;
@@ -600,6 +612,7 @@ pub(crate) fn change(app: &mut App, mut picks: Picks) {
     let changes = RoleChanges {
         lead,
         sidekick,
+        keep,
         critic,
         effort: picks.effort,
     };
@@ -719,6 +732,15 @@ pub(crate) fn answer(app: &mut App, mut changes: RoleChanges, answer: Change) {
     let last = ctl.sup.as_ref().map(|sup| sup.sidekick_effort());
     let sidekick_was = ctl.sidekick_effort().or(last);
     let mut done: Vec<Done> = Vec::new();
+    if changes.keep {
+        match keep_sidekick(app) {
+            Ok(None) => {}
+            Ok(Some(kept)) => app
+                .transcript
+                .aside_note(&format!("sidekick: no change. {kept}")),
+            Err(why) => return refuse_role(app, &changes, Role::Sidekick, &[], why),
+        }
+    }
     if let Some(to) = &changes.sidekick {
         let made = match to {
             SidekickTo::Model(pick) => use_sidekick(app, pick, changes.effort, asked_first),

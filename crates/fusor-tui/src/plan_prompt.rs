@@ -109,7 +109,7 @@ pub fn note(raised: &Raised, sidekick: bool, dropped: bool) -> String {
                 SignInEnded => "ChatGPT sign-in ended",
             };
             // None waits for every task, so this one is over.
-            if dropped && matches!(raised, Raised::Left(..)) {
+            if dropped {
                 return format!(
                     "Task {id} stopped on your ChatGPT plan before you chose no sidekick \
                      ({why}). New tasks are refused until you pick a sidekick."

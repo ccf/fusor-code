@@ -1283,8 +1283,7 @@ pub(crate) async fn start_delegation(
     }
     match started {
         Ok((sup, inbox)) => {
-            let last = d.recorded.as_ref().and_then(|r| r.sidekick.as_deref());
-            if last == Some("none") {
+            if d.resume.is_some() {
                 sup.reopened_after_none();
             }
             Ok(Delegation {
@@ -1419,6 +1418,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         own_sidekick,
         unfinished,
         unfinished_note: _,
+        recoverable: _,
         pair: _,
         model_aliases: _,
         cache_intent: _,

@@ -115,6 +115,7 @@ fn an_older_store_still_opens_and_a_newer_one_is_refused() {
     let none = LogEvent::RoleDisabled {
         role: AgentRole::Sidekick,
         from: None,
+        unavailable: false,
     };
     store.append(&lock, &none).unwrap();
     store

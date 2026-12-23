@@ -906,12 +906,15 @@ impl<B: Backend + Clone> Chat<B> {
                 app.transcript.note(line);
             }
         };
+        let mut last_sidekick = None;
+        let recoverable = resume.as_ref().and_then(|r| r.recoverable.clone());
         if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
             let mut log = deps
                 .store
                 .read_log(&id)
                 .map_err(|e| (1, format!("session {id}: {e}")))?;
+            last_sidekick = resume::last_sidekick(&log);
             if let Some((records, _)) = created.preloaded_log_start() {
                 // Compare the destination against the last run, not the
                 // resume marker already written by the supervisor.
@@ -1026,6 +1029,8 @@ impl<B: Backend + Clone> Chat<B> {
             fixed,
             delegation_off,
             none_chosen,
+            last_sidekick,
+            recoverable,
             solo,
             pair,
             text,

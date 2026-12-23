@@ -748,7 +748,11 @@ mod resume {
         // has a capture, so any merge attempt will send it to LeadDecision.
         claim(&h, 2);
         moved(&h, 2, S::Review, S::MergeQueue, "Accept");
-        let h = reopen(h).await;
+        let mut left = Vec::new();
+        let h = resume_with(h, true, |j| left = reconcile::recoverable_tasks(j)).await;
+        // The journal alone tells which of them the lead can still act on.
+        assert_eq!(left, [TaskId(2), TaskId(3)]);
+        assert_eq!(h.sup.unfinished(), left);
         h.until_state_within(2, S::LeadDecision, 60).await;
         assert_eq!(h.sup.task_rows()[0].state, S::MergeQueue);
         assert_eq!(h.sup.task_state(TaskId(3)), Some(S::LeadDecision));
@@ -767,7 +771,14 @@ mod resume {
         moved(&h, 2, S::Queued, S::Running, "SlotFree");
         moved(&h, 2, S::Running, S::Waiting, "ProviderLimit");
         // Reconcile failed before it could orphan either task.
-        let h = resume_with(h, false, |_| {}).await;
+        let (mut all, mut left) = (Vec::new(), Vec::new());
+        let h = resume_with(h, false, |j| {
+            all = reconcile::unfinished_tasks(j);
+            left = reconcile::recoverable_tasks(j);
+        })
+        .await;
+        assert_eq!(all, [TaskId(1), TaskId(2)]);
+        assert_eq!((left, h.sup.unfinished()), (vec![], vec![]));
         assert!(restarts(&h).is_empty());
         assert_eq!(
             h.sup
@@ -2576,7 +2587,12 @@ mod resume {
     async fn budget_parked_task_stays_parked() {
         let h = running().await;
         assert_eq!(h.sup.end_run(RunEnd::Limit).await.parked, [TaskId(1)]);
-        let h = reopen(h).await;
+        let mut left = Vec::new();
+        let h = resume_with(h, true, |j| left = reconcile::recoverable_tasks(j)).await;
+        assert_eq!(
+            (left, h.sup.unfinished()),
+            (vec![TaskId(1)], vec![TaskId(1)])
+        );
         assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Parked));
         assert_eq!(h.sup.task_saved_state(TaskId(1)), Some(S::Running));
         assert_eq!(h.sup.parked_reason(TaskId(1)).as_deref(), Some("run_limit"));

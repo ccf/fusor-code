@@ -412,6 +412,18 @@ Record None as `role_disabled`. This is the one new record kind here. It raises 
 from 7 to 8 (`store/schema.rs:13`), so an older Fusor refuses the store. A resume takes the last
 sidekick or None chosen in chat, below policy and flags. With no such choice it reads settings.
 
+A flag holds for its launch. A pick of the sidekick in use, or of None in a chat without one, is
+recorded when the session's last recorded choice is another. It restarts no task and tells the lead
+nothing. On resume the lead is told that delegation is open only if the last it read is that it is
+closed.
+
+An answer that goes on without a sidekick that cannot run is a `role_disabled` with `unavailable`
+set. Resumes then start alone without asking, until that sidekick can run again. It is no choice of
+None, so `/model save` leaves the sidekick out.
+
+A launch without a supervisor names every unfinished task. It suggests `--sidekick-model` only for
+those a supervisor could still finish or cancel, not for one that only recovery can settle.
+
 `/model save` then writes `"none"` when the person chose None. A chat that was forced solo still
 leaves the saved sidekick alone (`tui/lib.rs:131`).
 
@@ -424,6 +436,11 @@ leaves the saved sidekick alone (`tui/lib.rs:131`).
 - `a_resume_without_a_sidekick_choice_reads_settings`
 - `a_flag_or_policy_overrides_the_restored_sidekick`
 - `an_older_store_still_opens_and_a_newer_one_is_refused`
+- `picking_the_sidekick_in_use_keeps_it_for_a_resume`
+- `none_typed_in_a_chat_without_a_sidekick_is_kept_for_a_resume`
+- `an_answer_without_a_sidekick_holds_until_it_can_run_again`
+- `a_sidekick_after_a_recorded_none_tells_the_lead_it_can_delegate`
+- `a_task_only_recovery_can_settle_is_named_without_advice`
 
 **Depends on** 5, 10 and 13. **A person sees** None as a live choice that lasts through a resume.
 

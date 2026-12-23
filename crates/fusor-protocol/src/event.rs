@@ -519,6 +519,10 @@ pub enum LogEvent {
         role: AgentRole,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ModelRef>,
+        /// `from` could not run, and the person went on without it. Not a choice of None: it
+        /// is the role's model again once it can run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unavailable: bool,
     },
 }
 

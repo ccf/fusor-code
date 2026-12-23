@@ -13,6 +13,7 @@ use fusor_protocol::{
 };
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 use fusor_provider::{Provider, ProviderError};
+use fusor_store::SessionId;
 use fusor_supervisor::Supervisor;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -53,10 +54,20 @@ pub(crate) async fn launched(
     side: Arc<dyn Provider>,
     openai: Arc<FakeProvider>,
 ) -> (TuiLaunch, Arc<Supervisor>) {
+    launched_on(fx, lead, side, openai, None).await
+}
+
+async fn launched_on(
+    fx: &Fx,
+    lead: Script,
+    side: Arc<dyn Provider>,
+    openai: Arc<FakeProvider>,
+    resume: Option<SessionId>,
+) -> (TuiLaunch, Arc<Supervisor>) {
     let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
     let lead = Arc::new(FakeProvider::new(lead));
     let table = prices.clone();
-    let (mut l, sup) = delegating_with(fx, lead, side, None, None, |d| d.prices = table).await;
+    let (mut l, sup) = delegating_with(fx, lead, side, None, resume, |d| d.prices = table).await;
     l.deps.prices = prices;
     l.providers.add_fake(l.deps.provider.clone());
     l.providers.add_fake(openai);
@@ -1078,7 +1089,8 @@ async fn none_works_alone_until_a_sidekick_is_picked() {
         records(&fx, &c).as_slice(),
         [LogEvent::RoleDisabled {
             role: AgentRole::Sidekick,
-            from: Some(from)
+            from: Some(from),
+            unavailable: false,
         }] if *from == haiku()
     ));
     let line = c.app.status_line();
@@ -1222,6 +1234,66 @@ async fn an_effort_chosen_with_none_is_the_leads_and_a_later_sidekick_takes_it()
     c.send("/model sidekick haiku");
     assert_eq!(sup.sidekick_effort(), Effort::Low);
     c.quit().await;
+}
+
+/// A resume with `--sidekick-model haiku` of a session whose last choice was None. The flag
+/// holds for that launch only, until the person picks Haiku.
+#[tokio::test(flavor = "multi_thread")]
+async fn picking_the_sidekick_in_use_keeps_it_for_a_resume() {
+    const ALREADY: &str = "sidekick: already anthropic:claude-haiku-5-5";
+    const KEPT: &str = "A resume of this session now starts on the sidekick \
+                        anthropic:claude-haiku-5-5.";
+    for how in ["typed", "screen", "pair", "question"] {
+        let fx = fixture();
+        let (mut c, sup) = idle_chat(&fx).await;
+        c.send("/model sidekick none");
+        let id = c.quit().await.id;
+        drop(sup);
+        wait_until("the lock is free", || !fx.store.is_live(&id).unwrap()).await;
+        let side = Arc::new(FakeProvider::default());
+        let (mut l, sup) = launched_on(&fx, vec![], side, openai(vec![]), Some(id)).await;
+        l.resume = Some(crate::Resumed::default());
+        let mut c = chat_sized(l, 80, 40);
+        assert_eq!(sup.sidekick(), Some(haiku()), "{how}");
+        match how {
+            "typed" => c.send("/model sidekick haiku"),
+            "screen" => {
+                c.send("/model sidekick");
+                pick(&mut c, "Haiku 5.5");
+                press(&mut c, KeyCode::Enter);
+                assert!(c.app.picker.is_none());
+            }
+            "pair" => c.send("/model opus+haiku"),
+            _ => {
+                // One answer decides, so Esc records nothing.
+                c.send("/model luna+haiku");
+                question(&mut c);
+                press(&mut c, KeyCode::Esc);
+                assert_eq!(records(&fx, &c).len(), 1);
+                c.send("/model luna+haiku");
+                confirm(&mut c);
+            }
+        }
+        assert!(c.app.warning.is_none(), "{how}");
+        let text = said(&mut c);
+        assert_eq!(text.times(KEPT), 1, "{how}: {}", text.0);
+        let alone = usize::from(matches!(how, "typed" | "screen"));
+        assert_eq!(text.times(ALREADY), alone, "{how}: {}", text.0);
+        assert!(!text.contains("The lead can delegate again."), "{how}");
+        let made = records(&fx, &c);
+        assert!(
+            matches!(&made[1..], [LogEvent::ModelSwitch {
+                role: AgentRole::Sidekick, from: None, to, ..
+            }] if *to == haiku()),
+            "{how}: {made:?}"
+        );
+        // It is the session's own choice now, so picking it once more changes nothing.
+        c.send("/model sidekick haiku");
+        let text = said(&mut c);
+        assert_eq!((text.times(ALREADY), text.times(KEPT)), (alone + 1, 1));
+        assert_eq!(records(&fx, &c).len(), 2);
+        c.quit().await;
+    }
 }
 
 /// None is saved where a person chose it, in this chat or in the one it resumes. A chat that

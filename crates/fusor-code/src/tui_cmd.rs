@@ -422,6 +422,7 @@ async fn chat(
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
             unfinished: launch.unfinished_note,
+            recoverable: launch.recoverable,
         }),
         first_run: launch.first_run,
     };

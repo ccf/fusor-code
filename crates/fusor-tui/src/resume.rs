@@ -35,6 +35,8 @@ pub struct Resumed {
     pub reconciled: Option<ReconcileReport>,
     /// Names the tasks left unfinished, when the chat has no supervisor for them.
     pub unfinished: Option<String>,
+    /// Why None is not kept for a resume: the tasks a supervisor could still finish, and how.
+    pub recoverable: Option<String>,
 }
 
 /// The chat's line for a session resumed from another directory. The original environment
@@ -82,18 +84,35 @@ pub fn last_lead(records: &[LogRecord]) -> Option<&ModelRef> {
     })
 }
 
-/// The last sidekick chosen in chat, `Some(None)` for None, or `None` when chat never chose.
-pub fn last_sidekick(records: &[LogRecord]) -> Option<Option<&ModelRef>> {
+/// The last sidekick a session's log records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastSidekick {
+    /// The one chosen, `None` for no sidekick.
+    pub model: Option<ModelRef>,
+    /// It could not run at a later launch, and the person went on without it.
+    pub unavailable: bool,
+}
+
+/// The last sidekick chosen in chat or in answer to a launch question, or `None` when there
+/// was no such choice.
+pub fn last_sidekick(records: &[LogRecord]) -> Option<LastSidekick> {
     records.iter().rev().find_map(|r| match &r.event {
         LogEvent::ModelSwitch {
             role: AgentRole::Sidekick,
             to,
             ..
-        } => Some(Some(to)),
+        } => Some(LastSidekick {
+            model: Some(to.clone()),
+            unavailable: false,
+        }),
         LogEvent::RoleDisabled {
             role: AgentRole::Sidekick,
-            ..
-        } => Some(None),
+            from,
+            unavailable,
+        } => Some(LastSidekick {
+            model: from.clone().filter(|_| *unavailable),
+            unavailable: *unavailable,
+        }),
         _ => None,
     })
 }

@@ -7,6 +7,7 @@
 mod skills;
 pub(crate) use skills::discover_skills;
 
+use std::borrow::Cow;
 use std::io::{IsTerminal, Read};
 use std::sync::{Arc, Mutex};
 
@@ -520,6 +521,9 @@ pub(crate) struct Launch {
     pub own_sidekick: bool,
     /// Tasks an earlier run left unfinished, when this launch has no supervisor for them.
     pub unfinished: Vec<TaskId>,
+    /// Why the chat cannot keep None for a resume: it names the tasks a supervisor could still
+    /// finish.
+    pub recoverable: Option<String>,
     /// The line that names them.
     pub unfinished_note: Option<String>,
     /// The opening chat's model and access rows, also written to stderr in print mode.
@@ -1208,6 +1212,34 @@ async fn assemble(
             return Err(stop(reason));
         }
     }
+    // An earlier launch went on without the session's sidekick, which could not run. While it
+    // still cannot, this one does too: asking again at each resume would also stop every -p.
+    let went_without = recorded
+        .as_ref()
+        .filter(|r| r.sidekick_unavailable)
+        .and_then(|r| {
+            let name = r.sidekick.as_deref().unwrap_or("none");
+            let model = match fusor_provider::models::parse_model_ref(name, &|_| None) {
+                Ok(model) => model,
+                Err(e) => return Some(format!("{name}, still cannot run: {e}")),
+            };
+            let available = selection.available(&access.0);
+            crate::launch_plan::check_candidate(&model, &prices, &available)
+                .and_then(|()| crate::launch_plan::check_plan(&selection, &model))
+                .err()
+                .map(|why| {
+                    let why = match why.strip_prefix("is ") {
+                        Some(rest) => format!("is still {rest}"),
+                        None => format!("still {why}"),
+                    };
+                    format!("{}, {why}", fusor_tui::model_name(&model))
+                })
+        });
+    let recorded_sidekick = if went_without.is_some() {
+        Some("none")
+    } else {
+        recorded_sidekick
+    };
     // A scout can run without a private copy. A flag or managed policy can
     // require a particular sidekick in a supported checkout.
     let first_sidekick = model_sources(
@@ -1311,7 +1343,7 @@ async fn assemble(
         }
         result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
-    let mut solo_note = None;
+    let mut solo_note: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
     let mut models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
         let (models, note) = crate::launch_plan::with_defaults(
             asker,
@@ -1321,7 +1353,7 @@ async fn assemble(
             first_chat && !carried && can_save && alias_failure.is_none(),
         )
         .await?;
-        solo_note = note;
+        solo_note = note.map(|(status, line)| (status.into(), line.into()));
         models
     } else {
         use crate::launch_plan::Plan;
@@ -1390,7 +1422,7 @@ async fn assemble(
         && models.scout_failure.is_none()
         && solo_note.is_none()
     {
-        solo_note = Some(match models.sidekick_source {
+        let (status, line) = match models.sidekick_source {
             ModelSource::Flag("--sidekick-model") => (
                 "--sidekick-model none",
                 "--sidekick-model none, so the lead works alone.",
@@ -1399,7 +1431,8 @@ async fn assemble(
                 "sidekick.model is none",
                 "sidekick.model is none, so the lead works alone.",
             ),
-        });
+        };
+        solo_note = Some((status.into(), line.into()));
     }
     // The sidekick in force for this session: its own last choice, or the answer that
     // replaced one that cannot run.
@@ -1407,14 +1440,29 @@ async fn assemble(
         .session_sidekick()
         .filter(|_| may_delegate && models.scout_failure.is_none());
     // An answer that leaves out a sidekick which cannot run is not a choice of None to save.
-    let none_chosen = session_sidekick == Some(None);
-    if none_chosen {
+    let alone = session_sidekick == Some(None);
+    let mut lost = None;
+    if let Some(why) = went_without.filter(|_| alone) {
+        let why = safe_line(&why.replace(['\n', '\t'], " "), &scanner);
+        let sidekick = format!("session's sidekick, {}", why.trim_end_matches('.'));
+        let line = format!(
+            "{sidekick}. The lead works alone, and the sidekick comes back on a resume where \
+             it can run. Resume with --sidekick-model NAME to use another."
+        );
         solo_note = Some((
-            "you chose no sidekick in this session",
+            format!("the {sidekick}").into(),
+            format!("this {line}").into(),
+        ));
+        lost = Some(format!("This {line}"));
+    } else if alone {
+        solo_note = Some((
+            "you chose no sidekick in this session".into(),
             "you chose no sidekick in this session, so the lead works alone. Resume it with \
-             --sidekick-model NAME to delegate.",
+             --sidekick-model NAME to delegate."
+                .into(),
         ));
     }
+    let none_chosen = alone && lost.is_none();
     let answered_sidekick = session_sidekick
         .filter(|last| *last != models.sidekick)
         .map(|last| sidekick_event(last, models.sidekick.clone()));
@@ -1863,7 +1911,7 @@ async fn assemble(
         _ if let Some(reason) = &models.scout_failure => {
             Delegation::off(safe_line(reason, &scanner), None)
         }
-        _ if let Some((reason, _)) = solo_note => Delegation::off(reason, None),
+        _ if let Some((reason, _)) = &solo_note => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
     // A lead-only launch uses the short print tier, including on fallback.
@@ -1913,6 +1961,11 @@ async fn assemble(
             reason.trim_end_matches('.')
         ));
     }
+    // The chat clears what launch printed, and nothing asks about this sidekick again.
+    if let Some(line) = lost.as_ref().filter(|_| !print) {
+        role_lines.push('\n');
+        role_lines.push_str(line);
+    }
     let catalog = discover_skills(&launch, &settings, state, &policy, overlay.clone());
     skills::report(&catalog, &policy, &scanner, &mut role_lines);
     if print {
@@ -1947,7 +2000,7 @@ async fn assemble(
     }
     if let Some((_, note)) = settings_off {
         eprintln!("fusor: {note}");
-    } else if let Some((_, note)) = solo_note {
+    } else if let Some((_, note)) = solo_note.filter(|_| print || lost.is_none()) {
         eprintln!("fusor: {note}");
     }
     let mut reconciled = delegation.reconciled.take();
@@ -1975,36 +2028,38 @@ async fn assemble(
     // A solo launch has no supervisor to close live queries. The reopened
     // session holds the lead lock even on a late fallback. Never repair a
     // journal we could not read (the existing solo recovery path).
-    let mut unfinished = Some(Vec::new());
+    let mut unfinished = Vec::new();
+    let mut recoverable = Vec::new();
     if let Some(id) = resume
         && delegation.on.is_none()
+        && let Ok(journal) = store.read_journal(&id)
     {
-        unfinished = match store.read_journal(&id) {
-            Ok(journal) => {
-                reconcile::close_interrupted_scouts(&store, lead_session.lock(), &journal)
-                    .map_err(|e| {
-                        eprintln!("fusor: cannot close interrupted scouts: {e}");
-                        exit::FAILED
-                    })?;
-                Some(reconcile::unfinished_tasks(&journal))
-            }
-            Err(_) => None,
-        };
+        reconcile::close_interrupted_scouts(&store, lead_session.lock(), &journal).map_err(
+            |e| {
+                eprintln!("fusor: cannot close interrupted scouts: {e}");
+                exit::FAILED
+            },
+        )?;
+        let copy = user_repo
+            .as_ref()
+            .is_some_and(|user| crate::headless::has_private_storage(paths, user));
+        let failed = reconciled
+            .as_ref()
+            .and_then(|r| r.session_error(&id.to_string()));
+        if copy && failed.is_none() {
+            recoverable = reconcile::recoverable_tasks(&journal);
+        }
+        unfinished = reconcile::unfinished_tasks(&journal);
     }
-    // The next resume starts on the answer, as it does on a lead chosen here. As in chat,
-    // None waits for every task: until then the answer holds for this launch only, or the
-    // tasks would be left without a supervisor.
-    let settled = unfinished.as_ref().is_some_and(Vec::is_empty);
-    if let Some(event) = answered_sidekick
-        && (settled || !matches!(event, LogEvent::RoleDisabled { .. }))
-    {
+    // The next resume starts on the answer, as it does on a lead chosen here. An answer that
+    // only leaves the sidekick out holds until it can run, so it strands no unfinished task.
+    if let Some(event) = answered_sidekick {
         store.append(lead_session.lock(), &event).map_err(|e| {
             eprintln!("fusor: cannot record the session's sidekick: {e}");
             exit::FAILED
         })?;
     }
-    let unfinished = unfinished.unwrap_or_default();
-    let unfinished_note = unfinished_note(&unfinished, flag_delegates);
+    let unfinished_note = unfinished_note(&unfinished, flag_delegates.then_some(&*recoverable));
     if print && let Some(note) = &unfinished_note {
         eprintln!("fusor: {note}");
     }
@@ -2244,6 +2299,7 @@ async fn assemble(
         solo,
         none_chosen,
         own_sidekick: recorded.is_some_and(|r| r.sidekick.is_some()),
+        recoverable: none_held(&recoverable, flag_delegates),
         unfinished,
         unfinished_note,
         role_lines,
@@ -2312,22 +2368,36 @@ pub(crate) struct Recorded {
     pub lead: ModelRef,
     /// The last sidekick chosen in chat, or `none`.
     pub sidekick: Option<String>,
+    /// It could not run at a later launch, which went on without it.
+    pub sidekick_unavailable: bool,
     /// The last choice of critic, if one was recorded.
     pub critic: Option<String>,
 }
 
-/// Names the tasks a lead alone cannot finish or cancel. `flag` is whether
-/// `--sidekick-model` would bring back the tools for that.
-fn unfinished_note(tasks: &[TaskId], flag: bool) -> Option<String> {
+fn task_names(tasks: &[TaskId]) -> Option<String> {
     let (last, rest) = tasks.split_last()?;
-    let (names, are, them) = if rest.is_empty() {
-        (last.to_string(), "is", "it")
-    } else {
-        let rest: Vec<_> = rest.iter().map(TaskId::to_string).collect();
-        (format!("{} and {last}", rest.join(", ")), "are", "them")
+    let rest: Vec<_> = rest.iter().map(TaskId::to_string).collect();
+    Some(match rest.as_slice() {
+        [] => last.to_string(),
+        _ => format!("{} and {last}", rest.join(", ")),
+    })
+}
+
+/// Names the tasks a lead alone cannot finish or cancel. `recoverable` are those that
+/// `--sidekick-model` would bring back the tools for, where the flag can delegate.
+fn unfinished_note(tasks: &[TaskId], recoverable: Option<&[TaskId]>) -> Option<String> {
+    let names = task_names(tasks)?;
+    let (are, all) = match tasks {
+        [_] => ("is", "it"),
+        _ => ("are", "them"),
     };
     let mut note = format!("{names} {are} not finished, and delegation is off.");
-    if flag {
+    if let Some(some) = recoverable.and_then(task_names) {
+        let them = if recoverable == Some(tasks) {
+            all
+        } else {
+            &some
+        };
         note.push_str(&format!(
             " Resume this session with --sidekick-model NAME to finish or cancel {them}."
         ));
@@ -2335,11 +2405,34 @@ fn unfinished_note(tasks: &[TaskId], flag: bool) -> Option<String> {
     Some(note)
 }
 
-/// The record of a sidekick, or None, that replaces the session's `last`, as chat writes one.
+/// Why a chat without a sidekick cannot keep None for a resume, as in "it holds for this chat
+/// only, as ...". `flag_delegates` is whether `--sidekick-model` would bring delegation back.
+fn none_held(recoverable: &[TaskId], flag_delegates: bool) -> Option<String> {
+    let names = task_names(recoverable)?;
+    let (are, them) = match recoverable {
+        [_] => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let mut why = format!("{names} {are} not finished.");
+    if flag_delegates {
+        why.push_str(&format!(
+            " To keep None, resume with --sidekick-model NAME, finish or cancel {them}, then \
+             choose None."
+        ));
+    }
+    Some(why)
+}
+
+/// The record of an answer at launch that replaces the session's `last` sidekick, which cannot
+/// run, with another or with none.
 fn sidekick_event(last: Option<ModelRef>, next: Option<ModelRef>) -> LogEvent {
     let role = AgentRole::Sidekick;
     match next {
-        None => LogEvent::RoleDisabled { role, from: last },
+        None => LogEvent::RoleDisabled {
+            role,
+            from: last,
+            unavailable: true,
+        },
         Some(to) => LogEvent::ModelSwitch {
             role,
             from: last,
@@ -2365,10 +2458,11 @@ impl Recorded {
             // It stopped before its first record.
             None => store.meta(id).map_err(unreadable)?.model,
         };
+        let sidekick = fusor_tui::resume::last_sidekick(&log);
         Ok(Self {
             lead,
-            sidekick: fusor_tui::resume::last_sidekick(&log)
-                .map(|m| m.map_or_else(|| "none".to_owned(), ToString::to_string)),
+            sidekick_unavailable: sidekick.as_ref().is_some_and(|s| s.unavailable),
+            sidekick: sidekick.map(|s| s.model.map_or("none".to_owned(), |m| m.to_string())),
             critic: critic::recorded(&log).map(str::to_owned),
         })
     }
@@ -2395,7 +2489,9 @@ pub(crate) fn reopen(
         if now != *planned {
             let role = if now.lead != planned.lead {
                 "lead"
-            } else if now.sidekick != planned.sidekick {
+            } else if (&now.sidekick, now.sidekick_unavailable)
+                != (&planned.sidekick, planned.sidekick_unavailable)
+            {
                 "sidekick"
             } else {
                 "critic"

@@ -14,8 +14,11 @@ use std::sync::Arc;
 
 use fusor_agent::{LeadEvent, ScanningProvider};
 use fusor_protocol::task::{TaskId, TaskState};
-use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, LogEvent, ModelRef, ProviderId};
+use fusor_protocol::{
+    AgentRole, CacheIntent, ContentBlock, Effort, ErrorClass, LogEvent, ModelRef, ProviderId,
+};
 use fusor_provider::{Destination, Provider};
+use fusor_store::LogRecord;
 
 use crate::events;
 use crate::machine::Event;
@@ -203,6 +206,7 @@ impl Supervisor {
         let record = LogEvent::RoleDisabled {
             role: AgentRole::Sidekick,
             from: Some(self.sidekick_model()),
+            unavailable: false,
         };
         self.store
             .append(self.lead.lock(), &record)
@@ -210,18 +214,21 @@ impl Supervisor {
         st.no_sidekick = true;
         self.queue(
             &mut st,
-            LeadEvent::runtime(
-                "<fusor_event kind=\"delegation\" status=\"closed\">\nthe person chose no \
-                 sidekick for this chat: new tasks are refused. Do the work yourself. Fusor says \
-                 when tasks are accepted again\n</fusor_event>",
-            ),
+            LeadEvent::runtime(format!(
+                "{CLOSED}\nthe person chose no sidekick for this chat: new tasks are refused. Do \
+                 the work yourself. Fusor says when tasks are accepted again\n</fusor_event>",
+            )),
         );
         Ok(())
     }
 
-    /// Tells the lead that it can delegate, in a session resumed with a sidekick after None:
-    /// the last it was told may be that new tasks are refused.
+    /// Tells the lead that it can delegate, in a session resumed with a sidekick after None,
+    /// where the last it was told is that new tasks are refused.
     pub fn reopened_after_none(&self) {
+        let log = self.store.read_log(self.lead.id());
+        if !log.is_ok_and(|log| last_told_closed(&log)) {
+            return;
+        }
         let mut st = lock(&self.state);
         if self.delegation_refusal(&st).is_ok() {
             let model = self.sidekick_model();
@@ -417,6 +424,30 @@ impl Supervisor {
         }
         found
     }
+}
+
+/// How the lead's messages about delegation begin.
+const CLOSED: &str = "<fusor_event kind=\"delegation\" status=\"closed\">";
+pub(crate) const OPEN: &str = "<fusor_event kind=\"delegation\" status=\"open\">";
+
+/// Whether the last word on delegation in the lead's history is that it is closed. A message
+/// still queued when its chat ended never got there. What a person typed is not Fusor's word.
+fn last_told_closed(log: &[LogRecord]) -> bool {
+    let told = log.iter().rev().find_map(|r| {
+        let LogEvent::HistoryMessage { message, typed, .. } = &r.event else {
+            return None;
+        };
+        let typed = typed.as_deref().unwrap_or_default();
+        let blocks = message.content.iter().enumerate().rev();
+        blocks
+            .filter(|(i, _)| !typed.contains(i))
+            .find_map(|(_, block)| match block {
+                ContentBlock::Text { text, .. } if text.starts_with(CLOSED) => Some(true),
+                ContentBlock::Text { text, .. } if text.starts_with(OPEN) => Some(false),
+                _ => None,
+            })
+    });
+    told == Some(true)
 }
 
 fn unfinished(st: &State) -> Vec<TaskId> {

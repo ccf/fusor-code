@@ -2010,11 +2010,29 @@ fn print_resumes_on_the_last_sidekick_or_none_chosen_in_chat() {
         estimate_usd: None,
         confirmed: true,
     };
-    let none = LogEvent::RoleDisabled {
+    let none = |from: &ModelRef, unavailable| LogEvent::RoleDisabled {
         role,
-        from: Some(luna),
+        from: Some(from.clone()),
+        unavailable,
     };
-    for (event, stops) in [(switch, true), (none, false)] {
+    let unpriced = ModelRef {
+        provider: ProviderId::Anthropic,
+        model: "claude-unpriced".into(),
+    };
+    let chose = "fusor: you chose no sidekick in this session, so the lead works alone. \
+                 Resume it with --sidekick-model NAME to delegate.";
+    let lost = "fusor: this session's sidekick, GPT-6 Luna, still cannot run because no OpenAI \
+                API key was found. The lead works alone, and the sidekick comes back on a resume \
+                where it can run. Resume with --sidekick-model NAME to use another.";
+    let no_price = "fusor: this session's sidekick, claude-unpriced, still has no price. The lead \
+                    works alone, and the sidekick comes back on a resume where it can run. Resume \
+                    with --sidekick-model NAME to use another.";
+    for (event, alone) in [
+        (switch, None),
+        (none(&luna, false), Some(chose)),
+        (none(&luna, true), Some(lost)),
+        (none(&unpriced, true), Some(no_price)),
+    ] {
         let env = Env::git(&[]);
         env.script(vec![(
             "claude-opus-5-5",
@@ -2037,7 +2055,11 @@ fn print_resumes_on_the_last_sidekick_or_none_chosen_in_chat() {
             .unwrap();
         let out = run("second", &["--resume", &id.to_string()]);
         let err = stderr_of(&out);
-        if stops {
+        assert_eq!(env.requests().len(), if alone.is_some() { 2 } else { 1 });
+        if let Some(note) = alone {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(line_starting(&err, &note[..20]), note);
+        } else {
             // Only an Anthropic key is set.
             assert_eq!(out.status.code(), Some(2), "{out:?}");
             assert_eq!(
@@ -2045,15 +2067,7 @@ fn print_resumes_on_the_last_sidekick_or_none_chosen_in_chat() {
                 "fusor: this session's sidekick, openai:gpt-6-luna, cannot run: set \
                  OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
             );
-        } else {
-            assert!(out.status.success(), "{out:?}");
-            assert_eq!(
-                line_starting(&err, "fusor: you chose"),
-                "fusor: you chose no sidekick in this session, so the lead works alone. \
-                 Resume it with --sidekick-model NAME to delegate."
-            );
         }
-        assert_eq!(env.requests().len(), if stops { 1 } else { 2 });
     }
 }
 
@@ -2083,6 +2097,7 @@ fn print_on_a_recorded_none_names_an_unfinished_task() {
     let none = LogEvent::RoleDisabled {
         role: AgentRole::Sidekick,
         from: None,
+        unavailable: false,
     };
     store.append(&lock, &none).unwrap();
     let claim = JournalEntry::TaskClaimed {
@@ -2105,10 +2120,10 @@ fn print_on_a_recorded_none_names_an_unfinished_task() {
     store.journal_append(&lock, &claim).unwrap();
     drop(lock);
     let (err, result) = run("second", &["--resume", &id.to_string()]);
+    // Its private copy never began, so no sidekick could finish it.
     assert_eq!(
         line_starting(&err, "fusor: t1"),
-        "fusor: t1 is not finished, and delegation is off. Resume this session with \
-         --sidekick-model NAME to finish or cancel it."
+        "fusor: t1 is not finished, and delegation is off."
     );
     assert_eq!(result["fusor"]["unfinished_tasks"], json!(["t1"]));
 }

@@ -60,8 +60,13 @@ Entries are written for people who use Fusor or script against it.
   price or place on your plan, chat asks what to run and `-p` stops.
 - A resume also takes the last sidekick, or None, that you chose in chat with
   `/model`, under the same rules. Managed policy, `--sidekick-model` and a
-  `--settings` file still come first. If you never chose one in chat, the sidekick
-  comes from your settings as before. An effort you set in chat is not restored.
+  `--settings` file still come first, for that launch only. Pick the sidekick in use
+  with `/model` to keep it for later resumes. If you never chose one in chat, the
+  sidekick comes from your settings as before. An effort you set in chat is not
+  restored.
+- If a session's sidekick cannot run on resume and you choose the lead alone, later
+  resumes start alone without asking until the sidekick can run again, and say why it
+  cannot. `/model save` does not save that as None.
 - A resume without delegation now names every task the session left unfinished, not
   only the ones a crash interrupted. With `-p` they are on stderr and in
   `fusor.unfinished_tasks`.

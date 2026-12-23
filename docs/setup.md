@@ -550,7 +550,7 @@ settings, the first source that makes a choice wins.
 1. Managed policy.
 2. A specific flag (`--model`, `--sidekick-model`, `--critic-model`, `--effort`
    or `--level`), then the file passed with `--settings`.
-3. A lead or critic chosen in chat with `/model`. In a running chat this replaces
+3. A lead, sidekick or critic chosen in chat with `/model`. In a running chat this replaces
    a choice from any source except managed policy. When you resume, a flag wins.
 4. `.fusor/settings.local.json` in the repository.
 5. `.fusor/settings.json` in the repository.
@@ -618,15 +618,20 @@ lead. If that model then refuses the conversation, resume in chat and use
 
 A resume also starts on the last sidekick, or None, that you picked with `/model` in that
 session. Managed policy, `--sidekick-model`, `--no-delegate` and a `--settings` file come
-first. They apply to that launch and leave the session's own choice as it was. If the
-sidekick has lost its key, price or place on your plan, chat asks what to run and remembers
-your answer for the session, and `-p` stops. In a folder where the sidekick can only scout,
-the lead starts alone instead. If you never picked one in chat, the sidekick comes from your
-settings.
+first, for that launch only. To keep a flag's sidekick, or None, for later resumes too, pick
+it with `/model` in that chat, although it is already in use.
 
-If the lead starts alone while the session still has unfinished tasks, Fusor names them.
-Resume with `--sidekick-model NAME` to finish or cancel them. An answer that leaves out the
-sidekick is then used for that launch only, so the next resume tries the sidekick again.
+If the sidekick has lost its key, price or place on your plan, chat asks what to run and `-p`
+stops. Another sidekick you choose there is the session's from then on. If you choose the
+lead alone, later resumes start alone without asking, `-p` included, until the sidekick can
+run again. Each one names the sidekick and says why it cannot run. To make None last, use
+`/model sidekick none` in the chat. In a folder where the sidekick can only scout, the lead
+starts alone instead. If you never picked one in chat, the sidekick comes from your settings.
+
+If the lead starts alone while the session still has unfinished tasks, Fusor names them. It
+also says when resuming with `--sidekick-model NAME` would let you finish or cancel them.
+While there are such tasks, `/model sidekick none` in that chat is not kept for later
+resumes, and the reply names them.
 
 Fusor resolves both efforts and the level again at launch, so an effort you set in chat is
 not restored.

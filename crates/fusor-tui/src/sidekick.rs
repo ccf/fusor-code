@@ -1,13 +1,14 @@
 //! Changing the sidekick of a running chat: what a change finds, what it does and its words.
 
 use fusor_protocol::journal::PlanCause;
-use fusor_protocol::{Access, Effort, ModelRef};
+use fusor_protocol::{Access, AgentRole, Effort, LogEvent, ModelRef};
 use fusor_provider::Destination;
 use fusor_supervisor::{Changed, SidekickChange, TaskCount, TaskCounts};
 
 use crate::app::App;
 use crate::commands::{Controls, fixed_by};
 use crate::models::{name, sent_to};
+use crate::resume::LastSidekick;
 
 /// What a sidekick question or pick changes to.
 #[derive(Clone)]
@@ -162,6 +163,12 @@ impl Controls {
         }
     }
 
+    /// Whether a pick of the sidekick in use, or of None where there is none, has nothing to
+    /// record: a resume starts on it already, or managed policy decides.
+    pub(crate) fn sidekick_kept(&self) -> bool {
+        self.fixed.sidekick.is_some() || self.last_sidekick == chosen(self.sidekick())
+    }
+
     /// Which tasks keep None from being chosen, and what to do about them.
     pub(crate) fn unfinished_tasks(&self) -> Option<String> {
         const SHOWN: usize = 3;
@@ -307,13 +314,70 @@ impl Controls {
     }
 }
 
+/// A person's choice of a sidekick or None, as the session's log gives it back.
+fn chosen(model: Option<ModelRef>) -> Option<LastSidekick> {
+    Some(LastSidekick {
+        model,
+        unavailable: false,
+    })
+}
+
+/// Records the sidekick in use, or None, as the session's own choice, and says what a resume
+/// now starts on. Nothing else changes. `None` when it was the last choice already.
+pub(crate) fn keep_sidekick(app: &mut App) -> Result<Option<String>, String> {
+    let ctl = app.ctl.as_mut().ok_or("the session has not started")?;
+    if ctl.fixed.sidekick.is_none() && ctl.sidekick().is_none() {
+        ctl.none_chosen = true;
+    }
+    if ctl.sidekick_kept() {
+        return Ok(None);
+    }
+    let from = ctl.last_sidekick.as_ref().and_then(|l| l.model.clone());
+    let role = AgentRole::Sidekick;
+    let (record, note) = match ctl.sidekick() {
+        Some(to) => {
+            let note = format!("A resume of this session now starts on the sidekick {to}.");
+            let record = LogEvent::ModelSwitch {
+                role,
+                from,
+                to,
+                fusion: None,
+                profile: Some(ctl.profile()),
+                prompt_tokens: 0,
+                estimate_usd: None,
+                confirmed: false,
+            };
+            (record, note)
+        }
+        None => {
+            // As in a chat that delegates, None waits for every task.
+            if let Some(why) = &ctl.recoverable {
+                return Ok(Some(format!("It holds for this chat only, as {why}")));
+            }
+            let record = LogEvent::RoleDisabled {
+                role,
+                from,
+                unavailable: false,
+            };
+            let note = "A resume of this session now starts without a sidekick.";
+            (record, note.into())
+        }
+    };
+    ctl.store
+        .append(&ctl.lock, &record)
+        .map_err(|e| format!("writing the choice to the session log failed: {e}"))?;
+    ctl.last_sidekick = chosen(ctl.sidekick());
+    Ok(Some(note))
+}
+
 /// Leaves the chat without a sidekick, where no task is unfinished.
 pub(crate) fn use_no_sidekick(app: &mut App) -> Result<Made, String> {
-    let ctl = app.ctl.as_ref().ok_or("the session has not started")?;
+    let ctl = app.ctl.as_mut().ok_or("the session has not started")?;
     let sup = ctl.sup.clone().ok_or("the session does not delegate")?;
     // A task may have started since the check.
     sup.choose_no_sidekick()
         .map_err(|no| ctl.unfinished_tasks().unwrap_or_else(|| no.to_string()))?;
+    ctl.last_sidekick = chosen(None);
     app.plan_prompt.sidekick_moved(false);
     app.status.delegating = sup.accepting_tasks();
     app.transcript.aside_note(
@@ -333,7 +397,7 @@ pub(crate) fn use_sidekick(
     picked: Option<Effort>,
     confirmed: bool,
 ) -> Result<Made, String> {
-    let ctl = app.ctl.as_ref().ok_or("the session has not started")?;
+    let ctl = app.ctl.as_mut().ok_or("the session has not started")?;
     let sup = ctl.sup.clone().ok_or("the session does not delegate")?;
     let was = sup.sidekick_effort();
     let pair = (ctl.pair)(&pick.lead, &pick.model);
@@ -350,6 +414,7 @@ pub(crate) fn use_sidekick(
         confirmed,
     };
     let Changed { tasks, stopped } = sup.change_sidekick(change).map_err(|no| no.to_string())?;
+    ctl.last_sidekick = chosen(Some(pick.model.clone()));
     app.plan_prompt.sidekick_moved(pick.access == Access::Plan);
     app.status.delegating = sup.accepting_tasks();
     if let Some(why) = stopped {

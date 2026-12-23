@@ -374,7 +374,11 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
             ..plain_row(Choice::None, "None", why, false)
         },
     });
-    Column::new(rows, now, pick)
+    Column {
+        // Enter then records it, for a resume.
+        again: pick == Some(&now) && !ctl.sidekick_kept(),
+        ..Column::new(rows, now, pick)
+    }
 }
 
 fn plain_row(choice: Choice, name: &str, detail: String, usable: bool) -> Row {
@@ -597,6 +601,8 @@ fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
 pub(crate) struct RoleChanges {
     pub(crate) lead: Option<ModelRef>,
     pub(crate) sidekick: Option<SidekickTo>,
+    /// The sidekick in use was picked, which changes at most what a resume starts on.
+    pub(crate) keep: bool,
     pub(crate) critic: Option<CriticChange>,
     /// Never asked about by itself. An answer that changes a model sets it too.
     pub(crate) effort: Option<Effort>,
@@ -793,6 +799,8 @@ impl Warning {
             sidekick,
             critic,
             effort,
+            // It changes nothing in this chat.
+            keep: _,
         } = &self.changes;
         let roles = [
             lead.is_some(),
