@@ -140,7 +140,9 @@ fn only_updates_after_the_latest_compaction_count_against_refresh_on_resume() {
     let can_list = |history: &crate::skill_history::SkillHistory| {
         let mut index = SkillIndex::new(Some(11_000), BTreeMap::new());
         history.charge_changes(&mut index);
-        index.changes(&SkillRows::new(), &additions).is_some()
+        index
+            .changes(&SkillRows::new(), &additions, false)
+            .is_some()
     };
     history.record(1, SkillPlacement::Changes, old.clone());
     assert!(!can_list(&history));

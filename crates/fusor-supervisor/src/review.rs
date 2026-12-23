@@ -455,6 +455,12 @@ impl Supervisor {
         let (note, tip) = self
             .task_base(private || briefs.iter().any(|b| b.kind == TaskKind::Edit))
             .await?;
+        for b in &briefs {
+            let tip = tip.as_ref();
+            self.check_skills(b, tip.filter(|_| private || b.kind == TaskKind::Edit))
+                .await
+                .map_err(|e| format!("TaskReview {name} refused: {e}"))?;
+        }
         let ids = {
             let mut st = lock(&self.state);
             self.delegation_refusal(&st)
@@ -536,6 +542,9 @@ impl Supervisor {
             .await
             .map_err(|r| format!("TaskReview rebrief refused: {r}"))?;
         let (note, tip) = self.task_base(private).await?;
+        self.check_skills(&brief, tip.as_ref())
+            .await
+            .map_err(|e| format!("TaskReview rebrief refused: {e}"))?;
         // A merge of the task past its `MergeIntent` finishes first, and the task is then no
         // longer restartable; one before it stops once the task is cancelled (Task 17).
         let new = self

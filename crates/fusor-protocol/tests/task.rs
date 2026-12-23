@@ -552,3 +552,28 @@ fn skip_critic_is_an_optional_boolean_on_the_brief() {
     raw["skip_critic"] = json!("yes");
     assert!(parse_model_input::<TaskBrief>(raw).is_err());
 }
+
+#[test]
+fn skills_are_an_optional_list_on_the_brief() {
+    let mut raw = valid_brief();
+    let old = parse_model_input::<TaskBrief>(raw.clone()).unwrap();
+    assert!(old.skills.is_empty());
+    // A claim without names reads and writes as it did.
+    assert!(serde_json::to_value(old).unwrap().get("skills").is_none());
+    let schema = brief_schema();
+    assert_eq!(schema["properties"]["skills"]["items"]["type"], "string");
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("skills"))
+    );
+    raw["skills"] = json!(["release", "review:links"]);
+    let named = parse_model_input::<TaskBrief>(raw.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(named).unwrap()["skills"],
+        raw["skills"]
+    );
+    raw["skills"] = json!("release");
+    assert!(parse_model_input::<TaskBrief>(raw).is_err());
+}

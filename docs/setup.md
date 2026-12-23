@@ -212,6 +212,30 @@ To turn this off for yourself, set `"extensions": {"skillShell": false}` in
 `~/.fusor/settings.json`. `disableSkillShellExecution` in Claude Code settings
 does the same. Fusor then refuses files that need it and says which setting did.
 
+### Skills in a task
+
+The lead can name the skills and commands a sidekick or scout needs in the task's
+brief. "Have the sidekick use the release skill" is enough. A name that does not
+exist, is off or is kept for you is refused before the task starts. The sidekick
+sees a short list of those, and of the skills whose `paths` match the brief's
+files, and nothing else. It loads one only when it needs it. If a named one is gone
+when the task starts or tries again, the sidekick is told and says so in its report.
+
+The permission rules above hold there too. Without an allow rule for `Skill` you
+get a question from the task, and with `-p` the skill is refused. Its limits on
+tools last until that attempt ends.
+
+A task that edits works in a private copy, so it uses the project's skills as they
+were in that copy when it started. A skill that Git ignores, or that is a link, is not
+in it. A live scout reads them from your folder. Your own skills work in both. A skill
+added after the session started waits until you press `r` in `/extensions`, as for the
+lead, or until a resume restarts the task.
+
+[Shell substitutions](#shell-substitutions) run in the private copy, and the files
+they change are part of the task's diff. An approval you gave in the chat covers a
+task as long as the text of the file is the same. Scouts and queries run none,
+so a skill or command that needs one is not offered to them, and naming it is refused.
+
 ## Signing in with ChatGPT
 
 Choose **Continue with ChatGPT** or run `fusor login` separately.

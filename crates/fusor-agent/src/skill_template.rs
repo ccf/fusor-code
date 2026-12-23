@@ -342,6 +342,11 @@ fn are_arguments(command: &str, n: usize) -> bool {
     })
 }
 
+/// Whether the body needs a shell command.
+pub(crate) fn has_command(template: &str) -> bool {
+    parts(template).is_ok_and(|parts| parts.iter().any(|p| matches!(p, Part::Command(_))))
+}
+
 pub(crate) fn expand(
     template: &str,
     arguments: &str,

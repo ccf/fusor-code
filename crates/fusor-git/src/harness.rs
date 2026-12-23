@@ -895,6 +895,62 @@ impl HarnessRepo {
         Ok(self.git.run(&args, None)?.stdout)
     }
 
+    /// The sizes in bytes of the blobs `shas`, in their order, from one process and without
+    /// reading them (`cat-file --batch-check`).
+    pub fn blob_sizes(&self, shas: &[&GitSha]) -> Result<Vec<u64>, GitError> {
+        let mut names = String::new();
+        for sha in shas {
+            names.push_str(sha.as_str());
+            names.push('\n');
+        }
+        let args = ["cat-file", "--batch-check"].map(OsStr::new);
+        let out = self.git.run(&args, Some(names.as_bytes()))?.stdout;
+        let text = String::from_utf8_lossy(&out);
+        let mut lines = text.lines();
+        let sizes = shas.iter().map(|sha| {
+            // `<sha> blob <size>`
+            let line = lines.next().unwrap_or_default();
+            line.strip_prefix(sha.as_str())
+                .and_then(|l| l.strip_prefix(" blob ")?.parse().ok())
+                .ok_or_else(|| GitError::Output {
+                    argv: vec!["cat-file --batch-check".into()],
+                    detail: format!("no blob {}", sha.as_str()),
+                })
+        });
+        sizes.collect()
+    }
+
+    /// The contents of `shas`, in their order, from one process (`cat-file --batch`). It holds
+    /// them all in memory, so check [`Self::blob_sizes`] first.
+    pub fn read_blobs(&self, shas: &[&GitSha]) -> Result<Vec<Vec<u8>>, GitError> {
+        let mut names = String::new();
+        for sha in shas {
+            names.push_str(sha.as_str());
+            names.push('\n');
+        }
+        let args = ["cat-file", "--batch"].map(OsStr::new);
+        let out = self.git.run(&args, Some(names.as_bytes()))?.stdout;
+        let mut rest = out.as_slice();
+        let mut blobs = Vec::with_capacity(shas.len());
+        for sha in shas {
+            // `<sha> blob <size>`, the content and a newline.
+            let blob = (|| {
+                let end = rest.iter().position(|b| *b == b'\n')?;
+                let header = std::str::from_utf8(&rest[..end]).ok()?;
+                let size = header.strip_prefix(sha.as_str())?.strip_prefix(" blob ")?;
+                let size: usize = size.parse().ok()?;
+                let blob = rest.get(end + 1..)?.get(..size)?;
+                rest = rest.get(end + 1 + size..)?.strip_prefix(b"\n")?;
+                Some(blob.to_vec())
+            })();
+            blobs.push(blob.ok_or_else(|| GitError::Output {
+                argv: vec!["cat-file --batch".into()],
+                detail: format!("no blob {}", sha.as_str()),
+            })?);
+        }
+        Ok(blobs)
+    }
+
     /// The size in bytes of the blob `sha`, without reading it (`cat-file -s`).
     pub fn blob_size(&self, sha: &GitSha) -> Result<u64, GitError> {
         let args = [

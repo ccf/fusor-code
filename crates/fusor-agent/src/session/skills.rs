@@ -1,12 +1,14 @@
-//! The lead's one fixed operation. Resolution does no body or supporting-file I/O.
-//! Both the operation and the selected file must pass the live policy before use.
+//! The one fixed operation, for the lead and for a task with a list. Resolution does no
+//! body or supporting-file I/O. Both the operation and the selected file must pass the
+//! live policy before use.
 
 use super::skill_shell::{Stopped, starts_request};
 use super::*;
 use crate::changes::TYPED_PREFIX;
 use crate::extensions::{Extensions, safe, typed_command};
 use crate::skill_index::{SkillIndex, SkillRows, insert_listing};
-use crate::tag_escaped;
+use crate::task_skills::reads;
+use crate::{SharedSkills, TaskSkills, tag_escaped};
 use fusor_config::skills::{Skill, SkillCatalog, SkillPin};
 use fusor_config::{RuleOrigin, Scope};
 use fusor_policy::Rule;
@@ -244,13 +246,20 @@ impl Limits {
     }
 }
 
-pub(super) struct LeadSkills {
+pub(super) struct SessionSkills {
     pub(super) shared: Extensions,
     pub(super) index: SkillIndex,
     rows: SkillRows,
     dirty: bool,
     limits: Limits,
     pub(super) nonces: Arc<Nonces>,
+    /// Set for a task, whose first message takes the list. What it names never changes.
+    task: Option<TaskList>,
+}
+
+struct TaskList {
+    listing: Option<String>,
+    text_only: bool,
 }
 
 /// Whether the wait for `why` goes on once messages of the person were refused and `kept` is
@@ -270,9 +279,9 @@ fn rows(catalog: &SkillCatalog, scanner: &Scanner) -> SkillRows {
         .collect()
 }
 
-impl LeadSkills {
+impl SessionSkills {
     pub(super) fn new(
-        catalog: SkillCatalog,
+        shared: SharedSkills,
         fs: Arc<dyn ReadFs + Send + Sync>,
         scanner: &Arc<Scanner>,
         window: Option<u64>,
@@ -280,6 +289,7 @@ impl LeadSkills {
         nonces: Arc<Nonces>,
         uses: Option<BTreeMap<String, u64>>,
     ) -> Self {
+        let catalog = shared.catalog();
         let rows = rows(&catalog, scanner);
         // A later path match or refresh can overflow even when the launch listing fits.
         let uses = uses.unwrap_or_else(|| {
@@ -289,21 +299,66 @@ impl LeadSkills {
                 BTreeMap::new()
             }
         });
+        drop(catalog);
         Self {
-            shared: Extensions::new(catalog, fs, scanner.clone()),
+            shared: Extensions::new(shared, fs, scanner.clone()),
             index: SkillIndex::new(window, uses),
             rows,
             dirty: true,
             limits: Limits::default(),
             nonces,
+            task: None,
         }
+    }
+
+    /// `None` when the task has nothing to load, so that its requests stay as they were.
+    pub(super) fn for_task(
+        task: TaskSkills,
+        scanner: &Arc<Scanner>,
+        window: Option<u64>,
+        store: &SessionStore,
+        nonces: Arc<Nonces>,
+    ) -> Option<Self> {
+        let rows = rows(&task.catalog, scanner);
+        if rows.is_empty() {
+            return None;
+        }
+        // The lead chose the named ones for this task, so they are the last to go.
+        let mut uses = store.skill_usage(task.catalog.live_root());
+        uses.extend(task.named.into_iter().map(|name| (name, u64::MAX)));
+        let index = SkillIndex::for_task(window, uses);
+        Some(Self {
+            task: Some(TaskList {
+                listing: index.task(&rows),
+                text_only: task.text_only,
+            }),
+            shared: Extensions::new(task.catalog.into(), task.fs, scanner.clone()),
+            index,
+            rows,
+            // The brief and the base say what it can use, and no task's session is resumed.
+            dirty: false,
+            limits: Limits::default(),
+            nonces,
+        })
     }
 
     pub(super) fn append_prefix(&self, system: &mut Vec<SystemBlock>, specs: &mut Vec<ToolSpec>) {
         specs.push(spec());
-        if let Some(text) = self.index.launch(&self.rows) {
+        if self.task.is_none()
+            && let Some(text) = self.index.launch(&self.rows)
+        {
             insert_listing(system, SystemBlock { text, cache: true });
         }
+    }
+
+    /// The block that follows a brief.
+    pub(super) fn take_listing(&mut self) -> Option<String> {
+        self.task.as_mut()?.listing.take()
+    }
+
+    /// A query or scout runs no command of a skill.
+    pub(super) fn text_only(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.text_only)
     }
 
     /// Say what the lead knows, from the listing it was sent and the changes since.
@@ -417,7 +472,8 @@ impl Session {
     }
 
     pub(super) fn discover_skills(&mut self, path: &Path) {
-        if let Some(skills) = &mut self.skills {
+        // A task keeps the list its brief gave it.
+        if let Some(skills) = self.skills.as_mut().filter(|s| s.task.is_none()) {
             skills.shared.catalog().touch(self.fs.as_ref(), path);
             self.update_skill_rows();
         }
@@ -429,7 +485,9 @@ impl Session {
         };
         skills.dirty = true;
         let next = rows(&skills.shared.catalog(), &self.scanner);
-        let changes = skills.index.changes(&skills.rows, &next);
+        // The tools say so themselves if the session began with skills.
+        let hint = self.tools.get("Delegate").is_some() && !skills.shared.in_briefs();
+        let changes = skills.index.changes(&skills.rows, &next, hint);
         skills.rows = next;
         skills.publish(changes.as_deref().into_iter());
         if let Some(body) = changes {
@@ -438,10 +496,12 @@ impl Session {
     }
 
     pub(super) fn restrict_skill(&self, tool: &str, decision: Decision) -> Decision {
-        if self
-            .skills
-            .as_ref()
-            .is_some_and(|s| !s.limits.permits(tool))
+        // A sidekick has to be able to finish.
+        if self.cfg.final_tool != Some(tool)
+            && self
+                .skills
+                .as_ref()
+                .is_some_and(|s| !s.limits.permits(tool))
         {
             return Decision::Deny {
                 reason: format!("an active skill excludes {tool} for this request"),
@@ -478,7 +538,7 @@ impl Session {
     pub(super) fn resolve_skill(&self, input: &Value, typed: bool) -> Result<Resolved, String> {
         let skills = self.skills.as_ref().ok_or("skills unavailable")?;
         let operation = Operation::parse(input)?;
-        let fs = self.fs.as_ref();
+        let fs = &*skills.shared.fs();
         let catalog = &*skills.shared.catalog();
         let mut found = None;
         let (name, path) = match &operation {
@@ -555,7 +615,7 @@ impl Session {
         let read = self.restrict_skill(
             "Read",
             evaluate(
-                policy,
+                &reads(policy, path),
                 &ToolCall {
                     tool: "Read",
                     cwd,
@@ -635,7 +695,7 @@ impl Session {
         let Some(skills) = &mut self.skills else {
             return done(ToolOutput::error("skills unavailable"));
         };
-        let fs = self.fs.as_ref();
+        let fs = &*skills.shared.fs();
         let shared = skills.shared.clone();
         let catalog = shared.catalog();
         // The person may have disabled the entry while an approval was pending.
@@ -769,7 +829,9 @@ impl Session {
         text: &str,
         starts: bool,
     ) -> Result<Typed, StoreError> {
-        let (Some((name, arguments)), Some(skills)) = (typed_command(text), &self.skills) else {
+        // A lead wrote a task's messages.
+        let skills = self.skills.as_ref().filter(|s| s.task.is_none());
+        let (Some((name, arguments)), Some(skills)) = (typed_command(text), skills) else {
             return Ok(Typed::Message);
         };
         let refused = |why: &str| Ok(Typed::Refused(format!("/{name}: {why}")));

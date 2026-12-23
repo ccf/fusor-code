@@ -1196,6 +1196,9 @@ fn typed_operations_work_end_to_end() {
     let blob = h.hash_blob(b"bytes\n").unwrap();
     assert_eq!(h.read_blob(&blob).unwrap(), b"bytes\n");
     assert_eq!(h.blob_size(&blob).unwrap(), 6);
+    let empty = h.hash_blob(b"").unwrap();
+    assert_eq!(h.blob_sizes(&[&blob, &empty]).unwrap(), [6, 0]);
+    assert!(h.blob_sizes(&[&blob, &base]).is_err());
 
     // ls_tree_paths: only the named paths, taken literally; none named lists nothing.
     let named = h

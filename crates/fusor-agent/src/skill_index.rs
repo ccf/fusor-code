@@ -12,6 +12,9 @@ pub(crate) type SkillRows = BTreeMap<String, String>;
 type Uses = BTreeMap<String, u64>;
 
 pub(crate) const LAUNCH_TAG: &str = "<skills>\n";
+const TASK_OPEN: &str = "<skills>\nLoad one with Skill if it fits your task.\n";
+/// For a lead whose tools do not describe the field, because it began without skills.
+pub(crate) const BRIEF_HINT: &str = "A task's brief can name the new ones in `skills`.\n";
 const MAX_TOKENS: u64 = 2_000;
 
 /// Move the breakpoint past the listing, leaving volatile notes in the suffix.
@@ -55,6 +58,14 @@ impl SkillIndex {
         }
     }
 
+    /// For a sidekick or scout, whose list is short and comes with its brief.
+    pub(crate) fn for_task(window: Option<u64>, uses: Uses) -> Self {
+        let mut index = Self::new(window, uses);
+        index.budget /= 4;
+        index.remaining = index.budget;
+        index
+    }
+
     /// Frozen for this session, including after a resume.
     pub(crate) fn uses(&self) -> &Uses {
         &self.uses
@@ -68,7 +79,21 @@ impl SkillIndex {
         self.render(rows, Frame::Launch, self.budget)
     }
 
-    pub(crate) fn changes(&mut self, before: &SkillRows, after: &SkillRows) -> Option<String> {
+    pub(crate) fn task(&self, rows: &SkillRows) -> Option<String> {
+        let rows = rows
+            .iter()
+            .map(|(name, desc)| Row::new(name, Some(desc)))
+            .collect();
+        self.render(rows, Frame::Task, self.budget)
+    }
+
+    /// `hint`: say with new entries that a brief can name them.
+    pub(crate) fn changes(
+        &mut self,
+        before: &SkillRows,
+        after: &SkillRows,
+        hint: bool,
+    ) -> Option<String> {
         let mut changes = BTreeMap::new();
         for (name, desc) in after {
             if before
@@ -83,11 +108,12 @@ impl SkillIndex {
                 changes.insert(name, None);
             }
         }
+        let hint = hint && changes.values().any(Option::is_some);
         let rows = changes
             .into_iter()
             .map(|(name, desc)| Row::new(name, desc))
             .collect();
-        let text = self.render(rows, Frame::Changes, self.remaining)?;
+        let text = self.render(rows, Frame::Changes { hint }, self.remaining)?;
         self.charge(&text);
         Some(text)
     }
@@ -154,7 +180,7 @@ impl SkillIndex {
             }
         }
         let (open, close) = frame.tags();
-        let mut result = open.to_owned();
+        let mut result = open;
         for row in rows.into_iter().filter(|r| !r.title.is_empty()) {
             result.push_str(&row.title);
             result.push_str(&row.description);
@@ -217,16 +243,22 @@ pub(crate) fn encoded(text: &str) -> usize {
 #[derive(Clone, Copy)]
 enum Frame<'a> {
     Launch,
-    Changes,
+    Task,
+    Changes { hint: bool },
     Search(&'a str),
 }
 
 impl Frame<'_> {
-    fn tags(self) -> (&'static str, &'static str) {
+    /// What comes before and after the rows.
+    fn tags(self) -> (String, &'static str) {
         match self {
-            Self::Launch => (LAUNCH_TAG, "</skills>"),
-            Self::Changes => ("<skill_changes>\n", "</skill_changes>"),
-            Self::Search(_) => ("", ""),
+            Self::Launch => (LAUNCH_TAG.into(), "</skills>"),
+            Self::Task => (TASK_OPEN.into(), "</skills>"),
+            Self::Changes { hint } => {
+                let hint = if hint { BRIEF_HINT } else { "" };
+                (format!("<skill_changes>\n{hint}"), "</skill_changes>")
+            }
+            Self::Search(_) => (String::new(), ""),
         }
     }
 
@@ -239,7 +271,7 @@ impl Frame<'_> {
                 // Include the separator before the last block.
                 1 + size::prefix_len(&[frame], &[]) - size::prefix_len(&[], &[])
             }
-            Self::Changes => message_bytes(&text),
+            Self::Task | Self::Changes { .. } => message_bytes(&text),
             Self::Search(_) => 0,
         }
     }
@@ -278,7 +310,7 @@ mod tests {
         let after = rows(&[("docs", "Read. New instructions."), ("zh", "清单。细节。")]);
         let mut index = SkillIndex::new(None, Uses::new());
         assert_eq!(index.launch(&before), index.launch(&after));
-        assert_eq!(index.changes(&before, &after), None);
+        assert_eq!(index.changes(&before, &after, false), None);
         assert!(index.search(&after, "new").contains("docs"));
     }
 
@@ -367,18 +399,24 @@ mod tests {
         let before = rows(&[("a", "same"), ("b", "old"), ("c", "gone")]);
         let after = rows(&[("a", "same"), ("b", "new"), ("d", "added")]);
         let frozen = index.launch(&before);
-        assert_eq!(index.changes(&before, &before), None);
-        let delta = index.changes(&before, &after).unwrap();
+        assert_eq!(index.changes(&before, &before, false), None);
+        let delta = index.changes(&before, &after, false).unwrap();
         assert!(!delta.contains("same") && !delta.contains("old"));
         assert!(delta.contains("b: new") && delta.contains("- c") && delta.contains("d: added"));
         assert!(change_cost(&delta) <= 50);
-        assert!(index.changes(&after, &before).is_none());
+        assert!(index.changes(&after, &before, false).is_none());
         assert_eq!(index.launch(&before), frozen);
         index.reset();
         index.charge(&delta);
-        assert!(index.changes(&after, &before).is_none());
+        assert!(index.changes(&after, &before, false).is_none());
         index.reset();
-        assert_eq!(index.changes(&before, &after), Some(delta));
+        assert_eq!(index.changes(&before, &after, false), Some(delta));
+        let mut index = SkillIndex::new(None, BTreeMap::new());
+        let told = index.changes(&before, &after, true).unwrap();
+        assert!(told.starts_with(&format!("<skill_changes>\n{BRIEF_HINT}")));
+        // Nothing new to name.
+        let gone = index.changes(&before, &rows(&[("a", "same")]), true);
+        assert!(!gone.unwrap().contains(BRIEF_HINT));
     }
 
     #[test]

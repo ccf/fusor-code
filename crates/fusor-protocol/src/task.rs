@@ -218,6 +218,9 @@ pub struct TaskBrief {
     /// Added by the lead on a retry.
     #[serde(default)]
     pub hints: Vec<String>,
+    /// Skills or commands the task needs, by name. It sees only these and those for its files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
 }
 
 /// A command whose success shows an Edit task is done.

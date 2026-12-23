@@ -392,13 +392,26 @@ pub struct Listed<'a> {
     pub skill: Option<&'a Skill>,
 }
 
-type HeaderCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+pub type HeaderCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// What a task asks of the session's skills and commands.
+pub struct TaskView<'a> {
+    /// The task's folder and project. The home folders are the session's.
+    pub paths: ConfigPaths,
+    pub can_read: HeaderCheck,
+    /// The names in its brief.
+    pub names: &'a [String],
+    /// The files in its brief, in order.
+    pub files: &'a [PathBuf],
+}
 
 /// A session's discovered declarations. New entries in an already visited
 /// directory wait for an explicit refresh.
 #[derive(Clone)]
 pub struct SkillCatalog {
     paths: ConfigPaths,
+    /// The session's own paths. A task can work in a copy of the project.
+    live: ConfigPaths,
     trusted: bool,
     project: Option<Shut>,
     can_read: HeaderCheck,
@@ -413,8 +426,10 @@ pub struct SkillCatalog {
     unavailable: bool,
     /// The setting that turned shell substitutions off at launch.
     shell_off: Option<&'static str>,
-    /// Names that a restored session does not list, until a refresh.
+    /// Names of files that the session has not taken up, until a refresh.
     added: BTreeSet<String>,
+    /// For a task, the only commands to read. A command is never offered for its files.
+    wanted: Option<BTreeSet<String>>,
 }
 
 impl SkillCatalog {
@@ -427,6 +442,7 @@ impl SkillCatalog {
     ) -> Self {
         let mut catalog = Self {
             paths: paths.clone(),
+            live: paths.clone(),
             trusted: trust == TrustState::Trusted,
             project: Shut::new(paths, fs),
             can_read,
@@ -441,9 +457,143 @@ impl SkillCatalog {
             unavailable: false,
             shell_off: settings.skill_shell_off(),
             added: BTreeSet::new(),
+            wanted: None,
         };
-        catalog.load(fs, Some(&settings.value));
+        catalog.load(fs, disabled_names(&settings.value));
         catalog
+    }
+
+    /// The entries one task can use, and why each other name in its brief cannot be one:
+    /// those the brief names, and the skills whose `paths` match its files. Trust and
+    /// switches are this session's as they are now. The files are read afresh, through `fs`
+    /// at the task's paths. One that is new since the session looked in its folder waits for
+    /// a refresh here too.
+    pub fn for_task(&self, fs: &dyn ReadFs, view: TaskView) -> (Self, Vec<(String, String)>) {
+        let mut task = Self {
+            paths: view.paths,
+            live: self.live.clone(),
+            trusted: self.trusted,
+            // A checkout's files are no more the person's own for being read from a copy.
+            project: self.project.clone(),
+            can_read: view.can_read,
+            visited: BTreeSet::new(),
+            touched: Vec::new(),
+            current: None,
+            candidates: Vec::new(),
+            winners: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            conflicts: 0,
+            disabled: BTreeSet::new(),
+            unavailable: false,
+            shell_off: self.shell_off,
+            added: BTreeSet::new(),
+            wanted: Some(view.names.iter().cloned().collect()),
+        };
+        task.load(fs, self.disabled_names(fs));
+        let root = task.paths.project_root.clone();
+        let files = view.files.iter().map(|file| {
+            let file = file.strip_prefix(&self.live.project_root).unwrap_or(file);
+            normalize(&root.join(file))
+        });
+        let mut places: Vec<_> = files.filter(|p| same_project(fs, &root, p)).collect();
+        if task.trusted {
+            for place in &places {
+                let dir = if fs.is_dir(place) {
+                    Some(place.as_path())
+                } else {
+                    place.parent()
+                };
+                if let Some(dir) = dir {
+                    task.walk(fs, dir);
+                }
+            }
+        }
+        task.drop_new(self);
+        let mut chosen = BTreeMap::new();
+        for place in &places {
+            for (i, c) in task.candidates.iter().enumerate() {
+                if c.filter.is_some()
+                    && c.applies(Some(place))
+                    && c.skill.as_ref().is_some_and(|s| s.model_invocable)
+                    && task.best(&c.name, &|c| c.applies(Some(place))) == Some(i)
+                {
+                    chosen.entry(c.name.clone()).or_insert(i);
+                }
+            }
+        }
+        // The folder a task starts in comes after the files it is for.
+        places.push(task.paths.cwd.clone());
+        let mut refused = Vec::new();
+        for name in view.names {
+            match task.named(name, &places) {
+                Ok(i) => {
+                    chosen.insert(name.clone(), i);
+                }
+                Err(why) => refused.push((name.clone(), why)),
+            }
+        }
+        let all = std::mem::take(&mut task.candidates);
+        task.winners.clear();
+        for (at, (name, i)) in chosen.into_iter().enumerate() {
+            task.candidates.push(all[i].clone());
+            task.winners.insert(name, at);
+        }
+        task.diagnostics.clear();
+        task.conflicts = 0;
+        (task, refused)
+    }
+
+    /// Leave out the files that `session` would have found where it looked, and did not.
+    fn drop_new(&mut self, session: &Self) {
+        let (root, live) = (&self.paths.project_root, &session.live.project_root);
+        let at = |p: &Path| p.strip_prefix(root).map_or(p.to_owned(), |r| live.join(r));
+        let known: BTreeSet<_> = session.candidates.iter().map(|c| &c.source).collect();
+        let (kept, new) = std::mem::take(&mut self.candidates)
+            .into_iter()
+            .partition::<Vec<_>, _>(|c| {
+                known.contains(&at(&c.source))
+                    || (c.scope.is_repo() && !session.visited.contains(&at(&c.base)))
+            });
+        self.candidates = kept;
+        self.added = new.into_iter().map(|c| c.name).collect();
+    }
+
+    /// Take an entry away from a task.
+    pub fn withhold(&mut self, name: &str) {
+        if let Some(i) = self.winners.remove(name) {
+            self.candidates[i].skill = None;
+        }
+    }
+
+    /// The definition that a brief's `name` means: the nearest to the first of `places`
+    /// where it applies, else one whose `paths` match none of them.
+    fn named(&self, name: &str, places: &[PathBuf]) -> Result<usize, String> {
+        let first = |fits: &dyn Fn(&Candidate, &Path) -> bool| {
+            places
+                .iter()
+                .find_map(|p| self.best(name, &|c| fits(c, p.as_path())))
+        };
+        let found = first(&|c, p| c.applies(Some(p))).or_else(|| first(&|c, p| c.covers(Some(p))));
+        let Some(i) = found else {
+            return Err(if RESERVED.contains(&name) {
+                "it is a built-in chat command".into()
+            } else if self.candidates.iter().any(|c| c.name == name) {
+                "two files define it at the same level".into()
+            } else if self.added.contains(name) {
+                self.added_since(name)
+            } else {
+                "nothing at the project root or beside the brief's files has that name".into()
+            });
+        };
+        let c = &self.candidates[i];
+        match &c.skill {
+            None => Err(self.why_not(c)),
+            Some(s) if !s.model_invocable => Err(format!(
+                "only the person can use this {}, its file says disable-model-invocation: true",
+                s.kind.name()
+            )),
+            Some(_) => Ok(i),
+        }
     }
 
     pub fn paths(&self) -> &ConfigPaths {
@@ -474,6 +624,21 @@ impl SkillCatalog {
 
     pub fn eligible(&self) -> impl Iterator<Item = &Skill> {
         self.all().filter(|s| s.model_invocable)
+    }
+
+    /// The session's project, which a task can have a copy of.
+    pub fn live_root(&self) -> &Path {
+        &self.live.project_root
+    }
+
+    /// [`Skill::shell_approval`] under the names of the session's own project. A task's copy
+    /// with the same text shares the approval, and one with other text needs its own.
+    pub fn shell_approval(&self, skill: &Skill, body: &str, command: &str) -> Option<String> {
+        let mut skill = skill.clone();
+        if let Ok(file) = skill.source.strip_prefix(&self.paths.project_root) {
+            skill.source = self.live.project_root.join(file);
+        }
+        skill.shell_approval(&self.live.project_root, body, command)
     }
 
     /// Include discovered skills whose path filters do not yet match.
@@ -538,26 +703,34 @@ impl SkillCatalog {
         }
         let current = self.current.as_deref();
         let cwd = Some(self.paths.cwd.as_path());
-        let best = |fits: &dyn Fn(&Candidate) -> bool| {
-            let found = self.candidates.iter().enumerate();
-            let mut best: Option<(usize, bool)> = None;
-            for (i, c) in found.filter(|(_, c)| c.name == name && fits(c)) {
-                best = match best {
-                    Some((b, _)) if self.candidates[b].rank() < c.rank() => best,
-                    Some((b, _)) if self.candidates[b].rank() == c.rank() => Some((b, true)),
-                    _ => Some((i, false)),
-                };
-            }
-            best.filter(|(_, tied)| !tied).map(|(i, _)| i)
-        };
-        best(&|c| c.applies(cwd))
-            .or_else(|| best(&|c| c.covers(current)))
-            .or_else(|| best(&|c| c.covers(cwd)))
+        self.best(name, &|c| c.applies(cwd))
+            .or_else(|| self.best(name, &|c| c.covers(current)))
+            .or_else(|| self.best(name, &|c| c.covers(cwd)))
+    }
+
+    /// The first in precedence of those with this name that fit, unless two tie.
+    fn best(&self, name: &str, fits: &dyn Fn(&Candidate) -> bool) -> Option<usize> {
+        let found = self.candidates.iter().enumerate();
+        let mut best: Option<(usize, bool)> = None;
+        for (i, c) in found.filter(|(_, c)| c.name == name && fits(c)) {
+            best = match best {
+                Some((b, _)) if self.candidates[b].rank() < c.rank() => best,
+                Some((b, _)) if self.candidates[b].rank() == c.rank() => Some((b, true)),
+                _ => Some((i, false)),
+            };
+        }
+        best.filter(|(_, tied)| !tied).map(|(i, _)| i)
     }
 
     fn added_since(&self, name: &str) -> String {
         if self.disabled.contains(name) {
             return "it is turned off".into();
+        }
+        // A task's own copy can hold a file that was never in the session's folder.
+        if self.paths.project_root != self.live.project_root {
+            return "the session's folder did not have it at the start. If it is there now, press r \
+                    in /extensions in a chat and send a message there, or start a new session"
+                .into();
         }
         "it was added after this session started. Press r in /extensions in a chat and \
          send a message there to use it, or start a new session"
@@ -645,7 +818,7 @@ impl SkillCatalog {
         if self.unavailable {
             return None;
         }
-        let mut names = disabled_names(&personal_settings(fs, &self.paths)?)?;
+        let mut names = disabled_names(&personal_settings(fs, &self.live)?)?;
         names.extend(self.disabled.iter().cloned());
         Some(names)
     }
@@ -654,21 +827,21 @@ impl SkillCatalog {
     /// personal switch counts as soon as it is saved.
     pub fn shell_off(&self, fs: &dyn ReadFs) -> Option<&'static str> {
         self.shell_off.or_else(|| {
-            personal_settings(fs, &self.paths)
+            personal_settings(fs, &self.live)
                 .is_none_or(|s| !shell_switch(&s))
                 .then_some(SKILL_SHELL_OFF)
         })
     }
 
     pub fn refresh(&mut self, fs: &dyn ReadFs) {
-        let settings = personal_settings(fs, &self.paths);
-        self.load(fs, settings.as_ref());
+        let settings = personal_settings(fs, &self.live);
+        self.load(fs, settings.as_ref().and_then(disabled_names));
     }
 
     /// Take up personal switches that changed, reading only the entries they name. New
     /// and changed files still wait for a refresh.
     pub fn apply_switches(&mut self, fs: &dyn ReadFs) {
-        let names = personal_settings(fs, &self.paths).and_then(|s| disabled_names(&s));
+        let names = personal_settings(fs, &self.live).and_then(|s| disabled_names(&s));
         let Some(names) = names.filter(|_| !self.unavailable) else {
             return self.refresh(fs);
         };
@@ -848,15 +1021,15 @@ impl SkillCatalog {
         }
     }
 
-    fn load(&mut self, fs: &dyn ReadFs, settings: Option<&Value>) {
+    /// `off`: the names turned off, `None` when that cannot be told.
+    fn load(&mut self, fs: &dyn ReadFs, off: Option<BTreeSet<String>>) {
         let visited = std::mem::take(&mut self.visited);
         self.candidates.clear();
         self.added.clear();
         self.diagnostics.clear();
         self.conflicts = 0;
-        let names = settings.and_then(disabled_names);
-        self.unavailable = names.is_none();
-        self.disabled = names.unwrap_or_default();
+        self.unavailable = off.is_none();
+        self.disabled = off.unwrap_or_default();
         if self.unavailable {
             self.diagnostics.push((
                 self.paths.fusor_dir.join("settings.json"),
@@ -1063,7 +1236,11 @@ impl SkillCatalog {
             filter: None,
             skill: None,
         };
-        self.examine(fs, &mut candidate);
+        // One that is not wanted keeps its place in precedence.
+        let wanted = (self.wanted.as_ref()).is_none_or(|w| kind == Kind::Skill || w.contains(name));
+        if wanted {
+            self.examine(fs, &mut candidate);
+        }
         self.candidates.push(candidate);
     }
 

@@ -20,6 +20,11 @@ Entries are written for people who use Fusor or script against it.
   rules. One from a project also needs your approval once and after each change
   to its file. If a command is refused or fails, nothing is sent. Set
   `extensions.skillShell` to `false` to turn this off.
+- The lead can name skills and commands in a task's brief. The sidekick or scout
+  sees a short list of those and of the skills whose `paths` match the brief's files,
+  and loads one when it needs it, with the same permission rules and questions.
+  A name it cannot use is refused before the task starts. Scouts and queries cannot
+  use one that needs a shell command.
 - `/extensions` lists skills and commands by source, with what is on, overridden
   or skipped and why. Turn one off or on for yourself, or press `r` to pick up new
   and changed files without a new session.
@@ -31,6 +36,8 @@ Entries are written for people who use Fusor or script against it.
   needs an allow rule for `Skill`. If it cannot run, Fusor exits 1 and sends
   nothing. These prompts used to go to the lead as text, as others that start
   with a slash still do.
+- The session store moves to schema 9 when this version opens it. Fusor 0.8.0 and
+  older refuse it from then on.
 - An unknown slash command in chat now suggests the nearest name.
 - `deny` and `ask` rules such as `Skill(skill:deploy)` and `Skill(deploy:*)` now
   cover that skill, also when the lead uses it. They used to match nothing.

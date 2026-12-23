@@ -467,7 +467,7 @@ fn older_snapshots_recover_nested_pins_only_within_the_current_repository() {
     let pkg = root.join("pkg");
     skill(&pkg, "nested", "Nested notes.");
     let (d, _) = setup_at(root, &pkg, None, TrustState::Trusted);
-    let catalog = d.session.unwrap().skills.unwrap();
+    let catalog = d.session.unwrap().skills.unwrap().catalog().clone();
     let snapshot = serde_json::to_vec(&json!({
         "trusted": true, "uses": {}, "pins": catalog.pins(), "touched": []
     }))
@@ -475,7 +475,7 @@ fn older_snapshots_recover_nested_pins_only_within_the_current_repository() {
     let fs = StdFs::new(&BTreeMap::new());
     let resume = || {
         let (d, _) = setup(root, None, TrustState::Trusted);
-        let mut c = d.session.unwrap().skills.unwrap();
+        let mut c = d.session.unwrap().skills.unwrap().catalog().clone();
         super::super::skills::restore(&mut c, &fs, &snapshot).unwrap();
         c
     };
