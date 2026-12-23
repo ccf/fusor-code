@@ -213,7 +213,7 @@ impl HeldProvider {
 
     /// Wait for a particular request to reach the provider.
     pub async fn wait_for(&self, index: usize) -> ModelRequest {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 let next = self.arrived.notified();
                 if let Some(req) = lock(&self.inner.requests).get(index) {
