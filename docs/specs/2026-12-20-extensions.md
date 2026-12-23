@@ -125,11 +125,12 @@ a command or server call to recover text.
 ## Skills and slash commands
 
 Read Markdown with YAML frontmatter. [Agent Skills][standard] requires a `name` matching
-the directory and a `description`. Accept space-separated `allowed-tools`. Show `license`,
-`compatibility` and `metadata` as information. For [Claude Code skills][skills] also accept
-missing fields. Use the directory name and first nonblank line as fallbacks. Fold
-`when_to_use` into the description. Skip the reserved `synced` and `anthropic-skills`
-directories. Reject malformed frontmatter so a lost restriction cannot enable a skill.
+the directory and a `description`. Accept `allowed-tools` as text or a list, with
+patterns. Show `license`, `compatibility` and `metadata` as information. For [Claude
+Code skills][skills] also accept missing fields. Use the directory name and first
+nonblank line as fallbacks. Fold `when_to_use` into the description. Skip the reserved
+`synced` and `anthropic-skills` directories. Reject malformed frontmatter so a lost
+restriction cannot enable a skill.
 
 Use [the same fields][skills] for a command except `name` and `paths`. Name it from
 the file, so `commands/review/links.md` gives `/review:links`. Map [inline plugin
@@ -141,7 +142,7 @@ commands][manifest] from `source` or `content`, `description`, `argumentHint`, `
 | `disable-model-invocation: true` | Exclude from the model's index and searches. Refuse model calls even by exact name |
 | `user-invocable: false` | Hide from the chat menu and refuse direct invocation. If both routes are closed, say so |
 | `argument-hint`, `arguments` | Show the hint in `/help` and completion. Bind argument names in declaration order |
-| `allowed-tools`, `disallowed-tools` | Intersect any list with the role's tools, then subtract exclusions. Neither field grants permission. Enforce all active limits on every call for the rest of the request or task, including the skill's own commands |
+| `allowed-tools`, `disallowed-tools` | The first lists allow rules that hold while the skill is in use, for the rest of the request or attempt and for the skill's own commands. Lists of several skills add up. Unlisted tools follow the ordinary rules. An entry that Fusor cannot use grants nothing and is named to the person. A skill turned off meanwhile grants nothing more. A recall of an earlier use grants only what the file lists then, and only if the model may use it. With `allowManagedPermissionRulesOnly` in managed settings only managed files grant anything. The second blocks what it lists in the same span |
 | `model`, `effort` | Keep the caller's choices so an inline skill cannot switch models or change spending |
 | `context: fork`, `agent`, `background` | Report an unused agent choice. Defer forks and background skills until they have a task brief and budget |
 | `hooks`, `shell` | Scope hooks to the invocation. Run only supported Bash substitutions. Reject other shells instead of guessing their meaning |
@@ -391,13 +392,15 @@ check to the actual expanded command and directory.
 | Source of the extension or plugin selection | Separate approval |
 |---|---|
 | Personal or managed extensions and plugins the person installed or enabled themselves | None. Treat them like the person's own commands |
-| Project `.claude` and `.fusor` skills, commands, agents and hooks, project MCP servers including `.mcp.json`, and plugins the repository enables or suggests, even from a personal cache | After folder trust, approve each program by content hash on first use |
+| Commands in a skill or command that its own `allowed-tools` covers | None after folder trust, as in Claude Code |
+| Other programs of project `.claude` and `.fusor` skills, commands, agents and hooks, project MCP servers including `.mcp.json`, and plugins the repository enables or suggests, even from a personal cache | After folder trust, approve each program by content hash on first use |
 
 For repository programs show the source, program, directory and purpose. Hash the root,
 source, version, effective declaration and executable content. Reuse `Hook`, `McpServer`
 and `SkillCommand` with distinct hashes for substitutions and plugin helpers
-(`config/trust.rs:133–156,451–476`). Recheck on use. Changes require fresh approval.
-In `-p` refuse unapproved repository programs and explain which approval is missing.
+(`config/trust.rs:133–156,451–476`). Recheck on use. Changes require fresh approval. In
+`-p` refuse repository programs that need approval and lack it, and explain which
+approval is missing.
 
 Append each enabled plugin's [`bin/`][manifest] to the end of the shell's `PATH` so existing
 commands always win. Record the directories added in order. For repository plugins resolve
@@ -479,8 +482,9 @@ Share command lifetime handling with the sidekick work before connecting 7–8 t
 
 ## Open decisions for the owner
 
-1. **Should folder trust alone suffice for repository programs?** Keep approval by
-   content hash. A later checkout can change what runs in an already trusted folder.
+1. **Should folder trust alone suffice for repository programs?** Yes for commands that
+   a skill's `allowed-tools` covers. Keep approval by content hash for the
+   rest. A later checkout can change what runs in an already trusted folder.
 2. **Lift the policy freeze for named skill rules?** Keep the freeze. Revisit exact
    matching if people need unattended access to just one skill.
 3. **Refresh automatically on installation?** Keep refresh explicit so a running session

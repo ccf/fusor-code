@@ -911,6 +911,10 @@ impl App {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
+            LiveEvent::SkillActive { name, tools } => {
+                let text = format!("{name}, without asking: {tools}");
+                self.transcript.under(text);
+            }
             LiveEvent::SpendChanged => {}
             LiveEvent::CriticNotice(notice) => self.transcript.aside_note(&notice),
             LiveEvent::CriticCleared { critic, lead } => {

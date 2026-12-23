@@ -268,7 +268,7 @@ async fn typing_a_name_is_the_approval_for_it() {
     let why = type_it(&|p| p.unattended = true).await;
     assert!(why.contains("Add Skill to permissions.allow"), "{why}");
     // An entry that is off and a restriction in use still refuse it.
-    skill(root, "reader", "---\nallowed-tools: Read\n---\nRead.");
+    skill(root, "reader", "---\ndisallowed-tools: Skill\n---\nRead.");
     skill(root, "off", "Not now.");
     let settings = r#"{"skills":{"off":{"enabled":false}}}"#;
     put(temp.path(), "home/.fusor/settings.json", settings);
@@ -499,34 +499,87 @@ async fn only_the_persons_messages_run_commands() {
 }
 
 #[tokio::test]
-async fn restrictions_of_a_typed_skill_hold_for_its_request() {
+async fn the_tools_of_a_typed_skill_hold_until_its_request_ends() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
-    skill(root, "look", "---\nallowed-tools: Read\n---\nLook only.");
+    skill(
+        root,
+        "look",
+        "---\nallowed-tools: Bash(touch *)\ndisallowed-tools: Write\n---\nLook.",
+    );
+    let bash = |name: &str| {
+        let input = json!({"command":format!("touch {name}")});
+        reply(vec![call(name, "Bash", input)])
+    };
+    let done = || reply(vec![text("done".into())]);
     let script = Script::default();
-    guard(&script.waits).push_back(vec![LeadEvent::human("/look again")]);
+    // The first message of the person comes while the lead works, the second after.
+    guard(&script.safe).extend([vec![], vec![], vec![LeadEvent::human("and this")]]);
+    guard(&script.waits).push_back(vec![LeadEvent::runtime("a task ended")]);
+    guard(&script.waits).push_back(vec![LeadEvent::human("next")]);
+    let write = json!({"file_path":"no","content":"x"});
     let mut chat = Chat::with(root, 0, script, |d| {
         d.provider = Arc::new(FakeProvider::new(vec![
-            reply(vec![call("b", "Bash", json!({"command":"touch marker"}))]),
-            reply(vec![text("done".into())]),
-            reply(vec![text("done".into())]),
+            bash("one"),
+            bash("two"),
+            reply(vec![call("w", "Write", write)]),
+            done(),
+            bash("three"),
+            done(),
+            bash("four"),
+            done(),
         ]));
-        d.policy.allow.push(rule(root, "Bash"));
     });
     chat.run("/look").await;
-    assert!(!root.join("marker").exists());
+    let made = ["one", "two", "three", "four"].map(|f| root.join(f).exists());
+    assert_eq!(made, [true, true, true, false]);
     let history = format!("{:?}", chat.session.history);
-    assert!(history.contains("an active skill excludes Bash"));
-    // A new request starts without them.
-    assert!(chat.refused().is_empty());
-    assert_eq!(invocation_ids(&chat.session).len(), 2);
+    assert!(history.contains("an active skill excludes Write") && history.contains("and this"));
+    let mut told = Vec::new();
+    while let Ok(event) = chat.live.try_recv() {
+        if let LiveEvent::SkillActive { name, tools } = event {
+            told.push((name, tools));
+        }
+    }
+    assert_eq!(told, [("look".to_owned(), "touch".to_owned())]);
+}
+
+/// The line would promise what plan mode refuses.
+#[tokio::test]
+async fn plan_mode_holds_back_what_a_skill_may_do() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    skill(
+        root,
+        "look",
+        "---\nallowed-tools: Bash(touch *)\n---\nLook.",
+    );
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.policy.mode = PermissionMode::Plan;
+    });
+    let told = |chat: &mut Chat| {
+        std::iter::from_fn(|| chat.live.try_recv().ok())
+            .filter(|e| matches!(e, LiveEvent::SkillActive { .. }))
+            .count()
+    };
+    chat.run("/look").await;
+    assert_eq!(told(&mut chat), 0);
+    chat.session.policy.mode = PermissionMode::Default;
+    for expected in [1, 0] {
+        chat.session.show_active();
+        assert_eq!(told(&mut chat), expected);
+    }
 }
 
 #[tokio::test]
-async fn a_refused_message_leaves_the_running_request_and_its_restrictions_alone() {
+async fn a_refused_message_leaves_the_running_request_and_its_skill_alone() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
-    skill(root, "look", "---\nallowed-tools: Read\n---\nLook only.");
+    skill(
+        root,
+        "look",
+        "---\nallowed-tools: Bash(touch *)\ndisallowed-tools: Write\n---\nLook.",
+    );
     let result = || LeadEvent::runtime("the task finished");
     let nope = || LeadEvent::human("/nope");
     for waits in [
@@ -542,12 +595,10 @@ async fn a_refused_message_leaves_the_running_request_and_its_restrictions_alone
                 reply(vec![call("b", "Bash", json!({"command":"touch marker"}))]),
                 reply(vec![text("done".into())]),
             ]));
-            d.policy.allow.push(rule(root, "Bash"));
         });
         chat.run("/look").await;
-        assert!(!root.join("marker").exists(), "together: {together}");
-        let history = format!("{:?}", chat.session.history);
-        assert!(history.contains("an active skill excludes Bash"));
+        assert!(root.join("marker").exists(), "together: {together}");
+        std::fs::remove_file(root.join("marker")).unwrap();
         let mut flags = Vec::new();
         while let Ok(event) = chat.live.try_recv() {
             if let LiveEvent::Refused { waiting, more, .. } = event {

@@ -1,6 +1,5 @@
 //! `/extensions`: the skills and commands by source, a switch for each, and a refresh.
 
-use std::fmt::Write;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -62,8 +61,9 @@ fn label(e: &Entry) -> &'static str {
     }
 }
 
-fn detail(e: &Entry) -> String {
-    let mut out = match &e.state {
+/// What an entry is, what it runs without asking and its file, which always keeps a row.
+fn detail(e: &Entry, width: usize, most: usize) -> Vec<String> {
+    let text = match &e.state {
         State::On => {
             let reach = match e.reach {
                 Some(Reach::Search) => {
@@ -83,8 +83,38 @@ fn detail(e: &Entry) -> String {
         }
         State::Skipped(why) => format!("Skipped: {why}."),
     };
-    let _ = write!(out, " {}", e.source);
-    out
+    let tools = cut(&e.tools, width, most.saturating_sub(2));
+    let room = most.saturating_sub(1 + tools.len()).max(1);
+    let mut rows = cut(text.trim(), width, room);
+    rows.extend(tools);
+    if rows.len() < most {
+        rows.push(tail(&e.source, width));
+    }
+    rows
+}
+
+/// `text` in at most this many rows.
+fn cut(text: &str, width: usize, most: usize) -> Vec<String> {
+    if text.is_empty() || most == 0 {
+        return Vec::new();
+    }
+    let mut rows = words(text, width);
+    if rows.len() > most {
+        rows.truncate(most);
+        let last = rows.pop().unwrap_or_default();
+        rows.push(shorten(&format!("{last} …"), width));
+    }
+    rows
+}
+
+/// A path in one row. Its end tells more than its start.
+fn tail(path: &str, width: usize) -> String {
+    if path.width() <= width {
+        return path.to_owned();
+    }
+    let mut starts = path.char_indices().map(|(at, _)| &path[at..]);
+    let end = starts.find(|end| end.width() < width);
+    format!("…{}", end.unwrap_or_default())
 }
 
 /// Off or on, for an entry that a switch by name changes.
@@ -133,20 +163,17 @@ impl Screen {
         let entries = sorted(view);
         let index = self.index(&entries);
         let current = entries.get(index);
-        let about = match (&self.said, current) {
-            (Some(said), _) => said.clone(),
-            (None, Some(e)) => detail(e),
-            (None, None) => "None found. A skill is a folder with a SKILL.md in ~/.claude/skills \
-                 or .claude/skills. A command is a .md file in a commands folder beside it."
-                .to_owned(),
-        };
-        let mut about = words(&about, width);
         let most = MAX_DETAIL.min(height.saturating_sub(FRAME + 1)).max(1);
-        if about.len() > most {
-            about.truncate(most);
-            let last = about.pop().unwrap_or_default();
-            about.push(shorten(&format!("{last} …"), width));
-        }
+        let about = match (&self.said, current) {
+            (Some(said), _) => cut(said, width, most),
+            (None, Some(e)) => detail(e, width, most),
+            (None, None) => cut(
+                "None found. A skill is a folder with a SKILL.md in ~/.claude/skills \
+                 or .claude/skills. A command is a .md file in a commands folder beside it.",
+                width,
+                most,
+            ),
+        };
         // A row for each entry, under the name of its group.
         let mut rows = Vec::new();
         let mut cursor_row = 0;

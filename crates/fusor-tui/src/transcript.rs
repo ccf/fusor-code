@@ -20,6 +20,8 @@ pub enum Kind {
     /// A tool call's output or diff, under its row.
     Output,
     Note,
+    /// A note that breaks between words, under the row it belongs to.
+    Under,
     /// An approval prompt written out in full.
     Prompt,
     Blank,
@@ -326,6 +328,11 @@ impl Transcript {
     /// Live-only notes go above any open summary or streaming answer.
     pub fn aside_note(&mut self, text: &str) {
         self.block(text.lines().map(Row::note));
+    }
+
+    /// A note that belongs to the message or call just above it.
+    pub fn under(&mut self, text: impl std::fmt::Display) {
+        self.pending.push(Row::new(Kind::Under, text.to_string()));
     }
 
     pub fn interrupted(&mut self) {

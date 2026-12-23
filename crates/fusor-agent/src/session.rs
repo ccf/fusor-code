@@ -1753,6 +1753,7 @@ impl Session {
         self.tell_changes();
         self.queue_typed();
         self.push_answers(Vec::new(), &[])?;
+        self.show_active();
 
         // Whether the next request resends a paused turn, which takes no new user message.
         let mut resend = false;
@@ -2294,13 +2295,13 @@ impl Session {
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
                     let asked = ev.iter().any(|event| event.human);
-                    // A command is judged as a new request, without the old restrictions.
+                    // A command is judged as a new request, without the skills of the old one.
                     // Those hold on if none of the person's messages is accepted.
-                    let limits = if asked
+                    let active = if asked
                         && matches!(why, Pause::EndTurn | Pause::Interrupted)
                         && let Some(skills) = &mut self.skills
                     {
-                        Some(skills.take_limits())
+                        Some(skills.take_active())
                     } else {
                         None
                     };
@@ -2315,10 +2316,10 @@ impl Session {
                     };
                     let spoken = ev.iter().any(|event| event.human);
                     if !spoken
-                        && let Some(limits) = limits
+                        && let Some(active) = active
                         && let Some(skills) = &mut self.skills
                     {
-                        skills.put_limits(limits);
+                        skills.put_active(active);
                     }
                     let new_request = matches!(why, Pause::Interrupted)
                         || ev
@@ -2414,6 +2415,7 @@ impl Session {
         if !human.is_empty() {
             self.show(LiveEvent::HumanSent(human));
         }
+        self.show_active();
         Ok(())
     }
 
@@ -2618,6 +2620,7 @@ impl Session {
             };
             let skill_activation = self.save_skill_activation(first_pending)?;
             self.record_result(id, name, &out, skill_activation, started)?;
+            self.show_active();
             results.push(ContentBlock::ToolResult {
                 tool_use_id: id.clone(),
                 content: out.content,
@@ -2747,10 +2750,12 @@ impl Session {
         // The overlay is read at every call, so a grant or write root added since the last
         // call applies to this one.
         let policy = self.overlay.apply(&self.policy, self.task);
+        // For the decision alone. A review checks what it reads without these.
+        let allowed = self.with_skill_rules(policy.clone());
         // Scouts retain the lead's veto (including dontAsk). Plan mode independently
         // checks every command with both parsers, even when an allow rule matches.
         let plan = self.ctx.is_scout().then(|| {
-            let mut plan = policy.clone();
+            let mut plan = allowed.clone();
             plan.mode = fusor_policy::PermissionMode::Plan;
             plan
         });
@@ -2760,13 +2765,13 @@ impl Session {
                 input,
                 cwd: &cwd,
             };
-            strictest(plan.iter().chain([&policy]).map(|p| evaluate(p, &call)))
+            strictest(plan.iter().chain([&allowed]).map(|p| evaluate(p, &call)))
         };
         let skill =
             (name == "Skill" && self.skills.is_some()).then(|| self.resolve_skill(input, false));
         let canonical = self.tools.get(name).and_then(|t| t.canonical(input));
         let mut decision = match (&skill, canonical) {
-            (Some(Ok(call)), _) => self.skill_decision(call, &policy, &cwd, input),
+            (Some(Ok(call)), _) => self.skill_decision(call, &allowed, &cwd, input),
             // It only says why, so nobody is asked about a name that is not a task's.
             (Some(Err(_)), _) if self.cfg.role != AgentRole::Lead => Decision::Allow,
             // Judged as the calls it stands for; the log keeps the call as made (Ruling P7).

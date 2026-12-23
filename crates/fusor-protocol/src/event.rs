@@ -278,6 +278,7 @@ pub enum SkillPlacement {
         name: String,
         source: String,
         version: String,
+        /// What its file listed then, for the record. It grants nothing when read back.
         allowed_tools: Option<Vec<String>>,
         disallowed_tools: Vec<String>,
     },

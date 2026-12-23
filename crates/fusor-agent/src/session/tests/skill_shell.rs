@@ -172,6 +172,68 @@ async fn a_projects_command_is_approved_once_until_its_file_changes() {
 }
 
 #[tokio::test]
+async fn a_projects_command_that_its_own_list_covers_runs_without_a_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    put(root, "list.txt", "seen\n");
+    let own = |list: &str, body: &str| {
+        let text = format!("---\nallowed-tools: {list}\n---\n{body}");
+        command(root, "ship", &text);
+    };
+    own("Bash(echo:*), Read", "!`echo note $0; cat list.txt`");
+    let (chat, asked) = typed(root, "/ship one", &[]).await;
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(sent(&chat).contains("note one"));
+    // The same with nobody there, in either mode.
+    for mode in [PermissionMode::Default, PermissionMode::DontAsk] {
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            d.policy.unattended = true;
+            d.policy.mode = mode;
+        });
+        chat.run("/ship one").await;
+        assert!(chat.refused().is_empty() && sent(&chat).contains("note one"));
+    }
+    // What the list leaves out is handled as before: a call, and the project's text.
+    own("Bash(echo:*)", "!`echo a; touch b`");
+    assert_eq!(typed(root, "/ship", &[]).await.1.len(), 1);
+    own("Bash(echo:*)", "!`cat list.txt`");
+    let asked = typed(root, "/ship", &[]).await.1;
+    assert!(asked[0].reason.contains("Yes approves it"));
+    // A rule that says to ask still does, without the approval.
+    own("Bash(echo:*)", "!`echo a`");
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.policy.ask.push(rule(root, "Bash(echo *)"));
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        chat.run("/ship").await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+    assert_eq!(asked.len(), 1);
+    assert!(!asked[0].reason.contains("approves"), "{}", asked[0].reason);
+}
+
+#[tokio::test]
+async fn a_script_in_the_skills_folder_can_be_listed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    put(root, ".claude/skills/make/run.sh", "echo made $1\n");
+    let list = "Bash(bash ${CLAUDE_SKILL_DIR}/run.sh *)";
+    let body = "!`bash ${CLAUDE_SKILL_DIR}/run.sh $0`";
+    skill(
+        root,
+        "make",
+        &format!("---\nallowed-tools: {list}\n---\n{body}"),
+    );
+    let (chat, asked) = typed(root, "/make it", &[]).await;
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(sent(&chat).contains("made it"));
+}
+
+#[tokio::test]
 async fn one_question_covers_the_approval_and_the_call() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
@@ -306,17 +368,16 @@ async fn each_command_takes_the_ordinary_bash_decision() {
         let why = refused(text, &|d| d.policy.mode = PermissionMode::Plan).await;
         assert!(why.ends_with("did not run, plan mode is on"), "{why}");
     }
-    for header in ["disallowed-tools: Bash", "allowed-tools: Read"] {
-        let why = refused(&format!("---\n{header}\n---\n{two}"), &|_| {}).await;
-        assert!(why.contains("its own header excludes Bash"), "{why}");
-    }
+    let header = "---\nallowed-tools: Bash\ndisallowed-tools: Bash\n---\n";
+    let why = refused(&format!("{header}{two}"), &|_| {}).await;
+    assert!(why.contains("its own header excludes Bash"), "{why}");
     let why = refused(&format!("!`echo {PRIVATE}`"), &|_| {}).await;
     assert!(
         why.contains("holds a secret") && !why.contains(PRIVATE),
         "{why}"
     );
     // A skill already in use counts too.
-    skill(root, "reader", "---\nallowed-tools: Skill Read\n---\nRead.");
+    skill(root, "reader", "---\ndisallowed-tools: Bash\n---\nRead.");
     mine(root, "ship", two);
     let (mut d, cfg) = setup(root, None, TrustState::Trusted);
     allow(&mut d, &["Bash"]);

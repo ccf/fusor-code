@@ -178,10 +178,14 @@ async fn without_a_list_a_task_has_no_skill_tool() {
 }
 
 #[tokio::test]
-async fn limits_leave_report_alone() {
+async fn an_exclusion_leaves_report_alone() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
-    skill(root, "look", "---\nallowed-tools: Read\n---\nOnly look.");
+    skill(
+        root,
+        "look",
+        "---\ndisallowed-tools: Edit Report\n---\nOnly look.",
+    );
     let mut t = Task::new(root, &["look"], false, vec![]);
     let out = invoke(&mut t.session, "1", json!({"name":"look"})).await;
     assert!(!out.is_error, "{out:?}");
@@ -218,5 +222,27 @@ async fn a_query_runs_no_command_of_a_skill() {
         let out = invoke(&mut t.session, "1", json!({"name":"log"})).await;
         assert_eq!(out.is_error, text_only, "{out:?}");
         assert_eq!(out.content.contains("a query runs no commands"), text_only);
+    }
+}
+
+/// A query can use none of the tools a skill lists, so its question does not offer them.
+#[tokio::test]
+async fn the_question_for_a_query_offers_no_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let text = "---\ndescription: Tag.\nallowed-tools: Bash(touch *), Edit\n---\nTag.";
+    skill(root, "tag", text);
+    for text_only in [true, false] {
+        let t = Task::new(root, &["tag"], text_only, vec![]);
+        let input = json!({"name":"tag"});
+        let call = t.session.resolve_skill(&input, false).ok().unwrap();
+        let mut policy = t.session.policy.clone();
+        policy.allow.clear();
+        policy.unattended = false;
+        let decision = t.session.skill_decision(&call, &policy, root, &input);
+        let Decision::Ask { reason, .. } = decision else {
+            panic!("{decision:?}")
+        };
+        assert_eq!(reason.contains("touch, edit files"), !text_only, "{reason}");
     }
 }

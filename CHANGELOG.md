@@ -17,9 +17,9 @@ Entries are written for people who use Fusor or script against it.
 - Skills and commands can include the output of shell commands, written as
   `` !`git log --oneline -5` `` or as a block that opens with ```` ```! ````. Each
   runs before anything is sent, as an ordinary `Bash` call with your permission
-  rules. One from a project also needs your approval once and after each change
-  to its file. If a command is refused or fails, nothing is sent. Set
-  `extensions.skillShell` to `false` to turn this off.
+  rules. One from a project also needs your approval once and after each change to
+  its file, unless the file's own `allowed-tools` covers it. If a command is refused
+  or fails, nothing is sent. Set `extensions.skillShell` to `false` to turn this off.
 - The lead can name skills and commands in a task's brief. The sidekick or scout
   sees a short list of those and of the skills whose `paths` match the brief's files,
   and loads one when it needs it, with the same permission rules and questions.
@@ -32,6 +32,15 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- `allowed-tools` in a skill now lets the tools it lists run without a question while
+  the skill is in use, as in Claude Code. It used to limit the skill to those tools.
+  Patterns such as `Bash(git *)` work, where Fusor used to skip the file. Tools it
+  does not list follow your rules, and your `deny` and `ask` rules come first. To
+  block tools, use `disallowed-tools`. This holds for a project's skills too, so one
+  can let its own commands run without asking once you trust the folder. The managed
+  setting `allowManagedPermissionRulesOnly` limits it to managed skills. The chat,
+  `/extensions` and the question before the lead uses a skill say what runs without
+  asking.
 - With `-p`, a prompt that starts with the name of a skill or command runs it, and
   needs an allow rule for `Skill`. If it cannot run, Fusor exits 1 and sends
   nothing. These prompts used to go to the lead as text, as others that start

@@ -1,5 +1,5 @@
 //! Saved redacted skill text. A compaction changes positions, never the original
-//! invocation, its restrictions or the text available for retrieval.
+//! invocation, its tool lists or the text available for retrieval.
 
 use fusor_protocol::{ContentBlock, SkillPlacement};
 

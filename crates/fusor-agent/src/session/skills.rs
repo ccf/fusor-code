@@ -8,10 +8,10 @@ use crate::changes::TYPED_PREFIX;
 use crate::extensions::{Extensions, safe, typed_command};
 use crate::skill_index::{SkillIndex, SkillRows, insert_listing};
 use crate::task_skills::reads;
-use crate::{SharedSkills, TaskSkills, tag_escaped};
+use crate::{SharedSkills, TaskSkills, skill_grants, tag_escaped};
 use fusor_config::skills::{Skill, SkillCatalog, SkillPin};
 use fusor_config::{RuleOrigin, Scope};
-use fusor_policy::Rule;
+use fusor_policy::{PermissionMode, Rule};
 use fusor_protocol::BlobRef;
 use fusor_tools::envelope::untrusted;
 use serde::{Deserialize, Serialize};
@@ -216,34 +216,15 @@ pub(super) fn restore(
     Ok(snapshot.uses)
 }
 
+/// What the skills in use add to the policy and take from it, until the request or attempt
+/// ends.
 #[derive(Default)]
-pub(super) struct Limits {
-    allow: Option<BTreeSet<String>>,
+pub(super) struct Active {
+    /// Each with the name of its skill, which the person can turn off meanwhile.
+    allow: Vec<(String, Rule)>,
     deny: BTreeSet<String>,
-}
-
-impl Limits {
-    /// What `skill` alone sets.
-    pub(super) fn of(skill: &Skill) -> Self {
-        let mut limits = Self::default();
-        limits.add(skill.allowed_tools.as_deref(), &skill.disallowed_tools);
-        limits
-    }
-
-    fn add(&mut self, allow: Option<&[String]>, deny: &[String]) {
-        if let Some(names) = allow {
-            if let Some(current) = &mut self.allow {
-                current.retain(|name| names.contains(name));
-            } else {
-                self.allow = Some(names.iter().cloned().collect());
-            }
-        }
-        self.deny.extend(deny.iter().cloned());
-    }
-
-    pub(super) fn permits(&self, tool: &str) -> bool {
-        !self.deny.contains(tool) && self.allow.as_ref().is_none_or(|a| a.contains(tool))
-    }
+    /// Uses that the chat has yet to hear of.
+    news: Vec<LiveEvent>,
 }
 
 pub(super) struct SessionSkills {
@@ -251,7 +232,7 @@ pub(super) struct SessionSkills {
     pub(super) index: SkillIndex,
     rows: SkillRows,
     dirty: bool,
-    limits: Limits,
+    active: Active,
     pub(super) nonces: Arc<Nonces>,
     /// Set for a task, whose first message takes the list. What it names never changes.
     task: Option<TaskList>,
@@ -305,7 +286,7 @@ impl SessionSkills {
             index: SkillIndex::new(window, uses),
             rows,
             dirty: true,
-            limits: Limits::default(),
+            active: Active::default(),
             nonces,
             task: None,
         }
@@ -337,7 +318,7 @@ impl SessionSkills {
             rows,
             // The brief and the base say what it can use, and no task's session is resumed.
             dirty: false,
-            limits: Limits::default(),
+            active: Active::default(),
             nonces,
         })
     }
@@ -369,12 +350,24 @@ impl SessionSkills {
         });
     }
 
-    pub(super) fn take_limits(&mut self) -> Limits {
-        std::mem::take(&mut self.limits)
+    pub(super) fn take_active(&mut self) -> Active {
+        std::mem::take(&mut self.active)
     }
 
-    pub(super) fn put_limits(&mut self, limits: Limits) {
-        self.limits = limits;
+    pub(super) fn put_active(&mut self, active: Active) {
+        self.active = active;
+    }
+
+    fn activate(&mut self, name: &str, allow: Vec<Rule>, deny: &[String]) {
+        if let Some(tools) = skill_grants::brief(&allow) {
+            let name = name.to_owned();
+            self.active
+                .news
+                .push(LiveEvent::SkillActive { name, tools });
+        }
+        let allow = allow.into_iter().map(|rule| (name.to_owned(), rule));
+        self.active.allow.extend(allow);
+        self.active.deny.extend(deny.iter().cloned());
     }
 }
 
@@ -495,13 +488,42 @@ impl Session {
         }
     }
 
+    /// `policy` with the tools that the skills in use list, for a decision on one call. One
+    /// that was turned off meanwhile adds nothing. This takes the lock of the catalog.
+    pub(super) fn with_skill_rules(&self, mut policy: Policy) -> Policy {
+        let Some(skills) = (self.skills.as_ref()).filter(|s| !s.active.allow.is_empty()) else {
+            return policy;
+        };
+        let off = skills.shared.catalog().disabled_names(&*skills.shared.fs());
+        if let Some(off) = off {
+            let on = skills.active.allow.iter().filter(|(n, _)| !off.contains(n));
+            policy.allow.extend(on.map(|(_, rule)| rule.clone()));
+        }
+        policy
+    }
+
+    /// Tell the chat what the skills that just became active may do. In plan mode that
+    /// waits, as they add nothing there.
+    pub(super) fn show_active(&mut self) {
+        let news = self
+            .skills
+            .as_ref()
+            .is_some_and(|s| !s.active.news.is_empty());
+        if !news || self.overlay.apply(&self.policy, self.task).mode == PermissionMode::Plan {
+            return;
+        }
+        let skills = self.skills.as_mut();
+        let news = skills.map(|s| std::mem::take(&mut s.active.news));
+        news.into_iter().flatten().for_each(|ev| self.show(ev));
+    }
+
     pub(super) fn restrict_skill(&self, tool: &str, decision: Decision) -> Decision {
         // A sidekick has to be able to finish.
         if self.cfg.final_tool != Some(tool)
             && self
                 .skills
                 .as_ref()
-                .is_some_and(|s| !s.limits.permits(tool))
+                .is_some_and(|s| s.active.deny.contains(tool))
         {
             return Decision::Deny {
                 reason: format!("an active skill excludes {tool} for this request"),
@@ -644,7 +666,7 @@ impl Session {
         // Both asks require a person. Show the file and both reasons even
         // when a generic skill ask would otherwise mask the file-specific ask.
         let skill = strictest([decision, named].into_iter());
-        match (skill, read) {
+        let mut decision = match (skill, read) {
             (Decision::Ask { mut reason, class }, Decision::Ask { reason: file, .. }) => {
                 reason.push_str(&format!(". {file}"));
                 Decision::Ask { reason, class }
@@ -654,7 +676,51 @@ impl Session {
                 class,
             },
             (skill, read) => strictest([skill, read].into_iter()),
+        };
+        // A yes covers what follows from it, where anything may.
+        if let Decision::Ask { reason, .. } = &mut decision
+            && policy.mode != PermissionMode::Plan
+            && !self.ctx.is_scout()
+            && !self.skills.as_ref().is_some_and(|s| s.text_only())
+            && let Some(tools) = skill_grants::all(&self.brought(call))
+        {
+            reason.push_str(&format!(". Yes also allows, without asking: {tools}"));
         }
+        decision
+    }
+
+    /// The rules that this use of the operation would put in force. A recall brings the text
+    /// back from the log, but no right that the lead could not get from the file now.
+    fn brought(&self, call: &Resolved) -> Vec<Rule> {
+        match &call.operation {
+            Operation::Invoke { .. } => {
+                let skill = call.skill.as_ref();
+                skill.map_or_else(Vec::new, |s| self.skill_rules(s))
+            }
+            Operation::Recall { invocation_id } => match self.skill_history.get(invocation_id) {
+                Some((
+                    SkillPlacement::Invocation {
+                        source, version, ..
+                    },
+                    _,
+                )) => {
+                    let Some(skills) = &self.skills else {
+                        return Vec::new();
+                    };
+                    let catalog = skills.shared.catalog();
+                    let skill = catalog.by_source(Path::new(source), version);
+                    skill
+                        .filter(|s| s.model_invocable && s.body(&*skills.shared.fs()).is_ok())
+                        .map_or_else(Vec::new, |s| self.skill_rules(s))
+                }
+                _ => Vec::new(),
+            },
+            Operation::Search { .. } | Operation::Support { .. } => Vec::new(),
+        }
+    }
+
+    pub(super) fn skill_rules(&self, skill: &Skill) -> Vec<Rule> {
+        skill_grants::of(skill, &self.policy.project_root).0
     }
 
     /// `None` if `cancel` fired while a command of the skill ran or waited for an answer.
@@ -691,6 +757,7 @@ impl Session {
 
     /// Everything but an expansion, whose commands can take a while.
     fn use_skill(&mut self, call: Resolved) -> Result<Used, StoreError> {
+        let brought = self.brought(&call);
         let done = |out| Ok(Used::Done(out));
         let Some(skills) = &mut self.skills else {
             return done(ToolOutput::error("skills unavailable"));
@@ -723,7 +790,7 @@ impl Session {
             Operation::Recall { invocation_id } => {
                 let Some((
                     SkillPlacement::Invocation {
-                        allowed_tools,
+                        name,
                         disallowed_tools,
                         ..
                     },
@@ -732,9 +799,7 @@ impl Session {
                 else {
                     return done(ToolOutput::error("unknown skill invocation"));
                 };
-                skills
-                    .limits
-                    .add(allowed_tools.as_deref(), disallowed_tools);
+                skills.activate(name, brought, disallowed_tools);
                 done(ToolOutput::ok(body))
             }
             Operation::Support { file, .. } => {
@@ -778,7 +843,7 @@ impl Session {
         }
     }
 
-    /// Read and expand a body that passed the policy, and put its restrictions in force
+    /// Read and expand a body that passed the policy, and put its tool lists in force
     /// once all its commands have run. `starts`: a new request begins with it.
     async fn expand_skill(
         &mut self,
@@ -798,6 +863,7 @@ impl Session {
             }
             Err(why) => return Ok(Err(why.into())),
         };
+        let rules = self.skill_rules(skill);
         let Some(skills) = &mut self.skills else {
             return Ok(Err("skills unavailable".to_owned().into()));
         };
@@ -806,12 +872,10 @@ impl Session {
             name: skill.name.clone(),
             source: skill.source.to_string_lossy().into_owned(),
             version: skill.version.clone(),
-            allowed_tools: skill.allowed_tools.clone(),
+            allowed_tools: (!skill.allowed_tools.is_empty()).then(|| skill.allowed_tools.clone()),
             disallowed_tools: skill.disallowed_tools.clone(),
         };
-        skills
-            .limits
-            .add(skill.allowed_tools.as_deref(), &skill.disallowed_tools);
+        skills.activate(&skill.name, rules, &skill.disallowed_tools);
         let instructions = format!(
             "<skill name=\"{}\" invocation=\"{}\">\n{body}\n</skill>",
             tag_escaped(&skill.name),
@@ -852,7 +916,7 @@ impl Session {
             }
         }
         let cwd = guard(&self.ctx.cwd).clone();
-        let mut policy = self.overlay.apply(&self.policy, self.task);
+        let mut policy = self.with_skill_rules(self.overlay.apply(&self.policy, self.task));
         let unclear = if policy.unattended {
             None
         } else {

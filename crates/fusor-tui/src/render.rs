@@ -770,6 +770,12 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
             out.extend(wrapped);
             continue;
         }
+        if row.kind == Kind::Under {
+            let dim = Style::new().add_modifier(Modifier::DIM);
+            let rows = crate::models::words(&row.text, usize::from(width.saturating_sub(2)));
+            out.extend(rows.iter().map(|r| Line::styled(format!("  {r}"), dim)));
+            continue;
+        }
         let line = match row.kind {
             Kind::User | Kind::Prompt => {
                 let (mark, colour, body) = if row.kind == Kind::User {

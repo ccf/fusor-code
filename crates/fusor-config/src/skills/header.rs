@@ -14,7 +14,7 @@ use crate::rules::{MAX_FRONTMATTER_BYTES, check_events, paths_in};
 pub(super) struct Header {
     pub description: String,
     pub version: String,
-    pub allowed_tools: Option<Vec<String>>,
+    pub allowed_tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub arguments: Vec<String>,
     pub argument_hint: Option<String>,
@@ -66,6 +66,35 @@ fn flag(doc: &Yaml, key: &str, default: bool) -> Result<bool, String> {
         Yaml::Boolean(value) => Ok(*value),
         _ => Err(format!("expected a boolean for {key}")),
     }
+}
+
+/// The entries of `allowed-tools`, `Tool` or `Tool(pattern)`. Whoever reads them as rules
+/// says which grant nothing, so none is a reason to skip the file.
+fn rules(value: &Yaml) -> Vec<String> {
+    let items = match value {
+        Yaml::BadValue | Yaml::Null => return Vec::new(),
+        Yaml::Array(items) => items.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let mut rules = Vec::new();
+    for item in items {
+        let Some(text) = item.as_str() else {
+            rules.push("a value that is not text".into());
+            continue;
+        };
+        // A blank or comma inside parentheses belongs to the pattern.
+        let mut depth = 0_usize;
+        let entries = text.split(|c: char| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && (c == ',' || c.is_whitespace())
+        });
+        rules.extend(entries.filter(|s| !s.is_empty()).map(str::to_owned));
+    }
+    rules
 }
 
 // A parameterised restriction cannot safely be treated as a bare tool name.
@@ -243,7 +272,7 @@ impl Header {
             notices,
             user_invocable,
             model_invocable,
-            allowed_tools: names(&doc, "allowed-tools")?,
+            allowed_tools: rules(&doc["allowed-tools"]),
             disallowed_tools: names(&doc, "disallowed-tools")?.unwrap_or_default(),
             arguments: names(&doc, "arguments")?.unwrap_or_default(),
             license: text(&doc, "license")?,
