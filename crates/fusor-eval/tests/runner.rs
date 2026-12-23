@@ -735,11 +735,14 @@ fn swebench_case(base: &str) -> (fusor_eval::manifest::Task, Value, AgentSpec) {
     let spec = AgentSpec {
         bin: STUB.into(),
         model: "claude-opus-5-5".into(),
-        effort: "medium".into(),
+        effort: Some("medium".into()),
         profile: profile().into_bytes(),
         timeout: Duration::from_secs(60),
         budget_usd: Decimal::new(1000, 2),
-        no_delegate: true,
+        land_in_place: true,
+        sidekick: None,
+        critic_model: None,
+        keys: vec!["ANTHROPIC_API_KEY"],
         approve_exec_config: false,
     };
     (task, row, spec)

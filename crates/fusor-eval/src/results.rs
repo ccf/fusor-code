@@ -39,7 +39,16 @@ pub struct ResultRow {
     /// Fusor's `fusor.model_usage`, as reported.
     pub usage_by_model: Value,
     pub model: String,
-    pub effort: String,
+    /// The lead's effort when the run names it; `None` when the arm's level sets it.
+    pub effort: Option<String>,
+    /// The sidekick and level of an arm that delegates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidekick_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    /// Which repeat of a comparison this is, from 1; `None` outside one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
     pub fusor_version: Option<String>,
     pub fusor_git_sha: Option<String>,
     pub permissions_sha256: String,
@@ -76,7 +85,10 @@ impl ResultRow {
             num_turns: None,
             usage_by_model: Value::Null,
             model: String::new(),
-            effort: String::new(),
+            effort: None,
+            sidekick_model: None,
+            level: None,
+            repeat: None,
             fusor_version: None,
             fusor_git_sha: None,
             permissions_sha256: String::new(),

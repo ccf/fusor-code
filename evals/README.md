@@ -78,6 +78,69 @@ complete (for example `max_turns`), or one of the runner's:
 `prior_error_class` holds the class a row had before `not_graded` replaced it, and is
 `null` otherwise.
 
+## Comparing arms
+
+`fusor-eval compare` runs every arm of an arms file over the same tasks, with repeats:
+
+```sh
+export ANTHROPIC_API_KEY=...   # the run spends real money, up to the ceiling
+target/release/fusor-eval compare \
+  --arms arms.json \
+  --tasks tasks.jsonl \
+  --permissions evals/profiles/permissions.json \
+  --repeats 3 \
+  --run-budget-usd 40 \
+  --out runs/2026-12-23-lead-and-sidekick
+```
+
+The arms file names the arms and the one metric they will be judged by:
+
+```json
+{"primary_metric": "cost_usd",
+ "arms": [
+  {"name": "lead-only", "fusor_bin": "bin/fusor", "container_fusor_bin": "bin/fusor-linux",
+   "delegate": false, "model": "claude-opus-5-5", "effort": "medium"},
+  {"name": "delegated", "fusor_bin": "bin/fusor", "container_fusor_bin": "bin/fusor-linux",
+   "delegate": true, "model": "claude-opus-5-5", "sidekick_model": "claude-haiku-5-5",
+   "level": "standard"}
+]}
+```
+
+- `primary_metric` is required, so it is fixed before anything runs. It is `cost_usd`,
+  `resolved` or `wall_clock_s`. It is recorded and not yet computed: `compare` prints each
+  arm's summary and draws no conclusion.
+- An arm with `delegate: false` needs `effort`. An arm with `delegate: true` needs
+  `sidekick_model` and `level`, and takes no `effort`, because the level sets the lead's
+  and the sidekick's.
+- Binary paths are relative to the arms file. A `fusor_bin` with no directory part is
+  looked up on `PATH`. SWE-bench tasks need `container_fusor_bin`.
+
+Both kinds of arm run with `--critic-model none`. The lead alone gets `--no-delegate` and
+no `--land`; a pair gets `--land in-place`, `--sidekick-model` and `--level`. Each arm gets
+the keys of the providers its own models use, and the run is refused if one is missing.
+
+For each repeat and task the arms run one after another, in an order shuffled by `--seed`
+(from the clock by default). `--repeats` defaults to 3. A run that ends with `needs_you`,
+such as a held landing, counts as unresolved.
+
+`--run-budget-usd` is required. Before each task the runner adds the spend so far to one
+`--task-budget-usd`. If the sum is over the ceiling it grades and writes what it has and
+exits 130. A task with an unknown cost counts as a full task budget. Fusor checks a task's
+budget before each request, so a task's last request can take it a little over.
+
+`--out` then holds `arms.json` (the arms as run, the seed, repeats, budgets, task ids and
+the manifest's SHA-256) and a directory for each arm:
+
+- `results.jsonl`: one row per task and repeat, with the fields above plus `repeat`, and
+  `sidekick_model` and `level` for a pair, whose `effort` is `null`;
+- `summary.json`: the arm's summary over every run, with `repeats` and `stopped`, which is
+  `null`, `interrupted` or `run_budget`. Arms of a stopped comparison may not have run the
+  same tasks;
+- `repeat-<k>/`: that repeat's `logs/` and SWE-bench `predictions.jsonl`.
+
+A row's `delegation` says whether Fusor had delegation on. It does not say that the lead
+handed anything over, so read the logs before crediting a figure to the sidekick.
+
 ## The summary is a small sample
 
 A sample of a few dozen tasks shows large problems, such as a broken tool or a cost
@@ -202,8 +265,10 @@ Every task's agent runs with:
 - a fresh temporary `FUSOR_HOME` whose `settings.json` is the `--permissions` profile,
   and an empty `CLAUDE_CONFIG_DIR`, so your own settings do not change the result;
 - your environment with provider keys and secret-named variables removed, plus
-  `ANTHROPIC_API_KEY`, the only provider key passed through;
-- `--trust --land in-place --output-format json`.
+  `ANTHROPIC_API_KEY`, the only provider key passed through (`compare` passes the keys
+  [each arm needs](#comparing-arms));
+- `--trust --output-format json`, and `--land in-place` except for a lead alone in
+  `compare`.
 
 The endpoint comes only from the profile (`providers.anthropic.baseUrl`), never from the
 environment.
