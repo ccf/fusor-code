@@ -15,6 +15,8 @@ struct Pending {
     waiters: Vec<(Asker, oneshot::Sender<Answered>)>,
     /// Whether the prompt was written above the live region in full, because it did not fit.
     announced: bool,
+    /// Whether a frame with the prompt reached the terminal.
+    drawn: bool,
 }
 
 /// What [`ApprovalQueue::prune`] withdrew.
@@ -49,6 +51,7 @@ impl ApprovalQueue {
             req,
             waiters: vec![(asker, waiter)],
             announced: false,
+            drawn: false,
         });
         self.items.len() == 1
     }
@@ -119,6 +122,18 @@ impl ApprovalQueue {
             }
             _ => false,
         }
+    }
+
+    /// The frame just drawn showed the prompt on screen.
+    pub fn drawn(&mut self) {
+        if let Some(p) = self.items.front_mut() {
+            p.drawn = true;
+        }
+    }
+
+    /// Whether the oldest prompt is still to be drawn: nobody has read what it asks.
+    pub fn unread(&self) -> bool {
+        self.items.front().is_some_and(|p| !p.drawn)
     }
 
     pub fn is_empty(&self) -> bool {

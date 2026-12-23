@@ -428,6 +428,26 @@ async fn the_file_popup_drops_the_usage_step_when_it_takes_tab() {
     plain(&mut c);
 }
 
+// The draws wait while the window changes size: what the key would answer may not be on
+// screen yet.
+#[tokio::test]
+async fn a_key_while_the_draws_wait_answers_nothing() {
+    use crossterm::event::Event;
+
+    let (_env, mut c) = with_prompt();
+    press(&mut c, Tab);
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(Event::Resize(80, 30));
+    assert!(c.redraw(&mut 0));
+    c.on_event(Event::Key(key(Char('n'))));
+    assert!(c.app.plan_prompt.in_front());
+    c.draw().unwrap();
+    c.app.pause();
+    press(&mut c, Char('n'));
+    assert!(!c.app.plan_prompt.in_front());
+}
+
 #[tokio::test]
 async fn an_approval_takes_the_row_out_of_front() {
     use crate::app::PromptInput;

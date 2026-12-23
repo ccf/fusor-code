@@ -210,6 +210,7 @@ fn a_sidekick_prompt_does_not_split_the_leads_run() {
             tx,
         );
         assert!(plain(&mut a).is_empty());
+        a.frame_drawn();
         press(&mut a, key(KeyCode::Char(answer)));
         if answer == 'a' {
             press(&mut a, key(KeyCode::Enter));

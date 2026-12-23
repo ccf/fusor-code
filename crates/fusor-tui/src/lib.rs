@@ -49,7 +49,8 @@ use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, ClearType};
-use ratatui::layout::Position;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -411,6 +412,11 @@ impl Stream for Events<'_> {
 const READER_WAIT: Duration = Duration::from_millis(250);
 /// How many draws may fail one after another before the loop stops trying on its own.
 const DRAW_RETRIES: u8 = 5;
+/// How long the size has to stay the same before the chat draws at it. A terminal moves its
+/// rows when its size changes and tells the program afterwards, and tmux holds back a change
+/// that follows another for up to 250 ms. A frame drawn in between goes to rows that have
+/// moved, and can erase finished ones.
+const STILL: Duration = Duration::from_millis(300);
 
 impl Drop for Events<'_> {
     fn drop(&mut self) {
@@ -744,6 +750,11 @@ struct Chat<B: Backend> {
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
     last_size: ratatui::layout::Size,
+    /// The size last seen, and from when it can be drawn at.
+    seen: (ratatui::layout::Size, Instant),
+    /// The size has changed since the last draw, if only to come back, and the narrowest it
+    /// was. The terminal has moved its rows and the cursor with them.
+    moved: Option<u16>,
     /// The terminal's cursor as the last draw left it, in rows below the area's top.
     cursor_row: u16,
     /// A width change needs one replay once the window has stopped moving.
@@ -1016,6 +1027,8 @@ impl<B: Backend + Clone> Chat<B> {
             banner,
             recent: Vec::new(),
             last_size: size,
+            seen: (size, Instant::now()),
+            moved: None,
             cursor_row: 0,
             replay_at: None,
             watcher,
@@ -1121,11 +1134,9 @@ impl<B: Backend + Clone> Chat<B> {
                 }
             }
             Event::Paste(text) => self.app.on_paste(&text),
-            Event::Resize(..) => {
-                self.app.plan_prompt.confirm_drawn = false;
-                if let Some(warning) = &mut self.app.warning {
-                    warning.drawn = false;
-                }
+            Event::Resize(cols, rows) => {
+                self.size_changed(ratatui::layout::Size::new(cols, rows));
+                self.app.disarm();
             }
             _ => {}
         }
@@ -1145,6 +1156,9 @@ impl<B: Backend + Clone> Chat<B> {
             warning.before_draw();
         }
         let result = self.draw_frame();
+        if result.is_ok() {
+            self.app.frame_drawn();
+        }
         // Include the synchronized flush. Start the same quiet second as the
         // model warning when the question first appears or returns after resize.
         if result.is_ok()
@@ -1193,14 +1207,44 @@ impl<B: Backend + Clone> Chat<B> {
     /// Draws, and says whether a redraw stays pending. A draw that failed is tried again on
     /// the next tick: an idle chat has no other event to draw on. After [`DRAW_RETRIES`]
     /// failures in a row it waits for the next event, so a terminal that never answers does
-    /// not keep the loop asking.
+    /// not keep the loop asking. A window that is changing size is not drawn in.
     fn redraw(&mut self, failed: &mut u8) -> bool {
-        if self.draw().is_ok() {
+        let resizing = self.resizing();
+        if !matches!(resizing, Ok(false)) {
+            self.app.disarm();
+        }
+        let drawn = match resizing {
+            Ok(true) => {
+                self.app.hold_answers();
+                return true;
+            }
+            Ok(false) => self.draw(),
+            Err(e) => Err(e),
+        };
+        if drawn.is_ok() {
             *failed = 0;
             return false;
         }
         *failed = failed.saturating_add(1);
         *failed < DRAW_RETRIES
+    }
+
+    /// Whether the window may still be changing size, see [`STILL`].
+    fn resizing(&mut self) -> std::io::Result<bool> {
+        let size = self
+            .term
+            .size()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if size != self.seen.0 {
+            self.size_changed(size);
+        }
+        Ok(Instant::now() < self.seen.1)
+    }
+
+    fn size_changed(&mut self, size: ratatui::layout::Size) {
+        self.seen = (size, Instant::now() + STILL);
+        let narrowest = self.moved.unwrap_or(self.last_size.width);
+        self.moved = Some(narrowest.min(size.width));
     }
 
     fn replay_due(&self) -> bool {
@@ -1246,7 +1290,7 @@ impl<B: Backend + Clone> Chat<B> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
         let size = self.term.size().map_err(io)?;
         let old = self.last_size;
-        if old != size {
+        if old != size || self.moved.is_some() {
             self.finish_banner();
             self.app.set_rows(size.height);
             // ratatui's resize scrolls by the old height, which puts the top rows of an
@@ -1265,12 +1309,23 @@ impl<B: Backend + Clone> Chat<B> {
                 let given = self.wanted_height(size.height).min(size.height);
                 self.remake(given, Position::new(0, row)).map_err(io)?;
             } else {
-                // insert_before needs the new viewport before draw's automatic resize.
-                self.term.autoresize().map_err(io)?;
+                // insert_before needs the new viewport before draw's automatic resize, which
+                // does nothing for a size that changed and came back.
+                self.term.resize(size.into()).map_err(io)?;
             }
             self.last_size = size;
+            let narrowest = self.moved.take().unwrap_or(size.width);
             // Changing only the height can postpone a replay, but never starts one.
-            if (old.width != size.width && !self.recent.is_empty()) || self.replay_at.is_some() {
+            // Back at the old width, only rows that did not fit in between are replayed: some
+            // terminals cut them.
+            let cut = || {
+                row_lines(&self.recent, size.width, &self.app)
+                    .iter()
+                    .any(|line| line.width() > usize::from(narrowest))
+            };
+            if (!self.recent.is_empty() && (old.width != size.width || cut()))
+                || self.replay_at.is_some()
+            {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
             }
         }
@@ -1334,7 +1389,7 @@ impl<B: Backend + Clone> Chat<B> {
                     .draw(&mut self.term)
                     .map_err(|e| std::io::Error::other(e.to_string()))?
             {
-                return Ok(());
+                return self.park();
             }
             self.banner = None;
             if width >= banner::MIN_WIDTH {
@@ -1359,8 +1414,20 @@ impl<B: Backend + Clone> Chat<B> {
                     .insert_before(height, |buf| draw_lines(&lines, buf))
             }
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+            self.park()?;
         }
         Ok(())
+    }
+
+    /// Takes the cursor back from the rows just written above the area to where the last frame
+    /// left it. The window can change before the next frame, and a resize places the area
+    /// from the cursor.
+    fn park(&mut self) -> std::io::Result<()> {
+        let mut at = self.term.get_frame().area().as_position();
+        at.y += self.cursor_row;
+        self.term
+            .set_cursor_position(at)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     /// Reads keys from `events` and the session's live events, drawing at most 60 frames a
@@ -1500,6 +1567,18 @@ impl<B: Backend + Clone> Chat<B> {
         Some(tokio::spawn(async move { sup.end_run(why).await }))
     }
 
+    /// Writes the last finished rows and takes the live area off the screen.
+    fn leave_area(&mut self) {
+        let width = self.term.get_frame().area().width;
+        let _ = self.flush_transcript(width);
+        // The live region is cleared from its top, where the shell's prompt then appears. Not
+        // `Terminal::clear`, which asks the terminal where its cursor is.
+        let top = self.term.get_frame().area().as_position();
+        let _ = self.term.set_cursor_position(top);
+        let _ = self.term.backend_mut().clear_region(ClearType::AfterCursor);
+        let _ = self.term.backend_mut().flush();
+    }
+
     /// Shows what is left of the session's events, then clears the live region, leaving the
     /// transcript in the scrollback.
     async fn finish(
@@ -1575,14 +1654,17 @@ impl<B: Backend + Clone> Chat<B> {
         // Use the existing viewport. Drawing it again after a missed resize would
         // ask for the cursor position just as we are trying to leave.
         self.finish_banner();
-        let width = self.term.get_frame().area().width;
-        let _ = self.flush_transcript(width);
-        // The live region is cleared from its top, where the shell's prompt then appears. Not
-        // `Terminal::clear`, which asks the terminal where its cursor is.
-        let top = self.term.get_frame().area().as_position();
-        let _ = self.term.set_cursor_position(top);
-        let _ = self.term.backend_mut().clear_region(ClearType::AfterCursor);
-        let _ = self.term.backend_mut().flush();
+        let missed = self.moved.is_some() || self.term.size().is_ok_and(|s| s != self.last_size);
+        if self.sync && missed {
+            let width = self.term.size().map_or(self.last_size.width, |s| s.width);
+            let lines = row_lines(&self.app.transcript.take_pending(), width, &self.app);
+            let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+            let mut rows = Buffer::empty(Rect::new(0, 0, width, height));
+            draw_lines(&lines, &mut rows);
+            let _ = tty::replace_area(std::io::stdout(), self.cursor_row, &rows);
+        } else {
+            self.leave_area();
+        }
         Ended {
             id: self.id,
             landing_outcomes,

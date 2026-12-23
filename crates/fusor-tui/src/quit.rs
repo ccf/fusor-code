@@ -163,6 +163,8 @@ pub struct QuitDialog {
     /// What is live, as the panel showed it when the dialog opened.
     tasks: usize,
     held: usize,
+    /// Whether the last frame showed it. Until one does, no choice is taken but to wait.
+    pub(crate) drawn: bool,
 }
 
 impl QuitDialog {
@@ -209,9 +211,9 @@ impl QuitDialog {
             // Ctrl+C here closes the dialog: the safe way out of a quit pressed by mistake.
             KeyCode::Char('c') if ctrl => Some(Choice::Wait),
             _ if ctrl => None,
-            KeyCode::Char('p' | 'P') => Some(Choice::Park),
             KeyCode::Char('w' | 'W') | KeyCode::Esc => Some(Choice::Wait),
-            KeyCode::Char('c' | 'C') => Some(Choice::Cancel),
+            KeyCode::Char('p' | 'P') if self.drawn => Some(Choice::Park),
+            KeyCode::Char('c' | 'C') if self.drawn => Some(Choice::Cancel),
             KeyCode::Up | KeyCode::BackTab => {
                 self.selected = (self.selected + CHOICES.len() - 1) % CHOICES.len();
                 None
@@ -220,7 +222,7 @@ impl QuitDialog {
                 self.selected = (self.selected + 1) % CHOICES.len();
                 None
             }
-            KeyCode::Enter => Some(CHOICES[self.selected].0),
+            KeyCode::Enter if self.drawn => Some(CHOICES[self.selected].0),
             _ => None,
         }
     }
@@ -244,6 +246,7 @@ pub(crate) fn request(app: &mut App, after: After) {
             selected: 0,
             tasks,
             held,
+            drawn: false,
         });
         return;
     }

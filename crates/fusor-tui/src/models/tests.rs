@@ -257,6 +257,7 @@ async fn ctrl_c_closes_a_picker_hidden_by_an_approval_prompt_and_the_prompt_stay
     assert!(!c.app.interrupting);
     assert!(c.app.approvals.current().is_some());
     assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    c.draw().unwrap();
     c.app.pause();
     c.type_str("y");
     c.draw().unwrap();
@@ -299,6 +300,7 @@ async fn keys_during_the_approval_pause_reach_neither_the_draft_nor_the_picker()
     assert!(c.app.picker.is_some());
     assert!(c.app.approvals.current().is_some());
     assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    c.draw().unwrap();
     c.app.pause();
     c.type_str("y");
     c.draw().unwrap();
@@ -317,6 +319,7 @@ async fn a_paste_under_the_picker_is_dropped() {
     let _rx = ask(&mut c.app);
     c.on_event(Event::Paste("still hidden".into()));
     assert!(c.app.editor.is_empty());
+    c.draw().unwrap();
     c.app.pause();
     c.on_event(key(KeyCode::Tab));
     c.on_event(Event::Paste("a\ncomment".into()));
@@ -831,6 +834,18 @@ async fn a_failed_draw_stays_pending_for_a_few_ticks_and_no_longer() {
         }
         assert!(has(&all, "› a"), "{}", all.join("\n"));
     }
+    // While the size may still be changing nothing is asked or drawn, and no attempt counted.
+    #[track_caller]
+    fn wait_for_the_size(c: &mut Chat<Flaky>) {
+        let old = everything(&c.term.backend().inner);
+        let mut failed = 0;
+        for _ in 0..=crate::DRAW_RETRIES {
+            assert!(c.redraw(&mut failed));
+        }
+        assert_eq!(failed, 0);
+        assert_eq!(everything(&c.term.backend().inner), old);
+        c.seen.1 = std::time::Instant::now();
+    }
     let (mut c, reply) = drafting_under_a_long_reply(&e, backend()).await;
     let mut failed = 0;
 
@@ -838,6 +853,7 @@ async fn a_failed_draw_stays_pending_for_a_few_ticks_and_no_longer() {
     shorten(&mut c.term.backend_mut().inner, 9);
     let old = everything(&c.term.backend().inner);
     answers.store(0, Ordering::Relaxed);
+    wait_for_the_size(&mut c);
     assert!(c.redraw(&mut failed));
     assert_eq!(everything(&c.term.backend().inner), old);
     assert_eq!(c.height, 10);
@@ -852,6 +868,7 @@ async fn a_failed_draw_stays_pending_for_a_few_ticks_and_no_longer() {
     shorten(&mut c.term.backend_mut().inner, 9);
     let old = everything(&c.term.backend().inner);
     answers.store(0, Ordering::Relaxed);
+    wait_for_the_size(&mut c);
     for attempt in 1..=crate::DRAW_RETRIES {
         let pending = c.redraw(&mut failed);
         assert_eq!(pending, attempt < crate::DRAW_RETRIES, "attempt {attempt}");
@@ -2223,6 +2240,25 @@ fn unanswered(c: &Chat<TestBackend>) {
     assert!(c.app.editor.is_empty());
 }
 
+// The draws wait from the moment the size is seen, which can be before its event is read.
+#[tokio::test]
+async fn a_size_seen_before_its_event_disarms_the_warning() {
+    let e = env();
+    let mut c = long_chat(&e).await;
+    c.send(CHANGE);
+    assert!(c.app.warning.as_ref().unwrap().drawn);
+    c.app.plan_prompt.confirm_drawn = true;
+    c.term.backend_mut().resize(80, 36);
+    assert!(c.redraw(&mut 0));
+    assert!(!c.app.warning.as_ref().unwrap().drawn);
+    assert!(!c.app.plan_prompt.confirm_drawn);
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    unanswered(&c);
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn typing_on_after_a_typed_change_answers_nothing() {
     let e = env();
@@ -2278,6 +2314,7 @@ async fn an_answer_to_a_prompt_over_the_warning_does_not_answer_the_warning() {
     c.send(CHANGE);
     c.app.pause();
     let mut rx = ask(&mut c.app);
+    c.draw().unwrap();
     c.type_str("n");
     press(&mut c, KeyCode::Enter);
     assert_eq!(rx.try_recv().unwrap().answer, Answer::No { comment: None });
@@ -2300,6 +2337,7 @@ async fn a_prompt_withdrawn_over_the_warning_hands_it_no_key() {
     c.app.pause();
     // Withdrawn while its comment is typed: the next letter is the comment's.
     let rx = ask(&mut c.app);
+    c.draw().unwrap();
     press(&mut c, KeyCode::Tab);
     c.type_str("be");
     drop(rx);

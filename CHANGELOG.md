@@ -55,6 +55,16 @@ Entries are written for people who use Fusor or script against it.
   launch. Chat offers the models your plan lists. If the list cannot be read,
   Fusor says so and offers no model on the plan.
 
+### Fixed
+
+- Making the window taller could erase the last lines of the conversation, most
+  often when dragging a tmux pane border. The chat now redraws once the size has
+  stayed the same for 0.3 seconds.
+- A key could answer a question that was not on screen yet, or one that had just
+  taken the place of another. A `y` could then approve a command nobody had seen,
+  or confirm a revert. An approval, a revert and the quit dialog now take an answer
+  only once they are drawn, and an approval that replaces another waits for a pause.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added

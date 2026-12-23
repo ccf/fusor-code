@@ -8,6 +8,7 @@
 //! own task through [`Landings::resolve`] with [`Resolver::User`], so the chat keeps drawing
 //! while it lands, and its outcome is noted in the transcript.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,6 +29,9 @@ use crate::approvals::{PAUSE, typing};
 
 /// A resolve that finished: the landing, what was asked and how it ended.
 pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>);
+
+/// How much of a held landing's reason its row shows, so that the row fits a normal window.
+const REASON_CHARS: usize = 120;
 
 /// The session's landings as the chat shows them.
 #[derive(Default)]
@@ -52,6 +56,11 @@ pub struct LandingView {
     /// Set when a row appears while the person types: until they pause for [`PAUSE`] after
     /// this instant, their keys go to the draft.
     guard: Option<Instant>,
+    /// The landing whose row the last frame showed, and whether it asked about a revert.
+    /// Only what the person has seen is applied or reverted.
+    drawn: Option<(LandingId, bool)>,
+    /// Whether the last frame rendered held the row whole.
+    whole: Cell<bool>,
 }
 
 impl LandingView {
@@ -144,11 +153,16 @@ impl LandingView {
         let LandingState::Held(h) = &l.state else {
             return None;
         };
+        // The reason can name every file; `v` and `/land` have all of it.
         let why = hold_reason(h);
+        let mut why = why.lines().next().unwrap_or_default().to_owned();
+        if let Some((end, _)) = why.char_indices().nth(REASON_CHARS) {
+            why.truncate(end);
+            why.push('…');
+        }
         Some(format!(
-            "{} held: {}  {}",
+            "{} held: {why}  {}",
             l.id,
-            why.lines().next().unwrap_or_default(),
             if self.focused {
                 "[v]iew [a]pply [r]evert [l]ater [Esc]"
             } else {
@@ -165,9 +179,40 @@ impl LandingView {
         }
     }
 
+    /// The renderer says whether its frame holds the row whole.
+    pub(crate) fn rendered(&self, whole: bool) {
+        self.whole.set(whole);
+    }
+
+    /// The row in place of one that does not fit while its letters act. Esc still closes it.
+    pub(crate) fn too_small(&self, width: u16) -> Option<&'static str> {
+        const LONG: &str = "window too small to confirm · esc";
+        (self.confirm.is_some() || self.focused).then(|| {
+            if LONG.chars().count() <= usize::from(width) {
+                LONG
+            } else {
+                "too small · esc"
+            }
+        })
+    }
+
+    /// The frame last rendered reached the terminal.
+    pub(crate) fn drawn(&mut self) {
+        self.drawn = match self.confirm {
+            _ if !self.whole.get() => None,
+            Some(id) => Some((id, true)),
+            None => self.current().map(|l| (l.id, false)),
+        };
+    }
+
     /// The editor or an approval prompt took over. Tab must put the row in front again.
     pub fn clear_focus(&mut self) {
         self.focused = false;
+    }
+
+    /// The revert has to be asked for again.
+    pub(crate) fn close_question(&mut self) {
+        self.confirm = None;
     }
 
     pub(crate) fn confirming_revert(&self) -> bool {
@@ -192,7 +237,7 @@ impl LandingView {
     pub fn on_key(&mut self, key: KeyEvent) -> (bool, Vec<String>) {
         if let Some(id) = self.confirm {
             match key.code {
-                KeyCode::Char('y' | 'Y') => {
+                KeyCode::Char('y' | 'Y') if self.drawn == Some((id, true)) => {
                     self.confirm = None;
                     self.request = Some((id, Resolution::Revert));
                 }
@@ -215,6 +260,10 @@ impl LandingView {
         }
         match key.code {
             KeyCode::Char('v') => (true, view_lines(l)),
+            // Swallowed: the person meant an answer, not text.
+            KeyCode::Char('a') if self.drawn.is_none_or(|(shown, _)| shown != id) => {
+                (true, Vec::new())
+            }
             KeyCode::Char('a') => {
                 self.focused = false;
                 self.request = Some((id, Resolution::Apply));
@@ -243,6 +292,11 @@ impl LandingView {
                 (false, Vec::new())
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ask_revert(&mut self) {
+        self.confirm = self.current().map(|l| l.id);
     }
 
     /// As if the person had not pressed a key for [`PAUSE`] since the row appeared.

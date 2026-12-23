@@ -179,6 +179,7 @@ pub fn render(app: &App, frame: &mut Frame) {
 /// editor or in a prompt's comment.
 pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let area = frame.area();
+    app.landings.rendered(false);
     if area.height < 2 || area.width < 4 {
         return None;
     }
@@ -298,6 +299,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     if !lines.is_empty() {
         popup_room = popup_room.saturating_sub(lines.len() + landing.len());
     }
+    let mut landing_rows = 0..0;
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
     if let Some((selected, mut rows)) = dialog {
         let room = usize::from(content.height);
@@ -317,6 +319,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
     } else {
         // A held landing's prompt row, under the rest and above the command popup.
+        landing_rows = lines.len()..lines.len() + landing.len();
         for l in landing {
             lines.push(Line::styled(l, Style::new().fg(Color::Yellow)));
         }
@@ -356,6 +359,16 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
                 ("  ", Style::new())
             };
             lines.push(Line::styled(format!("{mark}{path}"), style));
+        }
+    }
+    if !landing_rows.is_empty() {
+        // The rows cut are the first ones, which name the landing its keys act on.
+        let cut = lines.len().saturating_sub(usize::from(content.height));
+        let whole = cut <= landing_rows.start;
+        app.landings.rendered(whole);
+        if !whole && let Some(row) = app.landings.too_small(area.width) {
+            let row = Line::styled(row, Style::new().fg(Color::Yellow));
+            lines.splice(landing_rows, [row]);
         }
     }
     let top = render_bottom(frame, content, lines) - border;

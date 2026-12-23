@@ -94,6 +94,7 @@ fn clear_with_live_tasks_asks_first() {
     assert!(all.contains("Cancel the tasks"), "{all}");
     assert!(rx.try_recv().is_err());
     // Park is the default: Enter takes it.
+    a.frame_drawn();
     press(&mut a, KeyCode::Enter);
     assert!(a.quit_dialog.is_none());
     assert!(a.cleared && a.quitting);
@@ -105,6 +106,7 @@ fn clear_with_live_tasks_asks_first() {
     a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
     command(&mut a, "/resume");
     assert!(a.quit_dialog.is_some() && !a.resume);
+    a.frame_drawn();
     press(&mut a, KeyCode::Char('c'));
     assert!(a.resume && a.quitting);
     assert_eq!(a.end_choice, Some(RunEnd::Interrupted));
@@ -139,6 +141,7 @@ fn wait_returns_to_the_session() {
             .iter()
             .any(|l| l.starts_with("› Wait"))
     );
+    a.frame_drawn();
     press(&mut a, KeyCode::Enter);
     assert!(a.quit_dialog.is_none() && !a.quitting);
 }
@@ -197,6 +200,7 @@ fn ctrl_c_while_parking_switches_to_cancel() {
     let (mut a, _rx) = bare(true);
     a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
     command(&mut a, "/quit");
+    a.frame_drawn();
     press(&mut a, KeyCode::Enter);
     assert_eq!(a.end_choice, Some(RunEnd::Quit));
     a.ending = true;
@@ -220,6 +224,7 @@ fn the_quit_keys_change_as_soon_as_park_is_chosen() {
     a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
     command(&mut a, "/quit");
     assert_eq!(a.status_rows(30)[0], "Quit? p park w wait c cancel");
+    a.frame_drawn();
     press(&mut a, KeyCode::Enter);
     assert!(a.status_rows(54)[0].contains("Ctrl+C cancels tasks"));
 }
@@ -743,6 +748,23 @@ async fn ctrl_c_as_park_finishes_waits_for_cancellation() {
     assert_eq!(ended.code, 0);
     assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
     assert!(ended.report.unwrap().parked.is_empty());
+}
+
+// The draws wait while the window changes size, and the keys do not.
+#[test]
+fn a_dialog_not_yet_drawn_only_closes() {
+    for code in [KeyCode::Char('c'), KeyCode::Char('p'), KeyCode::Enter] {
+        let (mut a, _rx) = bare(true);
+        a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+        command(&mut a, "/quit");
+        press(&mut a, code);
+        assert!(
+            a.quit_dialog.is_some() && a.end_choice.is_none(),
+            "{code:?}"
+        );
+        press(&mut a, KeyCode::Esc);
+        assert!(a.quit_dialog.is_none() && !a.quitting, "{code:?}");
+    }
 }
 
 /// The dialog draws in the live region with the task below the status rows.
