@@ -214,7 +214,7 @@ pub(crate) fn beside(
                     None => "critic.model changes",
                 };
                 notes.push(format!(
-                    "{reason} Fusor asks for another one next, and in every new chat until {until}."
+                    "{reason} Fusor asks for another one next, and at each launch until {until}."
                 ));
                 Refusal::Asks
             } else {
@@ -333,6 +333,7 @@ impl Interactive<'_> {
                 };
                 let replacements = alternatives(lead, &check).collect();
                 let model = self.replace_critic(io, reason, replacements).await?;
+                io.models().hold_critic(self, model.as_ref());
                 (model.map(resolved), ModelSource::Session, false)
             }
         };

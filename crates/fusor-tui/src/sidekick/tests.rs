@@ -1313,6 +1313,11 @@ async fn save_writes_none_only_when_a_person_chose_it() {
             ..Default::default()
         })
     };
+    // The line is wider than the chat.
+    let unwrapped = |c: &mut TestChat| {
+        let text = c.committed().join(" ");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
     let fx = fixture();
     let saved = Arc::new(Mutex::new(Vec::new()));
     let side = Arc::new(FakeProvider::default());
@@ -1341,6 +1346,25 @@ async fn save_writes_none_only_when_a_person_chose_it() {
             "/ None /"
         };
         assert!(text.contains(expected), "{none_chosen}: {text}");
+        let line =
+            "The sidekick setting stays as it is. To save None, first type /model sidekick none.";
+        let said = unwrapped(&mut c);
+        assert_eq!(said.contains(line), !none_chosen, "{said}");
+        // The line is right about how.
+        c.send("/model sidekick none");
+        let text = saved_by(&mut c, &saved).await;
+        assert!(text.contains("/ Some(\"none\") /"), "{text}");
+        let said = unwrapped(&mut c);
+        assert_eq!(said.matches(line).count(), usize::from(!none_chosen));
         c.quit().await;
     }
+    // Managed policy sets it in every chat.
+    let e = crate::tests::env();
+    let mut l = crate::tests::launch(&e, Arc::new(FakeProvider::default()), None);
+    l.roles = roles(&saved);
+    l.fixed.sidekick = Some("managed-settings.json".into());
+    let mut c = chat_sized(l, 80, 40);
+    saved_by(&mut c, &saved).await;
+    assert!(!unwrapped(&mut c).contains("The sidekick setting"));
+    c.quit().await;
 }

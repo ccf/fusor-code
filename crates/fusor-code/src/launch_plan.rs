@@ -18,6 +18,7 @@ use crate::headless::{
     CriticArgs, ModelChoices, ModelError, ModelSource, Models, ProviderKeys, ResolvedModel,
     RoleChoice, Skipped, built, has_price,
 };
+use crate::held::{Answered, Held};
 use crate::setup::{self, KeyOutcome, KeyStatus, KeyStep};
 use crate::{credentials, exit, launch};
 
@@ -290,7 +291,8 @@ pub(crate) trait Prompts {
     async fn question(&mut self, question: Question) -> Answer;
     /// The model screen. No key prompt follows it, so typing is not hidden.
     async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer;
-    fn models(&mut self) -> &mut Option<Answered>;
+    /// The picks that the run holds for its new chats.
+    fn models(&self) -> &Held;
     async fn keys(
         &mut self,
         dir: &Path,
@@ -327,8 +329,8 @@ impl Prompts for crate::prechat::Asker<'_> {
         self.pre.show_typing();
     }
 
-    fn models(&mut self) -> &mut Option<Answered> {
-        &mut self.pre.models
+    fn models(&self) -> &Held {
+        &self.pre.models
     }
 
     async fn keys(
@@ -535,20 +537,28 @@ pub(crate) struct Settled {
     /// As the settings spell it.
     pub critic: Option<String>,
     pub effort: Option<Effort>,
-    /// The sidekick, or None, that the person picked and no file holds. It can differ from
-    /// `models`, as where this chat cannot delegate.
+    /// The sidekick, or None, that a new session starts on and no file holds, for its log. It
+    /// can differ from `models`, as where this chat cannot delegate.
     pub picked_sidekick: Option<Option<ModelRef>>,
+    /// The person answered in this launch, so it asks for no other models.
+    pub answered: bool,
 }
 
 impl Settled {
-    fn new((models, note): (Models, Option<DelegationNote>)) -> Self {
+    fn new(
+        ctx: &Interactive<'_>,
+        models: Models,
+        note: Option<DelegationNote>,
+        picks: Answered,
+    ) -> Self {
         Self {
             models,
             note,
             said: vec![],
-            critic: None,
-            effort: None,
-            picked_sidekick: None,
+            critic: picks.critic,
+            effort: picks.effort,
+            picked_sidekick: picks.sidekick.filter(|_| ctx.recorded.is_none()),
+            answered: false,
         }
     }
 }
@@ -558,7 +568,7 @@ pub(crate) async fn with_defaults(
     io: &mut impl Prompts,
     ctx: Interactive<'_>,
     access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
-    plan_for: impl FnMut(&ProviderKeys) -> Result<Plan, u8>,
+    plan_for: impl FnMut(&Interactive<'_>, &ProviderKeys) -> Result<Plan, u8>,
     first: First<'_>,
 ) -> Result<Settled, u8> {
     let settled = settle(io, ctx, access, plan_for, first).await?;
@@ -588,13 +598,12 @@ pub(crate) async fn with_defaults(
             });
     let can_choose = models.scout_failure.is_none()
         || no_default_sidekick && plan_lacks_luna(ctx.selection, &available);
-    // An answer given in this launch already settles its models, for this run at least.
     if first.chat
         && ctx.draws
         && ctx.recorded.is_none()
         && !chosen
         && can_choose
-        && io.models().is_none()
+        && !settled.answered
     {
         let picked =
             crate::defaults::ask_models(io, &ctx, &first, Some(models), &available, &access.1);
@@ -615,124 +624,48 @@ async fn settle(
     io: &mut impl Prompts,
     ctx: Interactive<'_>,
     access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
-    mut plan_for: impl FnMut(&ProviderKeys) -> Result<Plan, u8>,
+    mut plan_for: impl FnMut(&Interactive<'_>, &ProviderKeys) -> Result<Plan, u8>,
     first: First<'_>,
 ) -> Result<Settled, u8> {
     let launch = ctx.launch;
     let dir = &launch.paths.fusor_dir;
-    // The sidekick of an earlier answer that this launch cannot reuse as it stands.
-    let mut preferred = None;
-    // The rest of that answer holds whichever lead and sidekick start.
-    let earlier = io.models().as_ref();
-    let (critic, effort) = earlier.map_or((None, None), |a| (a.critic.clone(), a.effort));
-    let picked_sidekick = earlier.and_then(Answered::picked_sidekick);
-    // A previous answer cannot overrule policy or a file selected by
-    // --settings on a later /clear or /resume. The session's own lead
-    // comes before that file, but not before policy.
-    let lead = ctx
-        .settings
-        .lead_choice()
-        .filter(|s| ctx.recorded.is_none() || s.scope == Scope::Managed);
-    // So does the session's own sidekick, which is planned afresh when it cannot run, for
-    // the question or the stop that names it.
-    let session_sidekick = ctx.session_sidekick();
-    let lost = ctx.may_delegate
-        && session_sidekick.iter().flatten().any(|m| {
-            ctx.check_folder(m, &ctx.selection.available(&access.0))
-                .is_err()
-        });
-    let fixed = lost
-        || ctx.sidekick_refusal.is_some()
-        || [lead, ctx.settings.sidekick_choice()]
-            .into_iter()
-            .flatten()
-            .any(|s| matches!(s.scope, Scope::Managed | Scope::Flag));
-    // The answer may itself be a replacement for an unavailable --sidekick-model.
-    if !fixed && let Some(previous) = io.models() {
-        // The answer itself is kept as given, for the chats after this one.
-        let mut restored = previous.clone();
-        if let Some(own) = session_sidekick {
-            restored.sidekick = own;
-        }
-        // A later /resume keeps the chosen sidekick or solo answer, unless that session
-        // chose its own in chat. Unless --model overrides it, the history supplies its lead.
-        if let Some(recorded) = ctx.recorded
-            && ctx.flags.0 == Some(&recorded.to_string())
-        {
-            restored.lead.clone_from(recorded);
-        }
-        // The answer was checked for the launch that asked. This one may resume a
-        // session elsewhere, so it passes what a fresh launch passes: a key, a price,
-        // and on a resume the recorded destination.
-        let same_place = ctx
-            .recorded
-            .is_none_or(|m| Destination::of(m) == Destination::of(&restored.lead));
-        let mut check = |role, m: &ModelRef| {
-            ctx.check_plan(role, m).map_err(|e| {
-                io.say(&format!("fusor: {e}"));
-                exit::USAGE
-            })
-        };
-        // The question below offers another model if the plan dropped the session's lead.
-        let dropped = ctx.draws
-            && ctx.recorded == Some(&restored.lead)
-            && ctx.selection.plan_omits(&restored.lead);
-        if same_place && !dropped {
-            check("lead", &restored.lead)?;
-        }
-        if ctx.may_delegate
-            && let Some(m) = &restored.sidekick
-        {
-            if ctx.optional_sidekick() {
-                if let Err(reason) = ctx.check_folder(m, &ctx.selection.available(&access.0)) {
-                    if same_place && can_run(&restored.lead, &ctx, &access.0) {
-                        let (mut models, _) = restored.selected(&ctx);
-                        models.without_scout(format!("{m} {reason}"));
-                        return Ok(Settled {
-                            critic,
-                            effort,
-                            picked_sidekick,
-                            ..Settled::new((models, None))
-                        });
-                    }
-                    restored.sidekick = None;
-                }
-            } else {
-                check("sidekick", m)?;
-                restored.sidekick.take_if(|m| !can_run(m, &ctx, &access.0));
-            }
-        }
-        if same_place && can_run(&restored.lead, &ctx, &access.0) {
-            return Ok(Settled {
-                critic,
-                effort,
-                picked_sidekick,
-                ..Settled::new(restored.selected(&ctx))
-            });
-        }
-        // Plan afresh, keeping the sidekick, or the lead alone, that was chosen.
-        preferred = Some(restored.sidekick);
-    }
+    let picks = io.models().picks(&ctx);
+    let asked = ctx;
     loop {
-        let planned = plan_for(&access.0)?;
-        if let (Plan::Run(models), Some(sidekick)) = (&planned, &preferred) {
-            let kept = Answered::new(models.lead.model.clone(), sidekick.clone());
-            return Ok(Settled {
-                critic,
-                effort,
-                picked_sidekick,
-                ..Settled::new(kept.selected(&ctx))
-            });
-        }
-        let available = ctx.selection.available(&access.0);
+        let available = asked.selection.available(&access.0);
+        // A pick is planned like a model that a flag names. Only a picked sidekick that cannot
+        // run does not stop the lead.
+        let lead = picks.lead.as_ref().map(ToString::to_string);
+        let mut lost = None;
+        let sidekick = picks.sidekick.as_ref().map(|pick| {
+            let Some(model) = pick else {
+                return "none".to_owned();
+            };
+            match asked.check_folder(model, &available) {
+                Ok(()) => model.to_string(),
+                Err(why) => {
+                    lost = Some(format!("{model} {why}"));
+                    "none".to_owned()
+                }
+            }
+        });
+        let ctx = Interactive {
+            flags: (
+                lead.as_deref().or(asked.flags.0),
+                sidekick.as_deref().or(asked.flags.1),
+            ),
+            ..asked
+        };
+        let lost = lost.filter(|_| ctx.may_delegate);
+        let planned = plan_for(&ctx, &access.0)?;
         let step = match planned {
-            Plan::Run(models) => {
-                return Ok(Settled {
-                    critic,
-                    effort,
-                    picked_sidekick,
-                    ..Settled::new((models, None))
-                });
+            Plan::Run(mut models) => {
+                let note = credit(&picks, &ctx, &mut models);
+                if let Some(why) = lost {
+                    models.without_scout(why);
+                    return Ok(Settled::new(&ctx, models, None, picks));
+                }
+                return Ok(Settled::new(&ctx, models, note, picks));
             }
             // The question cannot be drawn here, so the launch stops as one that cannot
             // ask does, with the same line.
@@ -745,10 +678,10 @@ async fn settle(
             Plan::Cannot(c)
                 if c.which == Which::NoFusion
                     && ctx.recorded.is_none()
-                    && crate::defaults::any_model(&ctx, &available) =>
+                    && crate::defaults::any_model(&asked, &available) =>
             {
                 let picked =
-                    crate::defaults::ask_models(io, &ctx, &first, None, &available, &access.1);
+                    crate::defaults::ask_models(io, &asked, &first, None, &available, &access.1);
                 return picked.await?.ok_or(exit::USAGE);
             }
             Plan::Cannot(mut c) if !available.is_empty() => {
@@ -775,43 +708,48 @@ async fn settle(
                 }
                 match choice {
                     Some(Choice::Run(row)) => {
-                        let row = Answered {
-                            critic,
-                            effort,
-                            unsaved_sidekick: picked_sidekick.is_some(),
-                            ..row
-                        };
-                        let mut selected = row.selected(&ctx);
-                        if let Some(reason) = scout_failure {
-                            selected.0.without_scout(reason);
-                            selected.1 = None;
-                        }
-                        if let Some(kept) = kept {
-                            if failed == Which::Sidekick {
-                                if let Some(lead) = kept.model
-                                    && lead.model == row.lead
-                                {
-                                    selected.0.lead = lead;
-                                    selected.0.lead_source = kept.source;
-                                }
-                            } else if !matches!(kept.source, ModelSource::Default) {
-                                selected.0.sidekick_source = kept.source;
+                        let (mut models, mut note) = row.selected(&ctx);
+                        let mut picks = picks.clone();
+                        // A role that the question kept is no new pick.
+                        let kept_lead = kept.as_ref().filter(|_| failed == Which::Sidekick);
+                        let kept_lead = kept_lead.and_then(|k| {
+                            Some((k.model.clone().filter(|m| m.model == row.lead)?, &k.source))
+                        });
+                        match kept_lead {
+                            Some((lead, source)) => {
+                                models.lead = lead;
+                                models.lead_source = source.clone();
                             }
+                            None => picks.lead = Some(row.lead.clone()),
                         }
-                        if selected.1.is_none() {
+                        let kept_sidekick = kept.as_ref().filter(|k| {
+                            failed != Which::Sidekick && !matches!(k.source, ModelSource::Default)
+                        });
+                        match kept_sidekick {
+                            Some(kept) => models.sidekick_source = kept.source.clone(),
+                            None if ctx.may_delegate && scout_failure.is_none() => {
+                                picks.sidekick = Some(row.sidekick.clone());
+                            }
+                            None => {}
+                        }
+                        credit(&picks, &ctx, &mut models);
+                        // Not where the answer has just replaced it.
+                        let lost = lost.filter(|_| kept_sidekick.is_some());
+                        if let Some(reason) = scout_failure.or(lost) {
+                            models.without_scout(reason);
+                            note = None;
+                        }
+                        if note.is_none() {
                             io.say(&format!(
                                 "Using {} for this session.",
                                 fusor_tui::shown_safely(&row.name())
                             ));
                         }
-                        let settled = Settled {
-                            critic: row.critic.clone(),
-                            effort,
-                            picked_sidekick: row.picked_sidekick(),
-                            ..Settled::new(selected)
-                        };
-                        *io.models() = Some(row);
-                        return Ok(settled);
+                        io.models().hold(&ctx, picks.clone());
+                        return Ok(Settled {
+                            answered: true,
+                            ..Settled::new(&ctx, models, note, picks)
+                        });
                     }
                     Some(Choice::Key(p)) => KeyStep::One(p),
                     _ => return Err(exit::USAGE),
@@ -824,6 +762,17 @@ async fn settle(
         enter_keys(io, launch, ctx.settings, step).await?;
         launch::reload_keys(launch, access, None)?;
     }
+}
+
+/// Names the session, not a flag, as the source of what the person picked. The note is for a
+/// chat that works alone because they picked that.
+fn credit(picks: &Answered, ctx: &Interactive<'_>, models: &mut Models) -> Option<DelegationNote> {
+    if picks.lead.as_ref() == Some(&models.lead.model) {
+        models.lead_source = ModelSource::Session;
+    }
+    let sidekick = picks.sidekick.as_ref()?;
+    models.sidekick_source = ModelSource::Session;
+    (ctx.may_delegate && sidekick.is_none()).then_some(ALONE)
 }
 
 // A file that cannot be read cannot be added to. Launch already reported the remedy.
@@ -882,14 +831,6 @@ pub(crate) async fn enter_keys(
     };
     io.say(reason);
     Err(exit::USAGE)
-}
-
-/// Whether this model has what a launch needs of it: a provider in this build, a price
-/// row and access.
-fn can_run(model: &ModelRef, ctx: &Interactive<'_>, keys: &ProviderKeys) -> bool {
-    built(model).is_ok()
-        && ctx.eligible(model)
-        && ctx.selection.available(keys).contains(&model.provider)
 }
 
 /// Inputs held fixed while a question or key prompt is on screen.
@@ -1070,58 +1011,27 @@ impl Interactive<'_> {
         }
         Ok(Some(retained))
     }
-
-    pub fn eligible(&self, model: &ModelRef) -> bool {
-        has_price(self.prices, model) && self.selection.check_role("model", model).is_ok()
-    }
-
-    // Unlike an optional row, a selected plan role must stop even if only its price is missing.
-    fn check_plan(&self, role: &str, model: &ModelRef) -> Result<(), String> {
-        self.selection.check_role(role, model)?;
-        if self.selection.uses_plan(model.provider) {
-            self.prices
-                .as_ref()
-                .map_err(String::clone)?
-                .require_ref(model)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
 }
 
-/// The actual models offered in one row, kept across chats.
+const ALONE: DelegationNote = (
+    "lead alone for this session",
+    "the lead works alone for this session.",
+);
+
+/// The actual models offered in one row.
 #[derive(Clone, PartialEq)]
-pub(crate) struct Answered {
+pub(crate) struct Pair {
     pub lead: ModelRef,
     pub sidekick: Option<ModelRef>,
-    /// A critic and an effort that no file holds.
-    pub critic: Option<String>,
-    pub effort: Option<Effort>,
-    /// The sidekick, or None, was picked on the model screen and no file holds it.
-    pub unsaved_sidekick: bool,
 }
 
 enum Choice {
-    Run(Answered),
+    Run(Pair),
     Key(ProviderId),
     Quit,
 }
 
-impl Answered {
-    pub fn new(lead: ModelRef, sidekick: Option<ModelRef>) -> Self {
-        Self {
-            lead,
-            sidekick,
-            critic: None,
-            effort: None,
-            unsaved_sidekick: false,
-        }
-    }
-
-    pub fn picked_sidekick(&self) -> Option<Option<ModelRef>> {
-        self.unsaved_sidekick.then(|| self.sidekick.clone())
-    }
-
+impl Pair {
     fn name(&self) -> String {
         let lead = model_name(&self.lead);
         match &self.sidekick {
@@ -1132,10 +1042,7 @@ impl Answered {
 
     pub fn selected(&self, ctx: &Interactive<'_>) -> (Models, Option<DelegationNote>) {
         let sidekick = self.sidekick.clone().filter(|_| ctx.may_delegate);
-        let note = (ctx.may_delegate && sidekick.is_none()).then_some((
-            "lead alone for this session",
-            "the lead works alone for this session.",
-        ));
+        let note = (ctx.may_delegate && sidekick.is_none()).then_some(ALONE);
         (
             Models {
                 lead: ResolvedModel {
@@ -1252,7 +1159,7 @@ fn launch_question(
     let mut candidates = Vec::new();
     let own = kept.and_then(|k| k.model.as_ref()).map(|m| &m.model);
     let fixed = kept.is_some_and(|k| !matches!(k.source, ModelSource::Default));
-    let mut offer = |mut candidate: Answered| {
+    let mut offer = |mut candidate: Pair| {
         if fixed {
             if stop.which == Which::Sidekick {
                 if let Some(lead) = own {
@@ -1291,7 +1198,7 @@ fn launch_question(
     }
     for (lead, sidekick) in pairs {
         let sidekick = sidekick.filter(|_| ctx.may_delegate && stop.scout_failure.is_none());
-        offer(Answered::new(lead, sidekick));
+        offer(Pair { lead, sidekick });
     }
     // An answer without the session's own sidekick holds only until it can run.
     let lost = ctx
@@ -1569,7 +1476,7 @@ mod tests {
         /// The answer to the model screen, as `defaults::tests::pressed` takes it.
         keys: Option<&'static str>,
         screens: Vec<String>,
-        models: Option<Answered>,
+        models: Held,
     }
 
     impl KeyIo for Script {
@@ -1608,8 +1515,8 @@ mod tests {
             answer
         }
 
-        fn models(&mut self) -> &mut Option<Answered> {
-            &mut self.models
+        fn models(&self) -> &Held {
+            &self.models
         }
 
         async fn keys(
@@ -1631,6 +1538,14 @@ mod tests {
 
         fn say(&mut self, line: &str) {
             self.lines.push(line.into());
+        }
+    }
+
+    fn picked(lead: ModelRef, sidekick: Option<ModelRef>) -> Answered {
+        Answered {
+            lead: Some(lead),
+            sidekick: Some(sidekick),
+            ..Answered::default()
         }
     }
 
@@ -1725,13 +1640,14 @@ mod tests {
                 draws: self.draws,
             };
             let critic = CriticArgs::default();
+            let mut stop = None;
             let settled = with_defaults(
                 &mut self.io,
                 ctx,
                 &mut self.access,
-                |keys| {
+                |ctx, keys| {
                     plan(
-                        &ctx,
+                        ctx,
                         &ctx.selection.available(keys),
                         &mut Skipped::default(),
                         |p| {
@@ -1740,7 +1656,10 @@ mod tests {
                                 .ok_or_else(|| format!("missing {p}"))
                         },
                     )
-                    .map_err(|_| 2)
+                    .map_err(|e| {
+                        stop = Some(format!("fusor: {e}"));
+                        2
+                    })
                 },
                 First {
                     chat: self.first_chat,
@@ -1752,6 +1671,7 @@ mod tests {
                 },
             )
             .await;
+            self.io.lines.extend(stop);
             settled.map(|settled| (settled.models, settled.note))
         }
 
@@ -2767,7 +2687,7 @@ mod tests {
                         chat.lead = Some(LUNA);
                     }
                     if restored {
-                        chat.io.models = Some(Answered::new(
+                        chat.io.models.fill(picked(
                             if lead {
                                 luna()
                             } else {
@@ -2788,7 +2708,7 @@ mod tests {
                         assert!(models.sidekick.is_none() && models.scout_failure.is_some());
                     }
                     assert!(chat.io.questions.is_empty() && chat.io.prompts.is_empty());
-                    assert_eq!(chat.io.models.is_some(), restored);
+                    assert_eq!(!chat.io.models.is_empty(), restored);
                 }
             }
         }
@@ -2818,7 +2738,7 @@ mod tests {
             s.plan_usage = usable;
             let mut chat = on_plan(&[Anthropic], s, &[SIDEKICK]);
             chat.delegate = false;
-            chat.io.models = Some(Answered::new(luna(), None));
+            chat.io.models.fill(picked(luna(), None));
             if usable {
                 assert_eq!(chat.run().await.unwrap().0.lead.model, luna());
             } else {
@@ -2841,7 +2761,9 @@ mod tests {
                 provider: OpenAi,
                 model: "gpt-6.3-astra".into(),
             });
-            chat.io.models = answered.then(|| Answered::new(luna(), None));
+            if answered {
+                chat.io.models.fill(picked(luna(), None));
+            }
             chat.io.answer = Some(Answer::Row(0));
             let result = chat.run().await;
             if !draws {
@@ -2953,6 +2875,28 @@ mod tests {
             models.lead_source,
             ModelSource::File(Scope::Managed, _)
         ));
+    }
+
+    /// Policy decides its own role only, also when it comes while the run holds picks.
+    #[tokio::test]
+    async fn a_managed_lead_leaves_the_picked_sidekick() {
+        for (sidekick, resumed) in [(None, false), (None, true), (Some(luna()), false)] {
+            let mut chat = Chat::new(&[Anthropic, OpenAi], &[]);
+            chat.io.models.fill(picked(luna(), sidekick.clone()));
+            chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+            let policy = json!({"lead":{"model":"sonnet"}});
+            chat.file("managed/managed-settings.json", policy);
+            if resumed {
+                chat.lead = Some("anthropic:claude-opus-5-5");
+                chat.recorded = Some(ModelRef {
+                    provider: Anthropic,
+                    model: "claude-opus-5-5".into(),
+                });
+            }
+            let (models, _) = chat.run().await.unwrap();
+            assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
+            assert_eq!(models.sidekick, sidekick);
+        }
     }
 
     #[tokio::test]
@@ -3109,7 +3053,7 @@ mod tests {
             provider: Anthropic,
             model: "claude-sonnet-5-5".into(),
         };
-        chat.io.models = Some(Answered::new(lead.clone(), Some(luna())));
+        chat.io.models.fill(picked(lead.clone(), Some(luna())));
         let (models, _) = chat.run().await.unwrap();
         assert_eq!(models.lead.model, lead);
         assert!(models.sidekick.is_none());
@@ -3151,9 +3095,12 @@ mod tests {
             }
         }
         let mut chat = on_plan(&[Anthropic], signed_in(), &[SIDEKICK]);
-        chat.io.models = Some(Answered::new(luna(), None));
+        chat.io.models.fill(picked(luna(), None));
         chat.prices.as_mut().unwrap().models.remove(LUNA);
+        chat.io.answer = Some(Answer::Esc);
         assert_eq!(chat.run().await.err(), Some(2));
+        let text = &chat.io.questions[0].text[0];
+        assert!(text.contains("it has no price row"), "{text}");
         let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
         let prices = &mut chat.prices.as_mut().unwrap().models;
         prices.insert("openai:other".into(), prices[LUNA].clone());

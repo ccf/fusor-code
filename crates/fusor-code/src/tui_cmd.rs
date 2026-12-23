@@ -360,6 +360,7 @@ async fn chat(
         Ok(l) => l,
         Err(code) => return (code, None),
     };
+    pre.models.spend_flags(args);
     let plan = launch.plan.clone();
     let plan_hooks = plan
         .as_ref()

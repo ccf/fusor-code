@@ -423,12 +423,23 @@ None, so `/model save` leaves the sidekick out.
 
 A sidekick or None from the first-run screen that no file holds is recorded right after the new
 session starts, so a resume keeps it. That None has `at_start` set, and `/model save` leaves it out
-as well. The screen's critic is for the run's new sessions only, never for one it resumes.
+as well.
+
+A run holds at most one set of picks that no file has saved (`code/held.rs`). It is for new chats:
+the first and those `/clear` starts. Only the first-run screen and a question asked for a new chat
+write it. An answer given during a resume is for that session only. A successful `/model save`
+empties it, and the next new chat reads the files. A failed or declined save, and a change made in a
+chat, leave it. A resumed session uses its own lead, sidekick and critic. If it has no sidekick or
+None of its own it uses the held one, and its log does not get it. The held critic and effort are
+never used there. A held lead or sidekick has replaced its flag for the rest of the run, so
+neither a save nor a resume brings the flag back. The answer to the question about a critic is held
+in the same way. Policy and `--settings` come before a held lead or sidekick.
 
 A launch without a supervisor names every unfinished task. It suggests `--sidekick-model` only for
 those a supervisor could still finish or cancel, not for one that only recovery can settle.
 
-`/model save` then writes `"none"` when the person chose None. A chat that was forced solo still
+`/model save` then writes `"none"` when the person chose None, and otherwise says that the
+sidekick setting stays as it is and how to save None. A chat that was forced solo still
 leaves the saved sidekick alone (`tui/lib.rs:131`).
 
 **Tests**

@@ -1055,6 +1055,8 @@ async fn assemble(
     let prices = stats::prices(&paths.fusor_dir);
     let mut asker = asker;
     let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
+    let held = asker.as_ref().map(|a| a.models().clone());
+    let held = held.unwrap_or_default();
     // Interactive launches already require terminal stdin and stdout.
     // The hidden prompts also need the person to be able to see stderr.
     let can_ask = !print && asker.as_ref().is_some_and(LaunchPrompts::stderr_terminal);
@@ -1252,11 +1254,6 @@ async fn assemble(
         recorded_sidekick,
     )
     .next();
-    let wants_sidekick = may_delegate && first_sidekick.is_none_or(|(name, _)| name != "none");
-    let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
-    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
-    // Keep the existing solo fallback for a missing sidekick before the first commit.
-    let scout_only = wants_sidekick && user_repo.as_ref().is_none_or(UserRepo::is_private);
     let ctx = crate::launch_plan::Interactive {
         launch: &launch,
         selection: &selection,
@@ -1265,11 +1262,19 @@ async fn assemble(
         prices: &prices,
         may_delegate,
         sidekick_refusal: None,
-        scout_only,
+        scout_only: false,
         recorded: recorded.as_ref().map(|r| &r.lead),
         recorded_sidekick,
         draws,
     };
+    let picked = matches!(held.picks(&ctx).sidekick, Some(Some(_)));
+    let wants_sidekick =
+        may_delegate && (picked || first_sidekick.is_none_or(|(name, _)| name != "none"));
+    let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
+    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    // Keep the existing solo fallback for a missing sidekick before the first commit.
+    let scout_only = wants_sidekick && user_repo.as_ref().is_none_or(UserRepo::is_private);
+    let ctx = crate::launch_plan::Interactive { scout_only, ..ctx };
     if selection.launch_sub().is_some() && state == TrustState::Trusted {
         // A plan can decline a folder's lead even with a valid price.
         proposal = import
@@ -1322,7 +1327,7 @@ async fn assemble(
             }
         }
     };
-    let mut plan_for = |keys: &ProviderKeys| {
+    let mut plan_for = |ctx: &crate::launch_plan::Interactive<'_>, keys: &ProviderKeys| {
         skipped = Skipped::default();
         let available = selection.available(keys);
         #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -1331,7 +1336,7 @@ async fn assemble(
         } else {
             available
         };
-        let result = crate::launch_plan::plan(&ctx, &available, &mut skipped, |p| {
+        let result = crate::launch_plan::plan(ctx, &available, &mut skipped, |p| {
             #[cfg(all(feature = "test-rig", debug_assertions))]
             if skip {
                 return Ok(());
@@ -1375,7 +1380,7 @@ async fn assemble(
         settled.models
     } else {
         use crate::launch_plan::Plan;
-        let planned = plan_for(&access.0)?;
+        let planned = plan_for(&ctx, &access.0)?;
         let usage = |e: &str| stop(safe_line(e, &access.1));
         match planned {
             Plan::Run(models) => models,
@@ -1486,10 +1491,8 @@ async fn assemble(
     let answered_sidekick = session_sidekick
         .filter(|last| *last != models.sidekick)
         .map(|last| sidekick_event(last, models.sidekick.clone(), false));
-    // No file holds this pick, so the new session does. One it resumes keeps its own.
-    let start_sidekick = picked_sidekick
-        .filter(|_| resume.is_none())
-        .map(|picked| sidekick_event(None, picked, true));
+    // No file holds this pick, so the new session does.
+    let start_sidekick = picked_sidekick.map(|picked| sidekick_event(None, picked, true));
     // Whether --sidekick-model would give this session a sidekick again.
     let flag_delegates = may_delegate
         && models.sidekick.is_none()
@@ -1528,8 +1531,6 @@ async fn assemble(
         return Err(exit::USAGE);
     }
     let mut critic_notes = Vec::new();
-    // A pick for the run is for its new sessions. One it resumes has its own or reads settings.
-    let picked_critic = picked_critic.filter(|_| resume.is_none());
     let critic = ctx
         .critic(
             &model,
@@ -2298,6 +2299,7 @@ async fn assemble(
         fixed: critic::chat::fixed(&critic.source, &launch),
         chosen: critic_asked,
         loaded,
+        held,
     };
     Ok(Launch {
         critic: critic.role(paths, &scanner),
@@ -2895,7 +2897,7 @@ pub(crate) mod tests {
         tests::{scripted, signed_in},
     };
 
-    use crate::launch_plan::{self, Prompts};
+    use crate::launch_plan::Prompts;
     use crate::login::{LoginArgs, LoginContext};
     use crate::setup::{KeyOutcome, KeyStep};
     use fusor_tui::ask::{Answer, Question};
@@ -2908,7 +2910,7 @@ pub(crate) mod tests {
         first: bool,
         stderr: bool,
         folder: first_run::Folder,
-        models: Option<launch_plan::Answered>,
+        models: crate::held::Held,
         questions: Vec<Question>,
         answer: Option<usize>,
         /// The answer to the model screen, as `defaults::tests::pressed` takes it.
@@ -2926,7 +2928,7 @@ pub(crate) mod tests {
                 first: true,
                 stderr: true,
                 folder: first_run::Folder::Without,
-                models: None,
+                models: Default::default(),
                 questions: Vec::new(),
                 answer: None,
                 keys: "x",
@@ -2975,8 +2977,8 @@ pub(crate) mod tests {
             self.screens.push(screen);
             answer
         }
-        fn models(&mut self) -> &mut Option<launch_plan::Answered> {
-            &mut self.models
+        fn models(&self) -> &crate::held::Held {
+            &self.models
         }
         async fn keys(
             &mut self,
@@ -3281,19 +3283,44 @@ pub(crate) mod tests {
     where
         L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
     {
-        let mut p = f.process();
+        asked_with(f.process(), flags, resume, io).await.unwrap()
+    }
+
+    /// The same with the keys of this process.
+    async fn asked_with<L>(
+        p: Process,
+        flags: &[&str],
+        resume: Option<SessionId>,
+        io: &mut Screen<L>,
+    ) -> Result<Launch, u8>
+    where
+        L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
+    {
+        asked_as(p, &mut args(flags), resume, io).await
+    }
+
+    /// The same with one set of flags for all the chats of a run, as `tui_cmd` keeps it.
+    async fn asked_as<L>(
+        mut p: Process,
+        args: &mut RunArgs,
+        resume: Option<SessionId>,
+        io: &mut Screen<L>,
+    ) -> Result<Launch, u8>
+    where
+        L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
+    {
         p.env.insert("TERM".into(), "xterm".into());
-        io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
-        let args = args(flags);
+        io.folder = first_run::unattended(&p, &super::tests::args(&["--trust"])).unwrap();
         let kind = LaunchMode::Interactive;
-        let select = |_: &_, _: &_, _: &_, _: &_| Ok(scripted(Snapshot::missing(), false, &[]));
-        prepare_access(p, &args, kind, resume, Some(io), select, None)
-            .await
-            .unwrap()
+        let key = p.env.contains_key("OPENAI_API_KEY");
+        let select = |_: &_, _: &_, _: &_, _: &_| Ok(scripted(Snapshot::missing(), key, &[]));
+        let run = prepare_access(p, args, kind, resume, Some(&mut *io), select, None).await?;
+        io.models.spend_flags(args);
+        Ok(run)
     }
 
     /// Picks made with `s` hold for the run's new sessions. One it resumes keeps its own
-    /// critic, or takes it from settings.
+    /// critic, or takes it from settings, as it does the effort.
     #[tokio::test(flavor = "multi_thread")]
     async fn picks_for_one_run_leave_a_resumed_sessions_own_critic() {
         let f = Fixture::new();
@@ -3322,7 +3349,8 @@ pub(crate) mod tests {
             let run = asked(&f, &["--no-delegate"], resume, &mut io).await;
             let reviews = resume.is_none();
             assert_eq!(run.critic.active().is_some(), reviews, "{resume:?}");
-            assert_eq!(run.cfg.effort, Effort::High);
+            let effort = [Effort::Medium, Effort::High][usize::from(reviews)];
+            assert_eq!(run.cfg.effort, effort, "{resume:?}");
             let store = run.store.clone();
             let session = Session::new(run.deps, run.cfg).unwrap();
             let id = *session.id();

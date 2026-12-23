@@ -423,6 +423,15 @@ impl Choices {
     }
 }
 
+/// One message with the lines that explain a save which stopped.
+pub(crate) fn with_lines(mut error: String, lines: &[String]) -> String {
+    for line in lines {
+        error.push(' ');
+        error.push_str(line);
+    }
+    error
+}
+
 fn failed(error: impl std::fmt::Display) -> String {
     format!("Could not save {SETTINGS}. The file was left alone. {error}")
 }
@@ -444,20 +453,22 @@ impl Preview {
         Ok(())
     }
 
-    pub fn save(&self, paths: &ConfigPaths) -> Result<Vec<String>, String> {
+    /// What was saved, and whether `.gitignore` could be updated as well. An error means that
+    /// the settings were not written.
+    pub fn save(&self, paths: &ConfigPaths) -> Result<(Vec<String>, Result<(), String>), String> {
         self.check_changes()?;
         let mut result = self.choices.kept.clone();
-        self.save_files(paths, &mut result).map_err(|mut error| {
-            for line in &result {
-                error.push(' ');
-                error.push_str(line);
-            }
-            error
-        })?;
-        Ok(result)
+        match self.save_files(paths, &mut result) {
+            Ok(ignored) => Ok((result, ignored)),
+            Err(error) => Err(with_lines(error, &result)),
+        }
     }
 
-    fn save_files(&self, paths: &ConfigPaths, result: &mut Vec<String>) -> Result<(), String> {
+    fn save_files(
+        &self,
+        paths: &ConfigPaths,
+        result: &mut Vec<String>,
+    ) -> Result<Result<(), String>, String> {
         let root = File::from(
             open(&paths.project_root, directory_flags(), Mode::empty()).map_err(failed)?,
         );
@@ -474,15 +485,20 @@ impl Preview {
         };
         // Respect the checkout's rules (including negations). Excludes private
         // to this clone won't protect the next person who checks it out.
-        let updated = check_ignore(&root, project, LOCAL, IgnoreQuery::WorktreeRule)
-            .and_then(|matched| {
+        let updated = match check_ignore(&root, project, LOCAL, IgnoreQuery::WorktreeRule).and_then(
+            |matched| {
                 if matched {
                     Ok(false)
                 } else {
                     update_ignore(&root)
                 }
-            })
-            .map_err(|e| format!("{status} Could not update .gitignore. {e}"))?;
+            },
+        ) {
+            Ok(updated) => updated,
+            Err(e) => {
+                return Ok(Err(format!("{status} Could not update .gitignore. {e}")));
+            }
+        };
         result.push(match (saved, updated) {
             (_, true) => format!("{status} Updated .gitignore."),
             (true, false) => status,
@@ -510,7 +526,7 @@ impl Preview {
                 )),
             }
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     fn write_settings(&self, root: &File) -> io::Result<bool> {
@@ -785,7 +801,7 @@ mod tests {
         fs::write(&ignore, b"target\r\n# \xff").unwrap();
         fs::set_permissions(&settings, fs::Permissions::from_mode(0o640)).unwrap();
         fs::set_permissions(&ignore, fs::Permissions::from_mode(0o664)).unwrap();
-        preview.save(&paths).unwrap();
+        preview.save(&paths).unwrap().1.unwrap();
 
         let bytes = fs::read(&settings).unwrap();
         let doc: Value = serde_json::from_slice(&bytes).unwrap();
@@ -836,7 +852,7 @@ mod tests {
         ] {
             assert!(shown.contains(name), "{shown}");
         }
-        preview.save(&paths).unwrap();
+        preview.save(&paths).unwrap().1.unwrap();
         let doc: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
         assert!(doc.get("model").is_none());
         assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5[1m]");
@@ -1088,6 +1104,8 @@ mod tests {
             .preview(&paths, &Scanner::empty())
             .unwrap()
             .save(&paths)
+            .unwrap()
+            .1
             .unwrap();
         assert_eq!(fs::read(ignore).unwrap(), original.as_bytes());
     }

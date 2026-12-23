@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 
 use crate::critic::{self, chat};
 use crate::headless::{ModelChoices, ModelError, ModelSource, Models, run_profile, with_flag};
+use crate::held::Answered;
 use crate::launch::{model_label, safe_line};
-use crate::launch_plan::{Answered, First, Interactive, Prompts, Settled, plan_note, shown_path};
+use crate::launch_plan::{First, Interactive, Pair, Prompts, Settled, plan_note, shown_path};
 use crate::{credentials, exit};
 
 #[derive(Debug)]
@@ -344,7 +345,7 @@ pub(crate) async fn ask_models(
     let mut starts = leads
         .iter()
         .filter(|lead| critic(lead).refusal != Some(Refusal::Stops));
-    // Beside its own critic a lead would have Fusor ask for another in every new chat.
+    // Beside its own critic a lead would have Fusor ask for another at each launch.
     let mut quiet = starts
         .clone()
         .filter(|lead| critic(lead).refusal.is_none() && tier(Tier::Lead).any(|m| m == **lead));
@@ -499,12 +500,28 @@ pub(crate) async fn ask_models(
     } else {
         io.say("Using these models for this run. Nothing was saved, so Fusor will ask again next time.");
     }
-    // None beside a saved sidekick that cannot run is no pick: that one is used again when it
-    // can run.
-    let unsaved_sidekick = match &picks.sidekick {
-        Some(ModelChoice::None) => !saved && !repick,
-        Some(_) => !saved || repick,
-        None => false,
+    let sidekick = match &picks.sidekick {
+        Some(ModelChoice::Model(model)) => Some(Some(model.clone())),
+        // None beside a saved sidekick that cannot run is no pick: that one is used again when
+        // it can run.
+        Some(_) => (!repick).then_some(None),
+        None => None,
+    };
+    let critic = picks.critic.as_ref().and_then(ModelChoice::typed);
+    let effort = picks.effort;
+    // A later chat reads what was saved from the file, where it can change.
+    let held = if saved {
+        Answered {
+            sidekick: sidekick.filter(|_| repick),
+            ..Answered::default()
+        }
+    } else {
+        Answered {
+            lead: picks.lead.clone(),
+            sidekick,
+            critic: critic.clone(),
+            effort,
+        }
     };
     let Some(lead) = picks
         .lead
@@ -522,7 +539,7 @@ pub(crate) async fn ask_models(
         (None, Some(_)) => named_sidekick.cloned(),
         _ => None,
     };
-    let mut answer = Answered::new(lead, sidekick);
+    let answer = Pair { lead, sidekick };
     let (mut models, mut note) = answer.selected(ctx);
     if let Some(running) = running.filter(|m| m.lead.model == answer.lead) {
         models.lead = running.lead.clone();
@@ -541,15 +558,8 @@ pub(crate) async fn ask_models(
         models.without_scout(why);
         note = None;
     }
-    let (critic, effort) = (picks.critic.and_then(|choice| choice.typed()), picks.effort);
-    // A later chat reads what was saved from the file, where it can change.
-    if !saved {
-        answer.critic.clone_from(&critic);
-        answer.effort = effort;
-    }
-    answer.unsaved_sidekick = unsaved_sidekick;
-    let picked_sidekick = answer.picked_sidekick();
-    *io.models() = Some(answer);
+    let picked_sidekick = held.sidekick.clone();
+    io.models().hold(ctx, held);
     Ok(Some(Settled {
         models,
         note,
@@ -557,6 +567,7 @@ pub(crate) async fn ask_models(
         critic,
         effort,
         picked_sidekick,
+        answered: true,
     }))
 }
 
@@ -986,8 +997,9 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use crate::headless::{CriticArgs, key_var};
+    use crate::held::Held;
     use crate::launch::keys_and_scanner;
-    use crate::launch_plan::{Answered, First, Interactive, Prompts, Settled, plan, with_defaults};
+    use crate::launch_plan::{First, Interactive, Prompts, Settled, plan, with_defaults};
     use crate::setup::KeyOutcome;
 
     const SETTINGS: &str = ".fusor/settings.json";
@@ -1034,7 +1046,7 @@ pub(crate) mod tests {
         answers: VecDeque<Answer>,
         questions: Vec<Question>,
         lines: Vec<String>,
-        models: Option<Answered>,
+        models: Held,
         edit: Option<PathBuf>,
         /// Questions asked since the terminal was last told to echo.
         hidden: usize,
@@ -1065,8 +1077,8 @@ pub(crate) mod tests {
             self.hidden = 0;
         }
 
-        fn models(&mut self) -> &mut Option<Answered> {
-            &mut self.models
+        fn models(&self) -> &Held {
+            &self.models
         }
 
         async fn keys(
@@ -1168,9 +1180,9 @@ pub(crate) mod tests {
                 &mut self.io,
                 ctx,
                 &mut access,
-                |keys| {
+                |ctx, keys| {
                     plan(
-                        &ctx,
+                        ctx,
                         &selection.available(keys),
                         &mut crate::headless::Skipped::default(),
                         |p| {
@@ -1505,7 +1517,7 @@ pub(crate) mod tests {
         assert_eq!(chat.io.lines, [AGAIN]);
     }
 
-    /// Saved together, a lead and a critic that are one model ask in every new chat.
+    /// Saved together, a lead and a critic that are one model ask at each launch.
     #[tokio::test]
     async fn a_lead_that_is_not_the_saved_critic_is_marked_where_one_can_run() {
         let mut chat = Chat::new(&[Anthropic]);
@@ -1526,7 +1538,7 @@ pub(crate) mod tests {
         assert!(screen.contains(CLASH), "{screen}");
     }
 
-    const CLASH: &str = "Fusor asks for another one next, and in every new chat until \
+    const CLASH: &str = "Fusor asks for another one next, and at each launch until \
                          critic.model or the lead changes.";
 
     #[tokio::test]
@@ -1868,14 +1880,17 @@ pub(crate) mod tests {
             let settled = chat.run([]).await.unwrap();
             let sidekick = own.filter(|name| *name != "none").map(|_| HAIKU);
             assert_eq!(pair(&settled), named(OPUS, sidekick), "{own:?}");
-            assert_eq!((settled.critic, settled.effort), picked, "{own:?}");
+            assert_eq!((settled.critic, settled.effort), (None, None), "{own:?}");
+            assert_eq!(settled.picked_sidekick, None, "{own:?}");
             assert_eq!(chat.io.questions.len(), usize::from(asks));
             // /clear starts a session with no choice of its own.
             chat.flags.0 = None;
             chat.recorded = None;
             chat.recorded_sidekick = None;
             let settled = chat.run([]).await.unwrap();
+            assert_eq!(pair(&settled), named(FABLE, None), "{own:?}");
             assert_eq!((settled.critic, settled.effort), picked, "{own:?}");
+            assert_eq!(settled.picked_sidekick, Some(None), "{own:?}");
         }
         assert_eq!(chat.io.screens.len(), 1);
     }
@@ -2028,7 +2043,7 @@ pub(crate) mod tests {
         );
         assert!(
             screen.contains(
-                "Fusor asks for another one next, and in every new chat until it can run or \
+                "Fusor asks for another one next, and at each launch until it can run or \
                  critic.model changes."
             ),
             "{screen}"

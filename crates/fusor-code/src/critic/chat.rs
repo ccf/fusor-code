@@ -16,6 +16,7 @@ use fusor_tui::{BuildProvider, CriticPick, InUse, ModelRoles, SaveOffer, Unusabl
 use super::{Choice, Refused, Selected, alternatives, explain};
 use crate::access::Selection;
 use crate::headless::{CriticControls, ModelChoices, ModelSource};
+use crate::held::Held;
 use crate::launch::{model_label, safe_line};
 use crate::launch_plan::{check_candidate, check_plan, shown_path};
 use crate::repo_settings::{self, LOCAL};
@@ -41,6 +42,8 @@ pub(crate) struct ChatRoles {
     pub chosen: Option<String>,
     /// This folder's files are loaded, so its settings may be shared.
     pub loaded: bool,
+    /// The picks that a save in either place replaces.
+    pub held: Held,
 }
 
 /// Managed policy stays in force for the whole run. A flag only sets where a chat starts.
@@ -234,7 +237,11 @@ impl ChatRoles {
                     }
                 });
                 match saved {
-                    Ok(lines) => Ok(lines.iter().map(|l| safe_line(l, &scanner)).collect()),
+                    // The files have the models now, so this is no failed save.
+                    Ok((mut lines, ignored)) => {
+                        lines.extend(ignored.err());
+                        Ok(lines.iter().map(|l| safe_line(l, &scanner)).collect())
+                    }
                     Err(e) => Err(safe_line(&e, &scanner)),
                 }
             }),
@@ -360,6 +367,11 @@ impl ModelRoles for ChatRoles {
         ];
         std::iter::once(self.for_me(in_use, &models))
             .chain(self.for_repository(in_use, &models))
+            .map(|offer| {
+                let (save, held) = (offer.save, self.held.clone());
+                let save = Box::new(move || save().inspect(|_| held.saved()));
+                SaveOffer { save, ..offer }
+            })
             .collect()
     }
 }

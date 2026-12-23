@@ -28,7 +28,7 @@ pub(crate) fn rig_wait(switch: &str, stage: &str) {
 pub(crate) struct Prechat {
     signals: Signals,
     pub folder: Option<crate::first_run::Folder>,
-    pub models: Option<crate::launch_plan::Answered>,
+    pub models: crate::held::Held,
     /// Whether the chat being launched is this process's first. The chat's loop sets it.
     pub first_chat: bool,
     /// True only when the program was invoked with no arguments.
@@ -102,7 +102,7 @@ impl Prechat {
         Ok(Self {
             signals,
             folder: None,
-            models: None,
+            models: Default::default(),
             first_chat: true,
             bare: false,
         })

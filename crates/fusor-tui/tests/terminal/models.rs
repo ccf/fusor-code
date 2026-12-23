@@ -2839,10 +2839,10 @@ fn esc_at_the_model_screen_is_not_asked_again_after_clear() {
     assert_eq!(settings_bytes(&rig), before);
 }
 
-// The pair picked is the pair this session runs, and the pair the next chat of the same
-// launch runs, whatever the settings file holds by then.
+// The pair picked with `s` is the pair this session runs, and the pair the next chat of the
+// same launch runs, though no file holds it. After `/model save` the file decides.
 #[test]
-fn a_pick_at_the_model_screen_runs_this_session_and_the_chat_after_clear() {
+fn a_pick_for_one_run_holds_through_clear_until_a_save() {
     let home = Rig::home(false, vec![]);
     trust::commit(&home);
     let project = home.path().join("project");
@@ -2862,35 +2862,77 @@ fn a_pick_at_the_model_screen_runs_this_session_and_the_chat_after_clear() {
     rig.see("❯  Haiku 5.5");
     rig.send(" ");
     rig.see("lead Opus 5.5, sidekick Haiku 5.5");
-    rig.send("\r");
+    rig.send("s");
     rig.see(READY);
     let picked = "code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)";
     rig.send("/status\r");
     rig.see(picked);
-    assert_eq!(
-        settings_value(&rig),
-        json!({
-            "launchBanner": "off",
-            "lead": {"model": "anthropic:claude-opus-5-5"},
-            "sidekick": {"model": "anthropic:claude-haiku-5-5"},
-        })
-    );
-    // With the saved pair gone, only the launch's own memory of the pick can give it.
-    fs::write(
-        rig.home.path().join(".fusor/settings.json"),
-        r#"{"launchBanner":"off"}"#,
-    )
-    .unwrap();
-    rig.clear_chat();
-    let start = rig.output.len();
-    rig.send("/status\r");
-    rig.wait_for("the status of the second chat", |r| {
-        r.output[start..].contains("code goes to:")
-    });
+    assert_eq!(settings_value(&rig), json!({"launchBanner": "off"}));
+    let status_after_clear = |rig: &mut Rig| {
+        rig.clear_chat();
+        let start = rig.output.len();
+        rig.send("/status\r");
+        rig.wait_for("the status of the next chat", |r| {
+            r.output[start..].contains("code goes to:")
+        });
+        rig.output[start..].to_owned()
+    };
+    let status = status_after_clear(&mut rig);
     rig.see(picked);
-    assert!(!rig.output[start..].contains("luna"), "{}", rig.output);
+    assert!(!status.contains("luna"), "{status}");
+
+    rig.send("/model sidekick none\r");
+    rig.see("sidekick: None.");
+    rig.send("/model save\r");
+    rig.see("Save these models");
+    rig.send(" \r");
+    rig.see("Saved ~/.fusor/settings.json.");
+    let saved = settings_value(&rig);
+    assert_eq!(saved["sidekick"], json!({"model": "none"}));
+    let status = status_after_clear(&mut rig);
+    rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+    assert!(!status.contains("haiku"), "{status}");
     rig.quit();
     assert_eq!(rig.output.matches(CHOOSE).count(), 1, "{}", rig.output);
+}
+
+// The flag names a model that cannot run, so Fusor asks once. After that neither the flag nor
+// the question comes back, before a save or after it.
+#[test]
+fn a_flag_that_an_answer_replaced_does_not_return_after_a_save() {
+    let home = Rig::home(false, vec![]);
+    trust::commit(&home);
+    let project = home.path().join("project");
+    let flags = ["--trust", "--sidekick-model", "openai:gpt-6-luna"];
+    let env = [KEY, NO_PAUSE, NO_BURST];
+    let mut rig = Rig::bare_fresh(home, &project, &flags, &env, "No row is marked.");
+    let row = "Use Opus 5.5 \u{2726} Haiku 5.5 for this session";
+    let rows = rig.screen();
+    let row = rows.lines().find(|line| line.contains(row)).expect(row);
+    let digit = row.trim_start().chars().next().unwrap();
+    rig.send(&digit.to_string());
+    rig.see(&format!("❯ {digit}."));
+    rig.send("\r");
+    rig.see(READY);
+    let answered = rig.output.len();
+    let pair = "code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)";
+    for saved in [false, true] {
+        if saved {
+            rig.send("/model save\r");
+            rig.see("Save these models");
+            rig.send(" \r");
+            rig.see("Saved ~/.fusor/settings.json.");
+        }
+        rig.clear_chat();
+        let start = rig.output.len();
+        rig.send("/status\r");
+        rig.wait_for("the status of the next chat", |r| {
+            r.output[start..].contains("code goes to:")
+        });
+        rig.see(pair);
+    }
+    rig.quit();
+    assert!(!rig.output[answered..].contains("No row is marked."));
 }
 
 /// A launch in a shell that first sets `TERM` as `term` says.

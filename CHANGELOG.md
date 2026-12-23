@@ -11,7 +11,8 @@ Entries are written for people who use Fusor or script against it.
   lead, sidekick and critic side by side, with list prices and an effort scale. It
   opens with a suggestion marked, and names where each model sends code and who
   pays. Enter saves your picks to `~/.fusor/settings.json` and starts the chat. `s`
-  uses them for this run only. Esc starts the chat as it is, or quits if it has no
+  uses them for this run only: for the first chat and those `/clear` starts, until
+  you exit or use `/model save`. Esc starts the chat as it is, or quits if it has no
   lead to start with or a critic that is set would stop it. It replaces the list of
   pairs and its **Not now** row, the question about a new destination, and the
   question that offered GPT-6 Luna alone. That question could also ask for an
@@ -70,8 +71,8 @@ Entries are written for people who use Fusor or script against it.
 - A resume also takes the last sidekick, or None, that you chose in chat with
   `/model`, under the same rules. Managed policy, `--sidekick-model` and a
   `--settings` file still come first, for that launch only. Pick the sidekick in use
-  with `/model` to keep it for later resumes. One you picked on the first
-  screen without saving it, as with `s`, is kept too. Otherwise the sidekick comes
+  with `/model` to keep it for later resumes. One you picked for a new chat without
+  saving it, with `s` or when Fusor asked what to run, is kept too. Otherwise the sidekick comes
   from your settings as before. An effort you set in chat is not
   restored.
 - If a session's sidekick cannot run on resume and you choose the lead alone, later
@@ -98,6 +99,18 @@ Entries are written for people who use Fusor or script against it.
   says so and suggests GPT-6.1 Terra as the sidekick, or none when the plan lacks
   Terra too. Until you choose, the lead works alone. Fusor does not replace the
   missing model with one that an API key pays for.
+- After `/model save`, `/clear` starts on what you saved. It used to go back to the
+  models you had chosen when Fusor asked at launch.
+- When a session you resume cannot run its own lead or sidekick, the models you choose
+  are for that session only. They used to carry over to the next `/clear`.
+- `/model save` says so when the chat has no sidekick and the sidekick setting stays as it
+  is, and how to save None.
+- When Fusor asks at launch about a model flag that cannot run, your answer replaces the flag
+  until you exit. `/clear` and `/resume` do not ask about it again.
+- When Fusor asks for another critic in a new chat, `/clear` keeps your answer until
+  `/model save`. It used to ask again in every new chat.
+- `/model save` for the repository no longer says that saving failed when the models were
+  saved and only `.gitignore` could not be updated.
 - After you replace a saved model that cannot run, chat starts at once. It used to
   ask about defaults as well.
 

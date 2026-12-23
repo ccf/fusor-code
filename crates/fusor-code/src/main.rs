@@ -10,6 +10,7 @@ mod critic;
 mod defaults;
 mod first_run;
 mod headless;
+mod held;
 mod history;
 mod init_cmd;
 mod land_cmd;
