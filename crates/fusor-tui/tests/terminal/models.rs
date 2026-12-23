@@ -370,6 +370,69 @@ fn the_picker_changes_the_lead_and_critic_with_one_answer() {
     rig.quit();
 }
 
+/// The next task runs on the sidekick picked in the chat, at its own provider.
+#[test]
+fn a_sidekick_picked_in_chat_runs_the_next_task() {
+    let lead = vec![
+        json!({"type":"tool_use", "id":"p1", "name":"Plan", "input":{"action":"add","text":"check"}}),
+        json!({"type":"tool_use", "id":"d1", "name":"Delegate", "input":{
+            "action":"start", "step":"s1", "private":true, "brief":{
+                "kind":"query", "goal":"check make", "files":[], "constraints":[],
+                "acceptance":[], "may_edit_tests":false, "capabilities":{},
+                "budget":{"usd_cents":100, "wall_clock_s":600}
+            }
+        }}),
+        reply("checking now"),
+        reply("check complete"),
+    ];
+    let home = Rig::home(false, lead);
+    trust::commit(&home);
+    // It waits for an answer to Bash, which keeps its running row on screen.
+    let side = vec![
+        json!({"type":"tool_use", "id":"b1", "name":"Bash", "input":{"command":"make --version"}}),
+        json!({"type":"tool_use", "id":"r1", "name":"Report", "input":{
+            "claimed_status":"done", "findings":[], "open_questions":[], "notes":"checked"
+        }}),
+    ];
+    let script = home.path().join("side.json");
+    fs::write(&script, serde_json::to_vec(&(false, side)).unwrap()).unwrap();
+    let project = home.path().join("project");
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--trust"],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("OPENAI_API_KEY", "sk-FAKE-openai"),
+            ("FUSOR_FAKE_PROVIDER_OPENAI", script.to_str().unwrap()),
+        ],
+        READY,
+    );
+    rig.see("Sidekick: Haiku 5.5");
+    rig.send("/model sidekick\r");
+    rig.see("❯✓ Haiku 5.5");
+    rig.send("\x1b[B");
+    rig.see("❯  GPT-6 Luna");
+    rig.send(" ");
+    rig.see("❯✓ GPT-6 Luna");
+    rig.send("\r");
+    rig.see("Change the sidekick to GPT-6 Luna?");
+    rig.see("OpenAI, using your API key: new task briefs and the files they name");
+    rig.see("Enter change");
+    rig.send("\r");
+    rig.see("sidekick: openai:gpt-6-luna from the next attempt.");
+    rig.see("Delegation: On · Sidekick: GPT-6 Luna");
+    rig.see(READY);
+    rig.send("check the environment\r");
+    rig.see("Sidekick: GPT-6 Luna · Running · ");
+    rig.see("Waiting for your answer");
+    rig.send("y");
+    rig.see("check complete");
+    rig.send("/status\r");
+    rig.see("openai (sidekick gpt-6-luna)");
+    rig.quit();
+}
+
 /// Leave room for the plan notice, a fallback explanation and all three roles.
 fn repository_chat(home: &Arc<TempDir>, flags: &[&str], env: &[(&str, &str)]) -> Rig {
     let mut cmd = CommandBuilder::new(fusor());

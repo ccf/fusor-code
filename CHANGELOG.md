@@ -5,16 +5,33 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Added
+
+- Change the sidekick in a running chat, with `/model sidekick NAME` or from the
+  Sidekick column of `/model`. Its next attempt uses the new model, and an attempt
+  already running finishes on its own. Fusor asks first if code would go somewhere
+  new or if there are unfinished tasks, and says which finish, restart or stay. A
+  task stuck on a rate limit, or paused by its provider, restarts if the change
+  removes the cause. This also works for a sidekick that `--sidekick-model` or a
+  `--settings` file chose, but not one set by managed policy. A resumed session
+  takes its sidekick from flags and settings again.
+- `/model A+B`, as in `/model astra+terra`, sets the lead and sidekick with one
+  question. If either model cannot run, neither changes.
+- `/status` and `/cost` name the sidekick in use and its effort, and the status line
+  names the sidekick where it fits. Their profile line follows the models in use. `/status` also
+  lists any other destination that unfinished tasks still send code to.
+
 ### Changed
 
+- At a ChatGPT plan limit, the notice names `/model sidekick`, which lets the chat
+  delegate again on a sidekick off the plan.
 - `/model` opens one screen with the lead, sidekick and critic side by side, with
   list prices. `/model critic` and `/model sidekick` open it on their own column.
-  Space picks, Enter uses your picks in this chat, and one question covers a new
-  lead and a new critic. The screen replaces the list of leads by provider, with
-  its filter and number keys, and the separate critic list. The sidekick column
-  is there to read: a chat keeps its sidekick, and the screen says how to start
-  with another. Models priced only in `~/.fusor/prices.json` are no longer listed.
-  You can still type their names.
+  Space picks, Enter uses your picks in this chat, and one question covers every
+  role you change. The screen replaces the list of leads by provider, with its
+  filter and number keys, and the separate critic list. A running chat cannot drop
+  its sidekick, so None says to start with `--no-delegate`. Models priced only in
+  `~/.fusor/prices.json` are no longer listed. You can still type their names.
 - You can now change a critic in chat when `--critic-model` or a `--settings`
   file chose it. The flag still wins when you resume.
 - A lead or critic set by managed policy cannot be changed in chat. `/model` used

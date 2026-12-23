@@ -1201,7 +1201,7 @@ mod tests {
             fs::write(&personal, own).unwrap();
             let (run, source) = b.run(flags, None).await.unwrap();
             assert_eq!(run.cfg.model.model, "claude-opus-5-5");
-            assert_eq!(run.sidekick.as_ref().unwrap().model, "gpt-6-luna");
+            assert_eq!(run.sidekick().as_ref().unwrap().model, "gpt-6-luna");
             assert_eq!(
                 (run.providers.build)(ProviderId::OpenAi).unwrap().access(),
                 fusor_provider::Access::Plan
@@ -1435,7 +1435,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
         let (run, source) = b.run(&["-p", "hi", "--land", "hold"], None).await.unwrap();
         assert_eq!(run.deps.provider.id(), ProviderId::Anthropic);
         assert_eq!(run.deps.provider.access(), fusor_provider::Access::Metered);
-        assert_eq!(run.sidekick.as_ref().unwrap().to_string(), MODEL);
+        assert_eq!(run.sidekick().as_ref().unwrap().to_string(), MODEL);
         assert!(run.openai_key.is_some());
         sent(&b.responses, &[OLD_ACCESS]).await;
         let sup = run.sup.as_ref().unwrap();

@@ -390,11 +390,11 @@ async fn chat(
         requests: launch.requests,
         sup: launch.sup,
         cancel: launch.cancel,
-        sidekick: launch.sidekick,
         critic: launch.critic,
         roles: launch.roles,
         fixed: launch.fixed,
         profile: launch.profile,
+        pair: launch.pair,
         text: TuiText {
             describe: output::describe,
             budget_note: output::budget_note,

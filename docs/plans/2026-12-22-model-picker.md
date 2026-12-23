@@ -17,16 +17,16 @@ the other crates. Tests start at the crate root, as in `code/tests/headless.rs`.
 **The screen can ship before a running sidekick can be replaced.** Lead and Critic can both
 change in a chat today, by two separate lists. The first pull request joins them on one screen.
 
-Until part 5 the Sidekick column is there to read. It marks the sidekick in use with `✓` and
-dims the other rows. The detail line gives the reason and what works now:
+Until part 5 the Sidekick column was there to read. Now it changes the sidekick. It is still
+there to read where managed policy sets the sidekick, and the detail line says so:
 
 ```text
-This chat keeps GPT-6 Luna. For another, start with --sidekick-model or set sidekick.model.
+This chat keeps GPT-6 Luna: managed policy sets it for this session.
 ```
 
 A chat with no sidekick marks `None` and gives the reason delegation is off. Space does nothing
 on these rows, and Enter only uses picks made in another column. A key that does nothing has no
-hint. The effort scale stays off the screen until
+hint. In any other chat only the `None` row is dim, until part 11. The effort scale stays off the screen until
 it works (part 9). `/status` already shows the lead's effort. A control that does nothing would
 not be honest.
 
@@ -38,17 +38,17 @@ not be honest.
 | 2. Repository models and effort | Done | Per-role choices at `config/settings.rs:809`, efforts at `:913` and `:918`. Each file is tried in turn at `code/headless.rs:205`. Efforts resolve apart at `code/launch.rs:1386-1391`. Test at `code/tests/delegation.rs:2756` |
 | 3. Suggested choices | Not started | `pairings` knows three pairs and none for OpenAI alone, `provider/pairing.rs:76`. The Luna check is still at `code/launch_plan.rs:158-161`. A failed plan list and a short one are already told apart, `code/access.rs:269` and `:293` |
 | 4. Save solo and shared effort | Partly | Both are read. `fusor init` writes both for a repository, `code/repo_settings.rs:34` and `:43`. The personal writer takes only a model for the sidekick and has no effort, `code/defaults.rs:41` |
-| 5a. Pair names and usage tally | Not started | No table of names and no tally. `A+B` is refused at `tui/commands.rs:299-305`. The usage summary already splits tokens by role, `code/stats.rs:234` |
+| 5a. Pair names and usage tally | Not started | No table of names and no tally. `A+B` reads two model names, `tui/commands.rs` (`named_pair`). The usage summary already splits tokens by role, `code/stats.rs:234` |
 | 5b. Starting record and replay | Not started | The record has a role, `protocol/event.rs:501`. Only the lead's is written, `agent/session.rs:1388` |
-| 6. Replaceable sidekick | Not started | A plain field set at launch, `supervisor/supervisor.rs:333` |
-| 7. Task rows, records, effort | Partly | Each task holds its own last model, `supervisor/task.rs:164`, restored at `supervisor/resume.rs:538`. No sidekick record, no counts, no change of effort |
-| 8a. Restart transition | Not started | No such event in `supervisor/machine.rs:21` |
-| 8b. Wake and restart | Not started | A limit wait ends only by cancel, end of run or timer, `supervisor/supervisor.rs:2664-2669` |
+| 6. Replaceable sidekick | Done | `change_sidekick` in `supervisor/sidekick.rs` |
+| 7. Task rows, records, effort | Partly | Each task holds its own last model, `supervisor/task.rs:164`, restored at `supervisor/resume.rs:538`. A change writes a record with the sidekick's role, and `task_counts` counts what it finds. The effort changes only with the sidekick |
+| 8a. Restart transition | Done | `SidekickChanged` in `supervisor/machine.rs` |
+| 8b. Wake and restart | Done | `restart_locked` in `supervisor/sidekick.rs` |
 | 9. Lead change across destinations at the next request | Not started | Another destination waits for the next turn, `agent/session.rs:1240`. Inside one destination it is the next request, as before |
 | 10. Shared effort and `/effort` | Settings done, chat not started | No `/effort` in `tui/commands.rs:134`. The session's effort is fixed, `agent/session.rs:2357` |
-| 11a. Status and typed sidekick | Partly | `/model sidekick NAME` says why the sidekick stays, `tui/models.rs` (`sidekick_stays`). `/status` has no sidekick line |
-| 11b. Typed pair, one warning | Not started | Same refusal. A warning holds one lead, `tui/models.rs:882` |
-| 12. The shared picker | In chat | `/model` opens one screen for three roles, `tui/models/board.rs`. The Sidekick column is there to read. There is no effort scale yet |
+| 11a. Status and typed sidekick | Done | `/model sidekick NAME`, `tui/sidekick.rs`. `/status`, `/cost` and the status line read the supervisor |
+| 11b. Typed pair, one warning | Done | `/model A+B`, and one question for up to three roles, `tui/commands.rs` (`change`, `answer`) |
+| 12. The shared picker | In chat | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role. None waits for part 11. There is no effort scale yet |
 | 13a. First run | Not started | A single list of pairs, `code/defaults.rs:309` and `:336` |
 | 13b. Setup | Not started | Typed names at a prompt, `code/setup.rs:1072-1079` |
 | 14a. Open from chat | Partly | `/model`, `/model critic`, `/model sidekick` and `/model save` ship, with both places to save. There is no `/effort` |
@@ -195,7 +195,7 @@ keeps its row.
 - `moving_the_cursor_changes_nothing_and_sends_nothing`
 - `enter_applies_only_the_roles_that_changed`
 - `the_critic_column_dims_the_lead_in_use_and_the_lead_picked`
-- `the_sidekick_column_marks_the_one_in_use_and_says_why_it_stays`
+- `the_sidekick_column_marks_the_one_in_use_and_says_why_it_stays` (part 5 replaced it with `the_sidekick_column_marks_the_one_in_use_and_offers_the_others`)
 - `a_chat_without_a_sidekick_marks_none_and_gives_the_reason`
 - `a_model_outside_its_column_keeps_a_row_while_in_use`
 - `an_approval_takes_the_keys_and_the_draft_returns`
@@ -266,13 +266,13 @@ passes one function that gives a pair's profile label and sidekick effort. An ef
 set still wins.
 
 Ask when the destination differs from the sidekick's now, or when any task is in progress, waiting
-or paused. Until part 8 the question tells the truth about each:
+or paused. Part 8 came first, so the question says from the start which tasks restart:
 
 ```text
 Change the sidekick to Haiku 5.5?
   Sent to    Anthropic, using your API key: new task briefs and the files they name
   When       from the next attempt
-  Tasks      2 in progress finish on GPT-6 Luna · 1 waiting stays on GPT-6 Luna
+  Tasks      2 in progress finish on GPT-6 Luna · 1 waiting restarts on Haiku 5.5
 Enter change · Esc keep GPT-6 Luna
 ```
 
@@ -307,7 +307,7 @@ anything changes. A pick of both names cancels a waiting change to any other lea
 
 **Tests**
 - `a_typed_pair_asks_once_and_changes_both`
-- `a_priced_model_id_holding_a_plus_is_switched_to` (exists and passes unchanged)
+- `a_priced_model_id_holding_a_plus_is_switched_to` (exists; an unpriced ID with a plus now gives the pair's refusal)
 - `a_pair_with_one_bad_name_changes_nothing`
 - `a_pair_cancels_a_waiting_change_to_another_lead`
 - `a_refused_sidekick_leaves_the_lead_and_says_so`

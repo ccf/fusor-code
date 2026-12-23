@@ -18,8 +18,8 @@ use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::app::App;
-use crate::models::sidekick_stays;
 use crate::models::{Board, CriticChange, Menu, PICKER_FLOOR, Role, RoleChanges, Warning};
+use crate::sidekick::{Made, NO_NONE, SidekickPick, use_sidekick};
 use crate::status::SANDBOX;
 use crate::{
     CriticChoice, CriticPick, CriticRole, FixedRoles, InUse, ModelRoles, OpenAiLabel, TuiText,
@@ -47,8 +47,9 @@ pub struct Controls {
     pub overlay: Arc<PolicyOverlay>,
     pub store: Arc<SessionStore>,
     pub lock: Arc<LiveLock>,
-    /// The sidekicks' model, when the session delegates.
-    pub sidekick: Option<ModelRef>,
+    /// The sidekick of a test chat that has no supervisor to ask.
+    #[cfg(test)]
+    pub stand_in: Option<ModelRef>,
     pub critic: CriticChoice,
     /// What was asked for, for `/model save`: a full reference, `auto` or `none`.
     pub critic_choice: Option<String>,
@@ -56,7 +57,9 @@ pub struct Controls {
     pub roles: Arc<dyn ModelRoles>,
     pub fixed: FixedRoles,
     pub delegation_off: Option<String>,
-    pub profile: String,
+    /// Launch's profile, for a chat without a sidekick.
+    pub solo_profile: String,
+    pub pair: crate::PairOf,
     pub text: TuiText,
     pub cache_intent: crate::TierChoice,
     pub compact_at: crate::CompactAt,
@@ -66,7 +69,7 @@ pub struct Controls {
 }
 
 impl Controls {
-    /// The confirmed session key overrides the launch choice, just as in `lead_provider`.
+    /// The confirmed session key overrides the launch choice, just as in `client`.
     pub(crate) fn openai_label(&self) -> OpenAiLabel {
         if self.openai_key.is_some() {
             OpenAiLabel::Key
@@ -85,7 +88,8 @@ impl Controls {
         }
     }
 
-    fn lead_provider(&self, p: ProviderId) -> Result<Arc<dyn Provider>, String> {
+    /// The client a role chosen in chat uses: a key the person moved OpenAI to, else launch's.
+    pub(crate) fn client(&self, p: ProviderId) -> Result<Arc<dyn Provider>, String> {
         if p == ProviderId::OpenAi
             && let Some(key) = &self.openai_key
         {
@@ -138,10 +142,10 @@ pub const COMMANDS: [(&str, &str); 13] = [
     ("/help", "list the commands"),
     (
         "/model",
-        "[name] choose the lead and critic on one screen, or switch the lead to NAME: at once \
-         inside its destination, from the next turn at another. /model critic [name] chooses \
-         the critic, /model sidekick shows the sidekick, and /model save keeps your models \
-         for new sessions",
+        "[name] choose the lead, sidekick and critic on one screen, or switch the lead to \
+         NAME: at once inside its destination, from the next turn at another. /model A+B sets \
+         the lead and sidekick, /model sidekick [name] and /model critic [name] choose one \
+         role, and /model save keeps your models for new sessions",
     ),
     (
         "/permissions",
@@ -151,7 +155,7 @@ pub const COMMANDS: [(&str, &str); 13] = [
     ("/stats", "this session's usage and cost per model"),
     (
         "/status",
-        "model, critic, context, spend, mode and where code goes",
+        "models, context, spend, mode and where code goes",
     ),
     ("/sidekick", "bring back the ChatGPT plan prompt"),
     ("/land", "list the landings, and why any is held"),
@@ -285,11 +289,28 @@ fn model(app: &mut App, arg: &str) {
         .map_or((arg, ""), |(word, rest)| (word, rest.trim()));
     match word {
         "critic" if rest.is_empty() => return open_board(app, Role::Critic),
-        "critic" => return change(app, None, Some(rest.to_owned())),
+        "critic" => {
+            let critic = Some(rest.to_owned());
+            return change(
+                app,
+                Picks {
+                    critic,
+                    ..Picks::default()
+                },
+            );
+        }
         "sidekick" if rest.is_empty() => return open_board(app, Role::Sidekick),
         "sidekick" => {
-            app.notice = Some(sidekick_stays(ctl));
-            return;
+            return match ctl.named_sidekick(rest) {
+                Ok(model) => change(
+                    app,
+                    Picks {
+                        sidekick: Some(model),
+                        ..Picks::default()
+                    },
+                ),
+                Err(why) => refuse_sidekick(app, why),
+            };
         }
         "save" if rest.is_empty() => return save(app),
         "save" => {
@@ -298,13 +319,21 @@ fn model(app: &mut App, arg: &str) {
         }
         _ => {}
     }
-    let parsed = parse_model_ref(arg, &|var| ctl.model_aliases.get(var).cloned());
-    // A plus joins two models in a later form, unless it is in the id of a priced model.
+    let parsed = ctl.named(arg);
+    // A plus joins a lead and a sidekick, unless it is in the id of a priced model.
     let priced = |m: &ModelRef| ctl.priced(m);
-    let pair = arg.contains('+') && !parsed.as_ref().is_ok_and(priced);
-    if pair {
-        app.notice = Some("not available in this build".into());
-        return;
+    if arg.contains('+') && !parsed.as_ref().is_ok_and(priced) {
+        return match ctl.named_pair(arg) {
+            Ok((lead, sidekick)) => change(
+                app,
+                Picks {
+                    lead: Some(lead),
+                    sidekick: Some(sidekick),
+                    critic: None,
+                },
+            ),
+            Err(why) => app.notice = Some(format!("nothing changed: {why}")),
+        };
     }
     let next = match parsed {
         Ok(m) => m,
@@ -313,7 +342,14 @@ fn model(app: &mut App, arg: &str) {
             return;
         }
     };
-    change(app, Some(next), None);
+    let lead = Some(next);
+    change(
+        app,
+        Picks {
+            lead,
+            ..Picks::default()
+        },
+    );
 }
 
 /// Opens the model screen on this column, or says what to type in a window too short for it.
@@ -330,6 +366,10 @@ pub(crate) fn fixed_by(source: &str) -> String {
     format!("{source} sets it for this session")
 }
 
+fn refuse_sidekick(app: &mut App, why: impl std::fmt::Display) {
+    show_refusal(app, format!("sidekick not changed: {why}"));
+}
+
 fn refuse_critic(app: &mut App, why: impl std::fmt::Display) {
     let text = format!("critic not changed: {why}");
     show_refusal(app, text);
@@ -344,24 +384,145 @@ fn show_refusal(app: &mut App, text: String) {
     }
 }
 
+/// The models a person chose, typed or on the screen.
+#[derive(Default)]
+pub(crate) struct Picks {
+    pub(crate) lead: Option<ModelRef>,
+    pub(crate) sidekick: Option<ModelRef>,
+    /// A name, `auto` or `none`.
+    pub(crate) critic: Option<String>,
+}
+
+impl Controls {
+    fn named(&self, text: &str) -> Result<ModelRef, String> {
+        let parsed = parse_model_ref(text, &|var| self.model_aliases.get(var).cloned());
+        parsed.map_err(|e| e.to_string())
+    }
+
+    fn named_sidekick(&self, text: &str) -> Result<ModelRef, String> {
+        match (self.sidekick_stays(), text) {
+            // The one in use is no change, so nothing refuses it.
+            (Some(why), _) => {
+                let named = self.named(text).ok();
+                let in_use = named.filter(|m| Some(m) == self.sidekick().as_ref());
+                in_use.ok_or(why)
+            }
+            (None, "none") => Err(NO_NONE.into()),
+            (None, _) => self.named(text),
+        }
+    }
+
+    /// The lead and sidekick of `A+B`. The id of a priced model can hold a plus too, so the
+    /// names are split at the first one that leaves two of those, or else at the first.
+    fn named_pair(&self, text: &str) -> Result<(ModelRef, ModelRef), String> {
+        let split = |at: usize| {
+            let lead = self.named(text[..at].trim())?;
+            Ok((lead, self.named_sidekick(text[at + 1..].trim())?))
+        };
+        let mut first = None;
+        for (at, _) in text.match_indices('+') {
+            let pair = split(at);
+            if let Ok((lead, sidekick)) = &pair
+                && self.priced(lead)
+                && self.priced(sidekick)
+            {
+                return pair;
+            }
+            first.get_or_insert(pair);
+        }
+        first.unwrap_or_else(|| Err("type two models as LEAD+SIDEKICK".into()))
+    }
+}
+
 /// The same change for typed names and for picks. A refusal leaves the screen open and
 /// changes nothing. When one role has to be asked about, the question holds them all, so
 /// one answer decides.
 ///
 /// Every producer of a change request goes through here: this is where a change to
 /// another destination is asked about, and the session drops one that was not.
-pub(crate) fn change(app: &mut App, lead: Option<ModelRef>, critic: Option<String>) {
+pub(crate) fn change(app: &mut App, mut picks: Picks) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
+    let several = [
+        picks.lead.is_some(),
+        picks.sidekick.is_some(),
+        picks.critic.is_some(),
+    ];
+    let several = several.into_iter().filter(|p| *p).count() > 1;
+    // Only a choice of one role is told that it is in use already.
+    if picks.sidekick.is_some() && picks.sidekick == ctl.sidekick() {
+        let sidekick = picks.sidekick.take();
+        let lead = picks.lead.take_if(|_| picks.critic.is_none());
+        let chosen = ctl.waiting().unwrap_or_else(|| ctl.model.clone());
+        let note = match (lead, sidekick) {
+            (Some(lead), _) if lead != chosen => {
+                picks.lead = Some(lead);
+                None
+            }
+            (Some(lead), Some(sidekick)) => Some(format!(
+                "models: already {lead} with the sidekick {sidekick}"
+            )),
+            (None, Some(sidekick)) if !several => Some(format!("sidekick: already {sidekick}")),
+            _ => None,
+        };
+        if let Some(note) = note {
+            app.transcript.aside_note(&note);
+            app.close_overlay();
+            return;
+        }
+    }
+    // The lead in use is no change either, so managed policy has nothing to refuse.
+    if several && picks.lead.as_ref() == Some(&ctl.model) && ctl.waiting().is_none() {
+        picks.lead = None;
+    }
     let mut asks = false;
-    if let Some(next) = &lead {
-        match lead_asks(app, ctl, next) {
+    if let Some(next) = &picks.lead {
+        let checked = lead_asks(app, ctl, next).and_then(|asks| {
+            // The other roles are applied first, so nothing is left for the lead to refuse.
+            if several && *next != ctl.model {
+                let prices = ctl.switch.prices();
+                prices.require_ref(next).map_err(|e| e.to_string())?;
+                ctl.client(next.provider)?;
+            }
+            Ok(asks)
+        });
+        match checked {
             Ok(ask) => asks = ask,
+            Err(why) if several => {
+                let role = match ctl.fixed.lead {
+                    Some(_) => "the lead stays: ",
+                    None => "",
+                };
+                return show_refusal(app, format!("nothing changed: {role}{why}"));
+            }
             Err(why) => return refuse(app, why),
         }
     }
-    let critic = match critic.map(|choice| (ctl.pick_critic(&choice, lead.as_ref()), choice)) {
+    let sidekick = match &picks.sidekick {
+        None => None,
+        Some(model) => match ctl.pick_sidekick(model, picks.lead.as_ref()) {
+            Ok(pick) => {
+                asks |= pick.asks();
+                Some(pick)
+            }
+            Err(why) if several => return show_refusal(app, format!("nothing changed: {why}")),
+            Err(why) => return refuse_sidekick(app, why),
+        },
+    };
+    // A lead that already waits was asked about then.
+    if sidekick.is_some() && picks.lead.is_some() {
+        let chosen = ctl.waiting().unwrap_or_else(|| ctl.model.clone());
+        if picks.lead.as_ref() == Some(&chosen) {
+            picks.lead = None;
+            asks = sidekick.as_ref().is_some_and(SidekickPick::asks);
+        }
+    }
+    let lead = picks.lead;
+    let critic = match picks
+        .critic
+        .map(|choice| (ctl.pick_critic(&choice, lead.as_ref()), choice))
+    {
         None => None,
         Some((Err(why), _)) => return refuse_critic(app, why),
         Some((Ok(pick), choice)) => {
@@ -370,7 +531,11 @@ pub(crate) fn change(app: &mut App, lead: Option<ModelRef>, critic: Option<Strin
             Some(CriticChange { choice, role })
         }
     };
-    let changes = RoleChanges { lead, critic };
+    let changes = RoleChanges {
+        lead,
+        sidekick,
+        critic,
+    };
     if asks {
         ask(app, changes);
     } else {
@@ -378,51 +543,128 @@ pub(crate) fn change(app: &mut App, lead: Option<ModelRef>, critic: Option<Strin
     }
 }
 
+/// What became of the other roles of a question whose `refused` role did not change. `done`
+/// holds those that did, with their models' names.
+fn others(changes: &RoleChanges, refused: Role, done: &[(Role, String)]) -> String {
+    let word = |role: Role| role.title().to_lowercase();
+    let mut said: Vec<_> = done
+        .iter()
+        .map(|(role, name)| format!("The {} did change, to {name}.", word(*role)))
+        .collect();
+    let left: Vec<_> = [
+        (Role::Sidekick, changes.sidekick.is_some()),
+        (Role::Critic, changes.critic.is_some()),
+        (Role::Lead, changes.lead.is_some()),
+    ]
+    .into_iter()
+    .filter(|(role, asked)| *asked && *role != refused && done.iter().all(|(d, _)| d != role))
+    .map(|(role, _)| word(role))
+    .collect();
+    if !left.is_empty() {
+        said.push(format!("The {} did not change.", left.join(" and the ")));
+    }
+    said.join(" ")
+}
+
+/// Closes the question on a refusal that accounts for each of its roles.
+fn refuse_role(
+    app: &mut App,
+    changes: &RoleChanges,
+    role: Role,
+    done: &[(Role, String)],
+    why: impl std::fmt::Display,
+) {
+    app.warning = None;
+    let mut why = why.to_string();
+    let others = others(changes, role, done);
+    if !others.is_empty() {
+        why = format!("{}. {others}", why.trim_end_matches('.'));
+    }
+    match role {
+        Role::Lead => refuse(app, why),
+        Role::Sidekick => refuse_sidekick(app, why),
+        Role::Critic => refuse_critic(app, why),
+    }
+}
+
 fn ask(app: &mut App, changes: RoleChanges) {
     app.plan_prompt.leave_front();
-    app.warning = Some(Warning::new(changes));
+    let in_use = app.ctl.as_ref().map(|ctl| &ctl.model);
+    let stays = changes.lead.is_some() && changes.lead.as_ref() == in_use;
+    app.warning = Some(Warning::new(changes, stays));
     app.wait_out_enter();
 }
 
-/// Applies the changes, asked about where they had to be, the critic's before the lead's. A refusal
-/// stops there and says what did change.
+/// Applies the changes, asked about where they had to be: the sidekick's, the critic's, then
+/// the lead's. All are checked again before the first. A refusal stops there and says what
+/// did change.
 pub(crate) fn answer(app: &mut App, mut changes: RoleChanges, answer: Change) {
-    let mut done = String::new();
-    if let Some(asked) = &mut changes.critic {
-        let Some(ctl) = &app.ctl else {
-            return no_session(app);
+    let asked_first = !matches!(answer, Change::Skipped);
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
+    // The answer was to another question when one of these has changed since.
+    let mut again = false;
+    if let Some(asked) = &mut changes.sidekick {
+        let now = match ctl.pick_sidekick(&asked.model, Some(&asked.lead)) {
+            Ok(now) => now,
+            Err(why) => return refuse_role(app, &changes, Role::Sidekick, &[], why),
         };
+        again = if asked_first {
+            now.exceeds(asked)
+        } else {
+            now.asks()
+        };
+        *asked = now;
+    }
+    let mut critic = None;
+    if let Some(asked) = &mut changes.critic {
         // A key, a plan or the lead can have changed since the question was asked.
         let pick = match ctl.pick_critic(&asked.choice, changes.lead.as_ref()) {
             Ok(pick) => pick,
-            Err(why) => {
-                app.warning = None;
-                return refuse_critic(app, why);
-            }
+            Err(why) => return refuse_role(app, &changes, Role::Critic, &[], why),
         };
         let role = pick.choice.active();
         if role.is_none() && asked.role.is_some() {
             // `auto` found one when it was asked about, and none now.
-            app.warning = None;
-            return refuse_critic(app, "no model can be the critic now");
+            let why = "no model can be the critic now";
+            return refuse_role(app, &changes, Role::Critic, &[], why);
         }
         let facts = |role: &CriticRole| (role.model.clone(), role.access, role.depth);
-        if role.map(facts) != asked.role.as_ref().map(facts) {
-            // The answer was to another question.
-            asked.role = role.cloned();
-            return ask(app, changes);
-        }
-        let critic = role.map_or("None".into(), |role| crate::model_name(&role.model));
-        if let Err(why) = use_critic(app, pick) {
-            app.warning = None;
-            return refuse_critic(app, why);
-        }
-        done = format!(". The critic did change, to {critic}");
+        again |= role.map(facts) != asked.role.as_ref().map(facts);
+        asked.role = role.cloned();
+        critic = Some(pick);
     }
-    if let Some(next) = changes.lead
+    if again {
+        return ask(app, changes);
+    }
+
+    let mut done = Vec::new();
+    if let Some(pick) = &changes.sidekick {
+        match use_sidekick(app, pick, asked_first) {
+            Ok(Made::Changed) => done.push((Role::Sidekick, crate::model_name(&pick.model))),
+            Ok(Made::Stopped) => {
+                let left = others(&changes, Role::Sidekick, &[]);
+                if !left.is_empty() {
+                    app.transcript.aside_note(&left);
+                }
+                return;
+            }
+            Err(why) => return refuse_role(app, &changes, Role::Sidekick, &[], why),
+        }
+    }
+    if let Some(pick) = critic {
+        let name = pick.choice.active().map(|role| role.model.clone());
+        let name = name.map_or("None".into(), |model| crate::model_name(&model));
+        if let Err(why) = use_critic(app, pick) {
+            return refuse_role(app, &changes, Role::Critic, &done, why);
+        }
+        done.push((Role::Critic, name));
+    }
+    if let Some(next) = changes.lead.clone()
         && let Err(why) = try_change(app, next, answer)
     {
-        refuse(app, format!("{why}{done}"));
+        refuse_role(app, &changes, Role::Lead, &done, why);
     }
 }
 
@@ -520,7 +762,7 @@ fn save(app: &mut App) {
     }
     let offers = ctl.roles.save(&InUse {
         lead: ctl.model.clone(),
-        sidekick: ctl.sidekick.clone(),
+        sidekick: ctl.sidekick(),
         critic: ctl.critic_choice.clone(),
     });
     let mut lines = Vec::new();
@@ -573,7 +815,7 @@ fn lead_asks(app: &App, ctl: &Controls, next: &ModelRef) -> Result<bool, String>
     let crosses = Destination::of(next) != Destination::of(&ctl.model);
     if crosses || (app.has_answered && ctl.switch.size() >= 20_000) {
         // Refuse before asking. Launch retains the client for the answer.
-        ctl.lead_provider(next.provider)?;
+        ctl.client(next.provider)?;
         return Ok(true);
     }
     Ok(false)
@@ -591,7 +833,7 @@ fn try_change(app: &mut App, next: ModelRef, answer: Change) -> Result<(), Strin
     let provider = if !ctl.priced(&next) {
         None
     } else {
-        match ctl.lead_provider(next.provider) {
+        match ctl.client(next.provider) {
             Ok(client) => {
                 if client.access() == fusor_provider::Access::Plan {
                     ctl.plan_provider = Some(next.provider);
@@ -616,7 +858,7 @@ fn try_change(app: &mut App, next: ModelRef, answer: Change) -> Result<(), Strin
             Change::Enter(amount) => amount,
             _ => None,
         },
-        profile: Some(ctl.profile.clone()),
+        profile: Some(ctl.profile_with(&next)),
         ..SwitchRequest::new(
             next.clone(),
             (ctl.cache_intent)(&next),
@@ -748,14 +990,17 @@ fn cost(app: &mut App) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
-    let lines = vec![
+    let mut lines = vec![
         format!("spend so far: {}", app.status.spend()),
-        format!("profile: {}", ctl.profile),
+        format!("profile: {}", ctl.profile()),
+    ];
+    lines.extend(ctl.sup.as_deref().map(sidekick_line));
+    lines.extend([
         (ctl.text.cost)(&ctl.store, ctl.lock.id(), ctl.switch.prices()),
         "an answer you interrupt is not counted: the provider reports a request's cost only \
          when its answer finishes"
             .into(),
-    ];
+    ]);
     notes(app, &lines);
 }
 
@@ -884,11 +1129,18 @@ impl Controls {
             .filter(|_| self.critic_switch.stopped().is_none());
         (self.text.destinations)(
             lead,
-            self.sidekick.as_ref(),
+            self.sidekick().as_ref(),
             self.openai_label(),
             critic.as_ref(),
         )
     }
+}
+
+/// The sidekick the next attempt runs on, for `/status` and `/cost`.
+fn sidekick_line(sup: &Supervisor) -> String {
+    let effort = serde_json::to_value(sup.sidekick_effort()).unwrap_or_default();
+    let effort = effort.as_str().unwrap_or_default();
+    format!("sidekick: {} · effort {effort}", sup.sidekick_model())
 }
 
 fn status(app: &mut App) {
@@ -907,8 +1159,11 @@ fn status(app: &mut App) {
     if let Some(next) = &waiting {
         lines.push(format!("next: {next}, from the {}", ctl.change_time(next)));
     }
+    if let Some(sup) = &ctl.sup {
+        lines.push(sidekick_line(sup));
+    }
     lines.extend([
-        format!("profile: {}", ctl.profile),
+        format!("profile: {}", ctl.profile()),
         format!("{}{window}", s.context_use()),
         format!("spend so far: {}", s.spend()),
         format!("mode: {}", s.mode.name()),
@@ -934,6 +1189,11 @@ fn status(app: &mut App) {
     lines.push(format!("code goes to: {}", ctl.destinations(&ctl.model)));
     if let Some(next) = waiting.filter(|m| Destination::of(m) != Destination::of(&ctl.model)) {
         lines.push(format!("code will go to: {}", ctl.destinations(&next)));
+    }
+    let left = ctl.left_behind();
+    if !left.is_empty() {
+        let left = left.join(", ");
+        lines.push(format!("tasks in progress still send code to: {left}"));
     }
     lines.extend(crate::plan_prompt::status_lines(app));
     notes(app, &lines);

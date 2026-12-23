@@ -21,8 +21,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::CriticRole;
 use crate::app::App;
 use crate::banner;
-use crate::commands::{self, Change, Controls, change_time, payer};
-use crate::render::{draw_lines, wrap};
+use crate::commands::{self, Change, Controls, Picks, change_time, payer};
+use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
+use crate::sidekick::{NO_NONE, SidekickPick, tasks_text};
 
 mod board;
 mod menu;
@@ -119,13 +120,17 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
         Act::Apply => {
             // As the typed command does before it runs.
             app.notice = None;
-            let [lead, _, critic] = columns;
-            let lead = match lead.change() {
+            let [lead, sidekick, critic] = columns;
+            let model = |column: Column| match column.change() {
                 Some(Choice::Model(model)) => Some(model.clone()),
                 _ => None,
             };
-            let critic = critic.change().map(Choice::typed);
-            commands::change(app, lead, critic);
+            let picks = Picks {
+                lead: model(lead),
+                sidekick: model(sidekick),
+                critic: critic.change().map(Choice::typed),
+            };
+            commands::change(app, picks);
             if app.picker.is_none() {
                 app.close_overlay_by(key);
             }
@@ -173,7 +178,11 @@ fn columns(ctl: &Controls, board: &Board, waiting: Option<&ModelRef>) -> Columns
         _ => None,
     };
     let critic = critic_column(ctl, board.pick(Role::Critic), next, waiting);
-    [lead, sidekick_column(ctl), critic]
+    [
+        lead,
+        sidekick_column(ctl, board.pick(Role::Sidekick)),
+        critic,
+    ]
 }
 
 /// A row for each model of the tier, by the route in use or else the first that works.
@@ -307,47 +316,56 @@ fn lead_column(ctl: &Controls, pick: Option<&Choice>, waiting: Option<&ModelRef>
     }
 }
 
-/// Why the sidekick stays, for its column and for a typed name.
-pub(crate) fn sidekick_stays(ctl: &Controls) -> String {
-    let sidekick = ctl.sidekick.as_ref();
-    match (&ctl.fixed.sidekick, sidekick, &ctl.delegation_off) {
-        (Some(source), ..) => kept(Role::Sidekick, sidekick, source),
-        (None, Some(model), _) => format!(
-            "This chat keeps {}. For another, start with --sidekick-model or set sidekick.model.",
-            name(model)
-        ),
-        (None, None, Some(why)) => format!(
-            "This chat has no sidekick. Delegation is off: {}.",
-            why.trim_end_matches('.')
-        ),
-        (None, None, None) => "This chat has no sidekick. Delegation is off.".to_owned(),
-    }
-}
-
-fn sidekick_column(ctl: &Controls) -> Column {
+fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
     let key = ctl.openai_key.is_some();
-    let in_use: Vec<_> = ctl.sidekick.iter().collect();
+    let sidekick = ctl.sidekick();
+    let in_use: Vec<_> = sidekick.iter().collect();
     let models = tier_models(ctl, Tier::Sidekick, &in_use).into_iter();
     let mut rows: Vec<_> = models
         .map(|model| {
-            let reason = match ctl.roles.usable(&model, key) {
-                Err(no) if !in_use.contains(&&model) => no.mark,
-                _ => "",
+            let access = if in_use.contains(&&model) {
+                Ok(ctl.access_for(&model))
+            } else {
+                ctl.roles.usable(&model, key)
+            };
+            let (reason, detail, usable) = match access {
+                Err(no) => (no.mark, format!("{} {}.", name(&model), no.why), false),
+                Ok(access) => {
+                    let to = Destination::of(&model);
+                    let new = match &sidekick {
+                        Some(now) if Destination::of(now) != to => " · new destination",
+                        _ => "",
+                    };
+                    let sent = sent_and_paid(&model, access);
+                    ("", format!("{model} · {sent}{new}"), true)
+                }
             };
             Row {
                 name: name(&model),
                 price: list_price(ctl, &model),
                 reason,
                 choice: Choice::Model(model),
-                detail: String::new(),
-                usable: true,
-                dim: false,
+                detail,
+                usable,
+                dim: !usable,
             }
         })
         .collect();
-    rows.push(plain_row(Choice::None, "None", String::new(), true));
-    let now = ctl.sidekick.clone().map_or(Choice::None, Choice::Model);
-    read_only(rows, now, &sidekick_stays(ctl))
+    let mut none = plain_row(
+        Choice::None,
+        "None",
+        crate::status::capitalized(NO_NONE),
+        false,
+    );
+    none.reason = "new chats";
+    let now = sidekick.map_or(Choice::None, Choice::Model);
+    if let Some(why) = ctl.sidekick_stays() {
+        none.reason = "";
+        rows.push(none);
+        return read_only(rows, now, &why);
+    }
+    rows.push(none);
+    Column::new(rows, now, pick)
 }
 
 fn plain_row(choice: Choice, name: &str, detail: String, usable: bool) -> Row {
@@ -569,6 +587,7 @@ fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
 #[derive(Clone, Default)]
 pub(crate) struct RoleChanges {
     pub(crate) lead: Option<ModelRef>,
+    pub(crate) sidekick: Option<SidekickPick>,
     pub(crate) critic: Option<CriticChange>,
 }
 
@@ -584,6 +603,8 @@ pub(crate) struct CriticChange {
 /// The list stays in place behind a warning opened from it.
 pub(crate) struct Warning {
     changes: RoleChanges,
+    /// The lead named is the one in use, only to cancel a change that waits.
+    stays: bool,
     /// Set only after the terminal successfully draws the question and, for a change to
     /// another destination, the rows that name it: Enter and `c` answer nothing else.
     pub(crate) drawn: bool,
@@ -637,9 +658,10 @@ struct WarningFacts<'a> {
 }
 
 impl Warning {
-    pub(crate) fn new(changes: RoleChanges) -> Self {
+    pub(crate) fn new(changes: RoleChanges, stays: bool) -> Self {
         Self {
             changes,
+            stays,
             drawn: false,
             named: Cell::new(false),
             announced: None,
@@ -659,7 +681,7 @@ impl Warning {
 
     /// Show the full question again, including the short form's rows above the area.
     pub(crate) fn reset(&mut self) {
-        *self = Self::new(self.changes.clone());
+        *self = Self::new(self.changes.clone(), self.stays);
     }
 
     fn lead_facts<'a>(
@@ -667,7 +689,8 @@ impl Warning {
         ctl: &'a Controls,
         waiting: Option<ModelRef>,
     ) -> Option<WarningFacts<'a>> {
-        let target = self.changes.lead.as_ref()?;
+        // The lead in use is here to cancel a change that waits, which asks nothing.
+        let target = self.changes.lead.as_ref().filter(|m| **m != ctl.model)?;
         let facts = Facts::new(ctl, waiting);
         let tier = fusor_provider::cache::family(target.provider, &target.model)
             .resolve((ctl.cache_intent)(target));
@@ -697,11 +720,42 @@ impl Warning {
 
     /// The question's parts, the lead's first.
     fn parts(&self, ctl: &Controls, lead: Option<&WarningFacts<'_>>, waits: bool) -> Vec<Part> {
+        let sidekick = self.changes.sidekick.as_ref();
         let critic = self.changes.critic.as_ref();
-        lead.map(WarningFacts::part)
+        let mut parts: Vec<_> = lead
+            .map(WarningFacts::part)
             .into_iter()
+            .chain(sidekick.map(|pick| sidekick_part(pick, waits)))
             .chain(critic.map(|c| critic_part(c.role.as_ref(), ctl.critic_role().as_ref(), waits)))
-            .collect()
+            .collect();
+        if let (Some(part), Some(row)) = (parts.first_mut(), self.cancels(ctl)) {
+            part.rows.push((RowName::Lead, row));
+        }
+        parts
+    }
+
+    /// What an answer does to a lead that waits, when the lead chosen is the one in use.
+    fn cancels(&self, ctl: &Controls) -> Option<String> {
+        let next = ctl.waiting()?;
+        let stays = self.changes.lead.as_ref() == Some(&ctl.model);
+        stays.then(|| {
+            let (lead, next) = (name(&ctl.model), name(&next));
+            format!("  Lead       stays on {lead}; the change to {next} is cancelled")
+        })
+    }
+
+    /// The rows it asks for. Several roles need more than the chat's own in a narrow window.
+    pub(crate) fn rows_wanted(&self) -> u16 {
+        let RoleChanges {
+            lead,
+            sidekick,
+            critic,
+        } = &self.changes;
+        let roles = [lead.is_some(), sidekick.is_some(), critic.is_some()];
+        match roles.into_iter().filter(|r| *r).count() {
+            0 | 1 => LIVE_HEIGHT,
+            _ => PICKER_CAP,
+        }
     }
 }
 
@@ -714,6 +768,11 @@ enum RowName {
     Estimate,
     When,
     SentTo,
+    /// Where task briefs go, and that they do.
+    Briefs,
+    Tasks,
+    /// That a change of the lead which waits is cancelled.
+    Lead,
     Sees,
     Kept,
     Critic,
@@ -747,7 +806,9 @@ impl Part {
 fn row_lines(name: RowName, text: &str, width: u16) -> Vec<Line<'static>> {
     let rows = match name {
         RowName::Blank => return vec![Line::default()],
-        RowName::Sees => hang(text, usize::from(width)),
+        RowName::Briefs | RowName::Tasks | RowName::Lead | RowName::Sees => {
+            hang(text, usize::from(width))
+        }
         _ => wrap(text, width),
     };
     let line = |text| match name {
@@ -770,6 +831,42 @@ fn hang(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// What the person reads before the sidekick changes: where new briefs go, and what happens
+/// to the tasks it has.
+fn sidekick_part(pick: &SidekickPick, waits: bool) -> Part {
+    let model = name(&pick.model);
+    let sent = sent_to(&Destination::of(&pick.model));
+    let now = if pick.crosses() { "" } else { " as now," };
+    let payer = payer(pick.access);
+    let when = if pick.refused {
+        "once your ChatGPT plan is back; until then new tasks are refused"
+    } else {
+        "from the next attempt"
+    };
+    let mut rows = vec![
+        (RowName::Title, format!("Change the sidekick to {model}?")),
+        (
+            RowName::Briefs,
+            format!(
+                "  Sent to    {sent},{now} using your {payer}: new task briefs and the files \
+                 they name"
+            ),
+        ),
+        (RowName::When, format!("  When       {when}")),
+    ];
+    if let Some(tasks) = tasks_text(&pick.tasks, &pick.model) {
+        rows.push((RowName::Tasks, format!("  Tasks      {tasks}")));
+    }
+    Part {
+        rows,
+        needs: &[RowName::Briefs, RowName::Tasks, RowName::Lead],
+        keys: "Enter change · ",
+        short: "Enter · Esc",
+        keep: format!("Esc keep {}", name(&pick.from)),
+        waits,
+    }
+}
+
 /// What the person reads before a critic sends code somewhere new. `now` is the critic
 /// in use.
 fn critic_part(role: Option<&CriticRole>, now: Option<&CriticRole>, waits: bool) -> Part {
@@ -781,7 +878,7 @@ fn critic_part(role: Option<&CriticRole>, now: Option<&CriticRole>, waits: bool)
     let Some(role) = role else {
         return Part {
             rows: vec![(RowName::Title, "Turn the critic off?".to_owned())],
-            needs: &[],
+            needs: &[RowName::Lead],
             keys,
             short,
             keep,
@@ -808,7 +905,7 @@ fn critic_part(role: Option<&CriticRole>, now: Option<&CriticRole>, waits: bool)
             ),
             (RowName::Sees, format!("  It sees    {sees}")),
         ],
-        needs: &[RowName::SentTo, RowName::Sees],
+        needs: &[RowName::SentTo, RowName::Sees, RowName::Lead],
         keys,
         short,
         keep,
@@ -942,6 +1039,7 @@ impl WarningFacts<'_> {
 fn answer_row(parts: &[Part]) -> (String, String) {
     let keep = match parts {
         [part] => part.keep.clone(),
+        [first, ..] if first.keys.starts_with('E') => "Esc change nothing".to_owned(),
         _ => "esc change nothing".to_owned(),
     };
     let keys = parts.first().map_or("", |part| part.keys);
@@ -991,10 +1089,13 @@ fn layout(parts: &[Part], width: u16, height: u16) -> WarningLayout {
             })
             .collect();
         let sent = needed.iter().map(Vec::len).sum::<usize>();
-        // A question about the critic, or about two roles, confirms every model it names,
+        // A question about another role, or about several, confirms every model it names,
         // so its titles stay whole. The lead's own keeps the first row of its title.
         let alone = parts.len() == 1;
-        let whole = !alone || parts.iter().any(|part| part.text(RowName::Sees).is_some());
+        let whole = !alone
+            || parts
+                .iter()
+                .any(|part| part.text(RowName::History).is_none());
         let titles: Vec<_> = parts
             .iter()
             .map(|part| {
@@ -1110,17 +1211,20 @@ pub(crate) fn announce(app: &mut App, area: Rect) {
 }
 
 /// A question about the lead is answered once its model is the one in use: it closes, and
-/// an Enter on its way to it chooses nothing under it. A critic asked about with it is
+/// an Enter on its way to it chooses nothing under it. Other roles asked about with it are
 /// still asked about.
 pub(crate) fn close_answered(app: &mut App) {
     let (Some(warning), Some(ctl)) = (&mut app.warning, &app.ctl) else {
         return;
     };
     if warning.changes.lead.as_ref() != Some(&ctl.model) {
+        // Another model leads now, so going back to this one is a change to ask about.
+        warning.stays = false;
         return;
     }
     warning.changes.lead = None;
-    let asks = warning.changes.critic.is_some();
+    let asked = !std::mem::take(&mut warning.stays);
+    let asks = warning.changes.sidekick.is_some() || warning.changes.critic.is_some();
     warning.reset();
     let line = format!(
         "model: {} is in use now, so the question about changing to it is closed",
@@ -1130,7 +1234,9 @@ pub(crate) fn close_answered(app: &mut App) {
         app.warning = None;
     }
     app.wait_out_enter();
-    app.transcript.aside_note(&line);
+    if asked {
+        app.transcript.aside_note(&line);
+    }
 }
 
 pub(crate) fn render(app: &App, frame: &mut Frame) {

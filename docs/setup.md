@@ -347,15 +347,37 @@ the model runs and who pays.
 | Esc | close the screen and change nothing |
 
 Moving picks nothing. Enter works from any row once you have picked something. It
-changes only the roles you picked anew, and one question covers both if Fusor has
+changes only the roles you picked anew, and one question covers them all if Fusor has
 to ask. While a new lead waits, the one still working is marked `in use`. In a window under 90 columns wide only
 the column you are in shows prices. Under 66, only that column is shown, with your
 other two picks below it. A model priced only in your own
 `~/.fusor/prices.json` is not listed, but you can type its name.
 
-`/model sidekick` opens the screen on the sidekick. You can read that column but
-not change it. The sidekick stays the same for the whole chat. For another, start
-Fusor with `--sidekick-model` or set `sidekick.model`.
+`/model sidekick` opens the screen on the sidekick. You can also type a name, as in
+`/model sidekick haiku`. The change starts with the next attempt at a task. Fusor asks
+first if the new sidekick would get your code somewhere the one in use does not, or if
+there are unfinished tasks. The question names the model, where new task briefs and the
+files they name go, who pays, and what happens to each group of tasks:
+
+- A task in progress finishes on the model it started with.
+- A task waiting for a rate limit to lift, or paused, restarts on the new sidekick if
+  the change removes what stopped it. For example, a task paused because your Anthropic
+  credits ran out restarts on an OpenAI model. Otherwise it stays as it is.
+- If the new sidekick is on a ChatGPT plan that has stopped, no task restarts and new
+  tasks are refused until the plan works again.
+
+Press Esc to keep the sidekick and leave its tasks alone. An OpenAI sidekick uses the
+access your chat already uses. Choosing one never moves you from your ChatGPT plan to an
+API key, and a model your plan does not list is refused. An effort you set with
+`pairEffort` applies to the new sidekick too.
+
+Type both models to set the lead and sidekick with one question, as in
+`/model astra+terra`. If either cannot run, neither changes.
+
+A running chat cannot drop its sidekick, so None is dim. For the lead alone, start with
+`--no-delegate`. A chat that started without a sidekick cannot add one, and the screen
+says why delegation is off. The change lasts for this chat. A resumed session takes its
+sidekick from your flags and settings again, so use `/model save` to keep one.
 
 Type `/model critic` to choose who reviews finished work, with or without a
 sidekick. It opens the screen on the critic, with None, Auto and the lead-tier
@@ -388,11 +410,13 @@ one chosen at launch.
 
 The critic must differ from the lead. If you make the critic's model the
 lead, or Fusor goes back to it after a failed change, the critic turns off
-and Fusor says why. You can change a lead or critic set by a flag or the
+and Fusor says why. You can change a lead, sidekick or critic set by a flag or the
 `--settings` file from chat. One set by managed policy stays. If you move OpenAI from your
 ChatGPT plan to your API key during a chat, an OpenAI critic moves too. If
 it had stopped at the plan's limit, it starts again and Fusor says so.
-`/status` shows the critic, who pays and the review depth, or `Critic: Off`.
+`/status` shows the critic, who pays and the review depth, or `Critic: Off`. It also
+shows the sidekick in use and its effort, and any other destination that unfinished
+tasks still send code to.
 
 Type `/model save` to start new sessions with the models in use. Fusor lists
 the changes, then offers **Save for me** in `~/.fusor/settings.json` and, in

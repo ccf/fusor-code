@@ -1405,7 +1405,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         update_check: _,
         launch_banner: _,
         profile,
-        sidekick: _,
+        pair: _,
         model_aliases: _,
         cache_intent: _,
         compact_at: _,

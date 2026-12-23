@@ -276,9 +276,11 @@ To choose your own:
   `fusor --model sol --sidekick-model luna` pairs GPT-6.2 Sol with GPT-6 Luna.
 - `--critic-model` or `critic.model` in any of these files turns on the critic. Name a
   model, or use `auto` to let Fusor pick a frontier model, from another provider if it can.
-- `/model` shows all three roles during a chat and switches the lead and critic, even one
-  set by a flag. Only managed policy fixes them. The sidekick stays the same for the
-  whole session. `/model save` keeps the models for new sessions.
+- `/model` shows all three roles during a chat and switches any of them, even one set by a
+  flag. Only managed policy fixes them. `/model astra+terra` sets the lead and sidekick
+  together. A new sidekick takes the next attempt, and an attempt already running finishes
+  on its own model. `/model save` keeps the models for new sessions. A resumed session
+  takes its sidekick from your flags and settings, not from the earlier chat.
 - `--no-delegate` runs the lead alone.
 
 Each pair gets a profile. Fusor has built-in profiles for the three default pairs and a
