@@ -297,6 +297,7 @@ async fn revert_asks_then_restores_the_tree() {
     c.on_event(key(KeyCode::Char('r')));
     c.on_event(key(KeyCode::Char('x')));
     assert!(c.app.editor.is_empty());
+    c.draw().unwrap();
     c.on_event(key(KeyCode::Char('y')));
     resolved(&mut c).await;
     assert!(reverted(&fx, &sup));
@@ -352,6 +353,8 @@ async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
         hold(HoldReason::Requested);
         vec![info(1, 1, LandingState::Held(HoldReason::Requested))]
     });
+    c.app.landings.rendered(true);
+    c.app.frame_drawn();
     for code in [KeyCode::Tab, KeyCode::Char('a')] {
         c.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
@@ -553,6 +556,7 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
         );
         c.app.editor.take();
     }
+    c.draw().unwrap();
     // Tab puts the row in front; then its letters act.
     c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
@@ -561,6 +565,138 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
         Some((LandingId(1), fusor_supervisor::landing::Resolution::Apply))
     );
     assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+// The draws wait while the window changes size, and the keys do not.
+#[tokio::test]
+async fn a_landing_question_not_yet_drawn_takes_no_answer() {
+    use fusor_supervisor::landing::Resolution;
+
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    // The row itself was never on screen.
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Char('r')));
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("revert L1?"));
+    c.on_event(key(KeyCode::Char('y')));
+    let revert = Some((LandingId(1), Resolution::Revert));
+    assert_eq!(c.app.landings.take_request(), revert);
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+// An approval prompt takes the place of the question, which has to be asked for again: a
+// late or doubled answer to the prompt must not revert anything.
+#[tokio::test]
+async fn an_approval_prompt_closes_the_revert_question() {
+    for withdrawn in [true, false] {
+        let e = env();
+        let mut c = chat_with_held_row(&e);
+        c.draw().unwrap();
+        c.on_event(key(KeyCode::Tab));
+        c.on_event(key(KeyCode::Char('r')));
+        c.draw().unwrap();
+        assert!(c.live_region().contains("revert L1?"));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        c.app.on_request(approval_request(), tx);
+        c.app.pause();
+        c.draw().unwrap();
+        if withdrawn {
+            drop(rx);
+            assert!(c.app.withdraw());
+        } else {
+            c.on_event(key(KeyCode::Char('y')));
+        }
+        c.draw().unwrap();
+        c.on_event(key(KeyCode::Char('y')));
+        assert_eq!(c.app.landings.take_request(), None, "{withdrawn}");
+        assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+        assert_eq!(c.app.editor.take(), "y");
+        c.quit().await;
+    }
+}
+
+// In a window that cuts the question, its keys can show without what they would undo.
+#[tokio::test]
+async fn a_revert_question_that_does_not_fit_can_only_be_closed() {
+    for (cols, rows, whole) in [
+        (24, 5, true),
+        (24, 4, false),
+        (24, 3, false),
+        (30, 5, true),
+        (30, 3, false),
+        (80, 2, true),
+        (12, 10, true),
+        (12, 6, false),
+    ] {
+        let e = env();
+        let mut c = chat_with_held_row(&e);
+        c.term.backend_mut().resize(cols, rows);
+        c.draw().unwrap();
+        c.app.landings.ask_revert();
+        c.draw().unwrap();
+        let shown = c.live_region();
+        let case = format!("{cols}x{rows}:\n{shown}");
+        assert_eq!(shown.contains("revert L1?"), whole, "{case}");
+        assert_eq!(shown.contains("]o"), whole, "{case}");
+        assert_eq!(shown.contains("too small"), !whole, "{case}");
+        c.on_event(key(KeyCode::Char('y')));
+        assert_eq!(c.app.landings.take_request().is_some(), whole, "{case}");
+        if !whole {
+            assert!(c.app.landings.confirming_revert(), "{case}");
+            c.on_event(key(KeyCode::Esc));
+            assert!(!c.app.landings.confirming_revert(), "{case}");
+        }
+        c.quit().await;
+    }
+}
+
+// The reason can name every file of a large change. Its row still has to fit, or nothing in the
+// chat could apply the landing.
+#[tokio::test]
+async fn a_landing_held_over_many_files_can_be_applied() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    let paths: Vec<_> = (0..20)
+        .map(|n| format!("crates/a-crate/src/some/module/file_{n:02}.rs"))
+        .collect();
+    let held = HoldReason::TreeMoved {
+        paths: paths.iter().map(PathBuf::from).collect(),
+        landed_paths: vec![],
+    };
+    c.app
+        .on_landings(vec![info(1, 1, LandingState::Held(held))]);
+    "one\ntwo\nthree"
+        .chars()
+        .for_each(|ch| c.app.editor.insert(ch));
+    c.term.backend_mut().resize(80, 24);
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    let shown = c.live_region();
+    for part in [
+        "L1 held: the tree changed",
+        "module/file_00",
+        "…",
+        "[v]iew [a]pply",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    // `v` has them all.
+    c.on_event(key(KeyCode::Char('v')));
+    c.draw().unwrap();
+    let all: String = c.committed().concat().split_whitespace().collect();
+    assert!(paths.iter().all(|p| all.contains(p.as_str())), "{all}");
+    c.on_event(key(KeyCode::Char('a')));
+    assert!(c.app.landings.take_request().is_some());
     c.quit().await;
 }
 
@@ -573,6 +709,7 @@ async fn a_paste_returns_the_keys_to_the_draft() {
     c.type_str("avrl");
     assert_eq!(c.app.editor.take(), "draft avrl");
     assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
     c.on_event(key(KeyCode::Tab));
     c.type_str("a");
     assert_eq!(
@@ -605,6 +742,7 @@ async fn an_approval_prompt_clears_landing_focus() {
     c.on_event(key(KeyCode::Tab));
     let (tx, rx) = tokio::sync::oneshot::channel();
     c.app.on_request(approval_request(), tx);
+    c.draw().unwrap();
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(rx.await.unwrap().answer, fusor_agent::Answer::Yes);
@@ -1042,6 +1180,7 @@ async fn the_exit_code_follows_a_resolve_that_finished_during_quit() {
     // The landing row still takes keys during shutdown. Block the apply until the
     // supervisor has reported L1 held and the chat has stopped reading keys.
     let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
+    c.draw().unwrap();
     c.app.pause();
     c.on_event(key(KeyCode::Tab));
     c.type_str("a");

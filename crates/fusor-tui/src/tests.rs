@@ -437,6 +437,31 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
     }
 }
 
+// ratatui reads the size again as it draws, and places the area from where the cursor is.
+#[tokio::test]
+async fn a_resize_between_the_finished_rows_and_the_frame_keeps_those_rows() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.draw().unwrap();
+    // As after a frame that places no cursor.
+    let top = c.term.get_frame().area().as_position();
+    c.term.set_cursor_position(top).unwrap();
+    c.cursor_row = 0;
+    c.app.transcript.note("the finished row");
+    c.flush_transcript(80).unwrap();
+    c.term.backend_mut().resize(80, 36);
+    let app = &c.app;
+    c.term
+        .draw(|f| {
+            render::render_cursor(app, f);
+        })
+        .unwrap();
+    let committed = c.committed();
+    assert!(has(&committed, "the finished row"), "{committed:#?}");
+    c.draw().unwrap();
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn the_approval_drain_stops_at_the_events_already_queued() {
     let e = env();
@@ -1453,6 +1478,7 @@ async fn file_popup_takes_tab_after_approval_and_before_a_held_landing() {
         },
         tx,
     );
+    c.draw().unwrap();
     c.app.pause();
     c.on_event(key(KeyCode::Tab));
     assert!(matches!(c.app.prompt, app::PromptInput::Comment(_)));

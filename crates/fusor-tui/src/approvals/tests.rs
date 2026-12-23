@@ -194,6 +194,7 @@ async fn queue_counts_and_shows_oldest_first() {
     // Each prompt the queue moves on to waits for a pause.
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
+    c.draw().unwrap();
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     for a in asks {
@@ -254,6 +255,8 @@ async fn closed_ask_is_withdrawn() {
     c.pump_until(|c| c.app.approvals.position() == Some((1, 1)))
         .await;
     assert!(c.live_region().contains("echo stays"), "{}", c.screen());
+    // It waits for a pause: a key pressed now may be meant for the one withdrawn.
+    c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(stays.await.unwrap().answer, Answer::Yes);
     c.quit().await;
@@ -421,6 +424,132 @@ async fn a_prompt_that_appears_mid_typing_waits_for_a_pause() {
     c.quit().await;
 }
 
+/// The window changes size, so the next draws wait.
+fn resized(c: &mut crate::Chat<ratatui::backend::TestBackend>) {
+    c.on_event(Event::Resize(80, 30));
+    assert!(c.redraw(&mut 0), "the draw waits");
+}
+
+#[tokio::test]
+async fn a_prompt_not_yet_drawn_takes_no_answer() {
+    for code in [KeyCode::Char('y'), KeyCode::Char('a')] {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+        c.draw().unwrap();
+        resized(&mut c);
+        let (tx, mut answer) = oneshot::channel();
+        c.on_request(cmd("rm -rf build"), tx);
+        assert!(c.redraw(&mut 0));
+        c.on_event(key(code));
+        assert!(answer.try_recv().is_err(), "{code:?}");
+        // It went to the draft, and the prompt waits for a pause as if the person was typing.
+        assert_eq!(c.app.editor.take().chars().count(), 1);
+        c.draw().unwrap();
+        assert!(c.live_region().contains("rm -rf build"));
+        c.on_event(key(code));
+        assert!(answer.try_recv().is_err(), "{code:?}");
+        c.app.editor.take();
+        c.app.pause();
+        c.on_event(key(code));
+        assert!(answer.try_recv().is_ok(), "{code:?}");
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_key_for_a_withdrawn_prompt_does_not_answer_the_next_one_undrawn() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    let (gone, waiter) = oneshot::channel();
+    let (tx, mut next) = oneshot::channel();
+    c.on_request(cmd("echo gone"), gone);
+    c.on_request(cmd("echo next"), tx);
+    c.draw().unwrap();
+    resized(&mut c);
+    drop(waiter);
+    assert!(c.app.withdraw());
+    assert!(c.redraw(&mut 0));
+    assert!(c.live_region().contains("echo gone"));
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(next.try_recv().is_err());
+    assert_eq!(c.app.editor.take(), "y");
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(next.try_recv().is_ok());
+    c.quit().await;
+}
+
+// The next prompt is drawn before the key arrives. The person had not typed for a while.
+#[tokio::test]
+async fn a_late_key_for_a_withdrawn_prompt_does_not_answer_the_next_one() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    let (gone, waiter) = oneshot::channel();
+    let (tx, mut next) = oneshot::channel();
+    c.on_request(cmd("echo gone"), gone);
+    c.on_request(cmd("echo next"), tx);
+    c.draw().unwrap();
+    drop(waiter);
+    assert!(c.app.withdraw());
+    c.draw().unwrap();
+    assert!(c.live_region().contains("echo next"));
+    assert!(c.live_region().contains("keys active in a moment"));
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(next.try_recv().is_err());
+    assert_eq!(c.app.editor.take(), "y");
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(next.try_recv().is_ok());
+    c.quit().await;
+}
+
+// The second `y` of a doubled one comes after the next prompt was drawn.
+#[tokio::test]
+async fn a_doubled_answer_does_not_answer_the_next_prompt_once_drawn() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    let (tx, mut first) = oneshot::channel();
+    c.on_request(cmd("echo first"), tx);
+    let (tx, mut next) = oneshot::channel();
+    c.on_request(cmd("echo next"), tx);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(first.try_recv().is_ok());
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(next.try_recv().is_err());
+    c.app.editor.take();
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('n')));
+    c.on_event(key(KeyCode::Enter));
+    assert!(next.try_recv().is_ok());
+    c.quit().await;
+}
+
+// The size changes under a prompt the person has read: the answer is still theirs to give,
+// and what they typed of it stays.
+#[tokio::test]
+async fn a_resize_under_a_drawn_prompt_keeps_its_half_typed_answer() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    let (tx, mut answer) = oneshot::channel();
+    c.on_request(cmd("rm -rf build"), tx);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("not ");
+    resized(&mut c);
+    c.type_str("that ");
+    c.draw().unwrap();
+    c.type_str("one");
+    assert!(c.app.editor.is_empty());
+    c.on_event(key(KeyCode::Enter));
+    let comment = Some("not that one".to_owned());
+    assert_eq!(answer.try_recv().unwrap().answer, Answer::No { comment });
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn a_withdrawn_prompt_takes_its_comment_with_it() {
     let e = env();
@@ -439,6 +568,7 @@ async fn a_withdrawn_prompt_takes_its_comment_with_it() {
     c.pump_until(|c| c.app.approvals.position() == Some((1, 1)))
         .await;
     assert_eq!(c.app.prompt, PromptInput::Choosing);
+    assert!(c.app.editor.is_empty(), "the comment is not a draft");
     // The person was typing when the new prompt took its place, so it waits for a pause.
     c.on_event(key(KeyCode::Char('y')));
     assert!(!stays.is_finished());
@@ -536,6 +666,7 @@ async fn the_next_queued_prompt_waits_for_a_pause() {
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(first.await.unwrap().answer, Answer::Yes);
     assert!(!second.is_finished());
+    c.draw().unwrap();
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(second.await.unwrap().answer, Answer::Yes);

@@ -775,6 +775,38 @@ fn a_resize_under_the_picker_keeps_the_rows_that_arrived_while_it_was_open() {
     }
 }
 
+// A terminal that grows pulls rows back out of its scrollback, and the cursor moves down with
+// them, before the program can know. A frame that changes nothing must leave that cursor
+// alone: its next answer is what places the area under the rows that moved.
+#[test]
+fn a_frame_that_changes_nothing_keeps_the_cursor_of_a_terminal_that_just_grew() {
+    let (mut rig, mut release) = gated_tool(open(120));
+    rig.send("/model\r");
+    rig.see("Choose models");
+    writeln!(release, "tool done").unwrap();
+    rig.see("finished the tool");
+    rig.settle(Duration::from_millis(300));
+    let below = |rig: &Rig| rig.parser.screen().cursor_position().0;
+    let before = below(&rig);
+    // Only the terminal has the new size yet.
+    rig.parser
+        .set_size(30.try_into().unwrap(), 120.try_into().unwrap());
+    let moved = below(&rig);
+    assert!(moved > before, "{moved} after {before}");
+    // The picker has no use for this key, and draws for it all the same.
+    rig.output.clear();
+    rig.send("z");
+    rig.wait_for("a frame", |r| r.output.contains("\x1b[?2026l"));
+    rig.settle(Duration::from_millis(300));
+    assert_eq!(below(&rig), moved, "{:?}", rig.output);
+    rig.resize(120, 30);
+    rig.send("\x1b");
+    rig.see(READY);
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches("finished the tool").count(), 1, "{history}");
+    rig.quit();
+}
+
 // An inline resize scrolls the top of an area that no longer fits into the scrollback. A
 // long reply puts the picker at the bottom of the screen, where the terminal moves its rows.
 #[test]
@@ -1474,6 +1506,23 @@ fn a_cursor_reply_after_fallback_is_not_typed_into_the_chat() {
     rig.quit();
 }
 
+// Without a reply the place of the area is assumed, so the cursor has to be taken there: the
+// terminal may have moved it with its rows.
+#[test]
+fn a_resize_after_fallback_names_the_row_it_assumes() {
+    let mut rig = silent_terminal(open(100), Rig::home(false, vec![]), &[]);
+    rig.see(READY);
+    rig.settle(Duration::from_millis(300));
+    let (y, x) = rig.parser.screen().cursor_position();
+    rig.output.clear();
+    rig.resize(100, 30);
+    let making_room = rig.output.find('\n').unwrap();
+    let before = &rig.output[..making_room];
+    let named = format!("\x1b[{};{}H", y + 1, x + 1);
+    assert!(before.contains(&named), "{named:?} in {before:?}");
+    rig.quit();
+}
+
 #[test]
 fn a_split_cursor_reply_after_fallback_cannot_deny_an_approval() {
     let mut rig = Rig::start(100, false, ask());
@@ -2059,6 +2108,119 @@ fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String, String)> {
     rig.pane_shows("the picker", |pane| pane.contains("❯✓ Opus 5.5"));
     let open = rig.pane();
     Some((rig, before, open))
+}
+
+// tmux gives the pane its new size at once and tells the program up to a quarter of a second
+// later when changes come close together, as they do while a border is dragged. The key comes
+// in that time. One command holds it all, so tmux itself keeps the steps close together.
+#[test]
+fn a_pane_made_taller_in_steps_keeps_every_line_in_tmux() {
+    for picker in [false, true] {
+        for steps in [&["25", "34"][..], &["26", "28", "30", "32", "34"]] {
+            let Some(mut rig) = Rig::tmux_sized(120, 24, vec![reply(&long_reply())]) else {
+                return;
+            };
+            rig.send("start\r");
+            rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
+            if picker {
+                rig.send("/model\r");
+                rig.pane_shows("the picker", |pane| pane.contains("❯✓ Opus 5.5"));
+            }
+            let mut drag: Vec<_> = steps
+                .iter()
+                .flat_map(|rows| {
+                    let step = ["resize-window", "-x", "120", "-y", rows, ";"];
+                    step.into_iter().chain(["run-shell", "sleep 0.03", ";"])
+                })
+                .collect();
+            drag.extend(["send-keys", if picker { "Down" } else { "x" }]);
+            rig.tmux_says(&drag);
+            rig.resize_pane(120, 34);
+            // Longer than the chat waits for the size to stay the same.
+            rig.settle(Duration::from_millis(900));
+            rig.send(if picker { "\x1b" } else { "\x7f" });
+            rig.pane_shows("the chat", |pane| {
+                ready(pane) && !pane.contains("Choose models") && !pane.contains("› x")
+            });
+            let case = format!("picker {picker}, steps {steps:?}");
+            assert_one_copy_in_tmux(&rig, &case);
+            rig.quit();
+        }
+    }
+}
+
+// The pane is back at its old size before the chat draws, but tmux has moved its rows and
+// dropped those below the cursor.
+#[test]
+fn a_pane_that_returns_to_its_size_has_its_whole_chat_back_in_tmux() {
+    for (cols, rows) in [(120, 22), (120, 23), (120, 30), (100, 24)] {
+        let Some(mut rig) = Rig::tmux_sized(120, 24, vec![reply(&long_reply())]) else {
+            return;
+        };
+        rig.send("start\r");
+        rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
+        let (x, y) = (cols.to_string(), rows.to_string());
+        let mut there = vec!["resize-window", "-x", &x, "-y", &y, ";"];
+        there.extend(["run-shell", "sleep 0.08", ";"]);
+        there.extend(["resize-window", "-x", "120", "-y", "24"]);
+        rig.tmux_says(&there);
+        // Longer than the chat waits for the size to stay the same, and for a replay.
+        rig.settle(Duration::from_millis(900));
+        let case = format!("by way of {cols}x{rows}");
+        assert_one_copy_in_tmux(&rig, &case);
+        assert!(ready(&rig.pane()), "{case}:\n{}", rig.pane());
+        rig.send("x");
+        rig.pane_shows("the key", |pane| {
+            pane.contains("› x") && ready(&pane.replace("› x", "›"))
+        });
+        assert_one_copy_in_tmux(&rig, &format!("{case}, then a key"));
+        rig.send("\x7f");
+        rig.quit();
+    }
+}
+
+// This terminal cuts its rows when it gets narrower and does not give the rest back.
+#[test]
+fn a_width_that_returns_shows_the_rows_it_cut_again() {
+    let long = format!("{} the end", "word ".repeat(16));
+    let mut rig = Rig::spawn(open_size(120, 24), false, vec![reply(&long)], false);
+    rig.send("start\r");
+    rig.see("the end");
+    rig.see(READY);
+    let mut size = rig.master.get_size().unwrap();
+    for cols in [60, 120] {
+        rig.parser
+            .set_size(24.try_into().unwrap(), cols.try_into().unwrap());
+        size.cols = cols;
+        rig.master.resize(size).unwrap();
+        // The chat hears of the narrow window, and does not draw in it.
+        rig.settle(Duration::from_millis(80));
+    }
+    assert!(!rig.screen().contains("the end"), "{}", rig.screen());
+    rig.see("the end");
+    rig.see(READY);
+    rig.quit();
+}
+
+// The chat has not drawn at the new size yet when it leaves.
+#[test]
+fn quitting_right_after_the_terminal_grew_keeps_the_last_lines() {
+    let mut rig = Rig::spawn(open_size(120, 24), false, vec![reply(&long_reply())], false);
+    rig.send("start\r");
+    rig.see("line-30.");
+    rig.see(READY);
+    rig.parser
+        .set_size(30.try_into().unwrap(), 120.try_into().unwrap());
+    let mut size = rig.master.get_size().unwrap();
+    size.rows = 30;
+    rig.master.resize(size).unwrap();
+    rig.quit();
+    let history = rig.screen_with_history();
+    for line in long_reply().lines() {
+        assert_eq!(history.matches(line).count(), 1, "{line}\n{history}");
+    }
+    assert!(!history.contains('─'), "{history}");
+    assert!(!history.contains(READY), "{history}");
 }
 
 /// The pane after the picker opened over a full screen and closed. The picker is taller than

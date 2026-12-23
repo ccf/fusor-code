@@ -597,7 +597,10 @@ impl App {
             // A key on its way to the prompt must not answer a warning under it.
             self.keys_back = Some(Instant::now());
             if self.approvals.current().is_some() {
-                self.prompt_shown(Instant::now());
+                let now = Instant::now();
+                self.prompt_shown(now);
+                // Nor the prompt that takes its place, however long ago the last key was.
+                self.guard = Some(now);
             }
         }
         w.any
@@ -615,10 +618,40 @@ impl App {
         }
     }
 
-    /// Whether the prompt on screen is still waiting for the person to pause.
+    /// Whether the oldest prompt takes no answer yet: it is still to be drawn, or waits for
+    /// the person to pause.
     fn guarded(&self, now: Instant) -> bool {
+        self.approvals.unread() || self.pausing(now)
+    }
+
+    fn pausing(&self, now: Instant) -> bool {
         self.guard
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE)
+    }
+
+    /// The frame just drawn reached the terminal: the question it shows can be answered.
+    pub fn frame_drawn(&mut self) {
+        self.approvals.drawn();
+        let prompt = !self.approvals.is_empty();
+        if let Some(dialog) = &mut self.quit_dialog {
+            dialog.drawn = !prompt;
+        }
+        self.landings.drawn();
+    }
+
+    /// The window changed size or could not be drawn in: the questions that cost money or
+    /// send code somewhere new are answered only after they are drawn again.
+    pub fn disarm(&mut self) {
+        self.plan_prompt.confirm_drawn = false;
+        if let Some(warning) = &mut self.warning {
+            warning.drawn = false;
+        }
+    }
+
+    /// The frame that shows what the keys act on is held back: no answer until a pause after
+    /// it.
+    pub fn hold_answers(&mut self) {
+        self.keys_back = Some(Instant::now());
     }
 
     fn prompt_shown(&mut self, now: Instant) {
@@ -628,6 +661,8 @@ impl App {
         }
         self.plan_prompt.leave_front();
         self.landings.clear_focus();
+        // A late or doubled answer to this prompt must not answer the question under it.
+        self.landings.close_question();
         if quiet_long_enough(self.last_key, now) {
             self.bell = true;
         }
@@ -1172,14 +1207,14 @@ impl App {
     pub(crate) fn task_approval_keys(&self) -> bool {
         self.approvals.task_waiting()
             && matches!(self.prompt, PromptInput::Choosing | PromptInput::No)
-            && !self.guarded(Instant::now())
+            && !self.pausing(Instant::now())
     }
 
     /// State and keyboard hints that replace the lead's status and spark.
     pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
             return Some(match self.prompt {
-                _ if self.guarded(Instant::now()) => {
+                _ if self.pausing(Instant::now()) => {
                     &[("", "(keys active in a moment)"), ("", "Wait")]
                 }
                 PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],

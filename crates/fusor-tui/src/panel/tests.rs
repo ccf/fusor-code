@@ -316,6 +316,7 @@ fn approval_hint_only_appears_for_a_task_taking_answer_keys() {
     let ask = |a: &mut crate::app::App, req| {
         let (tx, rx) = tokio::sync::oneshot::channel();
         a.on_request(req, tx);
+        a.frame_drawn();
         rx
     };
     let key = |a: &mut crate::app::App, code| a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
