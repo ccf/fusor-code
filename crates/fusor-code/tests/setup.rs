@@ -711,59 +711,244 @@ fn setup_keeps_explicit_fusor_settings_and_only_brings_across_missing_values() {
     );
 }
 
+// Without the model screen there is one question about the pair, and no names to type.
 #[test]
-fn setup_shows_an_unavailable_suggestion_and_lets_each_choice_change() {
+fn a_piped_setup_offers_its_own_pair_when_the_suggested_lead_is_unavailable() {
     let env = Env::new();
     all_models(&env);
-    let original = json!({"model":"fable", "effortLevel":"xhigh"});
-    env.write_claude_settings(original.clone());
-    let out = setup(&env, &BOTH_KEYS, &[], "\ne\nhaiku\nopus\nmedium\ny\n");
+    env.write_claude_settings(json!({"model":"fable", "effortLevel":"xhigh"}));
+    let out = setup(&env, &BOTH_KEYS, &[], "\ny\n");
     let all = text(&out);
     assert_eq!(out.status.code(), Some(0), "{all}");
     assert!(all.contains(FABLE) && all.contains("not offered"), "{all}");
+    assert!(all.contains("Save these defaults? [y/N] "), "{all}");
     let saved = settings(&env);
-    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
-    assert_eq!(saved["sidekick"]["model"], SAVED_OPUS);
-    assert_eq!(saved["pairEffort"], "medium");
-    assert_eq!(
-        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
-        original.to_string()
-    );
-}
+    assert_eq!(saved["lead"]["model"], SAVED_OPUS);
+    assert_eq!(saved["sidekick"]["model"], "openai:gpt-6-luna");
+    assert_eq!(saved["pairEffort"], "xhigh");
 
-#[test]
-fn setup_allows_a_working_choice_even_when_the_recommended_pair_is_unavailable() {
     let env = Env::new();
     serve_models(&env, &[HAIKU], &[], &[]);
+    let before = fs::read(settings_file(&env)).unwrap();
     env.write_claude_settings(json!({"model":"fable"}));
     let out = setup(&env, &BOTH_KEYS, &[], "\ne\nhaiku\nnone\ny\n");
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let saved = settings(&env);
-    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
-    assert_eq!(saved["sidekick"]["model"], "none");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains("run fusor setup in a terminal that can show the model screen"),
+        "{all}"
+    );
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
 }
 
 #[test]
-fn setup_remembers_a_declined_effort_and_a_solo_choice() {
+fn a_piped_setup_with_openai_alone_offers_astra_and_terra_and_saves_neither_unasked() {
     let env = Env::new();
-    all_models(&env);
-    let original = json!({"model":"haiku", "effortLevel":"high", "maxBudgetUsd":1});
-    env.write_claude_settings(original.clone());
-    let out = setup(&env, &BOTH_KEYS, &[], "\ne\n\nnone\nunset\ny\n");
+    let models = ["gpt-6.3-astra", "gpt-6.1-terra", LUNA];
+    serve_models(&env, &[], &models, &[]);
+    let before = fs::read(settings_file(&env)).unwrap();
+    // The first two lines skip the other keys.
+    for answer in ["\n\n", "\n\nn\n"] {
+        let out = setup(&env, &BOTH_KEYS[1..], &[], answer);
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{all}");
+        assert!(
+            all.contains("Code goes to: openai (lead gpt-6.3-astra, sidekick gpt-6.1-terra)\n"),
+            "{all}"
+        );
+        assert!(all.contains("Save these models? [y/N] "), "{all}");
+        assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+    }
+    let out = setup(&env, &BOTH_KEYS[1..], &["--non-interactive"], "y\ny\ny\n");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+    let out = setup(&env, &BOTH_KEYS[1..], &[], "\n\ny\n");
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let saved = settings(&env);
-    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
-    assert_eq!(saved["sidekick"]["model"], "none");
-    assert_eq!(saved["maxBudgetUsd"], 1);
-    assert!(saved.get("pairEffort").is_none());
-    assert!(saved.get("effortLevel").is_none());
-    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    assert_eq!(settings(&env), saved);
-    assert_eq!(
-        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
-        original.to_string()
-    );
+    assert_eq!(saved["lead"]["model"], "openai:gpt-6.3-astra");
+    assert_eq!(saved["sidekick"]["model"], "openai:gpt-6.1-terra");
+}
+
+#[test]
+fn a_piped_setup_with_openai_alone_offers_its_pair_beside_claude_code_settings() {
+    for claude in [
+        json!({"effortLevel":"high"}),
+        json!({"maxBudgetUsd":7}),
+        json!({"model":"default"}),
+        json!({"model":"sonnet"}),
+    ] {
+        let env = Env::new();
+        serve_models(&env, &[], &["gpt-6.3-astra", "gpt-6.1-terra", LUNA], &[]);
+        env.write_claude_settings(claude.clone());
+        let before = fs::read(settings_file(&env)).unwrap();
+        let credentials = env.fusor_dir().join("credentials.json");
+        let typed = |answer| format!("\n{OPENAI_TEST_KEY}\n\n{answer}");
+        // No is the answer without one.
+        let out = setup(&env, &[], &[], &typed("\n"));
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{all}");
+        assert!(
+            all.contains("Code goes to: openai (lead gpt-6.3-astra, sidekick gpt-6.1-terra)\n"),
+            "{claude}: {all}"
+        );
+        assert!(all.contains("Save these defaults? [y/N] "), "{all}");
+        assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+        assert!(!credentials.exists());
+
+        let keys = &BOTH_KEYS[1..];
+        let out = setup(&env, keys, &["--non-interactive"], "y\ny\ny\n");
+        assert!(!text(&out).contains("gpt-6.3-astra"), "{}", text(&out));
+
+        let env = Env::new();
+        serve_models(&env, &[], &["gpt-6.3-astra", "gpt-6.1-terra", LUNA], &[]);
+        env.write_claude_settings(claude.clone());
+        let out = setup(&env, &[], &[], &typed("y\n"));
+        assert_eq!(out.status.code(), Some(0), "{claude}: {}", text(&out));
+        no_key_printed(&out);
+        let saved = settings(&env);
+        assert_eq!(saved["lead"]["model"], "openai:gpt-6.3-astra", "{claude}");
+        assert_eq!(saved["sidekick"]["model"], "openai:gpt-6.1-terra");
+        assert_eq!(saved.get("pairEffort"), claude.get("effortLevel"));
+        assert_eq!(saved.get("maxBudgetUsd"), claude.get("maxBudgetUsd"));
+        let stored: Value =
+            serde_json::from_slice(&fs::read(env.fusor_dir().join("credentials.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored, json!({"openai": OPENAI_TEST_KEY}));
+    }
+}
+
+/// The question that a setup without the screen ends with, with and without settings from
+/// Claude Code to show beside it.
+const OFFERS: [(Option<&str>, &str); 3] = [
+    (None, "Save these models? [y/N] "),
+    (Some("effortLevel"), "Save these defaults? [y/N] "),
+    (Some("model"), "Save these defaults? [y/N] "),
+];
+
+fn claude_offer(env: &Env, key: Option<&str>) {
+    match key {
+        Some("model") => env.write_claude_settings(json!({"model":"default"})),
+        Some(key) => env.write_claude_settings(json!({key:"high"})),
+        None => {}
+    }
+}
+
+#[test]
+fn a_piped_setup_offers_another_pair_when_the_default_pairing_cannot_run() {
+    for (claude, question) in OFFERS {
+        let start = || {
+            let env = Env::new();
+            serve_models(&env, &[OPUS, HAIKU], &["gpt-6.1-terra"], &[]);
+            claude_offer(&env, claude);
+            env
+        };
+        let env = start();
+        let before = fs::read(settings_file(&env)).unwrap();
+        let typed = |answer| format!("{TEST_KEY}\n{OPENAI_TEST_KEY}\n\n{answer}");
+        let out = setup(&env, &[], &[], &typed("n\n"));
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{all}");
+        assert!(
+            all.contains(
+                "Code goes to: anthropic (lead claude-opus-5-5), openai (sidekick gpt-6.1-terra)\n"
+            ) && all.contains(question),
+            "{all}"
+        );
+        assert_eq!(
+            all.contains(
+                "No default pairing can run with this access. Answer y to save these models."
+            ),
+            claude == Some("model"),
+            "{all}"
+        );
+        assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+        // The review of Claude Code's settings covers the keys, and says so.
+        let kept = env.fusor_dir().join("credentials.json").exists();
+        assert_eq!(kept, claude.is_none(), "{all}");
+        assert_eq!(all.contains("No settings or keys saved."), !kept, "{all}");
+
+        let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "y\ny\n");
+        assert!(!text(&out).contains("terra"), "{}", text(&out));
+        assert!(settings(&env).get("sidekick").is_none());
+
+        let env = start();
+        let out = setup(&env, &BOTH_KEYS, &[], "\ny\n");
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let saved = settings(&env);
+        assert_eq!(saved["lead"]["model"], SAVED_OPUS);
+        assert_eq!(saved["sidekick"]["model"], "openai:gpt-6.1-terra");
+    }
+
+    // With a saved role the pair is not the person's whole choice, so nothing is offered.
+    let env = Env::new();
+    serve_models(&env, &[OPUS, HAIKU], &["gpt-6.1-terra"], &[]);
+    save_models(&env, Some(SAVED_OPUS), None);
+    let out = setup(&env, &BOTH_KEYS, &[], "\ny\n");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!text(&out).contains("terra"), "{}", text(&out));
+}
+
+#[test]
+fn a_piped_setup_offers_one_usable_model_as_a_lead_working_alone() {
+    for (claude, question) in OFFERS {
+        let env = Env::new();
+        serve_models(&env, &[], &[LUNA], &[]);
+        claude_offer(&env, claude);
+        let before = fs::read(settings_file(&env)).unwrap();
+        for (answer, code) in [("\n\n\n", 1), ("\n\ny\n", 0)] {
+            assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+            let out = setup(&env, &BOTH_KEYS[1..], &[], answer);
+            let all = text(&out);
+            assert_eq!(out.status.code(), Some(code), "{all}");
+            assert!(
+                all.contains(
+                    "Code goes to: openai (lead gpt-6-luna)\nNo sidekick: the lead works alone.\n"
+                ) && all.contains(question),
+                "{all}"
+            );
+        }
+        let saved = settings(&env);
+        assert_eq!(saved["lead"]["model"], "openai:gpt-6-luna");
+        assert_eq!(saved["sidekick"]["model"], "none");
+    }
+}
+
+#[test]
+fn setup_does_not_run_a_saved_role_whose_alias_is_refused() {
+    let claude = json!({"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"a bad id"}});
+    for (lead, sidekick, role) in [("opus", HAIKU, "lead"), (OPUS, "opus", "sidekick")] {
+        for (cap, args) in [
+            (false, &[][..]),
+            (false, &["--non-interactive"]),
+            (true, &["--non-interactive"]),
+        ] {
+            let env = Env::new();
+            all_models(&env);
+            let full = |m: &str| match m {
+                "opus" => m.to_owned(),
+                _ => format!("anthropic:{m}"),
+            };
+            let before = save_models(&env, Some(&full(lead)), Some(&full(sidekick)));
+            let mut claude = claude.clone();
+            if cap {
+                claude["maxBudgetUsd"] = json!(7);
+            }
+            env.write_claude_settings(claude);
+            let out = setup(&env, &BOTH_KEYS[..1], args, "\n\n\n");
+            let all = text(&out);
+            assert_eq!(out.status.code(), Some(1), "{role} {args:?}: {all}");
+            assert!(
+                all.contains(&format!(
+                    "our saved {role} opus cannot run: Fusor cannot use alias opus (anthropic:a bad \
+                     id). Fusor skipped env.ANTHROPIC_DEFAULT_OPUS_MODEL in \
+                     ~/.claude/settings.json because it contains whitespace"
+                )) || all.contains(&format!("Kept your saved {role} opus, which cannot run: Fusor \
+                     cannot use alias opus (anthropic:a bad id).")),
+                "{all}"
+            );
+            assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+        }
+    }
 }
 
 #[test]
@@ -857,21 +1042,6 @@ fn interactive_setup_repairs_a_saved_lead_with_an_import() {
 #[test]
 fn unattended_setup_repairs_a_saved_lead_with_an_import() {
     setup_repairs_a_saved_lead_with_an_import(&["--non-interactive"], "");
-}
-
-#[test]
-fn a_saved_role_in_need_of_repair_can_be_edited_during_review() {
-    let env = Env::new();
-    all_models(&env);
-    save_models(&env, Some("anthropic:claude-unpriced-9-9"), Some("haiku"));
-    env.write_claude_settings(json!({"maxBudgetUsd":5}));
-    let out = setup(&env, &BOTH_KEYS, &[], "\ne\nluna\ny\n");
-    let all = text(&out);
-    assert!(out.status.success(), "{all}");
-    let saved = settings(&env);
-    assert_eq!(saved["lead"]["model"], "openai:gpt-6-luna");
-    assert_eq!(saved["sidekick"]["model"], "haiku");
-    assert_eq!(saved["maxBudgetUsd"], 5);
 }
 
 #[test]
@@ -984,23 +1154,6 @@ fn setup_does_not_pin_the_pairings_lead_for_a_default_claude_choice() {
 }
 
 #[test]
-fn an_interactive_setup_can_edit_roles_after_importing_a_dynamic_pair() {
-    let env = Env::new();
-    all_models(&env);
-    env.write_claude_settings(json!({"model":"default"}));
-    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
-    assert!(out.status.success(), "{}", text(&out));
-    let out = setup(&env, &BOTH_KEYS, &[], "\ne\nhaiku\nnone\ny\n");
-    assert!(out.status.success(), "{}", text(&out));
-    let saved = settings(&env);
-    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
-    assert_eq!(saved["sidekick"]["model"], "none");
-    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(settings(&env), saved);
-}
-
-#[test]
 fn unattended_setup_keeps_the_route_and_window_request_on_a_second_setup() {
     let env = Env::new();
     all_models(&env);
@@ -1088,7 +1241,7 @@ fn kept_line(role: &str, saved: &str, new: &str, fix: &str) -> String {
 }
 
 #[test]
-fn setup_non_interactive_never_moves_a_saved_model_to_another_destination() {
+fn non_interactive_setup_moves_no_code_to_a_new_destination() {
     let (env, before, out) = refused_anthropic(&["--non-interactive"], "y\ny\ny\n");
     let all = text(&out);
     assert_eq!(out.status.code(), Some(1), "{all}");

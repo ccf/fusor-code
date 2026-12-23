@@ -38,7 +38,7 @@ Fusor keeps your existing choices and leaves Claude Code's files alone.
 | In Claude Code | In your personal Fusor file |
 |---|---|
 | `model` | `lead.model` with the full provider and model ID. Choose the sidekick separately. |
-| `effortLevel` | `pairEffort` if you confirm a shared effort. On upgrade it stays lead-only. |
+| `effortLevel` | `pairEffort` if you confirm a shared effort. On upgrade, and on the model screen in setup, it stays lead-only. |
 | `autoCompactEnabled`, `autoCompactWindow` | The same keys, with the window in tokens. |
 | `maxBudgetUsd` | The same dollar cap on metered work, including zero. |
 | `env.ANTHROPIC_DEFAULT_OPUS_MODEL` | `modelAliases.opus` (also used for `best`) |
@@ -58,13 +58,17 @@ with a suggestion. You can change the lead and adjust shared effort before
 saving. An effort of `xhigh` or `max` stays as it is until you change it.
 In chat, choose **Save these defaults** to accept the changes. Press Esc
 at the preview to exit without saving. You can also leave individual roles
-and the shared effort unset, or decline all suggestions.
+and the shared effort unset, or decline all suggestions. `fusor setup` shows the
+lead and the effort [on its model screen](#running-setup) instead.
 
 Fusor records which settings are still pending in
 `~/.fusor/settings-import.json`. Once you save, it remembers even the
-choices you declined. Editing Claude Code settings or removing a saved
-value from Fusor won't bring the suggestion back. If the import record is
-corrupt or from an unsupported version, Fusor stops. Deleting that record
+choices you declined. Editing Claude Code settings or removing a saved value
+from Fusor won't bring the suggestion back. A setting that you leave in
+`fusor setup` waits for the next setup, which shows the value it has by then.
+A chat does not use it before that, also if you edit it in Claude Code. Fusor
+0.7.0 and earlier know nothing of this and carry it over at launch. If the import
+record is corrupt or from an unsupported version, Fusor stops. Deleting that record
 makes Fusor recheck Claude settings. Fusor treats existing personal settings
 as your own and keeps choices already saved for individual repositories.
 **Deleting the record gives up repository choices not yet carried over.**
@@ -873,36 +877,109 @@ follows the file.
 
 ## Running setup
 
-`fusor setup` finds your provider keys in the environment and in
-`~/.fusor/credentials.json`, asks for each missing one with hidden input (Enter
-skips it; `--non-interactive` never asks), and tests each key. When a stored key
-is refused, it asks for a replacement (Enter keeps the stored one). It writes
-the pairing to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`
-and prints where code will be sent.
+`fusor setup` checks your keys, shows the models they can run and saves your
+picks. It starts no chat.
 
-On the first import, review the [Claude Code suggestions](#claude-code-settings)
-before saving. Choose `e` to edit the lead, sidekick or effort. Enter cancels
-the save. `fusor setup --non-interactive` prints the preview and accepts
-available suggestions without asking. It keeps `effortLevel` on the lead
-alone. If the suggested lead cannot run, unattended setup leaves it pending,
-saves independent settings and exits with code 1. Run setup again when you
-have access or choose another lead interactively.
+1. **Keys.** Setup finds your provider keys in the environment and in
+   `~/.fusor/credentials.json`, asks for each missing one with hidden input (Enter
+   skips it) and tests each. When a stored key is refused, it asks for a
+   replacement (Enter keeps the stored one). A key you typed is saved before the
+   next step.
+2. **Other settings from Claude Code.** On the first import, setup lists your
+   [compaction, dollar cap, aliases and attribution](#claude-code-settings) and
+   asks `Save these settings? [y/N]`. If you answer No, the next `fusor setup`
+   shows them again, and no chat uses them before that. Either answer holds whatever
+   you do on the screen, Ctrl+C included.
+3. **Models.** The [model screen](#choosing-default-models) opens with the lead,
+   sidekick and critic side by side.
+4. **Result.** Setup prints what it saved and where code will go.
 
-Setup keeps a model you have saved there when it can run: its provider has a
-working key, it has a price, and this build supports its provider. A kept
-model stays exactly as it is stored, an alias such as `opus` included, and
-setup shows what the alias names today. With both models kept, setup says
-`Keeping your saved models`. Setup uses the recommended model for any role
-that still has no choice.
-To change a saved model, edit `lead.model` or `sidekick.model` in the file.
+| Key on the screen | What it does |
+|---|---|
+| Space | Picks the model under the cursor for that role |
+| Enter | Saves your picks to `~/.fusor/settings.json`. It starts no chat, so there is no `s` here |
+| Esc | Leaves your models as they are. The key you typed and the settings from step 2 stay |
+| Ctrl+C | Quits with code 130. No model is saved, and what the earlier steps saved stays |
 
-Setup checks a kept model against its provider's model list, as it checks
-the recommended pair. If the model is retired or not offered to your key,
-setup says so, writes nothing and exits with code 1.
+**What is marked.** A saved model stays marked until you pick another. It keeps
+its spelling in the file, an alias such as `opus` included. If it cannot run, its
+row and the lines under the scale say why, and Enter alone never replaces it. Pick
+another model to do that. For a role with nothing saved, setup marks a suggestion,
+and Enter saves it. Setup's own suggestion for the lead is not your saved critic if
+another lead can run. If there is no suggestion that your keys can run, nothing is
+marked and you pick one. A critic is saved only if you pick it, and an effort only
+if you choose a stop.
 
-If a provider could not be reached, setup cannot tell whether its key
-works. It keeps a saved model at that provider and says the model was not
-checked.
+**What can be picked.** Setup checks each model against the list that your key's
+provider gives, or against your ChatGPT plan's list if OpenAI runs on the plan. If
+the plan's list cannot be read, no model on the plan can be picked and the screen
+says so. An API key never takes the plan's place. If a provider could not be
+reached, a saved model there stays marked, and setup says that it was not checked.
+
+**Suggestions from Claude Code.** If your lead or effort is unset, the screen marks
+the ones from `~/.claude/settings.json` and names that file. Left alone, the effort
+is saved for the lead alone, as `effortLevel`. A stop you choose is for the lead and
+the sidekick, as `pairEffort`. With Enter the suggestion is answered, whatever you
+picked. With Esc only `fusor setup` shows it again: a chat neither asks about it nor
+saves it. The same goes for Ctrl+C if step 2 had a question for you. A Claude Code
+model of `default` or `opusplan` leaves both roles unset unless you pick a model. If
+your keys give no default pairing, as with OpenAI alone, Enter saves the marked
+suggestion instead.
+
+**What setup cannot show.** A setting that managed policy hides, or an alias that
+Fusor refuses, was not yours to answer. The next chat carries it over once policy
+no longer sets it or the alias is repaired in the file that setup names. Until then,
+a saved lead or sidekick that uses the refused alias cannot run. Setup says why, and
+each launch that needs the alias stops. If you left that alias for later in an earlier
+setup, this starts once you end setup on the model screen, with Enter or Esc.
+
+A role that managed policy sets is there to read. Setup does not read a
+repository's files, which can still [choose other models](#repository-settings) there.
+
+**Exit codes.** Setup exits with code 0 when it is done, also after Esc if your saved
+models can run. It exits with code 1 if no lead can start a chat, if a saved
+model that cannot run stays, or if a save fails. After a failed save, setup names
+the reason and repeats your picks. If only `settings-import.json` could not be
+written, setup says that your settings were saved.
+
+### Without the screen
+
+The screen needs a terminal that can draw it, with input, output and error output
+all on it. In a small window, setup asks you to enlarge it, and Esc still works.
+Otherwise setup has no names to type and goes by the pair it recommends:
+
+- **On a terminal that cannot draw,** for example with `TERM=dumb`, setup prints the
+  pair and where code would go, then asks `[y/N]`. Enter means No.
+- **With piped input,** the keys and answers are read as lines. Setup saves the
+  recommended pair for roles with nothing saved. It asks first if there are
+  suggestions from Claude Code, or if it offers other models as described below.
+- **With `--non-interactive`,** setup asks nothing. It prints the preview of the
+  Claude Code settings and accepts the available suggestions, with `effortLevel`
+  for the lead alone. If the suggested lead cannot run, setup leaves it pending,
+  saves the independent settings and exits with code 1. Otherwise, if Fusor refuses
+  the alias that your saved lead or sidekick uses, setup exits with code 1 and saves
+  nothing, the independent settings included. With OpenAI as your only access it has
+  no pair to save and exits with code 1.
+
+In the first two, if you have saved neither role, setup offers other models that your
+keys or your ChatGPT plan list in two cases:
+
+- OpenAI is your only access. The offer is GPT-6.3 Astra with GPT-6.1 Terra if both
+  are listed.
+- You have access to Anthropic and OpenAI, but OpenAI does not list GPT-6 Luna. The
+  offer is Opus 5.5 with GPT-6.1 Terra.
+
+If only one model is left, setup offers it as a lead that works alone. It saves none of
+these without a yes. An API key never takes the plan's place here either. If your
+Anthropic key does not offer Opus 5.5, setup has no other pair: it says so, saves no
+model and exits with code 1.
+
+A No saves no model. The keys you typed stay, unless there were suggestions from Claude
+Code to review: then setup says `No settings or keys saved.`
+
+In all three, setup keeps a saved model that can run and says
+`Keeping your saved models`. If a saved model is retired or not offered to your key,
+setup says so, saves no model and exits with code 1.
 
 A saved model that cannot run is replaced only with your agreement when the
 recommended model would send your code somewhere else: to another provider
@@ -910,9 +987,11 @@ or, on OpenRouter, another upstream vendor. Setup names the saved model, why
 it cannot run, the replacement and where code would then go, and asks
 `[y/N]`. Enter means No. After No, and always with `--non-interactive`,
 setup keeps the saved model, says how to fix it (the key to set, or the
-setting to change), writes nothing and exits with code 1. When the
+setting to change), saves no model and exits with code 1. When the
 recommended model goes to the same place, as when a saved model has lost its
 price, setup replaces it and says which model it replaced and why.
+
+### Where keys are kept
 
 Keys you type are saved to
 `credentials.json` with mode 0600; keys from the environment are never saved,

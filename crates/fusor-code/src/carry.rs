@@ -11,7 +11,7 @@ use fusor_config::{
     ConfigPaths, MODEL_ALIASES, MergedSettings, ReadFs, Scope, TrustState,
     load_settings_with_personal, personal_import_defaults, read_imports_reporting,
 };
-use fusor_protocol::{AgentRole, ModelRef, ProviderId};
+use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId};
 use fusor_secrets::Scanner;
 use fusor_store::SessionHistory;
 use fusor_tui::ask::{Answer, Question, Row};
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::defaults::{NotSaved, SettingsLock, is_claude_path};
+use crate::defaults::{NotSaved, Personal, SettingsLock, is_claude_path};
 use crate::headless::{ModelChoices, ModelSource, ResolvedModel, RunArgs, parse_budget};
 use crate::launch_plan::{Interactive, Prompts, shown_path};
 use crate::{Launch, credentials, exit};
@@ -67,6 +67,11 @@ struct Pending {
     // version, so an older binary can still read the record.
     #[serde(default)]
     attribution_seeded: bool,
+    /// The pending personal keys that `fusor setup` showed and the person left. Only setup
+    /// offers them again: a launch neither asks about them nor carries them over. An older
+    /// binary ignores this, and carries them over as it does any pending key.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    left_in_setup: BTreeSet<String>,
 }
 
 #[derive(PartialEq)]
@@ -202,6 +207,7 @@ impl Pending {
                 imported_lead: None,
                 defaults_chosen: false,
                 attribution_seeded: true,
+                left_in_setup: BTreeSet::new(),
             },
             history,
         ))
@@ -229,6 +235,10 @@ impl Pending {
         self.defaults_chosen |= after.defaults_chosen;
         self.personal
             .retain(|key| !before.personal.contains(key) || after.personal.contains(key));
+        let left = &mut self.left_in_setup;
+        left.retain(|key| !before.left_in_setup.contains(key));
+        left.extend(after.left_in_setup.iter().cloned());
+        left.retain(|key| self.personal.contains(key));
         self.folders.retain(|root, keys| {
             if let Some(prior) = before.folders.get(root) {
                 keys.retain(|key| {
@@ -241,6 +251,19 @@ impl Pending {
             }
             !keys.is_empty()
         });
+    }
+
+    /// Leave a personal key to the next setup.
+    fn leave(&mut self, key: &str) {
+        self.personal.insert(key.into());
+        self.left_in_setup.insert(key.into());
+    }
+
+    /// Keep a personal key pending because its value is refused. Setup says so, and the next
+    /// launch reads it again, also if an earlier setup left it.
+    fn refuse(&mut self, key: &str) {
+        self.personal.insert(key.into());
+        self.left_in_setup.remove(key);
     }
 
     fn save(&self, paths: &ConfigPaths) -> Result<(), NotSaved> {
@@ -273,11 +296,42 @@ fn source_path(scope: Scope, paths: &ConfigPaths) -> PathBuf {
 }
 
 impl Change {
+    /// The person's own answer.
+    fn own(key: &str, value: &str) -> Self {
+        Self {
+            source: Scope::FusorUser,
+            key: key.into(),
+            original: Value::Null,
+            target: key.into(),
+            value: json!(value),
+        }
+    }
+
     fn file(&self, paths: &ConfigPaths) -> String {
         if let Some(file) = self.source.folder_file() {
             return file.to_owned();
         }
         shown_path(&source_path(self.source, paths), &paths.home)
+    }
+
+    /// The name under which the record holds this one while it is pending.
+    fn pending_key(&self) -> &str {
+        if let Some(alias) = self.target.strip_prefix("modelAliases.") {
+            alias
+        } else if self.target.starts_with("attribution.") {
+            // Both Claude spellings of the commit opt-out share one decision.
+            &self.target
+        } else {
+            &self.key
+        }
+    }
+
+    /// Whether the model screen asks about it.
+    fn on_screen(&self) -> bool {
+        matches!(
+            self.target.as_str(),
+            "lead.model" | "pairEffort" | "effortLevel"
+        )
     }
 
     fn still_pending(&self, state: &Pending, paths: &ConfigPaths) -> bool {
@@ -286,14 +340,10 @@ impl Change {
                 .folders
                 .get(&paths.project_root)
                 .is_some_and(|keys| keys.contains(&self.key))
-        } else if let Some(alias) = self.target.strip_prefix("modelAliases.") {
-            state.personal.contains(alias)
-        } else if self.target.starts_with("attribution.") {
-            // Both Claude spellings of the commit opt-out share one decision.
-            state.personal.contains(&self.target)
         } else {
+            let key = self.pending_key();
             // Explicit answers in setup are edits, even after an import.
-            self.source == Scope::FusorUser || state.personal.contains(&self.key)
+            (self.source == Scope::FusorUser && key == self.key) || state.personal.contains(key)
         }
     }
 
@@ -413,7 +463,23 @@ impl Import<'_> {
             pending,
             original: Value::Null,
         };
-        match self.populate(&mut proposal, settings, available, ask, check) {
+        // A launch sets aside what setup left, so nothing here offers or retires it.
+        let pending = &mut proposal.pending;
+        let mut left = BTreeSet::new();
+        if self.args.is_some() {
+            let keys = &pending.left_in_setup;
+            left = pending
+                .personal
+                .extract_if(.., |k| keys.contains(k))
+                .collect();
+        }
+        let populated = self.populate(&mut proposal, settings, available, ask, check);
+        let pending = &mut proposal.pending;
+        pending.personal.extend(left);
+        // Setup offers all of it again, except what policy hides.
+        let keys = &pending.personal;
+        pending.left_in_setup.retain(|k| keys.contains(k));
+        match populated {
             Ok(()) => Ok(proposal),
             Err(error) => Err((error, proposal.diagnostics)),
         }
@@ -501,7 +567,7 @@ impl Import<'_> {
                     format!("anthropic:{id}")
                 };
                 let warning = format!("skipped env.{var} in {file} because {reason}.");
-                pending.personal.insert(alias.into());
+                pending.refuse(alias);
                 // An active dependency always stops, even if the unused
                 // override was already reported on an earlier launch.
                 let failure = format!("cannot use alias {alias} ({value}). Fusor {warning}");
@@ -681,7 +747,7 @@ impl Import<'_> {
                             if source.is_repo() {
                                 pending.folders.get_mut(root).unwrap().insert(key.into());
                             } else {
-                                pending.personal.insert(key.into());
+                                pending.refuse(key);
                             }
                             if !review {
                                 if folder_won {
@@ -710,7 +776,7 @@ impl Import<'_> {
                             }
                             Err(e) if review => {
                                 if !ask {
-                                    pending.personal.insert(key.into());
+                                    pending.refuse(key);
                                 }
                                 let file = change.file(paths);
                                 let reason = format!("model {name} from {file} cannot run: {e}");
@@ -1037,12 +1103,23 @@ impl Proposal {
         self.unavailable.as_deref()
     }
 
+    /// Whether the lead was left unset on purpose, for the default pairing to fill.
+    pub fn keeps_default(&self) -> bool {
+        self.pending.dynamic_lead || !self.deferred.is_empty()
+    }
+
+    /// The file that the suggested lead and effort come from.
+    pub fn source(&self) -> Option<String> {
+        let change = self.changes.iter().find(|c| c.on_screen())?;
+        Some(change.file(&self.paths))
+    }
+
     pub fn leave_lead_unset(&self) -> bool {
         self.unavailable.is_some() || self.pending.dynamic_lead || !self.deferred.is_empty()
     }
 
     pub fn defer_lead(&mut self) {
-        self.pending.personal.insert("model".into());
+        self.pending.refuse("model");
         self.pending
             .imported_lead
             .clone_from(&self.before.imported_lead);
@@ -1066,9 +1143,6 @@ impl Proposal {
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.unavailable.is_none() && self.diagnostics.notices.is_empty()
     }
-    pub fn solo(&mut self) {
-        self.solo = true;
-    }
     pub fn skip_defaults(&self) -> bool {
         self.pending.defaults_chosen
             || self
@@ -1091,13 +1165,21 @@ impl Proposal {
     }
 
     pub fn preview(&self) -> Vec<String> {
+        let mut lines = self.lines(|_| true);
+        lines.extend(self.diagnostics.notices.clone());
+        lines.extend(self.unavailable.clone());
+        lines
+    }
+
+    /// The changes that `which` keeps, under the file each one comes from.
+    fn lines(&self, which: impl Fn(&Change) -> bool) -> Vec<String> {
         let show = |v: &Value| match v.as_str() {
             Some("") => v.to_string(),
             _ => text(v),
         };
         let mut lines = Vec::new();
         let mut last = None;
-        for change in &self.changes {
+        for change in self.changes.iter().filter(|c| which(c)) {
             let file = change.file(&self.paths);
             if last.as_ref() != Some(&file) {
                 lines.push(format!("From {file}    Save in {}", self.file()));
@@ -1111,8 +1193,6 @@ impl Proposal {
                 show(&change.value)
             )));
         }
-        lines.extend(self.diagnostics.notices.clone());
-        lines.extend(self.unavailable.clone());
         lines
     }
 
@@ -1202,7 +1282,7 @@ impl Proposal {
                         io::Error::other("the personal settings file points into this checkout"),
                     ));
                 }
-                for key in ["lead", "sidekick", "modelAliases", "attribution"] {
+                for key in ["lead", "sidekick", "critic", "modelAliases", "attribution"] {
                     if doc.get(key).is_some_and(|v| !v.is_object())
                         && self.changes.iter().any(|c| {
                             !c.source.is_repo()
@@ -1238,12 +1318,20 @@ impl Proposal {
         // Record completion last. Interrupted writes can recover against
         // the frozen pending set and accept identical leaves on retry.
         if current.as_ref() != Some(&next) {
-            next.save(&self.paths)?;
+            next.save(&self.paths).map_err(|e| match e {
+                NotSaved::Io(file, e) if !self.changes.is_empty() => NotSaved::Record(file, e),
+                e => e,
+            })?;
         }
         Ok(())
     }
 
-    /// Confirm the reviewed roles and scale independently. An omitted role
+    /// Save the reviewed lead to work alone.
+    pub fn lead_alone(&mut self) {
+        self.solo = true;
+    }
+
+    /// Confirm the reviewed roles and effort independently. An omitted role
     /// leaves its existing spelling and all other fields alone.
     pub fn save(
         mut self,
@@ -1254,6 +1342,118 @@ impl Proposal {
         self.select(lead, sidekick, effort);
         self.commit()?;
         Ok(!self.changes.is_empty())
+    }
+
+    /// The settings that the model screen does not ask about, for a review of their own.
+    pub fn others(&self) -> Vec<String> {
+        self.lines(|c| !c.on_screen())
+    }
+
+    /// Save [`Self::others`].
+    pub fn save_others(&mut self) -> Result<(), NotSaved> {
+        let others = self.take_others();
+        self.answer_others(others)
+    }
+
+    /// Leave [`Self::others`] for the next setup.
+    pub fn leave_others(&mut self) -> Result<(), NotSaved> {
+        for change in self.take_others() {
+            self.pending.leave(change.pending_key());
+        }
+        self.answer_others(vec![])
+    }
+
+    fn take_others(&mut self) -> Vec<Change> {
+        self.changes.extract_if(.., |c| !c.on_screen()).collect()
+    }
+
+    /// Record the answer at once and save `others`. A lead or an effort suggested beside them
+    /// stays as setup would leave it, so whatever ends the model screen loses neither.
+    fn answer_others(&mut self, others: Vec<Change>) -> Result<(), NotSaved> {
+        let answered = self.pending.clone();
+        self.leave_models();
+        let asked = std::mem::replace(&mut self.changes, others);
+        let saved = self.commit();
+        self.pending = answered;
+        self.changes = asked;
+        saved
+    }
+
+    /// Leave the lead and the effort that Claude Code's settings suggest for the next setup.
+    /// Without a suggestion nothing changes. A lead that waits for its alias was not offered.
+    fn leave_models(&mut self) {
+        let named = self.lead.is_some() || self.unavailable.is_some() || self.asks_for_default();
+        for (key, suggested) in [("model", named), ("effortLevel", self.effort().is_some())] {
+            if suggested
+                && self.before.personal.contains(key)
+                && !self.pending.personal.contains(key)
+            {
+                self.pending.leave(key);
+            }
+        }
+        self.pending.dynamic_lead = self.before.dynamic_lead;
+        self.pending.defaults_chosen = self.before.defaults_chosen;
+        self.pending
+            .imported_lead
+            .clone_from(&self.before.imported_lead);
+    }
+
+    /// Whether Claude Code's `model` asks for the default pairing, and setup has not yet
+    /// recorded it.
+    fn asks_for_default(&self) -> bool {
+        self.pending.dynamic_lead && !self.before.dynamic_lead
+    }
+
+    /// Esc on the model screen. Returns whether something is left for the next setup.
+    pub fn leave(mut self) -> Result<bool, NotSaved> {
+        self.leave_models();
+        self.changes.retain(|c| !c.on_screen());
+        let left = !self.pending.left_in_setup.is_empty();
+        if left || self.before.left_in_setup != self.pending.left_in_setup {
+            self.commit()?;
+        }
+        Ok(left)
+    }
+
+    /// Enter on the model screen. A suggested lead keeps its exact name when it is picked, and
+    /// a suggested effort left alone stays the lead's own.
+    /// Returns each key it wrote with its value, and the error if the import record alone
+    /// could not follow.
+    pub fn save_picks(
+        mut self,
+        picks: &Personal<'_>,
+    ) -> Result<(Vec<String>, Option<NotSaved>), NotSaved> {
+        // A write cut short leaves the rest to the next setup, not to a launch.
+        let answered = self.pending.clone();
+        self.leave_models();
+        // What an earlier setup left stays named here, so that a refusal clears its mark.
+        let left = self.pending.left_in_setup.iter().cloned();
+        self.before.left_in_setup.extend(left);
+        self.pending = answered;
+        let effort = self.changes.extract_if(.., |c| c.target == "pairEffort");
+        let effort: Vec<_> = effort.collect();
+        self.select(picks.lead, None, picks.pair_effort.map(Effort::as_str));
+        if picks.pair_effort.is_none() {
+            self.changes.extend(effort.into_iter().map(|c| Change {
+                target: "effortLevel".into(),
+                ..c
+            }));
+        }
+        for (target, value) in [
+            ("sidekick.model", picks.sidekick),
+            ("critic.model", picks.critic),
+        ] {
+            if let Some(value) = value {
+                self.changes.push(Change::own(target, value));
+            }
+        }
+        let record = match self.commit() {
+            Err(e @ NotSaved::Record(..)) => Some(e),
+            other => other.map(|()| None)?,
+        };
+        let saved = self.changes.iter();
+        let saved = saved.map(|c| format!("{} {}", c.target, text(&c.value)));
+        Ok((saved.collect(), record))
     }
 
     fn select(
@@ -1286,13 +1486,7 @@ impl Proposal {
             ("pairEffort", effort.map(String::from)),
         ] {
             if let Some(v) = value {
-                self.changes.push(Change {
-                    source: Scope::FusorUser,
-                    key: key.into(),
-                    original: Value::Null,
-                    target: key.into(),
-                    value: json!(v),
-                });
+                self.changes.push(Change::own(key, &v));
             }
         }
     }
@@ -1378,7 +1572,7 @@ pub(crate) fn error(e: NotSaved) -> String {
         NotSaved::NotAnObject(p) => format!("{} is not a JSON object", p.display()),
         NotSaved::KeyNotAnObject(p, k) => format!("{k} in {} is not an object", p.display()),
         NotSaved::Taken(p, k) => format!("{} already sets {k}", p.display()),
-        NotSaved::Io(p, e) => format!("{}: {e}", p.display()),
+        NotSaved::Io(p, e) | NotSaved::Record(p, e) => format!("{}: {e}", p.display()),
     }
 }
 

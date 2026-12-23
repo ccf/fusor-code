@@ -62,12 +62,14 @@ fn first<'a>(
         }),
         efforts: Box::new(|_, sidekick| (Effort::Medium, sidekick.map(|_| Effort::Medium))),
         effort_by: None,
+        effort_left: None,
         prices,
         notes: vec![],
         alone: None,
         keeps_sidekick: false,
         file: FILE.into(),
         starts: false,
+        setup: false,
     }
 }
 
@@ -549,4 +551,55 @@ fn a_none_that_fusor_marked_says_that_enter_saves_it() {
     let mut kept = models();
     kept.keeps_sidekick = true;
     assert!(!shown(&FirstScreen::new(kept), 100).contains(said));
+}
+
+fn setup<'a>(prices: &'a PriceTable, lead: FirstRole, sidekick: FirstRole) -> FirstModels<'a> {
+    let payers = &[(Anthropic, Access::Metered)];
+    FirstModels {
+        setup: true,
+        ..first(prices, payers, lead, sidekick)
+    }
+}
+
+#[test]
+fn setup_says_that_enter_only_saves_and_has_no_key_for_one_run() {
+    let prices = prices();
+    let mut screen = FirstScreen::new(setup(&prices, free("opus"), free("haiku")));
+    for width in 40..=120 {
+        let shown = shown(&screen, width);
+        assert!(shown.contains("Enter only saves"), "{width}:\n{shown}");
+        assert!(shown.contains("Enter save"), "{width}:\n{shown}");
+        for other in ["just once", "s once", "Esc quit", "Esc start"] {
+            assert!(!shown.contains(other), "{width}: {other}\n{shown}");
+        }
+    }
+    let wide = shown(&screen, 100);
+    assert!(wide.contains("Enter only saves, to ~/.fusor/settings.json. Esc leaves your models"));
+    assert!(wide.contains("Enter save · Esc leave as is"), "{wide}");
+    let s = [KeyCode::Char('s'), KeyCode::Char('S')];
+    assert_eq!(press(&mut screen, &s), None);
+    let answer = press(&mut screen, &[KeyCode::Enter]);
+    assert!(matches!(answer, Some(FirstAnswer::Save(_))), "{answer:?}");
+}
+
+#[test]
+fn only_a_pick_replaces_a_saved_role_even_one_that_cannot_run() {
+    let prices = prices();
+    let saved = |name| FirstRole::Saved(Choice::Model(model(name)));
+    for lead in ["opus", "gpt-6-luna"] {
+        let mut screen = FirstScreen::new(setup(&prices, saved(lead), saved("haiku")));
+        let Some(FirstAnswer::Save(picks)) = press(&mut screen, &[KeyCode::Enter]) else {
+            panic!("no answer: {}", shown(&screen, 100));
+        };
+        assert_eq!(picks, FirstPicks::default(), "{lead}");
+    }
+    let screen = FirstScreen::new(setup(&prices, saved("gpt-6-luna"), saved("haiku")));
+    let text = shown(&screen, 100);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("Your saved lead, GPT-6 Luna, cannot run"),
+        "{text}"
+    );
+    assert!(flat.contains("It stays unless you pick another."), "{text}");
+    assert!(!flat.contains("Sends code to OpenAI"), "{text}");
 }

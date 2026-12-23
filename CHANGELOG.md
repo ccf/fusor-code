@@ -17,6 +17,10 @@ Entries are written for people who use Fusor or script against it.
   pairs and its **Not now** row, the question about a new destination, and the
   question that offered GPT-6 Luna alone. That question could also ask for an
   Anthropic key. Run `fusor setup` to add one.
+- `fusor setup` shows the same screen after it has tested your keys. A saved model
+  is marked and stays unless you pick another, and one that cannot run says why.
+  Suggestions from Claude Code name the file they come from. Enter only saves, and
+  Esc leaves your models as they are. The keys you typed stay in both cases.
 - Change the sidekick in a running chat, with `/model sidekick NAME` or from the
   Sidekick column of `/model`. Its next attempt uses the new model, and an attempt
   already running finishes on its own. Fusor asks first if code would go somewhere
@@ -46,6 +50,22 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- `fusor setup` no longer takes typed model names or `e` to edit. On a terminal that
+  cannot draw the model screen, it asks `[y/N]` before it saves its pair. With OpenAI
+  as your only access it now offers GPT-6.3 Astra with GPT-6.1 Terra there and on
+  piped input, and saves neither without a yes. With Anthropic and OpenAI access it
+  offers GPT-6.1 Terra as the sidekick if OpenAI does not list GPT-6 Luna. If only one
+  model is left, it offers that as a lead that works alone. `--non-interactive` still
+  offers none of these.
+- `fusor setup` treats a saved lead or sidekick as one that cannot run if Fusor
+  refuses the alias it names. It says why and exits with code 1. `--non-interactive`
+  does so too, and then saves none of the other settings from Claude Code. Before, it
+  named the built-in model and exited with code 0, and the next launch stopped.
+- Setup saves the settings from Claude Code that are not models on an answer of
+  their own, before the model screen. What you leave there, or on the screen with
+  Esc, is shown again by `fusor setup` only. A No there holds even if you then press
+  Ctrl+C on the screen. An effort left alone on the screen is saved for
+  the lead alone, as `effortLevel`.
 - At a ChatGPT plan limit, the notice names `/model sidekick`, which lets the chat
   delegate again on a sidekick off the plan.
 - `/model` opens one screen with the lead, sidekick and critic side by side, with

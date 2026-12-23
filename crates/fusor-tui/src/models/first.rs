@@ -2,6 +2,8 @@
 //! other questions there. Nothing is running yet, so no row is in use, nothing waits, no
 //! history is read again and no second question follows. In their place the screen says
 //! where every marked model sends code and who pays, and Enter waits until that is in view.
+//! `fusor setup` shows the same screen. There Enter only saves, and what is saved already can
+//! be changed.
 
 use std::io;
 use std::time::Instant;
@@ -15,6 +17,9 @@ use crate::{Input, shown_safely};
 pub enum FirstRole {
     /// The person's to choose. It starts marked, except as [`Choice::Open`].
     Free(Choice),
+    /// Saved already, and the person's to change. The mark starts here, and [`Choice::Open`]
+    /// stands for a name that no model has. Only a pick replaces it, also when it cannot run.
+    Saved(Choice),
     /// Chosen already, by the setting or flag named, and shown only. [`Choice::Open`] stands
     /// for a name that no model has.
     Set { choice: Choice, by: String },
@@ -57,6 +62,8 @@ pub struct FirstModels<'a> {
     pub efforts: Box<Efforts<'a>>,
     /// The flag or setting that sets an effort already.
     pub effort_by: Option<String>,
+    /// What Enter saves when the scale is left alone, if that is anything.
+    pub effort_left: Option<String>,
     pub prices: &'a PriceTable,
     /// What else to know before an answer.
     pub notes: Vec<String>,
@@ -68,9 +75,12 @@ pub struct FirstModels<'a> {
     pub file: String,
     /// Esc starts the chat, as it can run without an answer. Otherwise it quits.
     pub starts: bool,
+    /// No chat follows: Enter only saves, Esc saves nothing, and there is no `s`.
+    pub setup: bool,
 }
 
-/// What the person confirmed. A role that was set already is `None`.
+/// What the person confirmed. A role that was set already is `None`, and so is a saved one
+/// without a pick.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FirstPicks {
     pub lead: Option<ModelRef>,
@@ -107,9 +117,12 @@ fn label(model: &ModelRef) -> String {
 
 impl<'a> FirstScreen<'a> {
     pub fn new(models: FirstModels<'a>) -> Self {
-        let host = Host::First {
-            file: models.file.clone(),
-            starts: models.starts,
+        let file = models.file.clone();
+        let host = if models.setup {
+            Host::Setup { file }
+        } else {
+            let starts = models.starts;
+            Host::First { file, starts }
         };
         let role = match (&models.lead, &models.sidekick) {
             (FirstRole::Set { .. }, FirstRole::Free(_)) => Role::Sidekick,
@@ -151,6 +164,7 @@ impl<'a> FirstScreen<'a> {
                 };
                 Column::new(rows, first, self.board.pick(role))
             }
+            FirstRole::Saved(choice) => Column::new(rows, choice.clone(), self.board.pick(role)),
             FirstRole::Set { choice, by } => {
                 let title = role.title().to_lowercase();
                 let mut why = format!("{by} sets the {title}.");
@@ -194,7 +208,9 @@ impl<'a> FirstScreen<'a> {
 
     /// A tier's models, with the role's own first when it is from outside the tier.
     fn tier(&self, tier: Tier, role: &FirstRole) -> Vec<ModelRef> {
-        let (FirstRole::Free(first) | FirstRole::Set { choice: first, .. }) = role;
+        let (FirstRole::Free(first)
+        | FirstRole::Saved(first)
+        | FirstRole::Set { choice: first, .. }) = role;
         let own = match first {
             Choice::Model(model) => vec![model],
             _ => vec![],
@@ -260,11 +276,12 @@ impl<'a> FirstScreen<'a> {
         let marked = matches!(self.board.pick(Role::Critic), Some(Choice::Auto))
             || matches!(
                 &critic,
-                FirstRole::Set {
-                    choice: Choice::Auto,
-                    ..
-                }
-            );
+                FirstRole::Saved(Choice::Auto)
+                    | FirstRole::Set {
+                        choice: Choice::Auto,
+                        ..
+                    }
+            ) && self.board.pick(Role::Critic).is_none();
         let name = if marked { &name } else { "Auto" };
         critics.insert(
             outside,
@@ -287,9 +304,12 @@ impl<'a> FirstScreen<'a> {
             Some(lead) => (self.models.efforts)(&lead, model(sidekick).as_ref()),
             None => (Effort::Medium, None),
         };
-        let detail = match &self.models.effort_by {
-            Some(by) => format!("{by} sets the effort."),
-            None => "For the lead and the sidekick. Left alone, it saves nothing.".to_owned(),
+        let detail = match (&self.models.effort_by, &self.models.effort_left) {
+            (Some(by), _) => format!("{by} sets the effort."),
+            (None, Some(left)) => format!("A stop is for the lead and the sidekick. {left}"),
+            (None, None) => {
+                "For the lead and the sidekick. Left alone, it saves nothing.".to_owned()
+            }
         };
         Scale {
             lead,
@@ -298,6 +318,15 @@ impl<'a> FirstScreen<'a> {
             usable: self.models.effort_by.is_none(),
             detail,
         }
+    }
+
+    fn saved(&self, role: &str) -> bool {
+        let role = match role {
+            "lead" => &self.models.lead,
+            "sidekick" => &self.models.sidekick,
+            _ => return false,
+        };
+        matches!(role, FirstRole::Saved(_))
     }
 
     /// Where code goes and who pays for every model marked, a line for each payer, and what
@@ -339,6 +368,11 @@ impl<'a> FirstScreen<'a> {
                         None => sent.push((to, vec![entry])),
                     }
                 }
+                Err(no) if self.saved(role) => facts.push(format!(
+                    "Your saved {role}, {}, {}. It stays unless you pick another.",
+                    label(&model),
+                    no.why
+                )),
                 // Only a role that is set can be marked and not run.
                 Err(no) => facts.push(format!("Not used: {entry}, which {}.", no.why)),
             }
@@ -383,16 +417,22 @@ impl<'a> FirstScreen<'a> {
             Answer::Row(row) => row == ONCE,
         };
         let [lead, sidekick, critic] = self.columns();
-        let free = |role: &FirstRole| matches!(role, FirstRole::Free(_));
-        let free_critic = free(&self.critic(&lead).role);
+        let picked = |role, mark: &Choice| self.board.pick(role) == Some(mark);
+        let taken = |state: &FirstRole, role, mark: &Choice| match state {
+            FirstRole::Free(_) => true,
+            FirstRole::Saved(_) => picked(role, mark),
+            FirstRole::Set { .. } => false,
+        };
+        let set_critic = matches!(self.critic(&lead).role, FirstRole::Set { .. });
+        let lead_taken = taken(&self.models.lead, Role::Lead, &lead.mark);
+        let sidekick_taken = taken(&self.models.sidekick, Role::Sidekick, &sidekick.mark);
         let picks = FirstPicks {
             lead: match lead.mark {
-                Choice::Model(model) if free(&self.models.lead) => Some(model),
+                Choice::Model(model) if lead_taken => Some(model),
                 _ => None,
             },
-            sidekick: free(&self.models.sidekick).then_some(sidekick.mark),
-            critic: Some(critic.mark)
-                .filter(|mark| free_critic && self.board.pick(Role::Critic) == Some(mark)),
+            sidekick: sidekick_taken.then_some(sidekick.mark),
+            critic: Some(critic.mark).filter(|mark| !set_critic && picked(Role::Critic, mark)),
             effort: self.board.effort(),
         };
         if once {
@@ -443,16 +483,16 @@ impl Ask for FirstScreen<'_> {
 
     fn too_small(&self, narrow: bool) -> String {
         let how = if narrow { "wider" } else { "taller" };
-        let esc = if self.models.starts {
-            "Esc starts without saving."
-        } else {
-            "Esc quits."
+        let esc = match (self.models.setup, self.models.starts) {
+            (true, _) => "Esc leaves your models as they are.",
+            (false, true) => "Esc starts without saving.",
+            (false, false) => "Esc quits.",
         };
         format!("Make the window {how} to choose models. {esc}")
     }
 
     fn confirms(&self, key: KeyCode) -> bool {
-        matches!(key, KeyCode::Enter | KeyCode::Char('s' | 'S'))
+        key == KeyCode::Enter || !self.models.setup && matches!(key, KeyCode::Char('s' | 'S'))
     }
 
     fn on_key(&mut self, key: KeyEvent) -> Step {
@@ -461,7 +501,7 @@ impl Ask for FirstScreen<'_> {
         }
         let columns = self.columns();
         let scale = self.scale(&columns);
-        let once = once(key);
+        let once = !self.models.setup && once(key);
         let key = if once {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         } else {

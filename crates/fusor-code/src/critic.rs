@@ -175,11 +175,13 @@ pub(crate) fn explain(lead: &ModelRef, chosen: Option<&ModelRef>) -> String {
     )
 }
 
-/// The critic that a launch led by one model would start with, for the model screen.
+/// The critic that a launch led by one model would start with, for the model screen. `asks` is
+/// when Fusor asks for another one if the person's own cannot review.
 pub(crate) fn beside(
     lead: &ModelRef,
     chosen: Result<(RoleChoice, bool), Refused>,
     skipped: &[String],
+    asks: &str,
     paths: &ConfigPaths,
     scanner: &Scanner,
 ) -> FirstCritic {
@@ -214,7 +216,7 @@ pub(crate) fn beside(
                     None => "critic.model changes",
                 };
                 notes.push(format!(
-                    "{reason} Fusor asks for another one next, and at each launch until {until}."
+                    "{reason} Fusor asks for another one {asks} until {until}."
                 ));
                 Refusal::Asks
             } else {

@@ -47,9 +47,9 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 | 10. Shared effort and `/effort` | Done | `/effort` and the scale, `tui/effort.rs` and `tui/models/board.rs`. The session reads `EffortSwitch` for each request, `agent/session.rs` |
 | 11a. Status and typed sidekick | Done | `/model sidekick NAME`, `tui/sidekick.rs`. `/status`, `/cost` and the status line read the supervisor |
 | 11b. Typed pair, one warning | Done | `/model A+B`, and one question for up to three roles, `tui/commands.rs` (`change`, `answer`) |
-| 12. The shared picker | Done | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns. A new chat opens with the same board, `tui/models/first.rs`, in the loop of `tui/ask.rs` |
+| 12. The shared picker | Done | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns. A new chat opens with the same board, `tui/models/first.rs`, in the loop of `tui/ask.rs`, and so does `fusor setup` |
 | 13a. First run | Done | `ask_models` in `code/defaults.rs`, called from `with_defaults` and from `settle` in `code/launch_plan.rs` |
-| 13b. Setup | Not started | Typed names at a prompt, `code/setup.rs:1072-1079` |
+| 13b. Setup | Done | `Screen` in `code/setup/screen.rs`, over the first-run board. Typed names are gone. The record names each setting that the person left for the next setup, `left_in_setup` in `code/carry.rs`. Without the screen, `Reach::offer` in `code/setup.rs` stands in for a default pairing that is missing or cannot run |
 | 14a. Open from chat | Done | `/model`, `/model critic`, `/model sidekick`, `/effort` and `/model save` ship, with both places to save |
 | 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, the last sidekick or None picked in chat or on the first-run screen without a save, whether that sidekick could not run, and the last critic. Policy, flags and `--settings` come first for the sidekick. The effort is resolved afresh |
 | 15. The critic | Done | Typed, picked in its column, saved and restored |
@@ -523,7 +523,8 @@ the only access.
 
 ### 14. The screen in setup · 500 lines
 
-**Files** — `code/setup.rs`, `code/carry.rs`, `docs/setup.md`.
+**Files** — `code/setup.rs`, `code/setup/screen.rs` (new), `code/carry.rs`, `tui/models/first.rs`,
+`docs/setup.md`.
 
 **What changes.** Replace the typed names and effort (`code/setup.rs:1071-1094`) with the board. Check
 the plan's list before offering a plan row, as this path does now (`code/setup.rs:908-921`). Mark
