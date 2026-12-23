@@ -1827,6 +1827,9 @@ impl Supervisor {
                 busy: true,
                 on_plan: false,
                 paused: None,
+                wait_over: CancellationToken::new(),
+                restart: None,
+                note: String::new(),
                 limit_waits: 0,
                 slot: None,
                 waiting: false,
@@ -2134,7 +2137,10 @@ impl Supervisor {
         let mut first = first;
         let mut note = note;
         loop {
-            let Some(token) = lock(&self.state).tasks.get(&id).map(|t| t.cancel.clone()) else {
+            let Some(token) = lock(&self.state).tasks.get_mut(&id).map(|t| {
+                t.note.clone_from(&note);
+                t.cancel.clone()
+            }) else {
                 return;
             };
             if !self.hold_slot(id, &token).await {
@@ -2153,6 +2159,7 @@ impl Supervisor {
                 // change of the sidekick in between must find the task paused.
                 if let Ok(TurnOutcome::Paused { class }) = &outcome
                     && t.state == TaskState::Running
+                    && t.restart.is_none()
                     && !t.cancel.is_cancelled()
                 {
                     t.paused = Some(class.clone());
@@ -2579,28 +2586,28 @@ impl Supervisor {
                 // Only a person can fix it: the task keeps its state, the runtime no longer
                 // advances it, and the lead is told.
                 let mut st = lock(&self.state);
+                let restart = st.tasks.get_mut(&id).and_then(|t| t.restart.take());
+                if let Some(note) = restart {
+                    // A change of the sidekick has freed it since. What stopped the plan still
+                    // stands for the plan.
+                    let _ = self.plan_stopped(&mut st, id, class.as_ref());
+                    // The end of the run may be waiting for the session that was held.
+                    self.notify.notify_waiters();
+                    return Next::Again(note);
+                }
                 if let Ok(state) = self.move_locked(&mut st, id, event) {
-                    let mut note = "";
                     if let Some(t) = st.tasks.get_mut(&id) {
                         t.busy = false;
-                        if t.on_plan
-                            && let Some(cause) = class.as_ref().and_then(PlanCause::of)
-                        {
-                            let closed = st.plan_access.stop(id, cause);
-                            let entry = JournalEntry::PlanAccessStopped {
-                                cause,
-                                tasks: vec![id],
-                            };
-                            if self.append(&mut st, &entry).is_err() {
-                                return Next::Done;
-                            }
-                            if closed && self.plan_refusal(&st).is_err() {
-                                note = ". New tasks are refused until the person acts: Delegate start, \
-                                        and TaskReview rebrief and split. You may cancel this task \
-                                        and do the work yourself.";
-                            }
-                        }
                     }
+                    let note = match self.plan_stopped(&mut st, id, class.as_ref()) {
+                        Err(_) => return Next::Done,
+                        Ok(false) => "",
+                        Ok(true) => {
+                            ". New tasks are refused until the person acts: Delegate start, and \
+                             TaskReview rebrief and split. You may cancel this task and do the \
+                             work yourself."
+                        }
+                    };
                     let name = class.as_ref().map_or_else(String::new, class_name);
                     let text = format!(
                         "<fusor_event kind=\"task\" task=\"{id}\" state=\"{}\" \
@@ -2638,8 +2645,30 @@ impl Supervisor {
         }
     }
 
+    /// Records a stop of the plan, when `class` is one and the task's last session was on the
+    /// plan, and says whether it closes delegation.
+    fn plan_stopped(
+        &self,
+        st: &mut State,
+        id: TaskId,
+        class: Option<&ErrorClass>,
+    ) -> Result<bool, Stopped> {
+        let on_plan = st.tasks.get(&id).is_some_and(|t| t.on_plan);
+        let Some(cause) = class.and_then(PlanCause::of).filter(|_| on_plan) else {
+            return Ok(false);
+        };
+        let closed = st.plan_access.stop(id, cause);
+        let entry = JournalEntry::PlanAccessStopped {
+            cause,
+            tasks: vec![id],
+        };
+        self.append(st, &entry)?;
+        Ok(closed && self.plan_refusal(st).is_err())
+    }
+
     /// Wait off the slot and the step clock. Once the limit lifts, resume the same
-    /// request with no new messages. Ending the run leaves the task in Waiting.
+    /// request with no new messages. Ending the run leaves the task in Waiting. A change of
+    /// the sidekick ends the wait, and the session, for a new attempt.
     pub(crate) async fn wait_out_limit(
         &self,
         id: TaskId,
@@ -2650,7 +2679,7 @@ impl Supervisor {
         // The move to Waiting and the pause it records are one update under one lock: an end
         // of the run between them would find the task Waiting, leave it so, and report it
         // without the pause, so a lead that finished would not name it (PR review).
-        let (token, wait) = {
+        let (token, over, wait) = {
             let mut st = lock(&self.state);
             let t = st.tasks.get(&id)?;
             if t.state != TaskState::Running || t.cancel.is_cancelled() {
@@ -2668,7 +2697,8 @@ impl Supervisor {
                 Some(d) => d.max(LIMIT_WAIT_MIN),
                 None => limit_backoff(t.limit_waits),
             };
-            (t.cancel.clone(), wait)
+            t.wait_over = CancellationToken::new();
+            (t.cancel.clone(), t.wait_over.clone(), wait)
         };
         tracing::info!(task = %id, ?wait, "the sidekick's provider is rate limited; waiting");
         let hook = lock(&self.limit_wait).as_ref().map(|h| h(id));
@@ -2682,6 +2712,8 @@ impl Supervisor {
             biased;
             _ = token.cancelled() => return None,
             _ = self.run_end.cancelled() => return None,
+            // The driver starts a new attempt once this session has ended.
+            _ = over.cancelled() => return None,
             _ = waited => {}
         }
         let after = lock(&self.after_limit_wait).as_ref().map(|h| h(id));
@@ -2692,7 +2724,9 @@ impl Supervisor {
         // before the end starts no sidekick after the final report: the task stays Waiting.
         {
             let mut st = lock(&self.state);
+            // A change of the sidekick came as the timer fired, and has moved the task.
             if st.end.ending
+                || over.is_cancelled()
                 || self.move_locked(&mut st, id, Event::LimitLifted).ok()? != TaskState::Running
             {
                 return None;

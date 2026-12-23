@@ -30,7 +30,7 @@ const ALL_STATES: [S; 16] = [
     S::Delivered,
 ];
 
-const ALL_EVENTS: [E; 52] = [
+const ALL_EVENTS: [E; 53] = [
     E::SlotFree,
     E::SetupNeeded,
     E::SetupDone,
@@ -72,6 +72,7 @@ const ALL_EVENTS: [E; 52] = [
     E::NeedsPerson,
     E::DenialLimit,
     E::LimitLifted,
+    E::SidekickChanged,
     E::UserAnswered,
     E::UserCancelled,
     E::UserAbandoned,
@@ -506,6 +507,24 @@ fn table() -> Vec<Row> {
                 .collect(),
         ),
         row(
+            "Waiting, saved state Running",
+            "The person changes the sidekick to another model, not on a stopped plan",
+            "Running, as a new attempt on the new sidekick",
+            vec![case_with(
+                S::Waiting,
+                E::SidekickChanged,
+                fresh(),
+                saved(S::Running),
+                S::Running,
+            )],
+        ),
+        row(
+            "Running, paused by the sidekick's provider",
+            "The person changes the sidekick, not to a stopped plan, and the change removes the cause",
+            "Running, as a new attempt on the new sidekick",
+            vec![case(S::Running, E::SidekickChanged, S::Running)],
+        ),
+        row(
             "Any non-terminal",
             "Needs a person and the run is unattended, or `auto` denials reach 3 in a row or 20 in total",
             "Parked; other tasks continue",
@@ -754,7 +773,7 @@ fn every_row_of_the_spec_table_is_implemented() {
         ours, theirs,
         "the test table must copy the spec's task rows in order"
     );
-    assert_eq!(table.len(), 39);
+    assert_eq!(table.len(), 41);
 
     for (row, (_, _, _, uses)) in table.iter().zip(&spec) {
         assert!(!row.cases.is_empty(), "{} / {}", row.state, row.event);
@@ -840,6 +859,7 @@ fn fixed_target(from: S, ev: E) -> Option<S> {
         (S::TakeoverGates, TakeoverCannot) => S::Abandoned,
         (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderLimit) => S::Waiting,
         (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderPause) => from,
+        (S::Running, SidekickChanged) => S::Running,
         (S::Parked, UserCancelled) => S::Cancelled,
         (S::Parked, UserAbandoned) => S::Abandoned,
         (_, Cancel) => S::Cancelled,
@@ -877,6 +897,7 @@ fn valid_somewhere(from: S, ev: E) -> bool {
                 | Malformed
                 | ForeignProcess
                 | Superseded
+                | SidekickChanged
         ),
         S::Gates => matches!(
             ev,
@@ -910,7 +931,7 @@ fn valid_somewhere(from: S, ev: E) -> bool {
             ev,
             TakeoverGatesPass | TakeoverGatesFail | TakeoverGatesInfra | NoGate | TakeoverCannot
         ),
-        S::Waiting => ev == LimitLifted,
+        S::Waiting => matches!(ev, LimitLifted | SidekickChanged),
         S::Parked => matches!(ev, UserAnswered | UserCancelled | UserAbandoned | Rebrief),
         _ => false,
     };
@@ -1727,6 +1748,52 @@ fn limit_lifted_returns_to_saved_state() {
     }
     let e = next(S::Waiting, &E::LimitLifted, &mut fresh(), &EDIT, &l).unwrap_err();
     assert_eq!(e.why, Why::NoSavedState);
+}
+
+#[test]
+fn a_sidekick_change_restarts_without_using_an_attempt() {
+    let l = Limits::default();
+    let used = Counters {
+        step: StepCounters {
+            decisions: 3,
+            raised: true,
+            takeovers: 1,
+        },
+        task: TaskCounters {
+            attempt: 2,
+            once: Once {
+                running: true,
+                gates: true,
+                merge: true,
+            },
+        },
+    };
+    for (from, cx) in [(S::Waiting, saved(S::Running)), (S::Running, EDIT)] {
+        let mut c = used;
+        let step = next(from, &E::SidekickChanged, &mut c, &cx, &l).unwrap();
+        assert_eq!(
+            step,
+            Step {
+                to: S::Running,
+                uses_attempt: false,
+                new_attempt: true
+            }
+        );
+        // The step keeps what it spent, and the new attempt has its "once more" again.
+        assert_eq!(c.step, used.step);
+        assert_eq!((c.task.attempt, c.task.once), (2, Once::default()));
+    }
+    // A wait in a state of the lead's own is not the sidekick's.
+    for cx in [
+        saved(S::LeadDecision),
+        saved(S::Review),
+        saved(S::Takeover),
+        EDIT,
+    ] {
+        let mut c = used;
+        next(S::Waiting, &E::SidekickChanged, &mut c, &cx, &l).unwrap_err();
+        assert_eq!(c, used);
+    }
 }
 
 #[test]

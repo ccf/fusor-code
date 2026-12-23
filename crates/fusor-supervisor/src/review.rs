@@ -26,7 +26,9 @@ use tokio_util::sync::CancellationToken;
 use crate::events;
 use crate::gates::{GateReport, LogAt};
 use crate::machine::Event;
-use crate::supervisor::{Extra, MoveError, ReapSite, State, Stopped, Supervisor, blocking, lock};
+use crate::supervisor::{
+    Extra, MoveError, ReapSite, State, Stopped, Supervisor, blocking, cut_notes, lock,
+};
 use crate::tools::valid_actions;
 
 /// The most characters of a failing command's log tail a retry note quotes.
@@ -240,6 +242,9 @@ impl Supervisor {
             if matches!(to, TaskState::Running | TaskState::Queued) {
                 t.busy = true;
                 if waiting && to == TaskState::Running {
+                    if let Some(text) = &note {
+                        t.told(text);
+                    }
                     t.resume = note.clone();
                 } else {
                     // A new driver runs it: the one before may not have gone idle yet.
@@ -710,6 +715,13 @@ impl Supervisor {
                 && let Some(t) = st.tasks.get_mut(&id)
             {
                 t.waiting = true;
+                // Kept for a new attempt, which would get the lead's answer without it.
+                if !report.open_questions.is_empty() {
+                    let asked = report.open_questions.join("\n");
+                    let limits = &self.limits;
+                    let (asked, _) = cut_notes(&asked, limits.notes_words, limits.notes_chars);
+                    t.told(&format!("The earlier attempt asked:\n{asked}"));
+                }
             }
             state
         };

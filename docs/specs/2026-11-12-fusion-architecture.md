@@ -385,6 +385,8 @@ This table is the one definition of the control flow. The diagram and the state-
 | Takeover gates | Pass | Merge queue, flagged self-reviewed | No |
 | Takeover gates | Fail | Takeover | No |
 | Any state calling a model | Provider limit | Waiting, then back to the saved state | No |
+| Waiting, saved state Running | The person changes the sidekick to another model, not on a stopped plan | Running, as a new attempt on the new sidekick | No |
+| Running, paused by the sidekick's provider | The person changes the sidekick, not to a stopped plan, and the change removes the cause | Running, as a new attempt on the new sidekick | No |
 | Any non-terminal | Needs a person and the run is unattended, or `auto` denials reach 3 in a row or 20 in total | Parked; other tasks continue | No |
 | Parked | The user answers from the review queue | The saved state, or Lead decision if the lead must choose | No |
 | Parked | The user cancels or abandons | Cancelled or Abandoned | No |

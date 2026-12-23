@@ -756,6 +756,7 @@ fn moved(st: &mut State, id: TaskId, from: S, to: S, event: &str, attempt: u8) {
     match event {
         "Crashed" | "Malformed" => t.counters.once.running = true,
         "Restart" if to == S::Running => t.counters.once.running = true,
+        "SidekickChanged" => t.counters.once = Default::default(),
         "GatesFlaky" => t.counters.once.gates = true,
         "MergeFlaky" => t.counters.once.merge = true,
         "Answer"

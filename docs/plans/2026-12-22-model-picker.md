@@ -336,6 +336,10 @@ the move from every other state.
 gains a fourth way out beside cancel, end of run and timer. Which pauses a change clears is
 [D23][decided]. Tell the lead of each restarted task.
 
+A change to a plan that has stopped, where new tasks are refused, restarts none: each waiting or
+paused task stays and is counted so. A limit wait ends by itself, and a restart there would turn it
+into a pause.
+
 **Tests** — from 3e:
 - `a_waiting_task_is_retried_on_the_new_sidekick_without_using_an_attempt`
 - `a_task_paused_by_its_provider_restarts_on_another_providers_sidekick`

@@ -105,6 +105,10 @@ pub enum Event {
     DenialLimit,
     /// The provider limit lifted (Ruling 80).
     LimitLifted,
+    /// The person changed the sidekick, which removes what the task waits on or is paused
+    /// for. The supervisor sends it to a Running task only while its provider's pause
+    /// stands: the pause is not the machine's to know.
+    SidekickChanged,
     /// The user answered a parked task from the review queue.
     UserAnswered,
     /// The user cancelled a parked task.
@@ -416,6 +420,18 @@ fn transition(
         // The run is paused and the task keeps its state.
         (S::Running | S::LeadDecision | S::Review | S::Takeover, E::ProviderPause) => go(from),
         (S::Waiting, E::LimitLifted) => go(saved(cx)?.ok_or(Why::NoSavedState)?),
+
+        // A new attempt that uses none of the limit: the last one did not fail.
+        (S::Waiting | S::Running, E::SidekickChanged) => {
+            if from == S::Waiting && cx.saved != Some(S::Running) {
+                return Err(Why::NoSavedState);
+            }
+            n.task.once = Once::default();
+            Step {
+                new_attempt: true,
+                ..go(S::Running)
+            }
+        }
 
         // A hazard park is left by restart or cancel only (Ruling 87).
         (S::Parked, E::UserAnswered) if cx.parked_by_hazard => return Err(Why::NoRow),

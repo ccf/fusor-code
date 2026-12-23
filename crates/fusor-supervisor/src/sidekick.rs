@@ -2,7 +2,8 @@
 //!
 //! An attempt takes one snapshot of the [`Choice`] in the lock block that marks its session
 //! live, and runs on it to its end. The next attempt of any task, a retry included, takes the
-//! choice in force then. Limits, routing and permissions stay as launched.
+//! choice in force then. A change also starts a new attempt of each task it frees from a
+//! rate limit or a provider's pause. Limits, routing and permissions stay as launched.
 //!
 //! The locks are taken in this order: the state, the sidekick, the providers. None is held
 //! across an await.
@@ -10,12 +11,15 @@
 use std::fmt;
 use std::sync::Arc;
 
-use fusor_agent::ScanningProvider;
-use fusor_protocol::task::TaskState;
-use fusor_protocol::{AgentRole, CacheIntent, Effort, LogEvent, ModelRef, ProviderId};
+use fusor_agent::{LeadEvent, ScanningProvider};
+use fusor_protocol::task::{TaskId, TaskState};
+use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, LogEvent, ModelRef, ProviderId};
 use fusor_provider::{Destination, Provider};
 
-use crate::supervisor::{State, Stopped, Supervisor, lock};
+use crate::events;
+use crate::machine::Event;
+use crate::supervisor::{MoveError, State, Stopped, Supervisor, lock};
+use crate::task::Task;
 
 /// What a new attempt runs on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,15 +63,37 @@ impl TaskCount {
     }
 }
 
-/// The tasks a change of the sidekick finds. Each keeps the model it has.
+/// Tasks their provider holds up, by what a change of the sidekick does to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The change removes what holds them up: each starts a new attempt on the new sidekick,
+    /// without using one of its attempts.
+    pub restarts: TaskCount,
+    /// The cause is still there, or the new sidekick is on a plan that has stopped. Each
+    /// stays as it is, with the model it has.
+    pub stays: TaskCount,
+}
+
+/// The tasks a change of the sidekick to one model finds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskCounts {
-    /// The attempt runs, or waits for the lead's decision.
+    /// The attempt runs, or waits for the lead's decision. It finishes on its own model.
     pub in_progress: TaskCount,
     /// The attempt waits out a provider's rate limit.
-    pub waiting: TaskCount,
+    pub waiting: Held,
     /// The provider paused the task, for a cause only a person can remove.
-    pub paused: TaskCount,
+    pub paused: Held,
+}
+
+/// A change that was made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// The tasks the change found, and what it did to them. Empty when `stopped` is set:
+    /// the stop parked every task, and none was restarted.
+    pub tasks: TaskCounts,
+    /// The supervisor stopped while the change moved its tasks, with its message. The
+    /// sidekick is changed all the same.
+    pub stopped: Option<String>,
 }
 
 /// Why the sidekick was not changed. Nothing else changed either.
@@ -123,18 +149,26 @@ impl Supervisor {
         lock(&self.sidekick).effort
     }
 
-    /// The tasks a change made now would find.
-    pub fn task_counts(&self) -> TaskCounts {
-        Self::counts(&lock(&self.state))
+    /// The tasks a change to `next` made now would find, and what it would do to them. A
+    /// change to the model in use restarts none.
+    pub fn task_counts(&self, next: &ModelRef) -> TaskCounts {
+        counts(&self.found(&lock(&self.state), next))
     }
 
-    /// Changes the sidekick for every attempt that starts from now, and returns the tasks it
-    /// found. The model in use is no change: nothing is written, its effort included.
+    /// Changes the sidekick for every attempt that starts from now, and restarts each task
+    /// that waits on a rate limit or a pause the change removes, unless the new sidekick is on
+    /// a plan that has stopped. The model in use is no change: nothing is written, its effort
+    /// included.
     ///
     /// The state stays locked from the first check to the last write, so no attempt can take
     /// its snapshot between the record and the change it describes. The record is one short
     /// synced line, as each journal entry written under this lock is.
-    pub fn change_sidekick(&self, change: SidekickChange) -> Result<TaskCounts, ChangeRefused> {
+    ///
+    /// Call it on the runtime the session runs on, which the restarted tasks' drivers need.
+    pub fn change_sidekick(
+        self: &Arc<Self>,
+        change: SidekickChange,
+    ) -> Result<Changed, ChangeRefused> {
         let mut st = lock(&self.state);
         if let Some(why) = &st.stopped {
             return Err(ChangeRefused::Stopped(Stopped(why.clone()).message()));
@@ -152,8 +186,12 @@ impl Supervisor {
             profile,
             confirmed,
         } = change;
+        let mut found = self.found(&st, &model);
         if model == from {
-            return Ok(Self::counts(&st));
+            return Ok(Changed {
+                tasks: counts(&found),
+                stopped: None,
+            });
         }
         if self.prices.lookup_ref(&model).is_none() {
             return Err(ChangeRefused::NoPrice(model));
@@ -184,7 +222,7 @@ impl Supervisor {
             .append(self.lead.lock(), &record)
             .map_err(|e| ChangeRefused::Record(e.to_string()))?;
 
-        // Only memory from here on, so nothing can fail halfway.
+        // Only memory until the tasks move, so the change cannot be made by half.
         let was_closed = self.plan_refusal(&st).is_err();
         if let Some(inner) = install {
             self.install_provider(inner);
@@ -194,10 +232,61 @@ impl Supervisor {
             effort,
             cache_intent,
         };
+        // Every move is journalled before any task is woken: a failed write stops the
+        // supervisor, and then no task has restarted.
+        for f in found.iter_mut().filter(|f| f.restarts) {
+            match self.move_locked(&mut st, f.task, Event::SidekickChanged) {
+                Ok(_) => {}
+                Err(MoveError::Stopped(why)) => {
+                    return Ok(Changed {
+                        tasks: TaskCounts::default(),
+                        stopped: Some(why.message()),
+                    });
+                }
+                Err(MoveError::Invalid(_) | MoveError::NoTask) => f.restarts = false,
+            }
+        }
+        for f in found.iter().filter(|f| f.restarts) {
+            self.restart_locked(&mut st, f.task);
+        }
         if was_closed && self.plan_refusal(&st).is_ok() {
             self.delegation_open(&mut st, &format!(", on the sidekick {model}."));
         }
-        Ok(Self::counts(&st))
+        for f in found.iter().filter(|f| f.restarts) {
+            let text = format!(
+                "<fusor_event kind=\"task\" task=\"{}\" state=\"{}\" \
+                 status=\"restarted\">\nthe person changed the sidekick's model: the task runs \
+                 again, as a new attempt on {model}. Do not do its work yourself; its result \
+                 comes as usual\n</fusor_event>",
+                f.task,
+                events::state_name(TaskState::Running),
+            );
+            self.queue(&mut st, LeadEvent::runtime(text));
+        }
+        Ok(Changed {
+            tasks: counts(&found),
+            stopped: None,
+        })
+    }
+
+    /// Starts the new attempt of a task that `SidekickChanged` has just moved. A driver that
+    /// has not let go of the task, in the wait or in the reap after a pause, makes the
+    /// restart itself: another beside it could lose its processes to that reap.
+    fn restart_locked(self: &Arc<Self>, st: &mut State, id: TaskId) {
+        let Some(t) = st.tasks.get_mut(&id) else {
+            return;
+        };
+        t.paused = None;
+        t.limit_waits = 0;
+        let note = restart_note(t);
+        if t.busy {
+            t.restart = Some(note);
+            t.wait_over.cancel();
+        } else {
+            t.busy = true;
+            t.generation += 1;
+            self.rerun(id, note, t.generation);
+        }
     }
 
     /// Adds a client, or replaces the one for its provider. Every sidekick request is
@@ -211,23 +300,148 @@ impl Supervisor {
         *providers = std::mem::take(&mut *providers).with(scanned);
     }
 
-    /// A task between two attempts, or before its first, is in no group: its next attempt
-    /// takes the sidekick in use then. One its provider stopped has no next attempt, and is
-    /// paused from the moment its session ends.
-    fn counts(st: &State) -> TaskCounts {
-        let mut counts = TaskCounts::default();
+    /// A task between two attempts, or before its first, is not found: its next attempt takes
+    /// the sidekick in use then. That holds for one a change has just restarted. One its
+    /// provider stopped has no next attempt, and is paused from the moment its session ends.
+    fn found(&self, st: &State, next: &ModelRef) -> Vec<Found> {
+        let same = self.sidekick_model() == *next;
+        // New tasks are refused there, so a restart would only be stopped too. With no client
+        // for the provider yet, none has stopped.
+        let refused = lock(&self.providers)
+            .get(next.provider)
+            .is_ok_and(|p| st.plan_access.refuses(p.access()).is_some());
+        let mut found = Vec::new();
         for t in st.tasks.values().filter(|t| t.live()) {
             let Some(model) = &t.model else { continue };
+            if t.restart.is_some() {
+                continue;
+            }
             let group = match t.state {
-                TaskState::Waiting if t.cx.saved == Some(TaskState::Running) => &mut counts.waiting,
-                TaskState::Running if t.paused.is_some() => &mut counts.paused,
-                TaskState::Running | TaskState::LeadDecision if t.session_live => {
-                    &mut counts.in_progress
-                }
+                TaskState::Waiting if t.cx.saved == Some(TaskState::Running) => Group::Waiting,
+                TaskState::Running if t.paused.is_some() => Group::Paused,
+                TaskState::Running | TaskState::LeadDecision if t.session_live => Group::InProgress,
                 _ => continue,
             };
-            group.add(model);
+            let restarts = group != Group::InProgress
+                && !same
+                && !refused
+                && t.paused.as_ref().is_some_and(|c| removes(c, model, next));
+            found.push(Found {
+                task: t.id,
+                group,
+                model: model.clone(),
+                restarts,
+            });
         }
-        counts
+        found
+    }
+}
+
+const RESTARTED: &str = "The sidekick's model was changed.";
+
+/// What a restarted attempt is told: why, and what the stopped one was told beside the brief,
+/// such as the lead's hints on a rejected result or its answer to a question.
+fn restart_note(t: &Task) -> String {
+    if t.note.starts_with(RESTARTED) {
+        return t.note.clone();
+    }
+    // A scout changes nothing, so what it finds changed is the person's.
+    let left = if t.scout() {
+        ""
+    } else {
+        " An earlier attempt on another model may have left changes in the working directory."
+    };
+    let note = format!("{RESTARTED}{left} Continue the task.");
+    if t.note.is_empty() {
+        note
+    } else {
+        format!("{note}\n{}", t.note)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    InProgress,
+    Waiting,
+    Paused,
+}
+
+/// One task a change finds.
+struct Found {
+    task: TaskId,
+    group: Group,
+    model: ModelRef,
+    restarts: bool,
+}
+
+fn counts(found: &[Found]) -> TaskCounts {
+    let mut counts = TaskCounts::default();
+    for f in found {
+        let held = match f.group {
+            Group::InProgress => {
+                counts.in_progress.add(&f.model);
+                continue;
+            }
+            Group::Waiting => &mut counts.waiting,
+            Group::Paused => &mut counts.paused,
+        };
+        if f.restarts {
+            held.restarts.add(&f.model);
+        } else {
+            held.stays.add(&f.model);
+        }
+    }
+    counts
+}
+
+/// Whether a change of the sidekick to `next` removes the cause that holds up a task whose
+/// last attempt ran on `own`: a limit or a retirement is the model's, the rest are the
+/// account's with its provider. Any other class is a property of neither.
+fn removes(cause: &ErrorClass, own: &ModelRef, next: &ModelRef) -> bool {
+    match cause {
+        ErrorClass::RateLimited { .. } | ErrorClass::RetiredModel => own != next,
+        ErrorClass::SpendCap
+        | ErrorClass::CreditsExhausted
+        | ErrorClass::Auth
+        | ErrorClass::SignInEnded
+        | ErrorClass::PlanLimit => own.provider != next.provider,
+        ErrorClass::Overloaded
+        | ErrorClass::Dropped
+        | ErrorClass::ContextOverflow
+        | ErrorClass::Invalid => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_removes_the_causes_that_the_model_or_its_account_has() {
+        let model = |provider, model: &str| ModelRef {
+            provider,
+            model: model.into(),
+        };
+        let own = model(ProviderId::Anthropic, "a");
+        let within = model(ProviderId::Anthropic, "b");
+        // The same name at another provider is another model.
+        let away = model(ProviderId::OpenRouter, "a");
+        for (cause, by_model, by_provider) in [
+            (ErrorClass::RateLimited { retry_after: None }, true, true),
+            (ErrorClass::RetiredModel, true, true),
+            (ErrorClass::SpendCap, false, true),
+            (ErrorClass::CreditsExhausted, false, true),
+            (ErrorClass::Auth, false, true),
+            (ErrorClass::SignInEnded, false, true),
+            (ErrorClass::PlanLimit, false, true),
+            (ErrorClass::Overloaded, false, false),
+            (ErrorClass::Dropped, false, false),
+            (ErrorClass::ContextOverflow, false, false),
+            (ErrorClass::Invalid, false, false),
+        ] {
+            assert!(!removes(&cause, &own, &own), "{cause:?}");
+            assert_eq!(removes(&cause, &own, &within), by_model, "{cause:?}");
+            assert_eq!(removes(&cause, &own, &away), by_provider, "{cause:?}");
+        }
     }
 }
