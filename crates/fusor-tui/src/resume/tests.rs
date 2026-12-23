@@ -758,7 +758,7 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
     assert!(picker.lines(80, Timestamp::now())[0].contains(notice));
     let narrow = picker.lines(40, Timestamp::now());
     assert!(narrow[..2].iter().all(|line| line.chars().count() <= 40));
-    assert_eq!(narrow[..2].concat(), notice);
+    assert_eq!(narrow[..2].join(" "), notice);
     assert_eq!(picker.on_key(key(KeyCode::Down)), Picked::Open);
     assert!(!picker.lines(80, Timestamp::now())[0].contains(notice));
     assert_eq!(
@@ -791,7 +791,7 @@ async fn the_picker_marks_a_session_of_the_other_kind_and_cannot_choose_it() {
     let mut picker = Picker::new(list);
     let before = picker.lines(80, Timestamp::now());
     assert!(before.iter().all(|line| line.chars().count() <= 80));
-    assert!(before.concat().contains(&notice));
+    assert!(before.join(" ").replace("   ", " ").contains(&notice));
     assert_eq!(
         picker.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         Picked::Open
@@ -799,7 +799,7 @@ async fn the_picker_marks_a_session_of_the_other_kind_and_cannot_choose_it() {
     assert!(
         picker
             .lines(80, Timestamp::now())
-            .concat()
+            .join(" ")
             .starts_with(&notice)
     );
 }

@@ -33,6 +33,8 @@ pub struct Row {
     pub text: String,
     /// Styled pieces for markdown, tool headers and diffs. `text` is their plain text.
     pub line: Option<Line<'static>>,
+    /// Where wrapped rows start, for a row whose marker the text alone does not show.
+    pub hang: Option<usize>,
 }
 
 impl Row {
@@ -43,6 +45,7 @@ impl Row {
             kind,
             text,
             line: None,
+            hang: None,
         }
     }
 
@@ -56,6 +59,7 @@ impl Row {
             kind,
             text: line.to_string(),
             line: Some(line),
+            hang: None,
         }
     }
 }

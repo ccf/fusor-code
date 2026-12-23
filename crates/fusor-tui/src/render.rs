@@ -14,6 +14,7 @@ use crate::approvals::{asker_label, lasting_choice, subject};
 use crate::markdown::wrap_line;
 use crate::tool_rows;
 use crate::transcript::{Kind, Row};
+use crate::words;
 
 /// Eight rows for the chat, editor and status, plus the two input rules.
 pub const LIVE_HEIGHT: u16 = 10;
@@ -222,7 +223,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
             Span::styled(cause, c.attention),
             Span::styled(hints, c.label),
         ]);
-        lines = wrap_line(&line, area.width, "");
+        lines = wrap_line(&line, area.width, 0);
     }
 
     // An approval replaces both the editor and its controls.
@@ -589,7 +590,7 @@ fn confirm_lines(app: &App, area: Rect) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let line = Line::styled(row, app.palette().attention);
-    let lines = wrap_line(&line, area.width, "");
+    let lines = wrap_line(&line, area.width, 0);
     if lines.len() + usize::from(2 + 2 * input_border(app, area)) > usize::from(area.height) {
         return Vec::new();
     }
@@ -672,7 +673,7 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
             }
         }
         if len > limit {
-            lines.extend(wrap_line(&choice, width, ""));
+            lines.extend(wrap_line(&choice, width, 0));
         } else {
             row.spans.extend(choice.spans);
         }
@@ -691,7 +692,7 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
             Span::raw(" no "),
             Span::styled("[Tab]", key),
         ]);
-        return wrap_line(&Line::from(short), width, "");
+        return wrap_line(&Line::from(short), width, 0);
     }
     lines
 }
@@ -745,17 +746,17 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
 pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for row in rows {
-        let indent = if row.kind == Kind::Output {
-            "    "
-        } else {
-            "  "
-        };
+        let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
             if matches!(row.kind, Kind::ToolOk | Kind::ToolErr) {
                 out.push(tool_rows::fit(line, width));
                 continue;
             }
-            let mut wrapped = wrap_line(line, width, indent);
+            let mut wrapped = wrap_line(
+                line,
+                width,
+                row.hang.unwrap_or_else(|| lead(line).max(indent)),
+            );
             if row.kind == Kind::Assistant
                 && let Some(mark) = wrapped.first_mut().and_then(|l| l.spans.first_mut())
                 && mark.content == "●"
@@ -792,7 +793,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
             }
             _ => Line::raw(row.text.as_str()),
         };
-        out.extend(wrap_line(&line, width, indent));
+        out.extend(wrap_line(&line, width, lead(&line).max(indent)));
     }
     if !app.colour_enabled {
         for line in &mut out {
@@ -803,6 +804,12 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         }
     }
     out
+}
+
+/// The columns before the first word of `line`.
+fn lead(line: &Line<'_>) -> usize {
+    let text: Vec<char> = words::drawn(&line.to_string()).collect();
+    words::lead(&text)
 }
 
 /// Draws `lines` into `buf`, one per row from the top.
@@ -821,27 +828,28 @@ pub fn draw_lines(lines: &[Line<'_>], buf: &mut Buffer) {
     }
 }
 
-/// `text` broken into rows of at most `width` columns, at char boundaries; a tab is four
-/// spaces and other control characters are dropped. Empty text is no rows.
+/// `text` broken between words into rows of at most `width` columns, keeping each line's
+/// indent; a tab is four spaces and other control characters are dropped. Empty text is no
+/// rows.
 pub fn wrap(text: &str, width: u16) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
     let width = usize::from(width.max(1));
     let mut out = Vec::new();
-    for line in text.replace('\t', "    ").split('\n') {
-        let mut row = String::new();
-        let mut used = 0;
-        for c in line.chars().filter(|c| !c.is_control()) {
-            let w = c.width().unwrap_or(0);
-            if used + w > width && !row.is_empty() {
-                out.push(std::mem::take(&mut row));
-                used = 0;
-            }
-            row.push(c);
-            used += w;
+    for line in text.split('\n') {
+        let line: Vec<char> = words::drawn(line).collect();
+        let lead = line.iter().take_while(|c| **c == ' ').count();
+        let rows = words::rows(&line, width, lead);
+        if rows.is_empty() {
+            out.push(String::new());
         }
-        out.push(row);
+        for (i, row) in rows.into_iter().enumerate() {
+            let indent = if i == 0 { 0 } else { words::hang(lead, width) };
+            let mut drawn = " ".repeat(indent);
+            drawn.extend(&line[row]);
+            out.push(drawn);
+        }
     }
     out
 }
@@ -1105,7 +1113,13 @@ mod tests {
         term.draw(|f| render(&a, f)).unwrap();
         let buf = term.backend().buffer();
         let screen = rows(buf);
-        assert_eq!(screen[..2].concat(), a.plan_prompt.row().unwrap());
+        assert_eq!(
+            screen[..2],
+            [
+                "ChatGPT plan limit reached.  Tab: [b]uy",
+                "more usage [n]ot now"
+            ]
+        );
         assert_eq!(screen[2], "› draft");
         assert_eq!(screen[5], "… 6 more");
         for (x, style) in [(0, a.palette().attention), (29, a.palette().label)] {
@@ -1606,11 +1620,76 @@ mod tests {
         assert_eq!(wrap("a\nb", 4), ["a", "b"]);
         assert_eq!(wrap("\tx", 8), ["    x"]);
     }
+
+    #[test]
+    fn wrap_breaks_between_words_and_inside_one_only_when_it_is_too_long() {
+        assert_eq!(wrap("no, with a comment", 12), ["no, with a", "comment"]);
+        // The space at the edge is dropped, and a word that just fits stays.
+        assert_eq!(wrap("one two", 3), ["one", "two"]);
+        assert_eq!(wrap("one   two", 4), ["one", "two"]);
+        assert_eq!(wrap("a abcdefgh", 4), ["a", "abcd", "efgh"]);
+        // The next row starts under the first word.
+        assert_eq!(wrap("  one two", 6), ["  one", "  two"]);
+        // Wide text has no spaces and breaks between any two characters.
+        assert_eq!(
+            wrap("ab \u{6f22}\u{5b57}\u{6f22}", 6),
+            ["ab \u{6f22}", "\u{5b57}\u{6f22}"]
+        );
+        for width in 1..=40 {
+            let text = "Push this branch, then deploy it to the staging region.";
+            let rows = wrap(text, width);
+            assert!(rows.iter().all(|r| r.width() <= usize::from(width)));
+            let letters = |s: &str| s.split_whitespace().collect::<String>();
+            assert_eq!(letters(&rows.concat()), letters(text), "{width}");
+            // No word that fits is cut.
+            for word in text.split(' ').filter(|w| w.width() <= usize::from(width)) {
+                assert!(rows.iter().any(|r| r.contains(word)), "{word} at {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_rows_start_under_the_first_word() {
+        let (a, _rx) = app(&env());
+        let shown = |row: Row, width| -> Vec<String> {
+            row_lines(&[row], width, &a)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let row = |kind, text: &str| Row::styled(kind, Line::raw(text.to_owned()));
+        assert_eq!(
+            shown(row(Kind::Assistant, "● \u{2022} one two three"), 12),
+            ["● \u{2022} one two", "    three"]
+        );
+        assert_eq!(
+            shown(row(Kind::Assistant, "  10. one two three"), 13),
+            ["  10. one two", "      three"]
+        );
+        assert_eq!(
+            shown(Row::new(Kind::User, "› one two three"), 10),
+            ["› one two", "  three"]
+        );
+        assert_eq!(
+            shown(Row::new(Kind::Output, "  └ one two three"), 12),
+            ["  └ one two", "    three"]
+        );
+        // The mark never stands alone on a row.
+        assert_eq!(
+            shown(row(Kind::Assistant, "● abcdefghij"), 8),
+            ["● abcdef", "  ghij"]
+        );
+        // In a very narrow window the indent leaves half the row for the text.
+        assert_eq!(
+            shown(Row::new(Kind::Output, "        abcdef"), 10),
+            ["        ab", "     cdef"]
+        );
+    }
     #[test]
     fn styled_rows_wrap_and_keep_their_styles() {
         let red = Style::new().fg(Color::Red);
         let line = Line::from(vec![Span::styled("abc", red), Span::raw("def")]);
-        let lines = wrap_line(&line, 4, "");
+        let lines = wrap_line(&line, 4, 0);
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(text, ["abcd", "ef"]);
         assert_eq!(lines[0].spans[0].style, red);

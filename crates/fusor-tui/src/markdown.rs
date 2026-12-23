@@ -13,9 +13,10 @@
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::highlight::Highlighter;
+use crate::words;
 
 /// Code, inline or in a fenced block.
 const CODE: Style = Style::new().fg(Color::Cyan);
@@ -497,50 +498,41 @@ pub fn trim_end(line: &mut Line<'_>) {
     }
 }
 
-/// `line` broken into rows of at most `width` columns, each span keeping its style; a tab is
-/// four spaces and other control characters are dropped. An empty line is one empty row.
-/// The first row already includes its marker. Wrapped rows start with `indent`.
-pub fn wrap_line(line: &Line<'_>, width: u16, indent: &'static str) -> Vec<Line<'static>> {
+/// `line` broken between words into rows of at most `width` columns, each span keeping its
+/// style; a tab is four spaces and other control characters are dropped. An empty line is
+/// one empty row. The first row already includes its marker, `lead` columns wide with its
+/// indent, and wrapped rows start after as many.
+pub fn wrap_line(line: &Line<'_>, width: u16, lead: usize) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
-    let indent = &indent[..indent.len().min(width - 1)];
-    let mut out = Vec::new();
-    let mut row: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    for span in &line.spans {
-        let style = line.style.patch(span.style);
-        let mut buf = String::new();
-        for c in span
-            .content
-            .replace('\t', "    ")
-            .chars()
-            .filter(|c| !c.is_control())
-        {
-            let w = c.width().unwrap_or(0);
-            if used + w > width && used > 0 {
-                if !buf.is_empty() {
-                    row.push(Span::styled(std::mem::take(&mut buf), style));
-                }
-                let mut finished = Line::from(std::mem::take(&mut row));
-                trim_end(&mut finished);
-                if !finished.spans.is_empty() {
-                    out.push(finished);
-                }
-                if !indent.is_empty() {
-                    row.push(Span::raw(indent));
-                }
-                used = indent.len();
-            }
-            buf.push(c);
-            used += w;
+    let (text, styles): (Vec<char>, Vec<Style>) = line
+        .spans
+        .iter()
+        .flat_map(|span| {
+            let style = line.style.patch(span.style);
+            words::drawn(&span.content).map(move |c| (c, style))
+        })
+        .unzip();
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for range in words::rows(&text, width, lead) {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let indent = words::hang(lead, width);
+        if !out.is_empty() && indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
         }
-        if !buf.is_empty() {
-            row.push(Span::styled(buf, style));
+        let mut at = range.start;
+        for run in styles[range.clone()].chunk_by(|a, b| a == b) {
+            let piece: String = text[at..at + run.len()].iter().collect();
+            spans.push(Span::styled(piece, run[0]));
+            at += run.len();
+        }
+        let mut row = Line::from(spans);
+        trim_end(&mut row);
+        if !row.spans.is_empty() {
+            out.push(row);
         }
     }
-    let mut last = Line::from(row);
-    trim_end(&mut last);
-    if out.is_empty() || !last.spans.is_empty() {
-        out.push(last);
+    if out.is_empty() {
+        out.push(Line::default());
     }
     out
 }
@@ -786,10 +778,10 @@ mod tests {
             Span::raw("ab"),
             Span::styled("cdef", Style::new().fg(Color::Cyan)),
         ]);
-        let rows = wrap_line(&line, 3, "");
+        let rows = wrap_line(&line, 3, 0);
         let text: Vec<String> = rows.iter().map(plain).collect();
         assert_eq!(text, ["abc", "def"]);
         assert_eq!(rows[1].spans[0].style.fg, Some(Color::Cyan));
-        assert_eq!(wrap_line(&Line::default(), 3, "").len(), 1);
+        assert_eq!(wrap_line(&Line::default(), 3, 0).len(), 1);
     }
 }

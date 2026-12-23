@@ -31,6 +31,7 @@ mod status;
 mod tool_rows;
 mod transcript;
 mod tty;
+mod words;
 
 use std::collections::BTreeMap;
 use std::io::Write;

@@ -5,6 +5,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
+use unicode_width::UnicodeWidthStr;
 
 use crate::highlight::{Highlighter, Span};
 use crate::transcript::{Kind, Row};
@@ -258,7 +259,12 @@ pub fn all_rows(path: &str, lines: &[DiffLine]) -> Vec<Row> {
                 .collect();
             let mut line = ratatui::text::Line::from(spans);
             crate::markdown::trim_end(&mut line);
-            Row::styled(Kind::Output, line)
+            // A wrapped line goes on under its code, past the numbers and the sign.
+            let code = l.text.chars().take_while(|c| *c == ' ').count();
+            Row {
+                hang: Some(indent.width() + width + space.len() + 1 + code),
+                ..Row::styled(Kind::Output, line)
+            }
         })
         .collect()
 }
@@ -300,6 +306,23 @@ mod tests {
         assert_eq!(
             texts(&rows("x.txt", &lines).0),
             ["  └ 1 -e", "    1 +E", "    2 +E2"]
+        );
+    }
+
+    #[test]
+    fn a_wrapped_code_line_continues_under_the_code() {
+        let before = "a\n".repeat(9) + "old\n";
+        let input =
+            json!({"file_path": "x.txt", "old_string": "old", "new_string": "let one = two;"});
+        let (path, lines) = for_call("Edit", &input, Some(&before)).unwrap();
+        let (app, _rx) = crate::tests::app(&crate::tests::env());
+        let drawn: Vec<String> = crate::render::row_lines(&all_rows(&path, &lines), 18, &app)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            drawn[drawn.len() - 2..],
+            ["    10 +let one =", "        two;"]
         );
     }
 

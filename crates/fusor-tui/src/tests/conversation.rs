@@ -68,9 +68,11 @@ fn wrapped_prose_never_returns_to_column_zero() {
                 "{lines:?}"
             );
             assert!(lines.iter().all(|l| l.width() <= usize::from(width)));
+            // A word longer than the row is cut, and its rows are indented alike.
             let text: String = lines
                 .iter()
-                .map(|l| l.to_string().chars().skip(2).collect::<String>())
+                .flat_map(|l| l.to_string().chars().skip(2).collect::<Vec<_>>())
+                .filter(|c| *c != ' ')
                 .collect();
             assert!(text.contains(&long), "{text:?}");
         }
@@ -83,9 +85,9 @@ fn a_users_message_has_a_cyan_mark_and_bold_text() {
     a.colour_enabled = true;
     a.transcript.user("First line\nmore");
     let buf = screen(&take(&mut a, 7));
-    assert_eq!(rows(&buf), ["› First", "   line", "  more"]);
+    assert_eq!(rows(&buf), ["› First", "  line", "  more"]);
     assert_eq!(buf[(0, 0)].fg, Color::Cyan);
-    for pos in [(2, 0), (3, 1), (2, 2)] {
+    for pos in [(2, 0), (2, 1), (2, 2)] {
         assert_eq!(buf[pos].fg, Color::Reset);
         assert!(buf[pos].modifier.contains(Modifier::BOLD));
     }
