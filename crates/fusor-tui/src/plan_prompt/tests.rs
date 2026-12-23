@@ -910,7 +910,8 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
             .filter(|s| !s.split(';').next().unwrap().contains(".get("))
             .count()
     };
-    assert_eq!(supervisor.matches(locks).count(), 5);
+    // Five reads, one of them whether a new sidekick is on a stopped plan, and one write.
+    assert_eq!(supervisor.matches(locks).count(), 6);
     assert_eq!(writes(&supervisor), 1);
     let sidekick = &files["fusor-supervisor/src/sidekick.rs"];
     assert_eq!(writes(body(sidekick, "fn install_provider(")), 1);
