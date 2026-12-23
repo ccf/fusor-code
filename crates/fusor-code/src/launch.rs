@@ -32,6 +32,7 @@ use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_provider::{MissingProvider, Provider, Providers, SystemBlock};
 use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_store::{JournalRecord, SessionId, SessionStore};
+use fusor_supervisor::profile::{self, LevelName};
 use fusor_supervisor::reconcile::{self, ReconcileReport};
 use fusor_supervisor::{SidekickConfig, Supervisor, mode_is_stricter};
 use fusor_tools::{IgnoreMatcher, ProcessGroups};
@@ -517,8 +518,8 @@ pub(crate) struct Launch {
     pub roles: Arc<dyn fusor_tui::ModelRoles>,
     /// The roles managed policy sets, which chat leaves alone.
     pub fixed: fusor_tui::FixedRoles,
-    /// The sidekicks' model, when the run delegates.
-    pub sidekick: Option<ModelRef>,
+    /// What a sidekick chosen in chat runs with.
+    pub pair: fusor_tui::PairOf,
     /// Personal and higher-priority alias overrides for typed /model choices.
     pub model_aliases: std::collections::BTreeMap<String, String>,
     /// The cache intent for a model selected with `/model`.
@@ -535,6 +536,14 @@ pub(crate) struct Launch {
     /// What reconcile did before a resumed session was reopened, when it ran.
     pub reconciled: Option<ReconcileReport>,
     pub first_run: fusor_tui::FirstRun,
+}
+
+#[cfg(test)]
+impl Launch {
+    /// The sidekick in use, when the run delegates.
+    pub(crate) fn sidekick(&self) -> Option<ModelRef> {
+        Some(self.sup.as_ref()?.sidekick_model())
+    }
 }
 
 /// Checks the arguments, the trust, the config, the prices and the key, in that order, then
@@ -642,6 +651,22 @@ pub(crate) fn flag_mode(args: &RunArgs) -> Result<Option<PermissionMode>, u8> {
              bypassPermissions"
         );
         exit::USAGE
+    })
+}
+
+/// What a sidekick runs with beside a lead, at launch and for a change in chat. An effort the
+/// person set wins over the pair's profile.
+fn pair_profiles(settings: &MergedSettings, level: LevelName) -> fusor_tui::PairOf {
+    let settings = settings.clone();
+    Arc::new(move |lead, sidekick| {
+        let profile = profile::for_pairing(lead, sidekick);
+        fusor_tui::PairProfile {
+            label: profile.label(level),
+            sidekick_effort: settings
+                .sidekick_effort()
+                .map_or(profile.level(level).sidekick_effort, |s| s.value),
+            cache_intent: cache_intent(&settings, sidekick, false),
+        }
     })
 }
 
@@ -1408,9 +1433,7 @@ async fn assemble(
     let level = profile.level(level_name);
     let effort = with_flag(settings.lead_effort(), args.effort.map(Effort::from))
         .unwrap_or(level.lead_effort);
-    let sidekick_effort = settings
-        .sidekick_effort()
-        .map_or(level.sidekick_effort, |s| s.value);
+    let pair = pair_profiles(&settings, level_name);
     // Said at a first launch and on a resume alike, and carried into the chat, whose first
     // screen clears what was printed before it.
     let cost_lines = folder_cost_lines(
@@ -1741,11 +1764,14 @@ async fn assemble(
                 overlay: overlay.clone(),
                 meta: meta.clone(),
                 attribution: attribution.clone(),
-                sidekick: SidekickConfig {
-                    cache_intent: cache_intent(&settings, &sidekick, false),
-                    model: sidekick,
-                    effort: sidekick_effort,
-                    keep_remote: settings.keep_remote_credentials(),
+                sidekick: {
+                    let with = pair(&cfg.model, &sidekick);
+                    SidekickConfig {
+                        model: sidekick,
+                        effort: with.sidekick_effort,
+                        cache_intent: with.cache_intent,
+                        keep_remote: settings.keep_remote_credentials(),
+                    }
                 },
                 land,
                 attended: !print,
@@ -1835,8 +1861,8 @@ async fn assemble(
         .chain(std::iter::once(role_lines))
         .collect::<Vec<_>>()
         .join("\n");
-    let sidekick_model = models.sidekick;
-    let sidekick_note = sidekick_model
+    let sidekick_note = models
+        .sidekick
         .as_ref()
         .filter(|m| *m != &cfg.model)
         .and_then(|m| cache_note(&settings, m));
@@ -2127,7 +2153,7 @@ async fn assemble(
         launch_banner: settings.launch_banner(),
         profile: profile.label(level_name),
         role_lines,
-        sidekick: sidekick_model,
+        pair,
         cache_note,
         model_aliases: fusor_config::MODEL_ALIASES
             .into_iter()
@@ -2908,7 +2934,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(io.questions.len(), 1);
-        assert_eq!(run.sidekick.as_ref().unwrap().model, "claude-sonnet-5-5");
+        assert_eq!(run.sidekick().as_ref().unwrap().model, "claude-sonnet-5-5");
         let notice = "claude-unpriced from .fusor/settings.local.json has no price. Using Sonnet 5.5 from .fusor/settings.json.";
         assert_eq!(
             run.role_lines.matches(notice).count(),
@@ -3239,7 +3265,7 @@ pub(crate) mod tests {
             let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
                 .await
                 .unwrap();
-            assert!(run.sup.is_none() && run.sidekick.is_none());
+            assert!(run.sup.is_none() && run.sidekick().is_none());
             assert!(
                 run.delegation.contains(if fallback {
                     "OPENAI_API_KEY"
@@ -3362,7 +3388,7 @@ pub(crate) mod tests {
                     assert_eq!(run.resumed, resuming);
                     assert_eq!(run.cfg.model.to_string(), "anthropic:claude-opus-5-5");
                     assert_eq!(
-                        run.sidekick.as_ref().map(ToString::to_string),
+                        run.sidekick().as_ref().map(ToString::to_string),
                         delegate.then(|| "openai:gpt-6-luna".into())
                     );
                     assert_eq!(run.profile, "opus-luna@2/standard");
@@ -3797,7 +3823,11 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(launch.cfg.model.to_string(), lead);
             assert_eq!(
-                launch.sidekick.as_ref().map(ToString::to_string).as_deref(),
+                launch
+                    .sidekick()
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .as_deref(),
                 sidekick
             );
             assert!(launch.openai_key.is_none());
@@ -3834,7 +3864,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
-        assert!(launch.sidekick.is_none());
+        assert!(launch.sidekick().is_none());
         launch
     }
 
@@ -4464,6 +4494,58 @@ pub(crate) mod tests {
         assert_eq!(store.read_log(&id).unwrap(), before);
     }
 
+    /// A sidekick chosen in chat gets the pair's own values, as launch's sidekick did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_chosen_in_chat_is_tuned_as_launch_tunes_one() {
+        use fusor_protocol::{CacheIntent, Effort};
+
+        let model = |id: &str| ModelRef {
+            provider: ProviderId::Anthropic,
+            model: id.into(),
+        };
+        let (opus, haiku) = (model("claude-opus-5-5"), model("claude-haiku-5-5"));
+        for (settings, haikus, lunas) in [
+            (json!({}), Effort::Medium, Effort::Medium),
+            // An effort the person set goes with any sidekick.
+            (json!({"pairEffort": "low"}), Effort::Low, Effort::Low),
+            (
+                json!({"pairEffort": "high", "profile": {"level": "max"}}),
+                Effort::High,
+                Effort::High,
+            ),
+        ] {
+            let f = Fixture::new();
+            let dir = f.repo_path().join(".fusor");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+            let run = prepare_in(
+                f.process(),
+                &args(&["--trust", "-p", "hi", "--model", "opus"]),
+                LaunchMode::Print,
+            )
+            .await
+            .unwrap();
+            let sup = run.sup.as_ref().unwrap();
+            let now = (run.pair)(&opus, &haiku);
+            assert_eq!(sup.sidekick_model(), haiku);
+            assert_eq!(
+                (now.sidekick_effort, sup.sidekick_effort()),
+                (haikus, haikus)
+            );
+            assert_eq!(now.label, run.profile);
+            let next = (run.pair)(&opus, &luna());
+            assert_eq!(next.sidekick_effort, lunas, "{settings}");
+            assert_ne!(next.label, now.label);
+            let level = if settings["profile"].is_null() {
+                "/standard"
+            } else {
+                "/max"
+            };
+            assert!(next.label.ends_with(level), "{}", next.label);
+            assert_eq!(next.cache_intent, CacheIntent::Short);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_ignores_lead_settings_but_reads_sidekick_and_effort_afresh() {
         use fusor_protocol::LogEvent;
@@ -4530,7 +4612,7 @@ pub(crate) mod tests {
                 "{flags:?}, managed={managed}"
             );
             assert!(run.role_lines.lines().next().unwrap().contains(source));
-            assert!(run.sidekick.is_none());
+            assert!(run.sidekick().is_none());
             assert_eq!(run.cfg.effort, Effort::Low);
             run.cancel.cancel();
             drop(run);
@@ -5304,7 +5386,7 @@ pub(crate) mod tests {
     }
 
     async fn assert_solo_launch(mut run: Launch, why: &str) {
-        assert!(run.sup.is_none() && run.sidekick.is_none());
+        assert!(run.sup.is_none() && run.sidekick().is_none());
         assert!(
             run.delegation.starts_with("off: ") && run.delegation.contains(why),
             "{}",
@@ -5467,7 +5549,7 @@ pub(crate) mod tests {
                 .unwrap();
                 assert_eq!(io.questions.len(), 1);
                 assert!(io.questions[0].text[0].contains(reason));
-                assert_eq!(run.sidekick.unwrap().model, "claude-haiku-5-5");
+                assert_eq!(run.sidekick().unwrap().model, "claude-haiku-5-5");
                 run.cancel.cancel();
             }
         }
@@ -5499,7 +5581,7 @@ pub(crate) mod tests {
         assert!(io.questions[0].text[0].contains("no default sidekick"));
         assert!(io.questions[0].rows[0].label.contains("Luna alone"));
         assert_eq!(run.cfg.model.provider, ProviderId::OpenAi);
-        assert!(run.sidekick.is_none());
+        assert!(run.sidekick().is_none());
         run.cancel.cancel();
     }
 
@@ -5542,7 +5624,7 @@ pub(crate) mod tests {
                 "{:?}",
                 io.questions[0].text
             );
-            assert_eq!(run.sidekick.unwrap().model, "claude-haiku-5-5");
+            assert_eq!(run.sidekick().unwrap().model, "claude-haiku-5-5");
             run.cancel.cancel();
         }
     }
@@ -5750,7 +5832,7 @@ pub(crate) mod tests {
                     let histories = p.paths.fusor_dir.join("folders");
                     let mut launch = prepare_in(p, &args(&argv), kind).await.unwrap();
                     assert_eq!(launch.sup.is_some(), paired, "{history} {kind:?} {argv:?}");
-                    assert_eq!(launch.sidekick.is_some(), paired);
+                    assert_eq!(launch.sidekick().is_some(), paired);
                     assert_eq!(launch.deps.tools.get("Delegate").is_some(), paired);
                     if paired {
                         assert!(launch.role_lines.contains(PRIVATE_EDITS));
@@ -7521,7 +7603,7 @@ pub(crate) mod tests {
                 let launch = prepare_in(p, &args(&flags), kind).await.unwrap();
                 assert_eq!(launch.meter.limit(), Some(5.into()));
                 assert_eq!(launch.cfg.model.model, "gpt-6.2-sol");
-                assert_eq!(launch.sidekick.as_ref().unwrap().model, side);
+                assert_eq!(launch.sidekick().as_ref().unwrap().model, side);
                 assert!(
                     launch.role_lines.contains("GPT-6.2 Sol")
                         && launch.role_lines.contains("--model")
@@ -7553,7 +7635,7 @@ pub(crate) mod tests {
             assert_eq!(launch.cfg.model.model, "claude-haiku-5-5");
             assert_eq!(launch.cfg.effort, Effort::High);
             assert!(launch.profile.ends_with("/max"));
-            assert!(launch.sidekick.is_none());
+            assert!(launch.sidekick().is_none());
             assert_eq!(launch.role_lines.matches("managed policy").count(), 2);
             fs::write(policy, r#"{"lead":{"model":"claude-unpriced"}}"#).unwrap();
             let mut p = f.process();

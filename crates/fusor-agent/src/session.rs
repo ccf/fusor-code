@@ -532,7 +532,6 @@ struct Undo {
     price: ModelPrice,
     cache_intent: CacheIntent,
     compact_at: Option<u64>,
-    profile: Option<String>,
 }
 
 /// A handle for a UI that does not own the running session. A change within the same
@@ -1382,7 +1381,6 @@ impl Session {
                 price: old_price,
                 cache_intent: self.cfg.cache_intent,
                 compact_at: self.cfg.compact_at,
-                profile: request.profile.clone(),
             });
         }
         self.cfg.cache_intent = request.cache_intent;
@@ -1890,9 +1888,9 @@ impl Session {
                             || (crossed && (plan_stop || strands(&e)))
                     }) =>
                 {
+                    // The refused request's profile named the other model.
                     let request = SwitchRequest {
                         provider: Some(undo.provider),
-                        profile: undo.profile,
                         ..SwitchRequest::new(undo.model, undo.cache_intent, undo.compact_at)
                     };
                     self.switch_model(request, undo.price, self.history_size(), Some(e.class))?;

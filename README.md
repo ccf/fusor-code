@@ -72,8 +72,8 @@ Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, wi
   discarded attempts cost.
 - **Continue with ChatGPT.** Sign in at first launch or with `fusor login`
   to use your plan without an OpenAI API key.
-- **Named pairs, and a new sidekick mid-session.** <sup>soon</sup> Pick `opus+luna`, or
-  change either model in the chat.
+- **A new pair mid-session.** Type `/model opus+luna`, or change one model at a time.
+  Fusor asks before sending code somewhere new.
 
 ## Quick start
 
@@ -218,13 +218,14 @@ Set `pairEffort` for both models or `effortLevel` for the lead alone.
 
 | Command | What it does |
 |---|---|
-| `/model` | choose the lead and critic on one screen, which also shows the sidekick, or type `/model NAME` to switch the lead. Fusor asks first for a new destination or a long conversation |
+| `/model` | choose the lead, sidekick and critic on one screen, or type `/model NAME` to switch the lead. Fusor asks first for a new destination or a long conversation |
+| `/model A+B` | set the lead and sidekick together, as in `/model astra+terra` |
 | `/model critic` | open that screen on the critic, or type `/model critic NAME`, `auto` or `none`. It starts with the next review |
-| `/model sidekick` | open it on the sidekick. The sidekick stays the same for the whole chat |
+| `/model sidekick` | open it on the sidekick, or type `/model sidekick NAME`. It starts with the next attempt at a task |
 | `/model save` | keep the models in use for new sessions, for you or for this repository |
 | `/sidekick` | bring back a dismissed ChatGPT plan prompt in a chat with plan access |
 | `/permissions` | show or switch the permission mode: `default`, `acceptEdits` or `plan` |
-| `/status` | model, critic, context, spend, mode and where your code is sent |
+| `/status` | models, context, spend, mode and where your code is sent |
 | `/cost` | what the session has spent so far, per model |
 | `/stats` | this session's usage and cost per model |
 | `/land` | list this session's landings, and why any is held |

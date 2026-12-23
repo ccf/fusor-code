@@ -155,6 +155,11 @@ impl Supervisor {
         counts(&self.found(&lock(&self.state), next))
     }
 
+    /// Whether this run still takes a change, for a caller that asks a person first.
+    pub fn can_change_sidekick(&self) -> Result<(), ChangeRefused> {
+        still_open(&lock(&self.state))
+    }
+
     /// Changes the sidekick for every attempt that starts from now, and restarts each task
     /// that waits on a rate limit or a pause the change removes, unless the new sidekick is on
     /// a plan that has stopped. The model in use is no change: nothing is written, its effort
@@ -170,12 +175,7 @@ impl Supervisor {
         change: SidekickChange,
     ) -> Result<Changed, ChangeRefused> {
         let mut st = lock(&self.state);
-        if let Some(why) = &st.stopped {
-            return Err(ChangeRefused::Stopped(Stopped(why.clone()).message()));
-        }
-        if st.end.ending {
-            return Err(ChangeRefused::Ending);
-        }
+        still_open(&st)?;
         let from = self.sidekick_model();
         let SidekickChange {
             model,
@@ -335,6 +335,16 @@ impl Supervisor {
         }
         found
     }
+}
+
+fn still_open(st: &State) -> Result<(), ChangeRefused> {
+    if let Some(why) = &st.stopped {
+        return Err(ChangeRefused::Stopped(Stopped(why.clone()).message()));
+    }
+    if st.end.ending {
+        return Err(ChangeRefused::Ending);
+    }
+    Ok(())
 }
 
 const RESTARTED: &str = "The sidekick's model was changed.";

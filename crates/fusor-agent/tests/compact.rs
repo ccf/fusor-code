@@ -2672,7 +2672,8 @@ async fn a_first_request_refused_for_size_goes_back_to_the_old_model() {
             from: Some(model(OTHER)),
             to: model(MODEL),
             fusion: None,
-            profile: Some("work".into()),
+            // The request named the profile of the model that was refused.
+            profile: None,
             prompt_tokens: 2 * AT + size::tokens(size::message_bytes(added)),
             estimate_usd: None,
             confirmed: false,

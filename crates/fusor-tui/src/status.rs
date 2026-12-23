@@ -283,6 +283,10 @@ impl App {
             0 => String::new(),
             n => n.to_string(),
         };
+        // The next task's. Each row of the task list names its own.
+        let sidekick = self.ctl.as_ref().and_then(|ctl| ctl.sidekick());
+        let mut sidekick = sidekick.map_or_else(String::new, |m| models::name(&m));
+        sidekick.retain(|ch| !ch.is_control());
         let second = fit_row(
             Line::default(),
             width,
@@ -291,6 +295,7 @@ impl App {
                 (label, name.into(), mode),
                 ("Scouts: ", scouts, c.value),
                 ("Delegation: ", delegation.into(), style),
+                ("Sidekick: ", sidekick, c.value),
                 ("Sandbox: ", "Off".into(), c.value),
                 ("Auto reviewer: ", "Off".into(), c.value),
             ],

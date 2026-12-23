@@ -43,13 +43,12 @@ tool definitions on demand.
 ### Choosing models
 
 - **[Model picker][picker].** `/model` shows the lead, sidekick and
-  [critic](setup.md#model-names) side by side and changes the lead and critic.
-  Next, change the sidekick there too, and set effort for both with one scale.
-  New attempts would use your pick. Running attempts would keep their model.
-  Fusor asks before sending code somewhere new.
-- **[Named pairs][pairs].** Pick both models with `/model opus+luna` or
-  [`/model astra+terra`][models]. Today the model flags already accept Astra,
-  Sol and Terra for either role, and `/model` can switch the lead.
+  [critic](setup.md#model-names) side by side and changes any of them. New attempts
+  use the sidekick you pick and running ones keep their model. Next, set effort for
+  the lead and sidekick with one scale, choose None in a running chat and restore the
+  last sidekick on resume.
+- **[Named pairs][pairs].** `/model opus+luna` or [`/model astra+terra`][models] sets
+  both models in chat. Next, give each pair a name to choose by.
 
 ### Measuring both patterns on public benchmarks
 
@@ -114,7 +113,7 @@ tool definitions on demand.
 - **[Saved pairs][save].** Name your own pairs. `/model save` already sets
   personal defaults or [shares your models](setup.md#repository-settings).
   Restore the last pair on resume and use `--fusion` in scripts.
-  At a [plan limit][limit], switch sidekicks for this session only.
+  At a [plan limit][limit], `/model sidekick` already switches for this session only.
 - **Gemini (no design yet).** Use a Google API key to choose Gemini as lead or sidekick.
 - **[Cache counts for scripts][tiers].** Retire `cache_write_5m` and `cache_write_1h`.
   Scripts can read `cache_writes` in `fusor stats --json` and `-p` JSON model usage.

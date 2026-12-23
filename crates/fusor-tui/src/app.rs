@@ -222,7 +222,7 @@ impl App {
         } else if self.picker.is_some() {
             Some(models::PICKER_CAP)
         } else {
-            self.warning.as_ref().map(|_| crate::render::LIVE_HEIGHT)
+            self.warning.as_ref().map(models::Warning::rows_wanted)
         }
     }
 
@@ -284,13 +284,17 @@ impl App {
     }
 
     pub fn note_board_floor(&mut self, focus: models::Role) {
-        match (focus, &self.ctl) {
-            // No typed form changes it, and the reason says what does.
-            (models::Role::Sidekick, Some(ctl)) => {
-                self.transcript.aside_note(&models::sidekick_stays(ctl));
+        match focus {
+            models::Role::Lead => self.note_menu_floor("/model NAME"),
+            models::Role::Sidekick => {
+                let stays = self.ctl.as_ref().and_then(|ctl| ctl.sidekick_stays());
+                match stays {
+                    // No typed form changes it either.
+                    Some(why) => self.transcript.aside_note(&why),
+                    None => self.note_menu_floor("/model sidekick NAME"),
+                }
             }
-            (models::Role::Critic, _) => self.note_menu_floor("/model critic NAME"),
-            _ => self.note_menu_floor("/model NAME"),
+            models::Role::Critic => self.note_menu_floor("/model critic NAME"),
         }
     }
 
@@ -558,8 +562,14 @@ impl App {
         if needed { (hooks.cause)() } else { None }
     }
 
-    fn plan_note(&mut self, raised: plan_prompt::Raised) {
-        self.transcript.aside_note(&plan_prompt::note(&raised));
+    pub(crate) fn plan_note(&mut self, raised: plan_prompt::Raised) {
+        // One off the plan is not what stopped.
+        let sidekick = self.ctl.as_ref().is_some_and(|ctl| {
+            let on_plan = |m| ctl.access_for(&m) == fusor_protocol::Access::Plan;
+            ctl.sidekick_stays().is_none() && ctl.sidekick().is_some_and(on_plan)
+        });
+        self.transcript
+            .aside_note(&plan_prompt::note(&raised, sidekick));
         if matches!(raised, plan_prompt::Raised::New(..)) && self.has_overlay() {
             // Its row is under the screen that is open, so it comes up over it. A key on
             // its way to that screen must not answer it.

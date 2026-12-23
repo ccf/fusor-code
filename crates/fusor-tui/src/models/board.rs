@@ -49,7 +49,7 @@ pub(crate) enum Role {
 impl Role {
     const ALL: [Self; 3] = [Self::Lead, Self::Sidekick, Self::Critic];
 
-    pub(super) fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Lead => "Lead",
             Self::Sidekick => "Sidekick",

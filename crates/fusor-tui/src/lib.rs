@@ -24,6 +24,7 @@ mod quit;
 mod render;
 pub mod resume;
 mod scout;
+mod sidekick;
 mod status;
 mod tool_rows;
 mod transcript;
@@ -41,7 +42,7 @@ use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnInterrupt, TurnOutcome,
 };
-use fusor_protocol::{CacheIntent, ModelRef, ProviderId};
+use fusor_protocol::{CacheIntent, Effort, ModelRef, ProviderId};
 use fusor_provider::Provider;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
@@ -279,14 +280,17 @@ pub struct TuiLaunch {
     pub sup: Option<Arc<Supervisor>>,
     /// The session's cancel token, which the signal handler cancels.
     pub cancel: CancellationToken,
-    /// The sidekicks' model, when the session delegates.
-    pub sidekick: Option<ModelRef>,
+    /// The sidekick of a test chat that has no supervisor to ask.
+    #[cfg(test)]
+    pub(crate) stand_in: Option<ModelRef>,
     /// Independent of the sidekick, including in a solo chat.
     pub critic: CriticChoice,
     pub roles: Arc<dyn ModelRoles>,
     pub fixed: FixedRoles,
     /// The pairing profile and level, as in the headless JSON result.
     pub profile: String,
+    /// What a sidekick chosen in chat runs with, for its lead.
+    pub pair: PairOf,
     pub text: TuiText,
     /// The cache intent a model gets, as launch resolves it; a `/model` switch takes the new
     /// model's.
@@ -312,6 +316,19 @@ pub struct TuiLaunch {
     pub fresh_screen: bool,
     pub first_run: FirstRun,
 }
+
+/// What launch's settings give a sidekick beside a lead.
+#[derive(Clone, Debug)]
+pub struct PairProfile {
+    /// The pair's profile and level, as `TuiLaunch::profile` has them.
+    pub label: String,
+    /// An effort the person set, else the profile's.
+    pub sidekick_effort: Effort,
+    pub cache_intent: CacheIntent,
+}
+
+/// The profile of a lead, given first, and a sidekick.
+pub type PairOf = Arc<dyn Fn(&ModelRef, &ModelRef) -> PairProfile + Send + Sync>;
 
 /// Resolves a model's cache intent from the settings, as launch does.
 pub type TierChoice = Arc<dyn Fn(&ModelRef) -> CacheIntent + Send + Sync>;
@@ -789,11 +806,13 @@ impl<B: Backend + Clone> Chat<B> {
             requests,
             sup,
             cancel,
-            sidekick,
+            #[cfg(test)]
+            stand_in,
             critic,
             roles,
             fixed,
             profile,
+            pair,
             text,
             cache_intent,
             compact_at,
@@ -973,14 +992,16 @@ impl<B: Backend + Clone> Chat<B> {
             overlay,
             store,
             lock: session.lock().clone(),
-            sidekick,
+            #[cfg(test)]
+            stand_in,
             critic,
             critic_choice: roles.chosen(),
             critic_switch: session.critic_switch(),
             roles,
             fixed,
             delegation_off,
-            profile,
+            solo_profile: profile,
+            pair,
             text,
             cache_intent,
             compact_at,

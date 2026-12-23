@@ -553,7 +553,7 @@ async fn a_critic_at_a_new_destination_is_asked_about_typed_or_picked() {
         let e = env();
         let mut c = open(&e, TestRoles::default());
         // A sidekick sees briefs and the files they name, so its destination is not known.
-        c.app.ctl.as_mut().unwrap().sidekick = Some(ModelRef {
+        c.app.ctl.as_mut().unwrap().stand_in = Some(ModelRef {
             provider: ProviderId::OpenAi,
             model: "gpt-6-luna".into(),
         });
@@ -933,16 +933,20 @@ async fn a_repository_critic_still_starts_without_a_question() {
 fn ask_both(c: &mut Chat<TestBackend>) {
     let ctl = c.app.ctl.as_ref().unwrap();
     let pick = ctl.roles.choose("astra", &ctl.model, None, None).unwrap();
-    c.app.warning = Some(crate::models::Warning::new(crate::models::RoleChanges {
-        lead: Some(ModelRef {
-            provider: ProviderId::OpenRouter,
-            model: "openai/gpt-6-luna".into(),
-        }),
-        critic: Some(crate::models::CriticChange {
-            choice: "astra".into(),
-            role: pick.choice.active().cloned(),
-        }),
-    }));
+    c.app.warning = Some(crate::models::Warning::new(
+        crate::models::RoleChanges {
+            lead: Some(ModelRef {
+                provider: ProviderId::OpenRouter,
+                model: "openai/gpt-6-luna".into(),
+            }),
+            critic: Some(crate::models::CriticChange {
+                choice: "astra".into(),
+                role: pick.choice.active().cloned(),
+            }),
+            ..Default::default()
+        },
+        false,
+    ));
     c.draw().unwrap();
 }
 
@@ -1010,7 +1014,7 @@ async fn a_refusal_stops_a_question_for_two_roles_and_says_what_changed() {
     let notice = c.app.notice.clone().unwrap();
     assert!(
         notice.starts_with("not switched: ")
-            && notice.ends_with(". The critic did change, to GPT-6.3 Astra"),
+            && notice.ends_with(". The critic did change, to GPT-6.3 Astra."),
         "{notice}"
     );
     c.quit().await;

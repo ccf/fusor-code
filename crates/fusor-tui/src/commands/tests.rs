@@ -984,21 +984,31 @@ async fn model_switch_takes_the_new_models_cache_tier() {
 }
 
 #[tokio::test]
-async fn a_named_pair_answers_not_available_in_this_build() {
-    let e = env();
-    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
-    let mut c = chat(launch_with_other(&e, fake.clone()));
-    c.draw().unwrap();
-    let before = c.committed();
-    c.send("/model opus+luna");
-    assert_eq!(c.app.notice.as_deref(), Some("not available in this build"));
-    assert_eq!(c.committed(), before);
-    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
-    c.send(&format!("/model {OTHER}"));
-    c.send("hello");
-    c.idle().await;
-    assert_eq!(models(&fake), [OTHER]);
-    c.quit().await;
+async fn a_sidekick_change_without_a_supervisor_says_why() {
+    for (off, why) in [
+        (None, "Delegation is off."),
+        (
+            Some("the lead works alone"),
+            "Delegation is off: the lead works alone.",
+        ),
+    ] {
+        let e = env();
+        let mut l = launch_with_other(&e, Arc::default());
+        l.delegation_off = off.map(Into::into);
+        let mut c = chat(l);
+        for (typed, start) in [
+            ("sidekick luna", "sidekick not changed: "),
+            ("sidekick none", "sidekick not changed: "),
+            ("opus+luna", "nothing changed: "),
+        ] {
+            c.send(&format!("/model {typed}"));
+            let said = format!("{start}This chat has no sidekick. {why}");
+            assert_eq!(c.app.notice, Some(said));
+            let ctl = c.app.ctl.as_ref().unwrap();
+            assert!(c.app.warning.is_none() && ctl.waiting().is_none());
+        }
+        c.quit().await;
+    }
 }
 
 /// A person's own price-table entry can hold a plus. It is a model, not a pair of them.
@@ -1011,8 +1021,10 @@ async fn a_priced_model_id_holding_a_plus_is_switched_to() {
     let price = l.deps.prices.models[OTHER].clone();
     l.deps.prices.models.insert(PLUS.into(), price);
     let mut c = chat(l);
+    // Any other plus joins a lead and a sidekick, which a chat without a supervisor has not.
     c.send("/model anthropic:claude-none+fast");
-    assert_eq!(c.app.notice.as_deref(), Some("not available in this build"));
+    let why = "nothing changed: This chat has no sidekick. Delegation is off.";
+    assert_eq!(c.app.notice.as_deref(), Some(why));
     c.send(&format!("/model anthropic:{PLUS}"));
     assert_eq!(c.app.notice, None);
     let waiting = c.app.ctl.as_ref().unwrap().switch.waiting();
@@ -1371,10 +1383,10 @@ async fn key_help_and_completion_are_unchanged() {
         ("/help", "list the commands"),
         (
             "/model",
-            "[name] choose the lead and critic on one screen, or switch the lead to NAME: at \
-             once inside its destination, from the next turn at another. /model critic [name] \
-             chooses the critic, /model sidekick shows the sidekick, and /model save keeps your \
-             models for new sessions",
+            "[name] choose the lead, sidekick and critic on one screen, or switch the lead to \
+             NAME: at once inside its destination, from the next turn at another. /model A+B \
+             sets the lead and sidekick, /model sidekick [name] and /model critic [name] choose \
+             one role, and /model save keeps your models for new sessions",
         ),
         (
             "/permissions",
@@ -1384,7 +1396,7 @@ async fn key_help_and_completion_are_unchanged() {
         ("/stats", "this session's usage and cost per model"),
         (
             "/status",
-            "model, critic, context, spend, mode and where code goes",
+            "models, context, spend, mode and where code goes",
         ),
         ("/land", "list the landings, and why any is held"),
         ("/clear", "end this session and start a new one"),

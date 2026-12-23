@@ -102,7 +102,7 @@ fn a_stop_raises_its_prompt_once_per_cause() {
     assert!(late.on_stops(&stops(&[PlanLimit; 2]), None).is_empty());
     let change = next(&mut p, Some(SignInCause::OtherAccount));
     assert_eq!(change.len(), 1);
-    assert!(note(&change[0]).starts_with("ChatGPT is now"));
+    assert!(note(&change[0], true).starts_with("ChatGPT is now"));
     assert!(next(&mut p, None).is_empty());
     assert!(p.row().unwrap().contains("another account"));
     hit(&mut p, Tab);
@@ -193,7 +193,7 @@ fn the_sign_in_ended_prompt_offers_not_now_and_names_fusor_login_until_the_chat_
             _ => "Run fusor login in another terminal.",
         };
         let mut p = PlanPrompt::default();
-        assert!(note(&p.on_stops(&stops(&[SignInEnded]), why)[0]).contains(line));
+        assert!(note(&p.on_stops(&stops(&[SignInEnded]), why)[0], true).contains(line));
         assert_eq!(
             p.row().unwrap(),
             format!("ChatGPT sign-in ended. {line}  Tab: [n]ot now")
@@ -210,7 +210,10 @@ fn the_sign_in_ended_prompt_offers_not_now_and_names_fusor_login_until_the_chat_
 #[test]
 fn a_paused_lead_changes_the_second_sentence() {
     for cause in [SignInEnded, PlanLimit] {
-        let text = note(&PlanPrompt::default().on_lead_stop(cause, None).unwrap());
+        let text = note(
+            &PlanPrompt::default().on_lead_stop(cause, None).unwrap(),
+            true,
+        );
         assert!(text.contains("The lead is paused."));
         assert!(!text.contains("carrying on"));
     }
@@ -568,12 +571,17 @@ async fn sidekick_brings_back_a_dismissed_prompt_only_with_plan_hooks() {
 }
 
 #[tokio::test]
-async fn without_live_pairing_the_prompt_names_the_setting_and_the_flag_and_writes_nothing() {
-    let words = note(&PlanPrompt::default().on_stops(&stops(&[PlanLimit]), None)[0]);
-    assert!(words.contains("pass --sidekick-model or set sidekick.model."));
-    assert!(
-        words.contains("~/.fusor/settings.json covers every project, and the flag overrides it.")
-    );
+async fn the_plan_stop_names_the_sidekick_command() {
+    let task = PlanPrompt::default().on_stops(&stops(&[PlanLimit]), None);
+    let lead = PlanPrompt::default().on_lead_stop(PlanLimit, None).unwrap();
+    let words = note(&task[0], true);
+    assert!(words.contains("type /model sidekick NAME. It changes this chat"));
+    assert!(words.contains("/model save keeps it for new ones."));
+    assert!(note(&lead, true).contains("/model NAME for another lead and /model sidekick NAME"));
+    // Where the sidekick cannot be changed, nothing offers to.
+    for raised in [&task[0], &lead] {
+        assert!(!note(raised, false).contains("sidekick NAME"));
+    }
     assert_eq!(
         pending().row().unwrap(),
         "ChatGPT plan limit reached.  Tab: [b]uy more usage [n]ot now"
@@ -588,6 +596,31 @@ async fn without_live_pairing_the_prompt_names_the_setting_and_the_flag_and_writ
             assert!(!e.base.join(dir).join("settings.json").exists());
         }
     }
+}
+
+#[test]
+fn a_sidekick_off_the_plan_ends_the_stop_until_it_goes_back() {
+    let mut p = pending();
+    p.sidekick_moved(false);
+    assert!(p.row().is_none() && !p.takes_key(&key(Tab), false));
+    assert!(!p.bring_back());
+    // A task that was still on the plan closes nothing.
+    let late = p.on_stops(&stops(&[PlanLimit; 2]), None);
+    assert!(matches!(late[..], [Raised::Left(..)]));
+    let words = note(&late[0], true);
+    assert!(words.contains("New tasks run on the sidekick you chose since."));
+    assert!(p.row().is_none());
+    // The lead's own stop is still asked about.
+    let lead = p.on_lead_stop(PlanLimit, None);
+    assert!(matches!(lead, Some(Raised::New(PlanLimit, ..))));
+    assert!(p.row().is_some());
+
+    let mut p = pending();
+    hit(&mut p, Tab);
+    hit(&mut p, Char('n'));
+    p.sidekick_moved(false);
+    p.sidekick_moved(true);
+    assert_eq!(p.row(), pending().row());
 }
 
 #[cfg(debug_assertions)]
@@ -925,7 +958,7 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
 
     let tui = sources("fusor-tui/");
     assert_eq!(tui.matches("providers.build)(").count(), 1);
-    assert!(body(commands, "fn lead_provider(").contains("providers.build)("));
+    assert!(body(commands, "fn client(").contains("providers.build)("));
     assert_eq!(tui.matches("openai_key = Some(").count(), 1);
     assert!(confirmed.contains("openai_key = Some("));
     assert!(!tui.contains("openai_key = None"));
@@ -1442,7 +1475,7 @@ mod choice {
 
     fn anthropic(l: &mut TuiLaunch) -> Arc<FakeProvider> {
         let lead = Arc::new(FakeProvider::new(vec![end("other")]));
-        l.sidekick = Some(l.cfg.model.clone());
+        l.stand_in = Some(l.cfg.model.clone());
         l.cfg.model = ModelRef {
             provider: ProviderId::Anthropic,
             model: "claude-opus-5-5".into(),
@@ -1460,7 +1493,7 @@ mod choice {
             mark(&mut c);
             let ctl = c.app.ctl.as_mut().unwrap();
             let hooks = if lost == "price" {
-                ctl.sidekick = Some(ModelRef {
+                ctl.stand_in = Some(ModelRef {
                     provider: OpenAi,
                     model: "unknown".into(),
                 });
@@ -1481,7 +1514,7 @@ mod choice {
                 )
             );
             let ctl = c.app.ctl.as_mut().unwrap();
-            ctl.sidekick = None;
+            ctl.stand_in = None;
             if lost != "price" {
                 // Restore the same deferred client after its temporary disappearance.
                 ctl.plan_hooks = hooks;
@@ -1513,7 +1546,7 @@ mod choice {
             match missing {
                 "key" => ctl.plan_hooks = Some(PlanHooks::new(Arc::new(|| None), None)),
                 "lead" => ctl.model = unknown,
-                _ => ctl.sidekick = Some(unknown),
+                _ => ctl.stand_in = Some(unknown),
             }
             if missing == "at answer" {
                 press(&mut c, Y);

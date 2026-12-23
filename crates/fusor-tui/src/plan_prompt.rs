@@ -36,7 +36,7 @@ pub fn moved_before(store: &SessionStore, id: &SessionId) -> bool {
 pub fn offers_key(app: &App) -> bool {
     let Some(ctl) = &app.ctl else { return false };
     ctl.plan_hooks.as_ref().is_some_and(|h| h.has_key())
-        && std::iter::once(&ctl.model).chain(&ctl.sidekick).all(|m| {
+        && std::iter::once(&ctl.model).chain(&ctl.sidekick()).all(|m| {
             m.provider != ProviderId::OpenAi || ctl.switch.prices().lookup_ref(m).is_some()
         })
 }
@@ -89,9 +89,12 @@ pub enum Raised {
     New(PlanCause, bool, Option<SignInCause>),
     Changed(&'static str),
     Late(TaskId, PlanCause),
+    /// A task on the plan stopped after the sidekick had left it.
+    Left(TaskId, PlanCause),
 }
 
-pub fn note(raised: &Raised) -> String {
+/// `sidekick` is whether the sidekick is on the plan and this chat can change it.
+pub fn note(raised: &Raised, sidekick: bool) -> String {
     let lead = if matches!(raised, Raised::New(_, true, _)) {
         "The lead is paused."
     } else {
@@ -99,24 +102,41 @@ pub fn note(raised: &Raised) -> String {
     };
     match raised {
         Raised::Changed(line) => line.to_string(),
-        Raised::Late(id, cause) => {
+        Raised::Late(id, cause) | Raised::Left(id, cause) => {
             let why = match cause {
                 PlanLimit => "ChatGPT plan limit reached",
                 SignInEnded => "ChatGPT sign-in ended",
             };
+            let new = match raised {
+                Raised::Left(..) => "New tasks run on the sidekick you chose since.",
+                _ => "New tasks use your API key.",
+            };
             format!(
                 "Task {id} was still on your ChatGPT plan and has paused ({why}). \
-                New tasks use your API key. The lead may cancel it and delegate again."
+                {new} The lead may cancel it and delegate again."
             )
         }
         Raised::New(SignInEnded, _, why) => {
             format!("ChatGPT sign-in ended. {lead} {}", remedy(*why))
         }
-        Raised::New(PlanLimit, ..) => format!(
-            "ChatGPT plan limit reached: your plan's allowance, or the limit you set for Fusor. {lead}\n\
-             For another sidekick from the next launch, pass --sidekick-model or set sidekick.model. \
-             The setting in ~/.fusor/settings.json covers every project, and the flag overrides it."
-        ),
+        Raised::New(PlanLimit, paused, _) => {
+            let mut text = format!(
+                "ChatGPT plan limit reached: your plan's allowance, or the limit you set for Fusor. {lead}"
+            );
+            text.push_str(match (paused, sidekick) {
+                (true, true) => {
+                    "\nTo go on without the plan, type /model NAME for another lead and \
+                     /model sidekick NAME for another sidekick."
+                }
+                (true, false) => "\nTo go on without the plan, type /model NAME for another lead.",
+                (false, true) => {
+                    "\nTo delegate again without the plan, type /model sidekick NAME. It changes \
+                     this chat, and /model save keeps it for new ones."
+                }
+                (false, false) => "",
+            });
+            text
+        }
     }
 }
 
@@ -154,6 +174,8 @@ pub struct PlanPrompt {
     pub confirm_drawn: bool,
     seen: u64,
     on_key: bool,
+    /// The person moved the sidekick off the plan, so a task's stop closes nothing.
+    off_plan: bool,
     trying_again: bool,
     pub go: Arc<PlanGo>,
 }
@@ -190,6 +212,23 @@ impl PlanPrompt {
         self.stop(cause, None, why)
     }
 
+    /// The sidekick changed, to one on the plan or not. The stops are kept: they close
+    /// delegation again if it goes back to the plan, and are asked about then.
+    pub fn sidekick_moved(&mut self, on_plan: bool) {
+        self.leave_front();
+        if on_plan && self.off_plan {
+            for slot in &mut self.slots {
+                slot.dismissed = false;
+            }
+        }
+        self.off_plan = !on_plan;
+    }
+
+    /// Whether this stop still holds up the lead or new tasks.
+    fn counts(&self, slot: &Slot) -> bool {
+        slot.lead || !self.off_plan
+    }
+
     fn stop(
         &mut self,
         cause: PlanCause,
@@ -200,12 +239,20 @@ impl PlanPrompt {
             return task.map(|id| Raised::Late(id, cause));
         }
         let why = why.filter(|_| cause == SignInEnded);
+        let left = task.filter(|_| self.off_plan);
+        // The lead's own stop is news where only tasks had stopped.
+        if left.is_none() && self.off_plan {
+            self.slots.retain(|s| s.cause != cause || s.lead);
+        }
         if let Some(slot) = self.slots.iter_mut().find(|s| s.cause == cause) {
             slot.tasks.extend(task);
             slot.lead |= task.is_none();
             let old = remedy(slot.why);
             slot.why = why.or(slot.why);
             let line = remedy(slot.why);
+            if let Some(id) = left {
+                return Some(Raised::Left(id, cause));
+            }
             return (!slot.dismissed && old != line).then_some(Raised::Changed(line));
         }
         self.slots.push(Slot {
@@ -215,6 +262,9 @@ impl PlanPrompt {
             lead: task.is_none(),
             why,
         });
+        if let Some(id) = left {
+            return Some(Raised::Left(id, cause));
+        }
         Some(Raised::New(cause, self.lead_paused().is_some(), why))
     }
 
@@ -227,7 +277,8 @@ impl PlanPrompt {
     }
 
     fn pending(&self) -> Option<&Slot> {
-        self.slots.iter().find(|s| !s.dismissed)
+        let shown = |s: &&Slot| !s.dismissed && self.counts(s);
+        self.slots.iter().find(shown)
     }
 
     #[cfg(test)]
@@ -304,7 +355,9 @@ impl PlanPrompt {
         if !quiet && !decline && self.takes_key(&key, false) {
             return (true, None);
         }
-        let Some(slot) = self.slots.iter_mut().find(|s| !s.dismissed) else {
+        let off_plan = self.off_plan;
+        let shown = |s: &&mut Slot| !s.dismissed && (s.lead || !off_plan);
+        let Some(slot) = self.slots.iter_mut().find(shown) else {
             return (false, None);
         };
         let cause = slot.cause;
@@ -367,7 +420,7 @@ impl PlanPrompt {
         for slot in &mut self.slots {
             slot.dismissed = false;
         }
-        !self.slots.is_empty()
+        self.pending().is_some()
     }
 
     fn withdraw(&mut self, cause: PlanCause) {
@@ -492,6 +545,7 @@ pub fn status_lines(app: &App) -> Vec<String> {
         }
         for (cause, label) in [(PlanLimit, "limit reached"), (SignInEnded, "sign-in ended")] {
             let answer = match p.slots.iter().find(|s| s.cause == cause) {
+                Some(s) if !p.counts(s) => "and the sidekick has left the plan",
                 Some(s) if s.dismissed => "not now",
                 Some(_) => "not answered",
                 None if cause == PlanLimit && p.trying_again => "trying again",

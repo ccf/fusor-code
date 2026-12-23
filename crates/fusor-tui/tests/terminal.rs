@@ -258,7 +258,7 @@ fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
         &rows[editor + 2..],
         [
             "Ready · Lead: Opus 5.5 · Effort: Medium · Context: 0% · Cost: $0.00".to_owned(),
-            "Mode: Default · Delegation: On · Sandbox: Off · Auto reviewer: Off".to_owned(),
+            "Mode: Default · Delegation: On · Sidekick: Haiku 5.5 · Sandbox: Off".to_owned(),
         ],
         "{first}"
     );
@@ -338,7 +338,7 @@ fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
     rig.see(READY);
     let screen = rig.screen();
     assert!(screen.trim_end().ends_with(mode), "{screen}");
-    assert!(!screen.contains("Sidekick: Haiku 5.5"), "{screen}");
+    assert!(!screen.contains("check make  "), "{screen}");
     rig.quit();
 }
 

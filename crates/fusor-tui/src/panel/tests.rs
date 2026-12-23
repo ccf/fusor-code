@@ -1358,11 +1358,16 @@ pub(crate) async fn delegating_with(
         requests: Some(requests),
         sup: Some(sup.clone()),
         cancel,
-        sidekick: None,
+        stand_in: None,
         roles: Arc::new(crate::tests::TestRoles::default()),
         fixed: Default::default(),
         critic: crate::CriticChoice::Off("built-in default".into()),
         profile: "generic@2/standard".into(),
+        pair: Arc::new(|_, _| crate::PairProfile {
+            label: "generic@2/standard".into(),
+            sidekick_effort: Effort::Medium,
+            cache_intent: CacheIntent::Long,
+        }),
         text: crate::tests::test_text(),
         cache_note: None,
         delegation_off: None,
@@ -1411,7 +1416,10 @@ pub(crate) fn journal(fx: &Fx, sup: &Supervisor) -> Vec<JournalEntry> {
 }
 
 /// The panel's row for `task`, as drawn.
-fn panel_row(c: &mut crate::Chat<ratatui::backend::TestBackend>, task: &str) -> Option<String> {
+pub(crate) fn panel_row(
+    c: &mut crate::Chat<ratatui::backend::TestBackend>,
+    task: &str,
+) -> Option<String> {
     let prefix = format!("{task}  ");
     c.live_region()
         .lines()
@@ -1971,7 +1979,7 @@ async fn a_scout_shows_the_source_and_checked_quotes_again_on_resume() {
 }
 
 #[cfg(debug_assertions)]
-async fn stopped_sidekick(
+pub(crate) async fn stopped_sidekick(
     fx: &Fx,
     retry: bool,
 ) -> (
@@ -2104,6 +2112,8 @@ async fn a_refused_key_choice_says_why_and_keeps_the_lead_paused() {
                 Journal => {}
             })
             .await;
+        let price = l.deps.prices.lookup_ref(&l.cfg.model).unwrap().clone();
+        l.deps.prices.models.insert("openai:unpriced".into(), price);
         l.plan_hooks = Some(crate::PlanHooks::new(
             Arc::new(|| None),
             Some(Arc::new(move || Ok(paid.clone()))),
@@ -2167,7 +2177,6 @@ async fn the_key_choice_moves_new_delegation_and_a_paused_lead() {
         lead: paid.clone(),
         sidekick: next.clone(),
     });
-    l.sidekick = Some(l.cfg.model.clone());
     l.plan_hooks = Some(crate::PlanHooks::new(
         Arc::new(|| None),
         Some(Arc::new(move || Ok(client.clone()))),

@@ -39,7 +39,7 @@ fn started(e: &Env, lead: Arc<FakeProvider>, roles: TestRoles) -> TuiLaunch {
         let fake = FakeProvider::new(vec![end("hello")]).with_id(id);
         l.providers.add_fake(Arc::new(fake));
     }
-    l.sidekick = Some(luna());
+    l.stand_in = Some(luna());
     l.roles = Arc::new(roles);
     l
 }
@@ -107,7 +107,7 @@ Lead                           Sidekick                       Critic
    GPT-6.3 Astra $8/$40           GPT-6.1 Terra $1/$5            Auto
  ✓ Opus 5.5      $4/$20           Haiku 5.5     $0.10/$0.50      Fable 5.2     $8/$40
    GPT-6.2 Sol   $2/$10         ✓ GPT-6 Luna    $0.10/$0.50   ❯✓ GPT-6.3 Astra $8/$40
-                                  None                           Opus 5.5      lead
+                                  None          new chats        Opus 5.5      lead
                                                                  GPT-6.2 Sol   $2/$10
 
 openai:gpt-6.3-astra · OpenAI, your API key · new destination
@@ -179,7 +179,7 @@ async fn every_width_and_height_keeps_the_focused_name_and_the_keys() {
             let price = l.deps.prices.models["claude-opus-5-5"].clone();
             l.deps.prices.models.insert(long.to_string(), price);
             l.cfg.model = long.clone();
-            l.sidekick = Some(long.clone());
+            l.stand_in = Some(long.clone());
         }
         let mut c = chat_sized(l, 100, 40);
         c.send("/model critic auto");
@@ -276,9 +276,10 @@ async fn marks_do_not_need_colour_and_a_dim_row_is_dim() {
     assert_eq!(at(&c, 0, 6).fg, Color::Blue);
     assert!(at(&c, 0, 3).modifier.contains(Modifier::BOLD));
     assert!(!at(&c, 3, 6).modifier.contains(Modifier::DIM));
-    // Sol has no key, and the sidekicks not in use are there to read.
+    // Sol has no key, and a running chat keeps a sidekick.
     assert!(at(&c, 3, 7).modifier.contains(Modifier::DIM));
-    assert!(at(&c, 34, 4).modifier.contains(Modifier::DIM));
+    assert!(at(&c, 34, 8).modifier.contains(Modifier::DIM));
+    assert!(!at(&c, 34, 4).modifier.contains(Modifier::DIM));
     assert!(!at(&c, 34, 7).modifier.contains(Modifier::DIM));
     c.app.colour_enabled = false;
     c.draw().unwrap();
@@ -505,13 +506,55 @@ async fn a_lead_that_is_the_critic_turns_it_off_and_the_screen_says_so_first() {
 }
 
 #[tokio::test]
-async fn the_sidekick_column_marks_the_one_in_use_and_says_why_it_stays() {
-    const STAYS: &str = "This chat keeps GPT-6 Luna. For another, start with --sidekick-model or set sidekick.model.";
+async fn the_sidekick_column_marks_the_one_in_use_and_offers_the_others() {
     let e = env();
-    let mut c = sized(&e, 96, 40);
+    let roles = TestRoles {
+        missing: vec![("gpt-6.1-terra", "not on plan", "is absent from your plan")],
+        ..Default::default()
+    };
+    let mut c = chat_sized(started(&e, Arc::default(), roles), 96, 40);
     c.send("/model sidekick");
     assert!(shown(&mut c).contains("❯✓ GPT-6 Luna"));
-    for name in ["Sonnet 5.5", "GPT-6.1 Terra", "GPT-6 Luna", "None"] {
+    for (name, detail) in [
+        (
+            "Sonnet 5.5",
+            "anthropic:claude-sonnet-5-5 · Anthropic, your API key · new destination",
+        ),
+        ("GPT-6 Luna", "openai:gpt-6-luna · OpenAI, your API key"),
+    ] {
+        pick(&mut c, name);
+        let screen = shown(&mut c);
+        assert!(screen.contains(&format!("❯✓ {name}")), "{screen}");
+        assert!(screen.contains(&format!("\n{detail}\n")), "{screen}");
+        assert!(screen.contains("Space pick"), "{screen}");
+    }
+    for (name, reason, detail) in [
+        (
+            "GPT-6.1 Terra",
+            "not on plan",
+            "GPT-6.1 Terra is absent from your plan.",
+        ),
+        (
+            "None",
+            "new chats",
+            "A running chat keeps its sidekick. For a lead alone, start with --no-delegate.",
+        ),
+    ] {
+        go_to(&mut c, name);
+        let screen = shown(&mut c);
+        assert!(
+            screen.contains(reason) && screen.contains(detail),
+            "{screen}"
+        );
+        press(&mut c, KeyCode::Char(' '));
+        assert_eq!(shown(&mut c), screen);
+    }
+    press(&mut c, KeyCode::Esc);
+    // Managed policy alone keeps it.
+    const STAYS: &str = "This chat keeps GPT-6 Luna: managed policy sets it for this session.";
+    c.app.ctl.as_mut().unwrap().fixed.sidekick = Some("managed policy".into());
+    c.send("/model sidekick");
+    for name in ["Sonnet 5.5", "GPT-6 Luna", "None"] {
         go_to(&mut c, name);
         let screen = shown(&mut c);
         assert!(screen.contains(STAYS), "{screen}");
@@ -522,18 +565,6 @@ async fn the_sidekick_column_marks_the_one_in_use_and_says_why_it_stays() {
         }
     }
     press(&mut c, KeyCode::Esc);
-    for name in ["haiku", "none", "nonsense"] {
-        c.send(&format!("/model sidekick {name}"));
-        assert_eq!(c.app.notice.as_deref(), Some(STAYS));
-        assert!(c.app.picker.is_none());
-    }
-    // Under managed policy a flag is no remedy.
-    c.app.ctl.as_mut().unwrap().fixed.sidekick = Some("managed policy".into());
-    c.send("/model sidekick haiku");
-    assert_eq!(
-        c.app.notice.as_deref(),
-        Some("This chat keeps GPT-6 Luna: managed policy sets it for this session.")
-    );
     c.quit().await;
 }
 
@@ -541,7 +572,7 @@ async fn the_sidekick_column_marks_the_one_in_use_and_says_why_it_stays() {
 async fn a_chat_without_a_sidekick_marks_none_and_gives_the_reason() {
     let e = env();
     let mut l = started(&e, Arc::default(), TestRoles::default());
-    l.sidekick = None;
+    l.stand_in = None;
     l.delegation_off = Some("--no-delegate".into());
     let mut c = chat_sized(l, 96, 40);
     c.send("/model sidekick");
@@ -551,7 +582,8 @@ async fn a_chat_without_a_sidekick_marks_none_and_gives_the_reason() {
     assert!(screen.contains(why), "{screen}");
     press(&mut c, KeyCode::Esc);
     c.send("/model sidekick haiku");
-    assert_eq!(c.app.notice.as_deref(), Some(why));
+    let refused = format!("sidekick not changed: {why}");
+    assert_eq!(c.app.notice, Some(refused));
     c.quit().await;
 }
 
@@ -565,7 +597,7 @@ async fn a_model_outside_its_column_keeps_a_row_while_in_use() {
         l.deps.prices.models.insert(id.into(), price.clone());
     }
     l.cfg.model = model(Anthropic, "claude-own");
-    l.sidekick = Some(model(Anthropic, "claude-opus-5-5"));
+    l.stand_in = Some(model(Anthropic, "claude-opus-5-5"));
     let mut c = chat_sized(l, 96, 40);
     c.send("/model");
     let screen = shown(&mut c);
@@ -710,7 +742,7 @@ async fn a_window_too_short_for_the_screen_names_what_to_type() {
     for (command, said) in [
         ("/model", "Use /model NAME."),
         ("/model critic", "Use /model critic NAME."),
-        ("/model sidekick", "start with --sidekick-model"),
+        ("/model sidekick", "Use /model sidekick NAME."),
     ] {
         let mut c = sized(&e, 100, 9);
         c.send(command);
@@ -905,6 +937,7 @@ async fn enter_uses_the_picks_from_a_row_that_cannot_be_picked() {
     c.send("/model");
     pick(&mut c, "Fable 5.2");
     press(&mut c, KeyCode::Tab);
+    press(&mut c, KeyCode::Down);
     let screen = shown(&mut c);
     assert!(
         screen.ends_with("↑↓ move · ←→ column · Tab next · Enter use · Esc cancel"),
