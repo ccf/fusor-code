@@ -442,7 +442,13 @@ async fn status_colours_distinguish_labels_values_and_attention() {
             for x in x..x + part.width() as u16 {
                 let cell = &buf[(x, y)];
                 assert_eq!(cell.fg, colour, "{part}, {x}");
-                if matches!(part, "Ready" | "Working" | "Budget reached") {
+                // The names of facts recede, and the facts do not.
+                assert_eq!(
+                    cell.modifier.contains(Modifier::DIM),
+                    app.colour_enabled && (part.ends_with(':') || part == "·"),
+                    "{part}, {x}"
+                );
+                if matches!(part, "Ready" | "Working" | "Budget reached" | "85%") {
                     assert!(cell.modifier.contains(Modifier::BOLD), "{part}, {x}");
                 }
             }
@@ -452,8 +458,6 @@ async fn status_colours_distinguish_labels_values_and_attention() {
                 let cell = &buf[(x, y)];
                 if cell.symbol() == "·" && app.colour_enabled {
                     assert!(cell.modifier.contains(Modifier::DIM));
-                } else if cell.symbol() != " " {
-                    assert!(!cell.modifier.contains(Modifier::DIM));
                 }
                 if !app.colour_enabled {
                     assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
@@ -471,14 +475,14 @@ async fn status_colours_distinguish_labels_values_and_attention() {
     check(
         app,
         &[
-            ("Ready", Color::Rgb(255, 209, 102)),
-            ("·", sky),
-            ("Lead:", sky),
+            ("Ready", text),
+            ("·", text),
+            ("Lead:", text),
             ("Opus 5.5", text),
             ("/help for commands", sky),
             ("84%", text),
             ("$0.00", text),
-            ("Mode:", sky),
+            ("Mode:", text),
             ("Default", text),
             ("On", text),
             ("Off", text),
@@ -494,30 +498,32 @@ async fn status_colours_distinguish_labels_values_and_attention() {
     check(
         app,
         &[
-            ("85%", deep),
+            ("85%", text),
             ("$1.00", deep),
             ("Budget reached", deep),
-            ("Plan", deep),
-            ("Off", deep),
+            ("Plan", text),
+            ("Off", text),
         ],
     );
     meter.charge(Decimal::ONE);
     check(app, &[("$2.00", deep)]);
     app.busy = true;
-    check(app, &[("Working", deep)]);
+    check(app, &[("Working", text)]);
     app.light_background = true;
     let amber = Color::Rgb(140, 72, 0);
     check(
         app,
         &[
-            ("⋅", amber),
-            ("Working", amber),
-            ("Plan", amber),
-            ("85%", amber),
+            ("⋅", text),
+            ("Working", text),
+            ("85%", text),
             ("Opus 5.5", text),
-            ("Lead:", Color::Rgb(0, 85, 170)),
+            ("Lead:", text),
         ],
     );
+    app.busy = false;
+    check(app, &[("Budget reached", amber), ("$2.00", amber)]);
+    app.busy = true;
     app.light_background = false;
     let (tx, _rx) = tokio::sync::oneshot::channel();
     app.on_request(
@@ -539,10 +545,10 @@ async fn status_colours_distinguish_labels_values_and_attention() {
     check(
         app,
         &[
-            ("Working", Color::Yellow),
-            ("Lead:", Color::Blue),
+            ("Working", text),
+            ("Lead:", text),
             ("Opus 5.5", Color::Reset),
-            ("·", Color::Blue),
+            ("·", text),
         ],
     );
     app.colour_enabled = false;

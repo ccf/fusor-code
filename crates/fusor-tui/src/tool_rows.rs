@@ -10,6 +10,7 @@ use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
 use crate::diff;
+use crate::palette::Palette;
 use crate::transcript::{Kind, Row, quiet, tool_argument};
 
 /// The output lines a finished call shows before "… n more lines".
@@ -31,10 +32,9 @@ struct Running {
 
 impl Running {
     /// Keep the argument in its own span so a resize can shorten just that part.
-    fn header(&self, mark: char, colour: Option<Color>, suffix: &str) -> Line<'static> {
-        let mark_style = colour.map_or_else(Style::new, |c| Style::new().fg(c));
+    fn header(&self, mark: char, style: Style, suffix: &str) -> Line<'static> {
         Line::from(vec![
-            Span::styled(mark.to_string(), mark_style),
+            Span::styled(mark.to_string(), style),
             Span::raw(" "),
             Span::styled(
                 header_text(&self.name),
@@ -113,9 +113,17 @@ pub struct ToolRows {
     last: Option<Hidden>,
     /// Ctrl+O was pressed: output is shown in full until it is pressed again.
     expanded: bool,
+    colours: Palette,
 }
 
 impl ToolRows {
+    pub(crate) fn new(colours: Palette) -> Self {
+        Self {
+            colours,
+            ..Self::default()
+        }
+    }
+
     /// A call started: shown running in the live region until its result. `before` is the
     /// file it acts on as it was before the call, and whether that file existed; `asked` says
     /// it was asked about. Only a file-changing call's prompt showed a diff, which its result
@@ -183,7 +191,7 @@ impl ToolRows {
         } else {
             ('✓', Color::Green, Kind::ToolOk)
         };
-        let header = call.header(mark, Some(colour), &format!(" · {took}"));
+        let header = call.header(mark, Style::new().fg(colour), &format!(" · {took}"));
         let mut rows = vec![Row::styled(kind, header)];
         // Only a live approval card already showed the change.
         let showed_diff = logged_duration.is_none() && call.asked && diff::has_diff(&call.name);
@@ -201,7 +209,7 @@ impl ToolRows {
         } else if let Some((path, lines)) =
             diff::for_call(&call.name, &call.input, call.before.as_deref())
         {
-            diff::all_rows(&path, &lines)
+            diff::all_rows(&path, &lines, &self.colours)
         } else if matches!(
             call.name.as_str(),
             "ReadStored" | "Write" | "Edit" | "apply_patch"
@@ -255,15 +263,10 @@ impl ToolRows {
     }
 
     /// Running calls share the working spark, oldest first, each with its own elapsed time.
-    pub fn running(
-        &self,
-        spark: (char, Color),
-        true_colour: bool,
-    ) -> impl Iterator<Item = Line<'static>> + '_ {
-        let colour = true_colour.then_some(spark.1);
+    pub fn running(&self, spark: char, style: Style) -> impl Iterator<Item = Line<'static>> + '_ {
         self.running.iter().map(move |c| {
             let took = elapsed(c.started.elapsed());
-            c.header(spark.0, colour, &format!(" · {took}"))
+            c.header(spark, style, &format!(" · {took}"))
         })
     }
 
@@ -278,7 +281,7 @@ impl ToolRows {
             .map(|c| {
                 Row::styled(
                     Kind::ToolErr,
-                    c.header('·', Some(Color::Red), " (did not finish)"),
+                    c.header('·', Style::new().fg(Color::Red), " (did not finish)"),
                 )
             })
             .collect()
@@ -352,7 +355,7 @@ mod tests {
         let mut tools = ToolRows::default();
         bash(&mut tools, "t1");
         tools.running[0].started -= Duration::from_secs(12);
-        let line = tools.running(('⋅', Color::Reset), false).next().unwrap();
+        let line = tools.running('⋅', Style::new()).next().unwrap();
         assert_eq!(line.to_string(), "⋅ Bash(seq 12) · 12s");
         let suffix = line.spans.last().unwrap();
         assert_eq!(suffix.content, " · 12s");

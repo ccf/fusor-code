@@ -4,7 +4,7 @@
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -24,17 +24,17 @@ fn approval_hint(app: &App, width: u16) -> Option<Line<'static>> {
         return None;
     }
     let c = app.palette();
-    let label = |text| Span::styled(text, c.label);
-    let sep = Span::styled(crate::status::SEP, c.separator);
+    let key = |text| Span::styled(text, c.act);
+    let sep = Span::styled(crate::status::SEP, c.dim);
     let mut hint = Line::from(vec![
-        label("Task approvals"),
+        Span::styled("Task approvals", c.dim),
         sep.clone(),
-        label("y to allow"),
+        key("y to allow"),
         sep.clone(),
-        label("Esc to deny"),
+        key("Esc to deny"),
     ]);
     if hint.width() > usize::from(width) {
-        hint = Line::from(vec![label("y allow"), sep, label("Esc deny")]);
+        hint = Line::from(vec![key("y allow"), sep, key("Esc deny")]);
     }
     (hint.width() <= usize::from(width)).then_some(hint)
 }
@@ -132,11 +132,7 @@ fn notice_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(text) = &app.notice else {
         return Vec::new();
     };
-    let style = if app.colour_enabled {
-        Style::new().fg(Color::Red)
-    } else {
-        Style::new()
-    };
+    let style = app.palette().err;
     wrap(text, width.saturating_sub(2))
         .into_iter()
         .filter(|l| !l.trim().is_empty())
@@ -155,7 +151,7 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             lines.extend(rows);
         }
     };
-    for header in app.tools.running(app.spark, app.true_colour) {
+    for header in app.tools.running(app.spark.0, app.palette().spark) {
         block(vec![tool_rows::fit(&header, width)]);
     }
     // Sent while the lead works, and not yet taken by it.
@@ -180,6 +176,7 @@ pub fn render(app: &App, frame: &mut Frame) {
 /// editor or in a prompt's comment.
 pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let area = frame.area();
+    let c = app.palette();
     app.landings.rendered(false);
     if area.height < 2 || area.width < 4 {
         return None;
@@ -216,12 +213,11 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
             .plan_prompt
             .row_with_offer(crate::plan_prompt::offers_key(app))
     {
-        let c = app.palette();
         // Only the first sentence names a cause. The usage step is all hints.
         let (cause, hints) = row.split_at(row.find(". ").map_or(0, |i| i + 1));
         let line = Line::from(vec![
-            Span::styled(cause, c.attention),
-            Span::styled(hints, c.label),
+            Span::styled(cause, c.need),
+            Span::styled(hints, c.act),
         ]);
         lines = wrap_line(&line, area.width, 0);
     }
@@ -315,8 +311,8 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
         for (i, row) in rows.into_iter().enumerate() {
             let style = match i {
-                0 => Style::new().fg(Color::Yellow),
-                _ if i == selected => Style::new().add_modifier(Modifier::BOLD),
+                0 => c.need,
+                _ if i == selected => c.act.add_modifier(Modifier::BOLD),
                 _ => Style::new(),
             };
             lines.push(Line::styled(row, style));
@@ -325,22 +321,21 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         // A held landing's prompt row, under the rest and above the command popup.
         landing_rows = lines.len()..lines.len() + landing.len();
         for l in landing {
-            lines.push(Line::styled(l, Style::new().fg(Color::Yellow)));
+            lines.push(Line::styled(l, c.need));
         }
     }
     // The commands that complete what is typed, nearest the editor.
-    let cyan = Style::new().fg(Color::Cyan);
     let dim = Style::new().add_modifier(Modifier::DIM);
     let whole = popup.len() + count.min(2) <= popup_room;
     let used = if whole { popup.len() } else { packed.len() };
     if !whole {
         for row in packed {
-            lines.push(Line::styled(row, cyan));
+            lines.push(Line::styled(row, c.act));
         }
     } else {
         for (name, what) in popup {
             lines.push(Line::from(vec![
-                Span::styled(format!("{name:<13}"), cyan),
+                Span::styled(format!("{name:<13}"), c.act),
                 Span::styled(format!(" {what}"), dim),
             ]));
         }
@@ -354,7 +349,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     for t in more.iter().take(shown) {
         let hint = t.hint.iter().map(|h| format!(" {h}")).collect::<String>();
         let line = Line::from(vec![
-            Span::styled(format!("{:<13}", format!("/{}", t.name)), cyan),
+            Span::styled(format!("{:<13}", format!("/{}", t.name)), c.act),
             Span::raw(hint),
             Span::styled(format!(" {}", t.description), dim),
         ]);
@@ -377,10 +372,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         let start = (files.selected + 1).saturating_sub(room);
         for (i, path) in files.paths.iter().enumerate().skip(start).take(room) {
             let (mark, style) = if i == files.selected {
-                (
-                    "› ",
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )
+                ("› ", c.act.add_modifier(Modifier::BOLD))
             } else {
                 ("  ", Style::new())
             };
@@ -393,7 +385,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         let whole = cut <= landing_rows.start;
         app.landings.rendered(whole);
         if !whole && let Some(row) = app.landings.too_small(area.width) {
-            let row = Line::styled(row, Style::new().fg(Color::Yellow));
+            let row = Line::styled(row, c.need);
             lines.splice(landing_rows, [row]);
         }
     }
@@ -437,10 +429,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         let y = editor.y + u16::try_from(row).unwrap_or(0);
         frame.render_widget(
             Line::from(vec![
-                Span::styled(
-                    label,
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(label, c.act.add_modifier(Modifier::BOLD)),
                 Span::raw(visible),
             ]),
             Rect {
@@ -508,6 +497,7 @@ struct PromptBody {
 /// deciding whether to write the full prompt into scrollback.
 fn prompt_body(app: &App, area: Rect) -> Option<PromptBody> {
     let width = area.width;
+    let c = app.palette();
     let req = app.approvals.current()?;
     let (n, m) = app.approvals.position()?;
     let mut out = Vec::new();
@@ -517,10 +507,7 @@ fn prompt_body(app: &App, area: Rect) -> Option<PromptBody> {
         asker_label(&req.asker)
     );
     for l in wrap(&head, width) {
-        out.push(Line::styled(
-            l,
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        ));
+        out.push(Line::styled(l, c.need.add_modifier(Modifier::BOLD)));
     }
     let heading_rows = out.len();
     let inner = width.saturating_sub(2).max(1);
@@ -589,7 +576,7 @@ fn confirm_lines(app: &App, area: Rect) -> Vec<Line<'static>> {
     {
         return Vec::new();
     }
-    let line = Line::styled(row, app.palette().attention);
+    let line = Line::styled(row, app.palette().need);
     let lines = wrap_line(&line, area.width, 0);
     if lines.len() + usize::from(2 + 2 * input_border(app, area)) > usize::from(area.height) {
         return Vec::new();
@@ -604,7 +591,10 @@ pub fn confirm_fits(app: &App, area: Rect) -> bool {
 /// Keep each key with its action. Only a task list needs to give up rows
 /// here; without one, the existing single-line prompt stays as it was.
 fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
-    let key = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    // Every key, and the choice that is marked, is where the person can act.
+    let act = app.palette().act;
+    let key = act.add_modifier(Modifier::BOLD);
+    let on = act.add_modifier(Modifier::REVERSED);
     let bind = |name, label| Line::from(vec![Span::styled(name, key), Span::raw(label)]);
     let choices = match &app.prompt {
         PromptInput::Comment(_) => return Vec::new(),
@@ -614,9 +604,6 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
                 .current()
                 .map(|r| crate::approvals::asker_task(&r.asker))
                 .unwrap_or_default();
-            let on = Style::new()
-                .fg(Color::Green)
-                .add_modifier(Modifier::REVERSED);
             let pick = |chosen: bool, text: String| {
                 if chosen {
                     Span::styled(format!("● {text}"), on)
@@ -644,7 +631,7 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
                 choices.push(Line::from(vec![Span::styled("[a]", key), Span::raw(again)]));
             }
             let no = if *choice == PromptInput::No {
-                Style::new().fg(Color::Red).add_modifier(Modifier::REVERSED)
+                on
             } else {
                 Style::new()
             };
@@ -728,7 +715,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
         let (visible, before) = scrolled(&text, editor.cursor(), area.width, label.len());
         cursor = Some(label.len() + before);
         lines.push(Line::from(vec![
-            Span::styled(label, Style::new().fg(Color::Red)),
+            Span::styled(label, app.palette().act),
             Span::raw(visible),
         ]));
     } else {
@@ -744,6 +731,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
 
 /// `rows` as the terminal lines they take at `width`, each wrapped to fit.
 pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
+    let c = app.palette();
     let mut out = Vec::new();
     for row in rows {
         let indent = if row.kind == Kind::Output { 4 } else { 2 };
@@ -752,31 +740,19 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                 out.push(tool_rows::fit(line, width));
                 continue;
             }
-            let mut wrapped = wrap_line(
+            out.extend(wrap_line(
                 line,
                 width,
                 row.hang.unwrap_or_else(|| lead(line).max(indent)),
-            );
-            if row.kind == Kind::Assistant
-                && let Some(mark) = wrapped.first_mut().and_then(|l| l.spans.first_mut())
-                && mark.content == "●"
-            {
-                let blue = if app.true_colour {
-                    crate::palette::SKY
-                } else {
-                    Color::Blue
-                };
-                mark.style = Style::new().fg(blue);
-            }
-            out.extend(wrapped);
+            ));
             continue;
         }
         let line = match row.kind {
             Kind::User | Kind::Prompt => {
                 let (mark, colour, body) = if row.kind == Kind::User {
-                    ("›", Color::Cyan, Style::new().add_modifier(Modifier::BOLD))
+                    ("›", c.act, Style::new().add_modifier(Modifier::BOLD))
                 } else {
-                    ("?", Color::Yellow, Style::new())
+                    ("?", c.need, Style::new())
                 };
                 if let Some(text) = row.text.strip_prefix(mark) {
                     Line::from(vec![
@@ -860,6 +836,7 @@ mod tests {
     use crate::tests::{app, chat, env, launch, rows};
     use fusor_agent::FakeProvider;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use std::sync::Arc;
 
     const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
@@ -1122,7 +1099,7 @@ mod tests {
         );
         assert_eq!(screen[2], "› draft");
         assert_eq!(screen[5], "… 6 more");
-        for (x, style) in [(0, a.palette().attention), (29, a.palette().label)] {
+        for (x, style) in [(0, a.palette().need), (29, a.palette().act)] {
             assert_eq!(Some(buf[(x, 0)].fg), style.fg);
             assert!(!buf[(x, 0)].modifier.contains(Modifier::DIM));
         }

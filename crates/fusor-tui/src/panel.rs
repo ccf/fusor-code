@@ -176,10 +176,7 @@ impl Panel {
         let mut out: Vec<Line<'static>> = shown.iter().map(|r| line(r, width, now, c)).collect();
         if shown.len() < self.rows.len() {
             let count = format!("… {} more", self.rows.len() - shown.len());
-            out.push(models::fit(
-                Line::styled(count, c.separator),
-                usize::from(width),
-            ));
+            out.push(models::fit(Line::styled(count, c.dim), usize::from(width)));
         }
         out
     }
@@ -336,17 +333,17 @@ fn facts(t: &TaskRow, time: String, room: usize, title: usize, c: &Palette) -> V
     };
     let mut spans = Vec::new();
     if show_model && !model.is_empty() {
-        spans.push(Span::styled(LABEL, c.label));
+        spans.push(Span::styled(LABEL, c.dim));
         spans.push(Span::raw(model));
-        spans.push(Span::styled(SEP, c.separator));
+        spans.push(Span::styled(SEP, c.dim));
     }
     if state.width() + sep <= left {
         spans.push(Span::raw(state.to_owned()));
-        spans.push(Span::styled(SEP, c.separator));
+        spans.push(Span::styled(SEP, c.dim));
     }
     spans.push(Span::raw(time));
     for value in [count, show_spend.then_some(spend)].into_iter().flatten() {
-        spans.push(Span::styled(SEP, c.separator));
+        spans.push(Span::styled(SEP, c.dim));
         spans.push(Span::raw(value));
     }
     spans
@@ -356,14 +353,19 @@ fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
     let width = usize::from(width);
     let t = &r.task;
     let style = if t.state.is_terminal() {
-        c.value.add_modifier(Modifier::DIM)
+        c.plain.add_modifier(Modifier::DIM)
     } else if t.state.awaits_lead()
         || matches!(t.state, TaskState::Parked | TaskState::Waiting)
         || t.paused.is_some()
     {
-        c.attention
+        c.plain.add_modifier(Modifier::BOLD)
     } else {
-        c.value
+        c.plain
+    };
+    // Labels recede in a bold row too.
+    let c = &Palette {
+        dim: c.dim.remove_modifier(Modifier::BOLD),
+        ..*c
     };
     let time = clock(r.ended.unwrap_or_else(|| elapsed(t, now)));
     let prefix = format!("{} {}  ", marker(t), t.id);

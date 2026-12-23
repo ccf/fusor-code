@@ -431,11 +431,11 @@ fn a_live_scout_asks_in_place_and_shows_its_checked_evidence_with_or_without_git
 
 #[test]
 fn only_the_last_colorfgbg_field_selects_light_background_accents() {
-    for (fgbg, label, state) in [
-        ("0;7", (0, 85, 170), (140, 72, 0)),
-        ("8;0;15", (0, 85, 170), (140, 72, 0)),
-        ("15;0", (59, 157, 255), (255, 209, 102)),
-        ("0;17", (59, 157, 255), (255, 209, 102)),
+    for (fgbg, act) in [
+        ("0;7", (0, 85, 170)),
+        ("8;0;15", (0, 85, 170)),
+        ("15;0", (59, 157, 255)),
+        ("0;17", (59, 157, 255)),
     ] {
         let mut rig = Rig::launch(
             open(100),
@@ -447,12 +447,14 @@ fn only_the_last_colorfgbg_field_selects_light_background_accents() {
         );
         let screen = rig.parser.screen();
         let y = screen.cursor_position().0 + 2;
-        let rgb = |(r, g, b)| vt100::Color::Rgb(r, g, b);
+        let (r, g, b) = act;
+        let prompt = screen.cell(y - 2, 0).unwrap();
+        assert_eq!(prompt.contents(), "›");
+        assert_eq!(prompt.fgcolor(), vt100::Color::Rgb(r, g, b), "{fgbg}");
         let cell = |x| screen.cell(y, x).unwrap();
-        assert_eq!(cell(0).fgcolor(), rgb(state), "{fgbg}");
+        assert_eq!(cell(0).fgcolor(), vt100::Color::Default, "{fgbg}");
         assert!(cell(0).bold());
-        assert!(cell(6).dim());
-        assert_eq!(cell(8).fgcolor(), rgb(label), "{fgbg}");
+        assert!(cell(6).dim() && cell(8).dim());
         assert_eq!(cell(14).fgcolor(), vt100::Color::Default);
         assert!(!cell(14).dim());
         rig.quit();
@@ -1188,7 +1190,7 @@ fn approval_is_answerable_under_a_pty() {
 }
 
 #[test]
-fn without_true_colour_the_mark_is_ansi_blue_and_with_no_color_it_is_plain() {
+fn the_persons_mark_is_blue_and_the_answers_is_plain() {
     for (env, colour) in [
         (&[("COLORTERM", "256color")][..], vt100::Color::Idx(4)),
         (&[("NO_COLOR", "1")], vt100::Color::Default),
@@ -1198,12 +1200,14 @@ fn without_true_colour_the_mark_is_ansi_blue_and_with_no_color_it_is_plain() {
         let mut rig = Rig::launch(open(80), false, home, &[], None, env);
         rig.send("start\r");
         rig.see("streaming");
-        assert_eq!(rig.foreground("● streaming"), Some(colour), "{env:?}");
-        assert_eq!(rig.foreground("streaming"), Some(vt100::Color::Default));
+        assert_eq!(rig.foreground("› start"), Some(colour), "{env:?}");
+        for text in ["● streaming", "streaming"] {
+            assert_eq!(rig.foreground(text), Some(vt100::Color::Default));
+        }
         rig.send("\x1b");
         rig.see("interrupted");
         rig.see(READY);
-        assert_eq!(rig.foreground("● streaming"), Some(colour), "{env:?}");
+        assert_eq!(rig.foreground("› start"), Some(colour), "{env:?}");
         rig.quit();
     }
 }
@@ -1273,10 +1277,11 @@ fn a_running_call_uses_the_working_spark() {
 
 #[test]
 fn the_spark_pulses_while_the_lead_works() {
-    for (env, working) in [
-        (&[][..], vt100::Color::Rgb(255, 154, 60)),
-        (&[("NO_COLOR", "1")], vt100::Color::Default),
-        (&[("COLORTERM", "256color")], vt100::Color::Idx(3)),
+    for env in [
+        &[][..],
+        &[("NO_COLOR", "1")],
+        &[("COLORTERM", "256color")],
+        &[("COLORFGBG", "0;15")],
     ] {
         let mut rig = Rig::launch(open(100), false, Rig::home(true, held()), &[], None, env);
         rig.send("start\r");
@@ -1284,7 +1289,11 @@ fn the_spark_pulses_while_the_lead_works() {
         let first = rig.working_spark();
         let colour = rig.foreground(&format!("{first} Working (")).unwrap();
         assert_eq!(colour == vt100::Color::Default, !env.is_empty(), "{env:?}");
-        assert_eq!(rig.foreground("Working ("), Some(working), "{env:?}");
+        assert_eq!(
+            rig.foreground("Working ("),
+            Some(vt100::Color::Default),
+            "{env:?}"
+        );
         rig.wait_for("the next working spark", |r| r.working_spark() != first);
         rig.interrupt_and_quit();
     }

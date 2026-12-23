@@ -1755,7 +1755,11 @@ fn overwriting_a_file_too_large_to_preview_says_so() {
         asker: fusor_agent::Asker::Lead,
         class: fusor_protocol::AskClass::Person,
     };
-    let rows = texts(&crate::diff::for_request(&req)).join("\n");
+    let rows = texts(&crate::diff::for_request(
+        &req,
+        &crate::palette::Palette::default(),
+    ))
+    .join("\n");
     assert!(rows.contains(SAYS), "{rows}");
     assert!(
         !rows.contains("+ small") && !rows.contains("small"),

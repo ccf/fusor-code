@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::markdown::{Markdown, trim_end};
+use crate::palette::Palette;
 use crate::tool_rows::{ToolRows, output_rows};
 
 /// What a row is, which sets how it is drawn.
@@ -185,6 +186,13 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    pub(crate) fn new(colours: Palette) -> Self {
+        Self {
+            md: Markdown::new(colours),
+            ..Self::default()
+        }
+    }
+
     pub fn user(&mut self, text: &str) {
         self.finish();
         self.attempt_rows = 0;
@@ -226,7 +234,7 @@ impl Transcript {
     fn end_attempt(&mut self, why: &str) {
         self.close_run();
         self.tail.clear();
-        self.md = Markdown::default();
+        self.md.reset();
         self.answer = Answer::default();
         let n = std::mem::take(&mut self.attempt_rows);
         let above = match n {
@@ -481,7 +489,7 @@ mod tests {
         t.delta("# Title\nsee `x`\n| a | b |\n|---|---|\n| 1 |");
         let rows = t.take_pending();
         let shown: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(shown, ["● # Title", "  see x"]);
+        assert_eq!(shown, ["● # Title", "  see `x`"]);
         assert!(rows.iter().all(|r| r.line.is_some()));
         // The table and the half-typed row are live, not committed.
         let live: Vec<String> = t
@@ -503,7 +511,7 @@ mod tests {
             let mut tools = ToolRows::default();
             tools.call("a", name, input.clone(), (None, false), false, cwd);
             tools
-                .running(('⋅', ratatui::style::Color::Reset), false)
+                .running('⋅', ratatui::style::Style::new())
                 .next()
                 .unwrap()
                 .to_string()

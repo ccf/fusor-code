@@ -938,8 +938,9 @@ impl<B: Backend + Clone> Chat<B> {
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
+            let colours = app.palette();
             app.transcript
-                .block(resume::transcript_tail(&log, &deps.cwd, &scanner));
+                .block(resume::transcript_tail(&log, &deps.cwd, &scanner, &colours));
             launch_notes(&mut app);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
                 app.transcript.note(&scanner.redact(&line).text);

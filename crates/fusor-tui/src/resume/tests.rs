@@ -99,7 +99,15 @@ async fn a_replayed_session_looks_like_a_live_one() {
     let screen = c.committed();
     let id = c.quit().await.id;
     let log = e.store.read_log(&id).unwrap();
-    assert_eq!(transcript_tail(&log, &e.root, &Scanner::empty()), live);
+    assert_eq!(
+        transcript_tail(
+            &log,
+            &e.root,
+            &Scanner::empty(),
+            &crate::palette::Palette::default()
+        ),
+        live
+    );
     assert_eq!(
         screen,
         [
@@ -109,7 +117,7 @@ async fn a_replayed_session_looks_like_a_live_one() {
             "",
             "  Read 2 files",
             "",
-            "● Both contain alpha.",
+            "● Both contain `alpha`.",
         ]
     );
 }
@@ -185,7 +193,12 @@ fn replay_marks_numeric_secrets_in_logged_tool_inputs() {
             decision: Decision::Allow,
         },
     };
-    let rows = transcript_tail(&[record], Path::new("."), &scanner);
+    let rows = transcript_tail(
+        &[record],
+        Path::new("."),
+        &scanner,
+        &crate::palette::Palette::default(),
+    );
     assert!(
         rows.iter()
             .any(|r| r.text.contains("Bash([redacted: PIN])"))
@@ -247,7 +260,12 @@ async fn a_replay_cut_on_a_blank_marks_the_first_visible_answer_row() {
     );
     let id = one_exchange(&e, &answer).await;
     let log = e.store.read_log(&id).unwrap();
-    let rows = transcript_tail(&log, &e.root, &Scanner::empty());
+    let rows = transcript_tail(
+        &log,
+        &e.root,
+        &Scanner::empty(),
+        &crate::palette::Palette::default(),
+    );
     let mut expected = Transcript::default();
     expected.delta("**visible**\nmore\n");
     assert_eq!(rows[2..4], expected.take_pending());
@@ -925,7 +943,12 @@ fn with_logged_approval(name: &str, input: serde_json::Value, failed: bool) -> V
             });
         }
     }
-    transcript_tail(&log, Path::new("."), &Scanner::empty())
+    transcript_tail(
+        &log,
+        Path::new("."),
+        &Scanner::empty(),
+        &crate::palette::Palette::default(),
+    )
 }
 
 #[test]
@@ -972,7 +995,12 @@ fn an_older_log_is_labelled_by_the_persons_prompt() {
         .unwrap(),
     }];
     assert_eq!(first_prompt(&log), Some("read the notes"));
-    let rows = transcript_tail(&log, cwd, &Scanner::empty());
+    let rows = transcript_tail(
+        &log,
+        cwd,
+        &Scanner::empty(),
+        &crate::palette::Palette::default(),
+    );
     let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
     assert_eq!(prompts, [Row::new(Kind::User, "› read the notes")]);
 }
@@ -996,7 +1024,12 @@ fn only_the_first_user_message_of_an_unmarked_log_has_a_legacy_prefix() {
         },
     };
     let old = [record(1, None), record(2, None)];
-    let rows = transcript_tail(&old, Path::new("."), &Scanner::empty());
+    let rows = transcript_tail(
+        &old,
+        Path::new("."),
+        &Scanner::empty(),
+        &crate::palette::Palette::default(),
+    );
     let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
     assert_eq!(
         prompts,
@@ -1068,7 +1101,12 @@ fn only_blocks_with_a_logged_runtime_origin_are_hidden() {
             event: serde_json::from_value(event).unwrap(),
         }];
         assert_eq!(first_prompt(&log), Some(paste));
-        let rows = transcript_tail(&log, Path::new("."), &Scanner::empty());
+        let rows = transcript_tail(
+            &log,
+            Path::new("."),
+            &Scanner::empty(),
+            &crate::palette::Palette::default(),
+        );
         let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
         assert_eq!(prompts, [Row::new(Kind::User, format!("› {paste}"))]);
     }
@@ -1650,11 +1688,16 @@ async fn replay_shows_only_the_released_text_and_redacts_it_again() {
     let scanner = Scanner::empty();
     scanner.learn("TEST_SECRET", "orchard moonlight");
     let replay = |events| {
-        transcript_tail(&records(events), &e.root, &scanner)
-            .into_iter()
-            .map(|row| row.text)
-            .collect::<Vec<_>>()
-            .join("\n")
+        transcript_tail(
+            &records(events),
+            &e.root,
+            &scanner,
+            &crate::palette::Palette::default(),
+        )
+        .into_iter()
+        .map(|row| row.text)
+        .collect::<Vec<_>>()
+        .join("\n")
     };
     assert_eq!(replay(vec![draft.clone()]), "");
     let progress = logged_turn(&e, &id);

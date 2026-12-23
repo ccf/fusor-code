@@ -71,11 +71,12 @@ const WORKING_DOT: char = '⋅';
 
 pub(crate) const SPARK_STEP: Duration = Duration::from_millis(220);
 
-/// A pulse from the warm ramp up to the resting spark in the U, then back down.
+/// A pulse from sun yellow up to the resting spark in the U, then back down. It is never
+/// the orange that says Fusor needs the person.
 pub(crate) fn spark(elapsed: Duration) -> (char, Color) {
     let step = elapsed.as_millis() / SPARK_STEP.as_millis();
     match step % 4 {
-        0 => (WORKING_DOT, colour(ORANGE)),
+        0 => (WORKING_DOT, colour(AMBER)),
         2 => {
             let (row, col) = CORE;
             let star = ROWS[row].chars().nth(col).expect("the spark in the U");
@@ -479,7 +480,7 @@ mod tests {
 
     #[test]
     fn the_spark_cycles_through_four_steps() {
-        let dot = ('⋅', Color::Rgb(255, 154, 60));
+        let dot = ('⋅', Color::Rgb(255, 209, 102));
         let outline = ('✧', Color::Rgb(255, 209, 102));
         let star = ('✦', Color::Rgb(255, 243, 176));
         for (ms, expected) in [

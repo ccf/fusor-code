@@ -25,6 +25,7 @@ use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::models;
+use crate::palette::Palette;
 use crate::plan_prompt;
 use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
@@ -155,18 +156,25 @@ impl App {
         interrupt: Arc<TurnInterrupt>,
         history: History,
     ) -> Self {
+        let (enabled, true_colour, light) = (
+            banner::colour_enabled(),
+            banner::true_colour(),
+            banner::light_background(),
+        );
+        let spark = banner::spark(Duration::ZERO);
+        let colours = Palette::new(enabled, true_colour, light, spark.1);
         Self {
-            transcript: Transcript::default(),
-            tools: ToolRows::default(),
+            transcript: Transcript::new(colours),
+            tools: ToolRows::new(colours),
             editor: Editor::default(),
             files: Files::default(),
             notice: None,
             update_notice: None,
             busy: false,
-            spark: banner::spark(Duration::ZERO),
-            true_colour: banner::true_colour(),
-            colour_enabled: banner::colour_enabled(),
-            light_background: banner::light_background(),
+            spark,
+            true_colour,
+            colour_enabled: enabled,
+            light_background: light,
             steer,
             interrupt,
             interrupting: false,
@@ -662,7 +670,7 @@ impl App {
         self.approvals.unread() || self.pausing(now)
     }
 
-    fn pausing(&self, now: Instant) -> bool {
+    pub(crate) fn pausing(&self, now: Instant) -> bool {
         self.guard
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE)
     }
@@ -726,8 +734,9 @@ impl App {
             format!("in: {}", req.cwd.display()),
         ];
         // The lead's own request already closed its run in tool_started.
+        let colours = self.palette();
         self.transcript
-            .prompt_card(&card, crate::diff::for_request(&req));
+            .prompt_card(&card, crate::diff::for_request(&req, &colours));
     }
 
     /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
@@ -1255,6 +1264,17 @@ impl App {
         self.keys_back = self.keys_back.map(back);
     }
 
+    /// Draw as on another terminal, whatever this one is.
+    #[cfg(test)]
+    pub(crate) fn set_colours(&mut self, enabled: bool, true_colour: bool, light: bool) {
+        self.colour_enabled = enabled;
+        self.true_colour = true_colour;
+        self.light_background = light;
+        let colours = self.palette();
+        self.transcript = Transcript::new(colours);
+        self.tools = ToolRows::new(colours);
+    }
+
     /// As if the person had been away from the keys long enough for the bell.
     #[cfg(test)]
     pub(crate) fn away(&mut self) {
@@ -1337,6 +1357,13 @@ impl App {
             ]);
         }
         None
+    }
+
+    /// Whether the status line's state is a question the person has to answer.
+    pub(crate) fn asking(&self) -> bool {
+        self.approvals.current().is_some()
+            || self.quit_dialog.is_some()
+            || (self.end_choice.is_none() && self.plan_prompt.in_front())
     }
 
     pub fn shows_spark(&self) -> bool {

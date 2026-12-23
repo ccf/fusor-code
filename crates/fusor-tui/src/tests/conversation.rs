@@ -27,7 +27,7 @@ fn run(a: &mut App, name: &str, arg: &str, output: &str, failed: bool) {
 }
 
 #[test]
-fn prose_is_led_by_a_blue_mark_and_starts_at_column_two() {
+fn prose_is_led_by_a_plain_mark_and_starts_at_column_two() {
     let (mut a, _rx) = app(&env());
     a.true_colour = true;
     a.colour_enabled = true;
@@ -37,12 +37,12 @@ fn prose_is_led_by_a_blue_mark_and_starts_at_column_two() {
     let live = term.backend().buffer();
     let y = rows(live).iter().position(|l| l.contains("This")).unwrap() as u16;
     assert_eq!(rows(live)[usize::from(y)], "● This is bold");
-    assert_eq!(live[(0, y)].fg, Color::Rgb(59, 157, 255));
+    assert_eq!(live[(0, y)].fg, Color::Reset);
     a.on_live(delta("\nnext"));
     a.on_live(LiveEvent::BlockDone);
     let buf = screen(&take(&mut a, 80));
     assert_eq!(rows(&buf), ["● This is bold", "  next"]);
-    assert_eq!(buf[(0, 0)].fg, Color::Rgb(59, 157, 255));
+    assert_eq!(buf[(0, 0)].fg, Color::Reset);
     assert_eq!(buf[(2, 0)].fg, Color::Reset);
     assert!(buf[(10, 0)].modifier.contains(Modifier::BOLD));
 }
@@ -80,13 +80,13 @@ fn wrapped_prose_never_returns_to_column_zero() {
 }
 
 #[test]
-fn a_users_message_has_a_cyan_mark_and_bold_text() {
+fn a_users_message_has_a_blue_mark_and_bold_text() {
     let (mut a, _rx) = app(&env());
-    a.colour_enabled = true;
+    a.set_colours(true, true, false);
     a.transcript.user("First line\nmore");
     let buf = screen(&take(&mut a, 7));
     assert_eq!(rows(&buf), ["› First", "  line", "  more"]);
-    assert_eq!(buf[(0, 0)].fg, Color::Cyan);
+    assert_eq!(buf[(0, 0)].fg, a.palette().act.fg.unwrap());
     for pos in [(2, 0), (2, 1), (2, 2)] {
         assert_eq!(buf[pos].fg, Color::Reset);
         assert!(buf[pos].modifier.contains(Modifier::BOLD));
@@ -254,7 +254,12 @@ async fn between_lead_reads(show: impl FnOnce(&mut Chat<TestBackend>, &Env)) -> 
     let log = e.store.read_log(&id).unwrap();
     assert_eq!(
         live,
-        resume::transcript_tail(&log, &e.root, &Scanner::empty())
+        resume::transcript_tail(
+            &log,
+            &e.root,
+            &Scanner::empty(),
+            &crate::palette::Palette::default()
+        )
     );
     assert_eq!(live[2].text, "  Read 2 files");
     extra
@@ -352,7 +357,12 @@ async fn a_run_split_is_the_same_live_and_replayed() {
     let live = summaries(&c.recent);
     let id = c.quit().await.id;
     let log = e.store.read_log(&id).unwrap();
-    let replay = resume::transcript_tail(&log, &e.root, &Scanner::empty());
+    let replay = resume::transcript_tail(
+        &log,
+        &e.root,
+        &Scanner::empty(),
+        &crate::palette::Palette::default(),
+    );
     assert_eq!(live, summaries(&replay));
     assert_eq!(
         live,
@@ -403,7 +413,12 @@ async fn a_task_result_after_a_silent_turn_starts_a_new_run_on_replay() {
     let id = c.quit().await.id;
     let log = e.store.read_log(&id).unwrap();
     assert_eq!(
-        resume::transcript_tail(&log, &e.root, &Scanner::empty()),
+        resume::transcript_tail(
+            &log,
+            &e.root,
+            &Scanner::empty(),
+            &crate::palette::Palette::default()
+        ),
         live
     );
 }
@@ -738,7 +753,7 @@ fn blank_lines_inside_output_are_kept_as_part_of_the_block() {
     a.colour_enabled = true;
     let buf = screen(&take(&mut a, 80));
     let lines = rows(&buf);
-    assert_eq!(buf[(0, 6)].fg, Color::Yellow);
+    assert_eq!(buf[(0, 6)].fg, a.palette().need.fg.unwrap());
     assert_eq!(buf[(2, 6)].fg, Color::Reset);
     assert_eq!(buf[(2, 7)].fg, Color::Reset);
     assert_eq!(

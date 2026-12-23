@@ -12,7 +12,7 @@ use fusor_provider::models::same_model;
 use fusor_provider::pricing::{ModelPrice, PriceTable};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use rust_decimal::Decimal;
@@ -1344,14 +1344,6 @@ pub(crate) fn close_answered(app: &mut App) {
     }
 }
 
-fn cursor_style(colour: bool, true_colour: bool) -> Style {
-    match (colour, true_colour) {
-        (false, _) => Style::new(),
-        (true, true) => Style::new().fg(banner::colour(banner::BLUE)),
-        (true, false) => Style::new().fg(Color::Blue),
-    }
-}
-
 pub(crate) fn render(app: &App, frame: &mut Frame) {
     let (Some(ctl), Some(height)) = (&app.ctl, app.overlay_rows()) else {
         return;
@@ -1390,7 +1382,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
         return;
     }
-    let style = cursor_style(app.colour_enabled, app.true_colour);
+    let style = app.palette().act;
     if let Some(menu) = &app.menu {
         let lines = menu.lines((rect.width, rect.height), style);
         Paragraph::new(lines).render(rect, frame.buffer_mut());

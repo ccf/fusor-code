@@ -8,6 +8,7 @@ use similar::{ChangeTag, TextDiff};
 use unicode_width::UnicodeWidthStr;
 
 use crate::highlight::{Highlighter, Span};
+use crate::palette::Palette;
 use crate::transcript::{Kind, Row};
 
 /// The most diff lines shown before approving a change. Finished calls use the
@@ -129,7 +130,7 @@ pub fn for_call(
 /// The diff an approval prompt for a file-changing call shows, against the file as it is
 /// now, while the call waits; no rows for any other call. Over [`DIFF_CAP`] lines it is cut,
 /// and the rest counted.
-pub fn for_request(req: &fusor_agent::ApprovalRequest) -> Vec<Row> {
+pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Vec<Row> {
     let file = ["file_path", "path"]
         .iter()
         .find_map(|k| req.input.get(*k).and_then(Value::as_str))
@@ -144,7 +145,7 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest) -> Vec<Row> {
     let Some((path, lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
         return Vec::new();
     };
-    let (mut shown, rest) = rows(&path, &lines);
+    let (mut shown, rest) = rows(&path, &lines, c);
     if !rest.is_empty() {
         shown.push(Row::new(
             Kind::Output,
@@ -210,20 +211,20 @@ fn v4a(diff: &str) -> Vec<DiffLine> {
     out
 }
 
-fn rows(path: &str, lines: &[DiffLine]) -> (Vec<Row>, Vec<Row>) {
-    let mut shown = all_rows(path, lines);
+fn rows(path: &str, lines: &[DiffLine], c: &Palette) -> (Vec<Row>, Vec<Row>) {
+    let mut shown = all_rows(path, lines, c);
     let rest = shown.split_off(shown.len().min(DIFF_CAP));
     (shown, rest)
 }
 
 /// A line number when known, a `+` or `-` gutter, and code highlighted by file extension.
-pub fn all_rows(path: &str, lines: &[DiffLine]) -> Vec<Row> {
+pub fn all_rows(path: &str, lines: &[DiffLine], c: &Palette) -> Vec<Row> {
     let width = lines
         .iter()
         .filter_map(|l| l.new.or(l.old))
         .max()
         .map_or(0, |n| n.to_string().len());
-    let mut hl = Highlighter::for_path(path);
+    let mut hl = Highlighter::for_path(path, c.code);
     let dim = Style::new().add_modifier(Modifier::DIM);
     lines
         .iter()
@@ -285,7 +286,7 @@ mod tests {
         let input = json!({"file_path": "/r/x.txt", "old_string": "e\n", "new_string": "E\nE2\n"});
         let (path, lines) = for_call("Edit", &input, Some(before)).unwrap();
         assert_eq!(path, "/r/x.txt");
-        let (shown, rest) = rows(&path, &lines);
+        let (shown, rest) = rows(&path, &lines, &crate::palette::Palette::default());
         assert!(rest.is_empty());
         assert_eq!(
             texts(&shown),
@@ -304,7 +305,7 @@ mod tests {
         // Without the file, the strings alone, numbered from 1.
         let (_, lines) = for_call("Edit", &input, None).unwrap();
         assert_eq!(
-            texts(&rows("x.txt", &lines).0),
+            texts(&rows("x.txt", &lines, &crate::palette::Palette::default()).0),
             ["  └ 1 -e", "    1 +E", "    2 +E2"]
         );
     }
@@ -316,10 +317,14 @@ mod tests {
             json!({"file_path": "x.txt", "old_string": "old", "new_string": "let one = two;"});
         let (path, lines) = for_call("Edit", &input, Some(&before)).unwrap();
         let (app, _rx) = crate::tests::app(&crate::tests::env());
-        let drawn: Vec<String> = crate::render::row_lines(&all_rows(&path, &lines), 18, &app)
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let drawn: Vec<String> = crate::render::row_lines(
+            &all_rows(&path, &lines, &crate::palette::Palette::default()),
+            18,
+            &app,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
         assert_eq!(
             drawn[drawn.len() - 2..],
             ["    10 +let one =", "        two;"]
@@ -332,7 +337,7 @@ mod tests {
         let (_, lines) = for_call("Write", &input, None).unwrap();
         assert!(lines.iter().all(|l| l.change == Change::Added));
         assert_eq!(
-            texts(&rows("new.txt", &lines).0),
+            texts(&rows("new.txt", &lines, &crate::palette::Palette::default()).0),
             ["  └ 1 +one", "    2 +two"]
         );
     }
@@ -342,7 +347,7 @@ mod tests {
         let content: String = (0..250).map(|i| format!("{i}\n")).collect();
         let input = json!({"file_path": "big.txt", "content": content});
         let (_, lines) = for_call("Write", &input, None).unwrap();
-        let (shown, rest) = rows("big.txt", &lines);
+        let (shown, rest) = rows("big.txt", &lines, &crate::palette::Palette::default());
         assert_eq!((shown.len(), rest.len()), (DIFF_CAP, 50));
     }
 
@@ -352,14 +357,14 @@ mod tests {
         let (path, lines) = for_call("apply_patch", &create, None).unwrap();
         assert_eq!(path, "a.py");
         assert_eq!(
-            texts(&rows(&path, &lines).0),
+            texts(&rows(&path, &lines, &crate::palette::Palette::default()).0),
             ["  └ 1 +x = 1", "    2 +y = 2"]
         );
         let update =
             json!({"type": "update_file", "path": "a.py", "diff": "@@\n x = 1\n-y = 2\n+y = 3\n"});
         let (_, lines) = for_call("apply_patch", &update, Some("x = 1\ny = 2\n")).unwrap();
         assert_eq!(
-            texts(&rows("a.py", &lines).0),
+            texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
             ["  └  x = 1", "    -y = 2", "    +y = 3"]
         );
     }
@@ -369,10 +374,16 @@ mod tests {
         let create =
             json!({"type": "create_file", "path": "a.py", "diff": "+x = 1\n*** End of File\n"});
         let (_, lines) = for_call("apply_patch", &create, None).unwrap();
-        assert_eq!(texts(&rows("a.py", &lines).0), ["  └ 1 +x = 1"]);
+        assert_eq!(
+            texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
+            ["  └ 1 +x = 1"]
+        );
         let update = json!({"type": "update_file", "path": "a.py", "diff": "@@\n-y = 2\n+y = 3\n*** End of File\n"});
         let (_, lines) = for_call("apply_patch", &update, Some("y = 2\n")).unwrap();
-        assert_eq!(texts(&rows("a.py", &lines).0), ["  └ -y = 2", "    +y = 3"]);
+        assert_eq!(
+            texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
+            ["  └ -y = 2", "    +y = 3"]
+        );
     }
 
     /// An `Edit` written with `\n` against a CRLF file matches as the tool does, so the
@@ -383,7 +394,7 @@ mod tests {
         let input = json!({"file_path": "x.txt", "old_string": "b\n", "new_string": "B\n"});
         let (_, lines) = for_call("Edit", &input, Some(before)).unwrap();
         assert_eq!(
-            texts(&rows("x.txt", &lines).0),
+            texts(&rows("x.txt", &lines, &crate::palette::Palette::default()).0),
             ["  └ 1  a", "    2 -b", "    2 +B", "    3  c"]
         );
     }
@@ -418,7 +429,9 @@ mod tests {
             dir.path(),
         );
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(for_request(&req).len()));
+        std::thread::spawn(move || {
+            tx.send(for_request(&req, &crate::palette::Palette::default()).len())
+        });
         let n = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the preview blocked on a FIFO");
@@ -436,7 +449,7 @@ mod tests {
         );
         // An existing file too large to read is not shown as all additions.
         assert_eq!(
-            texts(&for_request(&req)),
+            texts(&for_request(&req, &crate::palette::Palette::default())),
             ["  └ big.txt: existing file too large to preview; it will be replaced"]
         );
     }

@@ -38,6 +38,16 @@ Entries are written for people who use Fusor or script against it.
   with a slash still do.
 - The session store moves to schema 9 when this version opens it. Fusor 0.8.0 and
   older refuse it from then on.
+- Chat text breaks between words instead of inside them, and the next row starts
+  under the first word. A wrapped line of a diff continues under its code.
+- Each colour in the chat has one meaning. Orange means Fusor needs you, and nothing
+  else is orange. Blue marks where you can act: keys, the prompt, the marked choice,
+  and commands and links. Labels such as `Lead:` are dim. The working spark, modes, headings
+  and the answer's dot no longer use those colours.
+- Code in answers and diffs uses your terminal's own text colour for ordinary code, and
+  colours that are readable on a light background when the terminal sets `COLORFGBG`
+  to say it has one. Without true colour, code has no colours. Code in a sentence keeps
+  its backticks.
 - An unknown slash command in chat now suggests the nearest name.
 - `deny` and `ask` rules such as `Skill(skill:deploy)` and `Skill(deploy:*)` now
   cover that skill, also when the lead uses it. They used to match nothing.

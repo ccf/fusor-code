@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use rust_decimal::Decimal;
 
+use crate::palette::Palette;
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
 
@@ -128,9 +129,14 @@ pub fn last_sidekick(records: &[LogRecord]) -> Option<LastSidekick> {
 /// The person's messages, the lead's answers and each tool call's row with its output are
 /// shown; the runtime's own messages (the environment block, instruction files, events)
 /// and a compaction's summary are not.
-pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> Vec<Row> {
-    let mut t = Transcript::default();
-    let mut tools = ToolRows::default();
+pub(crate) fn transcript_tail(
+    records: &[LogRecord],
+    cwd: &Path,
+    scanner: &Scanner,
+    colours: &Palette,
+) -> Vec<Row> {
+    let mut t = Transcript::new(*colours);
+    let mut tools = ToolRows::new(*colours);
     let mut draft = None;
     let legacy_first = legacy_first_user(records);
     for row in fusor_agent::classify_compactions(records) {
