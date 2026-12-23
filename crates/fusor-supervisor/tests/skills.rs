@@ -428,13 +428,17 @@ async fn a_query_is_not_offered_a_skill_that_needs_a_command() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_git_process_reads_every_skill_of_a_base() {
+async fn the_skills_of_a_base_are_read_together_within_their_limits() {
     let files = [
         (".claude/skills/a/SKILL.md", "A."),
         (".fusor/skills/b/SKILL.md", "B."),
         ("web/.claude/skills/c/SKILL.md", ""),
         ("web/.claude/skills/d/SKILL.md", "D\n\n"),
         ("docs/SKILL.md", "Not a skill."),
+        (
+            "web/.claude/skills/big/SKILL.md",
+            &"x".repeat(4 * 1024 * 1024 + 1),
+        ),
     ];
     let h = harness(&files, opts(&[])).await;
     let s = h.add_step("one").await;
@@ -456,9 +460,13 @@ async fn one_git_process_reads_every_skill_of_a_base() {
     for (file, text) in &files[1..4] {
         assert_eq!(read(file).unwrap(), *text);
     }
+    assert!(read(files[5].0).is_err());
     assert!(read(files[4].0).is_err());
     std::fs::rename(&away, repo.path()).unwrap();
     assert_eq!(read(files[4].0).unwrap(), "Not a skill.");
+    // One over the limit was not read with them, and a read of its own refuses it.
+    let big = work.join(files[5].0);
+    assert!(fs.read_bounded(&big, 4 * 1024 * 1024).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

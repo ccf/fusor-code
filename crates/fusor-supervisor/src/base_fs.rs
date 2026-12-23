@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use fusor_config::{MAX_INSTRUCTION_BYTES, ReadFs, StdFs};
+use fusor_config::{MAX_INSTRUCTION_BYTES, NotBounded, ReadFs, StdFs};
 use fusor_git::{GitError, HarnessRepo};
 use fusor_protocol::task::GitSha;
 
@@ -21,6 +21,9 @@ pub struct BaseTreeFs {
     /// The declarations of its skills, by path, once one of them was read.
     skills: OnceLock<BTreeMap<PathBuf, Vec<u8>>>,
 }
+
+/// The most bytes of skills that are read ahead and kept.
+const SKILLS_AHEAD: u64 = 16 * 1024 * 1024;
 
 /// Whether `rel` is a `.claude/skills/<name>/SKILL.md` or a `.fusor` one, at any depth.
 fn is_skill(rel: &Path) -> bool {
@@ -58,15 +61,21 @@ impl BaseTreeFs {
         })
     }
 
-    /// One Git process reads all the skills, since a task looks at the header of each. If
-    /// that fails, or for one over the size limit, a read of its own says why.
+    /// Two Git processes read all the skills, since a task looks at the header of each: one
+    /// for the sizes, one for those that fit. Any other has a read of its own.
     fn read_skills(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         let found = self.files.iter().filter(|(p, _)| is_skill(p));
         let (paths, shas): (Vec<_>, Vec<_>) = found.unzip();
+        let sizes = self.harness.blob_sizes(&shas).unwrap_or_default();
+        let mut left = SKILLS_AHEAD;
+        let fits = paths.into_iter().zip(shas).zip(sizes).filter(|(_, size)| {
+            let fits = *size <= (MAX_INSTRUCTION_BYTES as u64).min(left);
+            left -= if fits { *size } else { 0 };
+            fits
+        });
+        let (paths, shas): (Vec<_>, Vec<_>) = fits.map(|(file, _)| file).unzip();
         let blobs = self.harness.read_blobs(&shas).unwrap_or_default();
-        let read = paths.into_iter().cloned().zip(blobs);
-        read.filter(|(_, b)| b.len() <= MAX_INSTRUCTION_BYTES)
-            .collect()
+        paths.into_iter().cloned().zip(blobs).collect()
     }
 
     /// `p` as a tree path, if it lies under `work`: `..` and `.` are resolved lexically, and
@@ -111,6 +120,21 @@ impl ReadFs for BaseTreeFs {
             return Ok(bytes.clone());
         }
         self.harness.read_blob(sha).map_err(io::Error::other)
+    }
+
+    /// Checks the size before Git writes the file out.
+    fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> {
+        let sha = self.rel(p).and_then(|rel| self.files.get(&rel));
+        let sha = sha.ok_or_else(|| not_found(p))?;
+        let known = self.skills.get().and_then(|s| s.get(&self.rel(p)?));
+        let size = match known {
+            Some(bytes) => bytes.len() as u64,
+            None => self.harness.blob_size(sha).map_err(io::Error::other)?,
+        };
+        if size > cap {
+            return Err(io::Error::other(NotBounded::TooLarge(cap)));
+        }
+        self.read(p)
     }
 
     fn exists(&self, p: &Path) -> bool {

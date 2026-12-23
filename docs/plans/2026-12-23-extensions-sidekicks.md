@@ -42,7 +42,7 @@ hooks come later.
 - The files are read as they are when an attempt starts. One that is new since the
   session looked in its folder waits for a refresh or a new session, as for the lead.
   A task that restarts while a session is being resumed sees the files of that moment.
-- One Git process reads all the skills of a base.
+- Two Git processes read all the skills of a base: their sizes, then those that fit.
 - Reading a personal or managed file for its owner's skill is not a read outside the
   task directory. `Read` rules and secret names still apply.
 - The approval of a project's shell command is by content under the live project's
@@ -93,6 +93,6 @@ hooks come later.
   `a_restarted_task_says_which_skill_is_gone`,
   `a_resume_keeps_the_prefix_whatever_became_of_the_skills`,
   `a_query_is_not_offered_a_skill_that_needs_a_command`,
-  `one_git_process_reads_every_skill_of_a_base`.
+  `the_skills_of_a_base_are_read_together_within_their_limits`.
 - Terminal: `a_sidekick_loads_the_skill_its_brief_names`, the whole path from the files
   to the requests of two tasks.

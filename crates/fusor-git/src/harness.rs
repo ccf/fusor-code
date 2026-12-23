@@ -895,7 +895,33 @@ impl HarnessRepo {
         Ok(self.git.run(&args, None)?.stdout)
     }
 
-    /// The contents of `shas`, in their order, from one process (`cat-file --batch`).
+    /// The sizes in bytes of the blobs `shas`, in their order, from one process and without
+    /// reading them (`cat-file --batch-check`).
+    pub fn blob_sizes(&self, shas: &[&GitSha]) -> Result<Vec<u64>, GitError> {
+        let mut names = String::new();
+        for sha in shas {
+            names.push_str(sha.as_str());
+            names.push('\n');
+        }
+        let args = ["cat-file", "--batch-check"].map(OsStr::new);
+        let out = self.git.run(&args, Some(names.as_bytes()))?.stdout;
+        let text = String::from_utf8_lossy(&out);
+        let mut lines = text.lines();
+        let sizes = shas.iter().map(|sha| {
+            // `<sha> blob <size>`
+            let line = lines.next().unwrap_or_default();
+            line.strip_prefix(sha.as_str())
+                .and_then(|l| l.strip_prefix(" blob ")?.parse().ok())
+                .ok_or_else(|| GitError::Output {
+                    argv: vec!["cat-file --batch-check".into()],
+                    detail: format!("no blob {}", sha.as_str()),
+                })
+        });
+        sizes.collect()
+    }
+
+    /// The contents of `shas`, in their order, from one process (`cat-file --batch`). It holds
+    /// them all in memory, so check [`Self::blob_sizes`] first.
     pub fn read_blobs(&self, shas: &[&GitSha]) -> Result<Vec<Vec<u8>>, GitError> {
         let mut names = String::new();
         for sha in shas {
