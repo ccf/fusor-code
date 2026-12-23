@@ -80,7 +80,10 @@ pub(crate) fn expand(
     root: &Path,
 ) -> Result<String, String> {
     if template.lines().any(has_shell_substitution) {
-        return Err("shell substitution is unavailable in skills".into());
+        return Err(
+            "shell substitution is unavailable in skills and commands, it is not supported yet"
+                .into(),
+        );
     }
     if arguments.chars().nth(MAX_INSTRUCTION_CHARS).is_some() {
         return Err("skill arguments exceed the instruction size limit".into());

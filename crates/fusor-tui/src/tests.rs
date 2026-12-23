@@ -188,6 +188,7 @@ pub(crate) fn launch(
         banner: None,
         fresh_screen: false,
         first_run: Default::default(),
+        switch_extension: Arc::new(|_, _| Ok(())),
     }
 }
 
@@ -1655,6 +1656,7 @@ fn returning_messages_to_the_editor_keeps_pasted_whitespace() {
         texts: vec!["refused".into()],
         reason: "busy".into(),
         waiting: false,
+        more: false,
     });
     assert_eq!(a.editor.message(), "refused\ndraft  ");
 }

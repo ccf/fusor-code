@@ -36,9 +36,10 @@ Some tasks need a [background service][workflow] to stay up while the next comma
 ### Extensions
 
 Reuse [skills, commands, subagents, plugins and hooks][extensions] in Claude Code
-format. Connect local MCP servers first, then remote ones. Give the lead a short
-index and trim it for each sidekick's task. Load instructions, skill bodies and
-tool definitions on demand.
+format. [Skills and commands](setup.md#lead-skills) work for you and the lead, except
+those that run shell substitutions, which come next. Connect local MCP servers
+first, then remote ones. Give the lead a short index and trim it for each
+sidekick's task. Load instructions, skill bodies and tool definitions on demand.
 
 ### Choosing models
 

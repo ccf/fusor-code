@@ -1,7 +1,7 @@
 //! Use the same read checks for headers in a launch and in an offline report.
 
 use super::*;
-use fusor_config::skills::SkillCatalog;
+use fusor_config::skills::{Kind, SkillCatalog};
 use fusor_policy::{Policy, ToolCall, evaluate};
 use fusor_protocol::Decision;
 
@@ -39,10 +39,15 @@ pub(super) fn report(
     scanner: &Scanner,
     lines: &mut String,
 ) {
-    let count = catalog.all().count();
-    if count > 0 || !catalog.diagnostics().is_empty() {
-        let noun = if count == 1 { "skill" } else { "skills" };
-        lines.push_str(&format!("\nFound {count} {noun}."));
+    let count = |kind| catalog.all().filter(|s| s.kind == kind).count();
+    let (skills, commands) = (count(Kind::Skill), count(Kind::Command));
+    if skills + commands > 0 || !catalog.diagnostics().is_empty() {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        lines.push_str(&format!("\nFound {skills} skill{}", plural(skills)));
+        if commands > 0 {
+            lines.push_str(&format!(" and {commands} command{}", plural(commands)));
+        }
+        lines.push('.');
     }
     for (source, reason) in catalog.diagnostics() {
         let line = format!("{} — {reason}", source.display());

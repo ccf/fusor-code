@@ -80,11 +80,13 @@ pub enum LiveEvent {
     Resumed,
     /// The person's messages were refused before they reached the session, with why (a
     /// known secret, say): the model never sees them. `waiting`: the session still waits
-    /// for the person, as nothing else resumed it.
+    /// for the person, as nothing else resumed it. `more`: another of their messages from
+    /// the same batch goes on to the model, so [`LiveEvent::HumanSent`] follows.
     Refused {
         texts: Vec<String>,
         reason: String,
         waiting: bool,
+        more: bool,
     },
     /// The session started summarizing its history.
     CompactionStarted { reason: CompactionReason },

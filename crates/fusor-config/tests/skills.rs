@@ -6,7 +6,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fusor_config::skills::SkillCatalog;
+use fusor_config::skills::{Kind, SkillCatalog, State};
 use fusor_config::{ConfigPaths, Scope, StdFs, TrustState, load_settings};
 use tempfile::TempDir;
 
@@ -47,6 +47,18 @@ impl Tree {
 
     fn skill(&self, scope: &str, name: &str, text: &str) -> PathBuf {
         self.write(&format!("{scope}/skills/{name}/SKILL.md"), text)
+    }
+
+    fn command(&self, scope: &str, path: &str, text: &str) -> PathBuf {
+        self.write(&format!("{scope}/commands/{path}.md"), text)
+    }
+
+    /// What became of the definition in this file.
+    fn state(&self, c: &SkillCatalog, source: &Path) -> State {
+        let mut found = c.listing().into_iter().filter(|l| l.source == source);
+        let state = found.next().unwrap().state;
+        assert!(found.next().is_none());
+        state
     }
 
     fn catalog(&self, trust: TrustState) -> SkillCatalog {
@@ -604,4 +616,241 @@ fn an_outside_touch_leaves_the_subtree_and_a_dangling_winner_reserves_its_name()
     assert_eq!(names(&c), ["personal"]);
     c.touch(&t.fs, Path::new("src/app.rs"));
     assert_eq!(names(&c), ["nested", "personal"]);
+}
+
+#[test]
+fn command_files_are_named_by_their_folders_and_read_like_skills() {
+    let t = Tree::new();
+    t.command(
+        "cc",
+        "review/links",
+        "---\nname: other\npaths: src/**\ndescription: Check links.\nargument-hint: '[page]'\narguments: page\ndisallowed-tools: Bash\n---\nCheck $page.",
+    );
+    t.command("user", "plan.review", "\nReview the plan.\nMore.");
+    t.command("repo/.fusor", "ship", "Ship it.");
+    t.command(
+        "repo/.claude",
+        "manual",
+        "---\ndisable-model-invocation: true\n---\nOnly me.",
+    );
+    t.write("repo/.claude/commands/notes.txt", "not a command");
+    t.write("repo/.claude/commands/.hidden/x.md", "not a command");
+    let c = t.launch();
+    assert_eq!(names(&c), ["plan.review", "review:links", "ship"]);
+    let links = c.get("review:links").unwrap();
+    assert_eq!(links.kind, Kind::Command);
+    assert_eq!(links.scope, Scope::User);
+    assert_eq!(links.description, "Check links.");
+    assert_eq!(links.argument_hint.as_deref(), Some("[page]"));
+    assert_eq!(links.arguments, ["page"]);
+    assert_eq!(links.disallowed_tools, ["Bash"]);
+    assert_eq!(links.body(&t.fs).unwrap(), "Check $page.");
+    assert!(links.support_path(&t.fs, Path::new("other.md")).is_err());
+    assert_eq!(
+        c.get("plan.review").unwrap().description,
+        "Review the plan."
+    );
+    let notes: Vec<_> = c
+        .diagnostics()
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "ignored name, a command is named after its file",
+            "ignored paths, a command applies everywhere",
+        ]
+    );
+    // Untrusted, only the personal ones are read.
+    assert_eq!(
+        names(&t.catalog(TrustState::Untrusted)),
+        ["plan.review", "review:links"]
+    );
+}
+
+#[test]
+fn skills_and_commands_share_one_precedence() {
+    let t = Tree::new();
+    // Personal before project, whatever the kind.
+    let personal = t.command("cc", "one", "Personal.");
+    let project = t.skill("repo/.fusor", "one", "Project.");
+    // At one scope Fusor's folder first, then a skill before a command.
+    let fusor = t.command("repo/.fusor", "two", "Fusor.");
+    t.skill("repo/.claude", "two", "Claude.");
+    let skill = t.skill("repo/.claude", "three", "Skill.");
+    let command = t.command("repo/.claude", "three", "Command.");
+    // A broken winner keeps its place.
+    let broken = t.command("user", "four", "---\npaths\n---\nBody.");
+    t.skill("repo/.claude", "four", "Lower.");
+    let c = t.launch();
+    assert_eq!(names(&c), ["one", "three", "two"]);
+    for (name, source) in [("one", &personal), ("two", &fusor), ("three", &skill)] {
+        assert_eq!(&c.get(name).unwrap().source, source);
+        assert_eq!(t.state(&c, source), State::On);
+    }
+    assert_eq!(t.state(&c, &project), State::Overridden(personal));
+    assert_eq!(t.state(&c, &command), State::Overridden(skill));
+    assert!(matches!(t.state(&c, &broken), State::Skipped(why) if why.contains("YAML")));
+    assert!(
+        c.typed("four")
+            .unwrap()
+            .is_err_and(|why| why.contains("YAML"))
+    );
+}
+
+#[test]
+fn a_built_in_name_wins_and_the_listing_says_so() {
+    let t = Tree::new();
+    let skill = t.skill("cc", "effort", "Mine.");
+    let command = t.command("cc", "help", "Mine.");
+    t.command("cc", "team/help", "Fine.");
+    let c = t.launch();
+    assert_eq!(names(&c), ["team:help"]);
+    for (source, name) in [(&skill, "effort"), (&command, "help")] {
+        let State::Skipped(why) = t.state(&c, source) else {
+            panic!("expected a skip")
+        };
+        assert!(
+            why.contains(&format!("/{name} is a built-in command")),
+            "{why}"
+        );
+        assert!(
+            c.listing()
+                .iter()
+                .any(|l| l.source == *source && l.name == name)
+        );
+        assert!(c.typed(name).is_none());
+    }
+}
+
+#[test]
+fn command_files_stay_in_their_folder_and_only_at_the_project_root() {
+    let t = Tree::new();
+    t.command("repo/.claude", "good", "Good.");
+    t.command("repo/src/.claude", "nested", "Not read.");
+    t.command("repo/.claude", "bad name", "Not read.");
+    t.command("repo/.claude", "a/b/c/d/e/f/g/h/deep", "Not read.");
+    let outside = t.write("elsewhere/private.md", "Private.");
+    let dir = t.paths.project_root.join(".claude/commands");
+    symlink(&outside, dir.join("escape.md")).unwrap();
+    symlink(outside.parent().unwrap(), dir.join("folder")).unwrap();
+    symlink("good.md", dir.join("alias.md")).unwrap();
+    let mut c = t.launch();
+    c.touch(&t.fs, Path::new("src/lib.rs"));
+    assert_eq!(names(&c), ["alias", "good"]);
+    assert_eq!(c.get("alias").unwrap().body(&t.fs).unwrap(), "Good.");
+    let why = |file: &str| match t.state(&c, &dir.join(file)) {
+        State::Skipped(why) => why,
+        other => panic!("{file}: {other:?}"),
+    };
+    assert!(why("escape.md").contains("outside the commands directory"));
+    assert!(why("folder").contains("linked folders"));
+    assert!(why("bad name.md").contains("invalid command name"));
+    assert!(why("a/b/c/d/e/f/g/h").contains("too many folders"));
+    assert!(
+        c.listing()
+            .iter()
+            .all(|l| l.skill.is_none_or(|s| s.description != "Private."))
+    );
+}
+
+#[test]
+fn a_person_can_name_what_the_lead_cannot_see_but_not_what_is_the_leads_alone() {
+    let t = Tree::new();
+    t.skill(
+        "repo/.claude",
+        "manual",
+        "---\ndisable-model-invocation: true\n---\nMine.",
+    );
+    t.skill(
+        "repo/.claude",
+        "hidden",
+        "---\nuser-invocable: false\n---\nThe lead's.",
+    );
+    t.skill("repo/.claude", "scoped", "---\npaths: src/**\n---\nScoped.");
+    let nested = t.skill("repo/web/.claude", "nested", "Nested.");
+    let mut c = t.launch();
+    assert_eq!(names(&c), ["hidden"]);
+    let typable = |c: &SkillCatalog| c.typable().map(|s| s.name.clone()).collect::<Vec<_>>();
+    assert_eq!(typable(&c), ["manual", "scoped"]);
+    assert!(
+        c.typed("hidden")
+            .unwrap()
+            .is_err_and(|why| why.contains("only the lead"))
+    );
+    assert!(c.typed("unknown").is_none());
+    // The lead reads a file elsewhere. The project's names still work for the person.
+    c.touch(&t.fs, Path::new("web/index.html"));
+    assert!(typable(&c).contains(&"nested".into()));
+    c.touch(&t.fs, &t.paths.home.join("notes"));
+    assert!(names(&c).is_empty());
+    assert_eq!(typable(&c), ["manual", "scoped"]);
+    assert_eq!(t.state(&c, &nested), State::Elsewhere);
+}
+
+#[test]
+fn a_switch_is_taken_up_without_admitting_new_files() {
+    let t = Tree::new();
+    let one = t.command("cc", "one", "One.");
+    t.skill("repo/.claude", "one", "Project.");
+    t.skill("cc", "two", "Two.");
+    let mut c = t.launch();
+    t.command("cc", "new", "New.");
+    t.write(
+        "user/settings.json",
+        r#"{"skills":{"one":{"enabled":false}}}"#,
+    );
+    c.apply_switches(&t.fs);
+    assert_eq!(names(&c), ["two"]);
+    assert_eq!(t.state(&c, &one), State::Off);
+    assert!(
+        c.typed("one")
+            .unwrap()
+            .is_err_and(|why| why.contains("turned off"))
+    );
+    t.write(
+        "user/settings.json",
+        r#"{"skills":{"one":{"enabled":true}}}"#,
+    );
+    c.apply_switches(&t.fs);
+    assert_eq!(names(&c), ["one", "two"]);
+    assert_eq!(c.get("one").unwrap().source, one);
+    c.refresh(&t.fs);
+    assert_eq!(names(&c), ["new", "one", "two"]);
+}
+
+#[test]
+fn a_resume_names_what_was_added_since_until_a_refresh() {
+    let t = Tree::new();
+    t.command("cc", "old", "Old.");
+    let pins = t.launch().pins();
+    t.command("cc", "fresh", "Fresh.");
+    let mut c = t.launch();
+    c.restore_pins(&t.fs, &[], &pins);
+    let why = c.typed("fresh").unwrap().err().unwrap();
+    assert!(why.contains("added after this session started"), "{why}");
+    assert!(c.get("fresh").is_none() && c.typable().all(|s| s.name == "old"));
+    assert!(c.typed("other").is_none());
+    c.refresh(&t.fs);
+    assert!(c.typed("fresh").unwrap().is_ok());
+}
+
+#[test]
+fn a_resume_keeps_a_commands_place_and_name() {
+    let t = Tree::new();
+    let source = t.command("cc", "review/links", "Check links.");
+    let project = t.command("repo/.claude", "review/links", "Project.");
+    let c = t.launch();
+    let pins = serde_json::to_vec(&c.pins()).unwrap();
+    let pins: Vec<(PathBuf, fusor_config::skills::SkillPin)> =
+        serde_json::from_slice(&pins).unwrap();
+    let mut same = t.launch();
+    same.restore_pins(&t.fs, &[], &pins);
+    assert_eq!(same.get("review:links").unwrap().source, source);
+    fs::remove_file(&source).unwrap();
+    let mut gone = t.launch();
+    gone.restore_pins(&t.fs, &[], &pins);
+    assert!(gone.get("review:links").is_none());
+    assert_eq!(t.state(&gone, &project), State::Overridden(source));
 }

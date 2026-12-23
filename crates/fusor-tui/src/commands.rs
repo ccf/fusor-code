@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fusor_agent::critic::{CriticRefused, CriticSwitch};
+use fusor_agent::extensions::{Extensions, Typable, View, typed_command};
 use fusor_agent::{AccessSwitch, EffortSwitch, ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::critic::Depth;
@@ -19,7 +20,9 @@ use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::app::App;
 use crate::effort::{self, use_effort};
-use crate::models::{Board, CriticChange, Focus, Menu, PICKER_FLOOR, Role, RoleChanges, Warning};
+use crate::models::{
+    Board, CriticChange, Focus, Menu, PICKER_FLOOR, Role, RoleChanges, Warning, shorten,
+};
 use crate::resume::LastSidekick;
 use crate::sidekick::{Made, SidekickTo, keep_sidekick, use_no_sidekick, use_sidekick};
 use crate::status::SANDBOX;
@@ -79,6 +82,9 @@ pub struct Controls {
     /// Whether the session compacts at a threshold when the model's window is known.
     pub auto_compact: bool,
     pub trust: String,
+    /// The session's skills and commands.
+    pub extensions: Option<Extensions>,
+    pub switch_extension: crate::SwitchExtension,
 }
 
 impl Controls {
@@ -151,7 +157,7 @@ pub(crate) fn change_time(lead: &ModelRef, model: &ModelRef) -> &'static str {
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
-pub const COMMANDS: [(&str, &str); 14] = [
+pub const COMMANDS: [(&str, &str); 15] = [
     ("/help", "list the commands"),
     (
         "/model",
@@ -178,6 +184,10 @@ pub const COMMANDS: [(&str, &str); 14] = [
     ),
     ("/sidekick", "bring back the ChatGPT plan prompt"),
     ("/land", "list the landings, and why any is held"),
+    (
+        "/extensions",
+        "see your skills and commands, turn them on or off, or look for new ones",
+    ),
     ("/clear", "end this session and start a new one"),
     ("/resume", "end this session and pick one to continue"),
     ("/compact", "not available in this build"),
@@ -214,11 +224,77 @@ pub fn popup(app: &App) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+fn view(app: &App) -> Option<Arc<View>> {
+    Some(app.ctl.as_ref()?.extensions.as_ref()?.view())
+}
+
+/// The skills and commands whose names start with what is typed: the first `most`, and the
+/// count of all.
+pub fn popup_extensions(app: &App, most: usize) -> (Vec<Typable>, usize) {
+    let text = app.editor.text();
+    let (Some(typed), Some(view)) = (text.strip_prefix('/'), view(app)) else {
+        return (Vec::new(), 0);
+    };
+    if typed.contains(char::is_whitespace) {
+        return (Vec::new(), 0);
+    }
+    let found = || view.typable.iter().filter(|t| t.name.starts_with(typed));
+    (found().take(most).cloned().collect(), found().count())
+}
+
+/// Whether `line` names a skill or command that the person can run.
+pub fn runs_extension(app: &App, line: &str) -> bool {
+    let Some((name, _)) = typed_command(line) else {
+        return false;
+    };
+    // The catalog holds none with a built-in command's name.
+    view(app).is_some_and(|v| v.typable.iter().any(|t| t.name == name))
+}
+
+/// Why a line that is no command does nothing, with the nearest name.
+fn unknown(app: &App, name: &str) -> String {
+    let typed = name.trim_start_matches('/');
+    let shared = app.ctl.as_ref().and_then(|c| c.extensions.as_ref());
+    if let Some(why) = shared.and_then(|s| s.why_not(typed)) {
+        return format!("{name} did not run: {why}. Nothing was sent");
+    }
+    let near = typed_command(name).and_then(|(typed, _)| {
+        let view = view(app);
+        let own = view.iter().flat_map(|v| &v.typable).map(|t| t.name.clone());
+        let known = listed(app).map(|(n, _)| n[1..].to_owned()).chain(own);
+        let near = known.map(|n| (distance(typed, &n), n));
+        let most = if typed.len() < 5 { 1 } else { 2 };
+        near.filter(|(d, _)| *d <= most).min_by_key(|(d, _)| *d)
+    });
+    let hint = near.map_or_else(String::new, |(_, n)| format!(" did you mean /{n}?"));
+    format!("unknown command {name};{hint} /help lists the commands. Nothing was sent")
+}
+
+/// The letters to add, drop or change to get from one name to the other.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (corner + usize::from(x != *y))
+                .min(above + 1)
+                .min(row[j] + 1);
+            corner = above;
+        }
+    }
+    row[b.len()]
+}
+
 /// Tab on a command name being typed: the one command it names with a space after it, or as
 /// far as the names it may be agree. `None` when that adds nothing.
 pub fn complete(app: &App) -> Option<String> {
-    let names: Vec<&str> = popup(app).into_iter().map(|(n, _)| n).collect();
-    let first = *names.first()?;
+    let own = popup(app).into_iter().map(|(n, _)| n.to_owned());
+    let more = popup_extensions(app, usize::MAX).0;
+    let more = more.into_iter().map(|t| format!("/{}", t.name));
+    let names: Vec<String> = own.chain(more).collect();
+    let first = names.first()?;
     if names.len() == 1 {
         return Some(format!("{first} "));
     }
@@ -254,6 +330,7 @@ pub fn run(app: &mut App, line: &str) {
         "/status" => status(app),
         "/sidekick" if has_plan_hooks(app) => crate::plan_prompt::bring_back(app),
         "/land" => land(app),
+        "/extensions" => extensions(app),
         "/clear" => clear(app),
         "/resume" => resume(app),
         "/compact" => app.transcript.aside_note(
@@ -265,9 +342,7 @@ pub fn run(app: &mut App, line: &str) {
              settings that turn it on (sandbox.enabled: true) are refused at launch",
         ),
         _ => {
-            app.notice = Some(format!(
-                "unknown command {name}; /help lists the commands. Nothing was sent"
-            ));
+            app.notice = Some(unknown(app, name));
         }
     }
 }
@@ -276,9 +351,24 @@ fn notes(app: &mut App, lines: &[String]) {
     app.transcript.aside_note(&lines.join("\n"));
 }
 
+const HELP_ROWS: usize = 40;
+const HELP_WIDTH: usize = 120;
+
 fn help(app: &mut App) {
     let mut lines = vec!["commands:".to_owned()];
     lines.extend(listed(app).map(|(name, what)| format!("  {name:<13} {what}")));
+    if let Some(view) = view(app).filter(|v| !v.typable.is_empty()) {
+        lines.push("skills and commands:".to_owned());
+        for t in view.typable.iter().take(HELP_ROWS) {
+            let name = format!("/{}", t.name);
+            let hint = t.hint.iter().map(|h| format!(" {h}")).collect::<String>();
+            let row = format!("  {name:<13}{hint} {}", t.description);
+            lines.push(shorten(&row, HELP_WIDTH));
+        }
+        if let Some(more) = view.typable.len().checked_sub(HELP_ROWS).filter(|n| *n > 0) {
+            lines.push(format!("  {more} more: /extensions lists them all"));
+        }
+    }
     lines.push(
         "keys: Enter sends · Ctrl+J new line · Esc interrupts · Shift+Tab switches the mode · \
          Ctrl+O shows tool output"
@@ -399,6 +489,21 @@ fn model(app: &mut App, arg: &str) {
             ..Picks::default()
         },
     );
+}
+
+fn extensions(app: &mut App) {
+    if app.ctl.as_ref().is_none_or(|c| c.extensions.is_none()) {
+        return no_session(app);
+    }
+    if over(app) {
+        return;
+    }
+    if app.rows < PICKER_FLOOR {
+        return app.note_menu_floor(crate::extensions::ELSEWHERE);
+    }
+    app.plan_prompt.leave_front();
+    app.extensions = Some(crate::extensions::Screen::default());
+    app.wait_out_enter();
 }
 
 /// Opens the model screen on this column or the scale, or says what to type in a window too

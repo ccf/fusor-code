@@ -381,6 +381,7 @@ async fn chat(
     // Keep it through the exit summary so it can report what remains held.
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
+    let personal = policy.fusor_dir.clone();
     launch.first_run.notes.push(launch.role_lines);
     let tui = TuiLaunch {
         deps: launch.deps,
@@ -426,6 +427,9 @@ async fn chat(
             recoverable: launch.recoverable,
         }),
         first_run: launch.first_run,
+        switch_extension: std::sync::Arc::new(move |name, on| {
+            crate::defaults::switch_extension(&personal, name, on)
+        }),
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
     *key_before = end.key_chosen;

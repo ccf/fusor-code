@@ -126,24 +126,39 @@ description: Draft release notes for a given day.
 Draft notes for $0. Group changes by who will notice them.
 ```
 
-The directory supplies a missing name and the first nonblank line supplies
-a missing description. Managed skills take priority, followed by personal
-skills, then project skills. Within a project the nearest applicable
-directory wins. At the same level, Fusor's directory wins. Use
-`fusor config` to see sources and reasons for skipped definitions.
-Set `"skills": {"release": {"enabled": false}}` in your personal
-`~/.fusor/settings.json` to disable a name.
+In chat, type `/release Friday` to run it yourself. The directory supplies
+a missing name and the first nonblank line supplies a missing description.
+
+A command is a single Markdown file in a `commands` folder beside `skills`.
+Folders become part of its name, so `.claude/commands/review/links.md` is
+`/review:links`. It takes the same header fields except `name` and `paths`,
+and the lead can use it like a skill. Add `disable-model-invocation: true` to
+keep one for yourself, or `user-invocable: false` to leave it to the lead.
+
+Managed skills take priority, followed by personal ones, then the project's.
+Within a project the nearest applicable directory wins. At the same level,
+Fusor's directory wins, then a skill over a command. Fusor reads project
+commands only at the project root. A built-in command such as `/model`
+always wins, and Fusor reports a skill that has its name.
+
+Type `/` to see the commands you can run and press <kbd>Tab</kbd> to complete
+one. `/extensions` lists skills and commands by source and shows what is on,
+overridden or skipped, and why. There, <kbd>Space</kbd> turns one off or on
+for you, and `r` looks for new and changed files. The switch is saved as
+`"skills": {"release": {"enabled": false}}` in `~/.fusor/settings.json`.
+`fusor config` shows the same sources outside a chat.
 
 The lead sees a short listing at launch. It can search for omitted names,
 load a skill and read supporting files inside the skill directory. Fusor
-discovers nested skills when the lead reads or edits files there. Start a
-new session to pick up a new installation in an already scanned directory.
+discovers nested skills when the lead reads or edits files there.
 
 Extension instructions guide the model like `CLAUDE.md`. Your request and
-permission rules still apply. Each `Skill` call needs permission. File
-reads also follow `Read` rules. An active skill can further restrict tools
-for the rest of the request. Shell substitutions, hooks and direct slash
-commands in chat are unavailable in this release.
+permission rules still apply. Fusor asks before you or the lead use one,
+unless a rule allows `Skill`. File reads also follow `Read` rules. An active
+skill can further restrict tools for the rest of the request. One you type
+while the lead works waits its turn, and if it cannot run it comes back to the
+input line with the reason. Shell substitutions and hooks are unavailable in
+this release, so a skill or command that needs one does not run.
 
 ## Signing in with ChatGPT
 

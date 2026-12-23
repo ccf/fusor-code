@@ -54,7 +54,7 @@ pub(super) fn report(
 
     let catalog = launch::discover_skills(launch, settings, trust, policy, overlay);
     doc["skills"] = catalog.all().map(|s| json!({
-        "name":s.name, "description":s.description, "source":s.source.to_string_lossy(),
+        "kind":s.kind.name(), "name":s.name, "description":s.description, "source":s.source.to_string_lossy(),
         "version":s.version, "model_invocable":s.model_invocable, "user_invocable":s.user_invocable,
         "license":s.license, "compatibility":s.compatibility, "metadata":s.metadata,
     })).collect();
@@ -86,7 +86,12 @@ pub(super) fn print(doc: &Value) {
             ""
         };
         println!(
-            "Skill {}{visibility}  {}  {}",
+            "{} {}{visibility}  {}  {}",
+            if row["kind"] == "command" {
+                "Command"
+            } else {
+                "Skill"
+            },
             shown(&row["name"]),
             shown(&row["description"]),
             shown(&row["source"])
@@ -98,6 +103,13 @@ pub(super) fn print(doc: &Value) {
         }
     }
     for row in rows("skill_diagnostics") {
-        println!("Skill {}  {}", shown(&row["source"]), shown(&row["reason"]));
+        let source = row["source"].as_str().unwrap_or_default();
+        let command = source.contains("/commands") && !source.ends_with("/SKILL.md");
+        let kind = if command { "Command" } else { "Skill" };
+        println!(
+            "{kind} {}  {}",
+            shown(&row["source"]),
+            shown(&row["reason"])
+        );
     }
 }

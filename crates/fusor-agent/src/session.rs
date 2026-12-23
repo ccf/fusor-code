@@ -734,6 +734,10 @@ pub struct Session {
     events: Vec<LeadEvent>,
     /// File and skill instructions to send after all results of this batch.
     pending_system: Vec<(String, InstructionPlacement)>,
+    /// What the person's messages in `events` ran, to follow them into history.
+    typed: Vec<(SkillPlacement, String)>,
+    /// The first prompt passed [`Session::accept_prompt`].
+    accepted: bool,
     approver: Arc<dyn Approver>,
     overlay: Arc<PolicyOverlay>,
     inbox: Option<Arc<dyn Inbox>>,
@@ -933,6 +937,7 @@ impl Session {
                 };
             Some(LeadSkills::new(
                 catalog,
+                fs.clone(),
                 &scanner,
                 price.context_window,
                 &deps.store,
@@ -1053,6 +1058,8 @@ impl Session {
             outbox_instructions: Vec::new(),
             events: Vec::new(),
             pending_system: Vec::new(),
+            typed: Vec::new(),
+            accepted: false,
             approver: deps.approver,
             overlay: deps.overlay,
             inbox: deps.inbox,
@@ -1084,6 +1091,9 @@ impl Session {
         }
         if let Some(skills) = &mut session.skills {
             session.skill_history.charge_changes(&mut skills.index);
+            let listing = session.system.iter().map(|b| b.text.as_str());
+            let listing = listing.filter(|t| t.starts_with(crate::skill_index::LAUNCH_TAG));
+            skills.publish(listing.chain(session.skill_history.changes()));
         }
         // A session that stopped mid-tool: every call is answered, none run again.
         if !unanswered.is_empty() || !replay.pending_activations.is_empty() {
@@ -1662,6 +1672,11 @@ impl Session {
         prompt: String,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, StoreError> {
+        if !self.accepted && !self.check_prompt(&prompt).await {
+            return Ok(TurnOutcome::Failed {
+                class: ErrorClass::Invalid,
+            });
+        }
         let mut content = Vec::new();
         if self.history.is_empty() {
             content.push(text(env_facts(&self.cwd, self.clock.utc_now())));
@@ -1680,6 +1695,9 @@ impl Session {
             &typed,
             Vec::new(),
         )?;
+        self.tell_changes();
+        self.queue_typed();
+        self.push_answers(Vec::new(), &[])?;
 
         // Whether the next request resends a paused turn, which takes no new user message.
         let mut resend = false;
@@ -1715,7 +1733,8 @@ impl Session {
                     _ = turn.cancelled() => continue,
                     p = inbox.at_safe_point() => p,
                 };
-                self.queue_events(point.events);
+                let events = self.run_typed_events(point.events, None).await?;
+                self.queue_events(events);
                 if point.deadline
                     && let Some(o) = self
                         .pause(Pause::Deadline, TurnOutcome::Interrupted, cancel)
@@ -2211,16 +2230,6 @@ impl Session {
                 Some(ev) if ev.is_empty() && matches!(why, Pause::EndTurn | Pause::Interrupted) => {
                 }
                 Some(ev) => {
-                    if matches!(why, Pause::EndTurn | Pause::Interrupted)
-                        && ev.iter().any(|event| event.human)
-                        && let Some(skills) = &mut self.skills
-                    {
-                        skills.clear_limits();
-                    }
-                    let new_request = matches!(why, Pause::Interrupted)
-                        || matches!(why, Pause::EndTurn)
-                            && ev.iter().any(|e| e.human && !e.steering);
-                    self.queue_events(ev);
                     // Esc while idle at a plan stop cannot cancel the resend.
                     if matches!(why, Pause::PlanStopped(_))
                         && let Some(i) = &self.interrupt
@@ -2229,6 +2238,49 @@ impl Session {
                     }
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
+                    let asked = ev.iter().any(|event| event.human);
+                    // A command is judged as a new request, without the old restrictions.
+                    // Those hold on if none of the person's messages is accepted.
+                    let limits = if asked
+                        && matches!(why, Pause::EndTurn | Pause::Interrupted)
+                        && let Some(skills) = &mut self.skills
+                    {
+                        Some(skills.take_limits())
+                    } else {
+                        None
+                    };
+                    let ev = match self.run_typed_events(ev, Some(&why)).await {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            tracing::error!(error = %e, "running a typed command failed");
+                            return Some(TurnOutcome::Failed {
+                                class: ErrorClass::Invalid,
+                            });
+                        }
+                    };
+                    let spoken = ev.iter().any(|event| event.human);
+                    if !spoken
+                        && let Some(limits) = limits
+                        && let Some(skills) = &mut self.skills
+                    {
+                        skills.put_limits(limits);
+                    }
+                    let new_request = matches!(why, Pause::Interrupted)
+                        || matches!(why, Pause::EndTurn)
+                            && ev.iter().any(|e| e.human && !e.steering);
+                    if asked && skills::still_waits(&why, &ev) {
+                        // Their messages went back to them, and anything else waits for the
+                        // next one. That wait is a new one.
+                        self.queue_events(ev);
+                        if let Some(i) = &self.interrupt {
+                            i.disarm();
+                        }
+                        if matches!(why, Pause::PlanStopped(_)) {
+                            self.show(LiveEvent::Paused(why.clone()));
+                        }
+                        continue;
+                    }
+                    self.queue_events(ev);
                     if new_request && let Some(notice) = self.begin_request().await {
                         self.queue_events(vec![LeadEvent::runtime(notice)]);
                     }
@@ -2278,7 +2330,7 @@ impl Session {
     }
 
     fn flush_with_review(&mut self, review: Option<u64>) -> Result<(), StoreError> {
-        self.refresh_if_requested();
+        self.tell_changes();
         let mut content = std::mem::take(&mut self.outbox);
         // Human messages and runtime events both go as text; a runtime event's text already
         // carries any envelope it needs. Only a human message goes unredacted.
@@ -2301,6 +2353,7 @@ impl Session {
             }
             content.push(text(ev.text));
         }
+        self.queue_typed();
         self.push_answers_with_review(content, &typed, review)?;
         if !human.is_empty() {
             self.show(LiveEvent::HumanSent(human));
@@ -2313,6 +2366,7 @@ impl Session {
     fn settle(&mut self) -> Result<(), StoreError> {
         let content = std::mem::take(&mut self.outbox);
         self.push_answers(content, &[])?;
+        self.typed.clear();
         if !self.events.is_empty() {
             let mut events = Vec::new();
             for ev in std::mem::take(&mut self.events) {
@@ -2639,10 +2693,13 @@ impl Session {
             };
             strictest(plan.iter().chain([&policy]).map(|p| evaluate(p, &call)))
         };
-        let skill = (name == "Skill" && self.skills.is_some()).then(|| self.resolve_skill(input));
-        let decision = match self.tools.get(name).and_then(|t| t.canonical(input)) {
+        let skill =
+            (name == "Skill" && self.skills.is_some()).then(|| self.resolve_skill(input, false));
+        let canonical = self.tools.get(name).and_then(|t| t.canonical(input));
+        let mut decision = match (&skill, canonical) {
+            (Some(Ok(call)), _) => self.skill_decision(call, &policy, &cwd, input),
             // Judged as the calls it stands for; the log keeps the call as made (Ruling P7).
-            Some(calls) => self.restrict_skill(
+            (_, Some(calls)) => self.restrict_skill(
                 name,
                 strictest(
                     calls
@@ -2650,14 +2707,10 @@ impl Session {
                         .map(|(tool, input)| self.restrict_skill(tool, decide(tool, input))),
                 ),
             ),
-            None if plan.is_some() && self.tools.get(name).is_none() => Decision::Deny {
+            _ if plan.is_some() && self.tools.get(name).is_none() => Decision::Deny {
                 reason: format!("{name} is unavailable to a live scout"),
             },
-            None => self.restrict_skill(name, decide(name, input)),
-        };
-        let mut decision = match &skill {
-            Some(Ok(call)) => self.skill_decision(call, &policy, &cwd, input, decision),
-            _ => decision,
+            _ => self.restrict_skill(name, decide(name, input)),
         };
         if skill.is_some()
             && let Decision::Ask { reason, .. } | Decision::Deny { reason } = &mut decision
@@ -3550,6 +3603,7 @@ mod tests {
     mod compaction_log;
     mod skill_history;
     mod skills;
+    mod typed_skills;
 
     fn fixture(root: &Path) -> (SessionDeps, LeadConfig) {
         use crate::{DenyAll, FakeProvider};

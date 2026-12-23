@@ -163,6 +163,10 @@ pub trait Inbox: Send + Sync {
     /// applies settings edits (Ruling 87). Does nothing by default.
     async fn before_call(&self) {}
 
+    /// The session accepted `text`, which starts with a slash and could have been refused.
+    /// Only now does it count as something the person said.
+    fn accepted(&self, _text: &str) {}
+
     /// Distinguish messages typed during the closing snapshot from steering
     /// that was already queued for this turn. Called only for reviewed work.
     fn set_request_closing(&self, _closing: bool) {}

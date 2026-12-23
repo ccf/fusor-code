@@ -231,6 +231,8 @@ Set `pairEffort` for both models or `effortLevel` for the lead alone.
 | `/cost` | what the session has spent so far, per model |
 | `/stats` | this session's usage and cost per model |
 | `/land` | list this session's landings, and why any is held |
+| `/extensions` | see your skills and commands, turn them on or off, or look for new ones |
+| `/NAME` | run [a skill or command](docs/setup.md#lead-skills) of your own, with anything after the name as its arguments |
 | `/clear` | end this session and start a new one |
 | `/resume` | end this session and pick one to continue |
 | `/help` | list the commands |
@@ -286,8 +288,8 @@ numbers for your own sessions. More in [Costs and cache tiers](docs/costs.md).
 ## Coming from Claude Code
 
 Fusor keeps reading the `CLAUDE.md` hierarchy, `.claude/rules` and imports.
-The lead can also [use local skills](docs/setup.md#lead-skills). It sees a
-short index and loads instructions on demand. Changes to `permissions.allow`,
+You and the lead can also [use local skills and commands](docs/setup.md#lead-skills).
+The lead sees a short index and loads instructions on demand. Changes to `permissions.allow`,
 `permissions.ask`, `permissions.deny`, `permissions.defaultMode` and
 `disableSkillShellExecution` in Claude Code settings still apply after import.
 

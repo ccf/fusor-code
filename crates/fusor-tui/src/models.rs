@@ -37,13 +37,13 @@ pub use first::{
     first_models,
 };
 pub(crate) use menu::Menu;
-use menu::words;
+pub(crate) use menu::words;
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
 /// The picker's area is never taller than this: a longer list scrolls. Closing the picker
 /// over a full screen leaves its rows past the chat's own blank, so they are kept few.
 pub(crate) const PICKER_CAP: u16 = 14;
-const MAX_WIDTH: u16 = 96;
+pub(crate) const MAX_WIDTH: u16 = 96;
 
 pub fn name(model: &ModelRef) -> String {
     catalogue::names()
@@ -117,6 +117,9 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
     }
     if app.menu.is_some() {
         return menu::on_key(app, key);
+    }
+    if app.extensions.is_some() {
+        return crate::extensions::on_key(app, key);
     }
     let (Some(board), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
@@ -609,13 +612,13 @@ pub(crate) fn fit(line: Line<'static>, width: usize) -> Line<'static> {
 }
 
 /// The title's count keeps a space before it, or is left out.
-fn counted(title: &mut Line<'static>, count: String, width: usize) {
+pub(crate) fn counted(title: &mut Line<'static>, count: String, width: usize) {
     if title.width() + 1 + count.width() <= width {
         right(title, Span::raw(count).dim(), width);
     }
 }
 
-fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
+pub(crate) fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
     let gap = width.saturating_sub(line.width() + suffix.width());
     line.push_span(" ".repeat(gap));
     line.push_span(suffix);
@@ -1390,6 +1393,11 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     let style = cursor_style(app.colour_enabled, app.true_colour);
     if let Some(menu) = &app.menu {
         let lines = menu.lines((rect.width, rect.height), style);
+        Paragraph::new(lines).render(rect, frame.buffer_mut());
+        return;
+    }
+    if let (Some(screen), Some(shared)) = (&app.extensions, &ctl.extensions) {
+        let lines = screen.lines(&shared.view(), (rect.width, rect.height), style);
         Paragraph::new(lines).render(rect, frame.buffer_mut());
         return;
     }

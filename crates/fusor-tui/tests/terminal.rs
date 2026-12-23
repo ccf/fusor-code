@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+#[path = "terminal/extensions.rs"]
+mod extensions;
 #[path = "terminal/models.rs"]
 mod models;
 #[path = "terminal/picture.rs"]

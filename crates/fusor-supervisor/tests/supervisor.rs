@@ -436,6 +436,38 @@ async fn denied_class_acceptance_refused_even_if_user_typed_it() {
     assert!(h.approver.asked().is_empty());
 }
 
+/// The session can still refuse a message that starts with a slash. Only one it accepted
+/// admits a command that it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slash_message_admits_acceptance_only_once_accepted() {
+    let h = H::new(Opts::default()).await;
+    let mut b = done_brief();
+    b.acceptance[0].command = "sh release.sh".into();
+    let typed = "/deploy\nsh release.sh";
+    h.sup.record_human_message(typed);
+    h.sup.human_message(typed).unwrap();
+    let events = h.inbox.at_safe_point().await.events;
+    assert!(events.len() == 1 && events[0].human && events[0].text == typed);
+    let said = |h: &H| {
+        let journal = h.journal();
+        let said = journal
+            .iter()
+            .filter(|e| matches!(e, JournalEntry::HumanMessage { text } if text == typed));
+        said.count()
+    };
+    assert_eq!(said(&h), 0);
+    let s = h.add_step("the step").await;
+    h.start(&s, &b).await;
+    assert_eq!(h.approver.asked().len(), 1);
+
+    let h = H::new(Opts::default()).await;
+    h.inbox.accepted(typed);
+    assert_eq!(said(&h), 1);
+    let s = h.add_step("the step").await;
+    h.start(&s, &b).await;
+    assert!(h.approver.asked().is_empty());
+}
+
 /// A Denied-class command inside a nested script that cannot be parsed is not judged, so
 /// the acceptance command is refused as unparseable (PR #50, G2).
 #[tokio::test(flavor = "multi_thread")]
@@ -1327,6 +1359,43 @@ async fn review_then_end_turns(attended: bool) {
 async fn lead_ending_turn_with_task_in_review_does_not_hang() {
     review_then_end_turns(true).await;
     review_then_end_turns(false).await;
+}
+
+/// The session can refuse a command, so only one it accepted lets the lead hear again of
+/// the tasks it left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_does_not_bring_a_reminder_back_until_it_is_accepted() {
+    let h = H::new(Opts {
+        attended: true,
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let reminds = |events: &[fusor_agent::LeadEvent]| {
+        events.len() == 1 && events[0].text.contains("kind=\"waiting\" tasks=\"t1\"")
+    };
+    let cancel = CancellationToken::new();
+    assert!(reminds(&h.next_events().await.unwrap()));
+    // A second wait at the end of the same turn, as after a refused message.
+    assert_eq!(h.next_events().await, None);
+    assert_eq!(h.next_events().await, None);
+
+    let command = [fusor_agent::LeadEvent::human("/shell")];
+    h.sup.human_message("/shell").unwrap();
+    assert_eq!(h.next_events().await.unwrap(), command);
+    assert_eq!(h.next_events().await, None);
+    h.sup.human_message("/shell").unwrap();
+    assert_eq!(h.inbox.at_safe_point().await.events, command);
+    assert!(h.inbox.before_review(&cancel).await.is_empty());
+    assert_eq!(h.next_events().await, None);
+
+    h.inbox.accepted("/shell");
+    assert!(reminds(&h.next_events().await.unwrap()));
+    assert_eq!(h.next_events().await, None);
+    h.sup.human_message("go on").unwrap();
+    assert!(h.next_events().await.unwrap()[0].human);
+    assert!(reminds(&h.next_events().await.unwrap()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

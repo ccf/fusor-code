@@ -84,6 +84,11 @@ impl Steering {
         }
     }
 
+    /// Puts back messages that wait behind the one taken with them.
+    fn put_back(&self, texts: Vec<String>) {
+        self.lock().pending.splice(0..0, texts);
+    }
+
     /// Takes the pending messages for the lead.
     fn take(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().pending)
@@ -244,6 +249,7 @@ impl ChatInbox {
                 texts: refused,
                 reason,
                 waiting: waiting && taken == 0,
+                more: taken > 0,
             });
         }
         taken
@@ -290,10 +296,23 @@ impl ChatInbox {
     /// they quit, or `cancel` fired, first.
     pub async fn first_message(&self, cancel: &CancellationToken) -> Option<String> {
         let text = self.next(cancel).await?;
+        Some(self.first(text))
+    }
+
+    /// The message after a first one that was refused. More can have been queued while that
+    /// one was checked, and they wait for the lead as at any other time.
+    pub async fn next_first(&self, cancel: &CancellationToken) -> Option<String> {
+        let (mut texts, _) = self.next_or_queued(cancel).await?;
+        let text = texts.remove(0);
+        self.steer.put_back(texts);
+        Some(self.first(text))
+    }
+
+    fn first(&self, text: String) -> String {
         if let Some(sup) = &self.sup {
             sup.record_human_message(&text);
         }
-        Some(text)
+        text
     }
 
     /// The next message, or `None` on a quit, a closed channel or `cancel`.
@@ -393,6 +412,12 @@ impl Inbox for ChatInbox {
             .as_ref()
             .map(|i| i.reviewed_landings(after))
             .unwrap_or_default()
+    }
+
+    fn accepted(&self, text: &str) {
+        if let Some(sup) = &self.sup {
+            sup.message_accepted(text);
+        }
     }
 
     async fn before_review(&self, cancel: &CancellationToken) -> Vec<LeadEvent> {
@@ -816,15 +841,60 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum ReviewState {
         Open,
+        /// A command that cannot run comes first, and must leave the wait alone.
+        Refused,
         Skipped,
         Closed,
         Quit,
     }
 
+    /// A chat with a critic, `/shell`, a command that cannot run, and `/ship`, one that can.
+    async fn with_critic(
+        fx: &crate::panel::tests::Fx,
+        lead: Arc<dyn fusor_provider::Provider>,
+        side: Arc<dyn fusor_provider::Provider>,
+        critic: Arc<dyn fusor_provider::Provider>,
+    ) -> (crate::TuiLaunch, Arc<Supervisor>) {
+        use crate::panel::tests::delegating_with;
+
+        let mut created = None;
+        let commands = fx.home.join(".claude/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("shell.md"), "Now: !`date`").unwrap();
+        std::fs::write(commands.join("ship.md"), "Ship it.").unwrap();
+        let (mut launch, sup) = delegating_with(fx, lead, side, None, None, |d| {
+            let files = fusor_config::StdFs::new(&Default::default());
+            let trust = fusor_config::TrustState::Trusted;
+            let (settings, _) = fusor_config::load_settings(&d.paths, &files, trust, None);
+            d.lead = d
+                .lead
+                .clone()
+                .with_snapshots(d.paths.clone(), trust, true)
+                .with_critic(fusor_agent::critic::Client {
+                    depth: fusor_protocol::critic::Depth::Diff,
+                    provider: critic.clone(),
+                    model: d.sidekick.model.clone(),
+                    ignore: d.fusorignore.clone(),
+                    context_percent: 75,
+                    limits: Default::default(),
+                })
+                .with_skills(fusor_config::skills::SkillCatalog::new(
+                    &d.paths,
+                    &files,
+                    trust,
+                    &settings,
+                    Arc::new(|_| true),
+                ));
+            created = Some(d.lead.clone());
+        })
+        .await;
+        launch.deps.session = created;
+        launch.deps.policy.mode = fusor_policy::PermissionMode::BypassPermissions;
+        (launch, sup)
+    }
+
     async fn chat_while_a_sidekick_runs(state: ReviewState) {
-        use crate::panel::tests::{
-            brief, call, delegate, delegating_with, fixture, journal, report,
-        };
+        use crate::panel::tests::{brief, call, delegate, fixture, journal, report};
         use crate::tests::{chat, end};
         use fusor_agent::{FakeProvider, HeldProvider};
         use fusor_protocol::journal::JournalEntry;
@@ -835,7 +905,7 @@ mod tests {
         let mut script = vec![];
         let mut replies = vec![];
         match state {
-            ReviewState::Open => (),
+            ReviewState::Open | ReviewState::Refused => (),
             ReviewState::Quit => script.push(call(
                 "first",
                 "Write",
@@ -872,30 +942,15 @@ mod tests {
             "Report",
             report("found it"),
         )]));
-        let mut created = None;
-        let (mut launch, sup) = delegating_with(&fx, lead.clone(), side.clone(), None, None, |d| {
-            d.lead = d
-                .lead
-                .clone()
-                .with_snapshots(d.paths.clone(), fusor_config::TrustState::Trusted, true)
-                .with_critic(fusor_agent::critic::Client {
-                    depth: fusor_protocol::critic::Depth::Diff,
-                    provider: critic.clone(),
-                    model: d.sidekick.model.clone(),
-                    ignore: d.fusorignore.clone(),
-                    context_percent: 75,
-                    limits: Default::default(),
-                });
-            created = Some(d.lead.clone());
-        })
-        .await;
-        launch.deps.session = created;
-        launch.deps.policy.mode = fusor_policy::PermissionMode::BypassPermissions;
+        let (launch, sup) = with_critic(&fx, lead.clone(), side.clone(), critic.clone()).await;
         let mut c = chat(launch);
         c.send("find the greeting");
         c.pump_until(|_| !side.requests().is_empty() && lead.requests().len() == prompt_turn)
             .await;
-        if matches!(state, ReviewState::Open | ReviewState::Quit) {
+        if matches!(
+            state,
+            ReviewState::Open | ReviewState::Refused | ReviewState::Quit
+        ) {
             // The draft has ended. A queued line must wake this wait, and
             // not be held for the closing capture or the end of the task.
             c.pump_until(|c| {
@@ -922,6 +977,12 @@ mod tests {
                 .await
                 .expect("no review is due, show the answer immediately");
             assert!(c.screen().contains("Checking the greeting."));
+        }
+        if state == ReviewState::Refused {
+            c.send("/shell");
+            c.pump_until(|c| c.app.editor.text() == "/shell").await;
+            assert!(c.app.busy);
+            c.app.editor.take();
         }
         c.send("also update the note");
         timeout(
@@ -952,7 +1013,7 @@ mod tests {
         );
         assert_eq!(
             reviewed.contains("find the greeting"),
-            state == ReviewState::Open
+            matches!(state, ReviewState::Open | ReviewState::Refused)
         );
         c.quit().await;
     }
@@ -960,6 +1021,98 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn chat_before_review_is_reachable_while_the_sidekick_runs() {
         chat_while_a_sidekick_runs(ReviewState::Open).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_command_before_review_does_not_start_a_critic_call() {
+        chat_while_a_sidekick_runs(ReviewState::Refused).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_command_does_not_ask_the_lead_again_about_a_task_it_left() {
+        use crate::panel::tests::{brief, call, delegate, fixture, report};
+        use crate::tests::{chat, end};
+        use fusor_agent::{FakeProvider, HeldProvider};
+        use fusor_protocol::task::{TaskId, TaskKind, TaskState};
+        use serde_json::json;
+
+        const REMINDER: &str = "These tasks wait for your decision";
+        let fx = fixture();
+        let write = |file: &str| {
+            let input = json!({"file_path": file, "content": "new\n"});
+            call(file, "Write", input)
+        };
+        let mut b = brief(TaskKind::Edit, "write done.txt", &["test -f done.txt"]);
+        b.skip_critic = true;
+        let mut script = delegate(&b);
+        script.extend([
+            end("waiting for t1"),
+            end("leaving t1"),
+            end("t1 can wait"),
+            write("mine.txt"),
+            end("wrote mine.txt"),
+            end("t1 still waits"),
+            end("shipped"),
+            end("t1 is yours"),
+        ]);
+        let lead = Arc::new(HeldProvider::new(script));
+        let side = Arc::new(FakeProvider::new(vec![
+            write("done.txt"),
+            call("r", "Report", report("wrote it")),
+        ]));
+        let critic = Arc::new(FakeProvider::new(vec![end(r#"{"findings":[]}"#)]));
+        let (launch, sup) = with_critic(&fx, lead.clone(), side, critic.clone()).await;
+        let mut c = chat(launch);
+        let last = |lead: &HeldProvider| {
+            let requests = lead.requests();
+            serde_json::to_string(requests.last().unwrap().messages.last().unwrap()).unwrap()
+        };
+
+        // The lead hears of the task it has not decided, and leaves it.
+        (0..5).for_each(|_| lead.release());
+        c.send("write done.txt");
+        c.pump_until(|c| lead.requests().len() == 5 && !c.app.busy)
+            .await;
+        assert!(last(&lead).contains(REMINDER));
+        assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::Review));
+
+        // While the chat is idle.
+        for _ in 0..2 {
+            c.send("/shell");
+            c.pump_until(|c| c.app.editor.text() == "/shell").await;
+            c.app.editor.take();
+            let since = std::time::Instant::now();
+            c.pump_until(|c| {
+                assert!(!c.app.busy && lead.requests().len() == 5);
+                since.elapsed() >= Duration::from_millis(200)
+            })
+            .await;
+        }
+
+        // While the lead writes the answer that a review follows.
+        (0..2).for_each(|_| lead.release());
+        c.send("write mine.txt");
+        c.pump_until(|_| lead.requests().len() == 8).await;
+        assert!(last(&lead).contains(REMINDER));
+        c.send("/shell");
+        assert!(critic.requests().is_empty());
+        lead.release();
+        c.pump_until(|c| {
+            assert_eq!(lead.requests().len(), 8);
+            !c.app.busy
+        })
+        .await;
+        assert_eq!(c.app.editor.text(), "/shell");
+        assert_eq!(critic.requests().len(), 1);
+        c.app.editor.take();
+
+        // A command that runs is a new request, so the lead hears of the task again.
+        (0..2).for_each(|_| lead.release());
+        c.send("/ship");
+        c.pump_until(|c| lead.requests().len() == 10 && !c.app.busy)
+            .await;
+        assert!(last(&lead).contains(REMINDER));
+        c.quit().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -975,6 +1128,39 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn chat_after_a_closed_round_does_not_wait_for_the_sidekick_to_show_the_answer() {
         chat_while_a_sidekick_runs(ReviewState::Closed).await;
+    }
+
+    #[test]
+    fn a_command_refused_beside_a_task_result_leaves_the_chat_idle_after_the_turn() {
+        let e = crate::tests::env();
+        let steer = Arc::new(Steering::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut a = crate::app::App::new(
+            crate::status::Status::default(),
+            None,
+            tx,
+            e.root.clone(),
+            steer.clone(),
+            Arc::new(fusor_agent::TurnInterrupt::new()),
+            crate::editor::History::load(None),
+        );
+        for more in [false, true] {
+            a.busy = true;
+            steer.push("/shell".into());
+            steer.take_to_resume(false).unwrap();
+            a.on_live(LiveEvent::Refused {
+                texts: vec!["/shell".into()],
+                reason: "not supported yet".into(),
+                waiting: false,
+                more,
+            });
+            // Another message of the batch is still on its way.
+            assert_eq!(steer.will_resume(), more);
+            a.on_live(LiveEvent::Resumed);
+            assert!(a.busy);
+            a.on_live(LiveEvent::Paused(Pause::EndTurn));
+            assert_eq!(a.busy, more);
+        }
     }
 
     #[tokio::test]

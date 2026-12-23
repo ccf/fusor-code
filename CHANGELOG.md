@@ -5,6 +5,27 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Added
+
+- Run your own skills and commands in chat by typing `/name` and any arguments.
+  Fusor reads command files from `.claude/commands` and `.fusor/commands`,
+  yours and the project's, and the lead can use them like skills. They appear
+  in the slash menu, <kbd>Tab</kbd> completion and `/help` after the built-in
+  commands, which always win. Without an allow rule for `Skill`, Fusor asks
+  first. One with a shell substitution is not supported yet and sends nothing.
+- `/extensions` lists skills and commands by source, with what is on, overridden
+  or skipped and why. Turn one off or on for yourself, or press `r` to pick up new
+  and changed files without a new session.
+- `fusor config` lists commands beside skills, and its JSON names the `kind` of each.
+
+### Changed
+
+- With `-p`, a prompt that starts with the name of a skill or command runs it, and
+  needs an allow rule for `Skill`. If it cannot run, Fusor exits 1 and sends
+  nothing. These prompts used to go to the lead as text, as others that start
+  with a slash still do.
+- An unknown slash command in chat now suggests the nearest name.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added
