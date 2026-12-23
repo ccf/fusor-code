@@ -23,8 +23,8 @@ use crate::panel::tests::{
 use crate::tests::{TestRoles, chat_sized, end, has, pick, wait_until};
 use crate::{Chat, PairProfile, TuiLaunch};
 
-type Script = Vec<Result<ScriptedTurn, ProviderError>>;
-type TestChat = Chat<TestBackend>;
+pub(crate) type Script = Vec<Result<ScriptedTurn, ProviderError>>;
+pub(crate) type TestChat = Chat<TestBackend>;
 
 fn model(provider: ProviderId, id: &str) -> ModelRef {
     ModelRef {
@@ -33,21 +33,21 @@ fn model(provider: ProviderId, id: &str) -> ModelRef {
     }
 }
 
-fn haiku() -> ModelRef {
+pub(crate) fn haiku() -> ModelRef {
     model(Anthropic, "claude-haiku-5-5")
 }
 
-fn luna() -> ModelRef {
+pub(crate) fn luna() -> ModelRef {
     model(OpenAi, "gpt-6-luna")
 }
 
-fn openai(script: Script) -> Arc<FakeProvider> {
+pub(crate) fn openai(script: Script) -> Arc<FakeProvider> {
     Arc::new(FakeProvider::new(script).with_id(OpenAi))
 }
 
 /// Opus leads and Haiku is the sidekick, with a client for OpenAI too. Each pair has a
 /// profile and an effort of its own.
-async fn launched(
+pub(crate) async fn launched(
     fx: &Fx,
     lead: Script,
     side: Arc<dyn Provider>,
@@ -78,7 +78,7 @@ async fn opened(
     (chat_sized(l, 80, 40), sup)
 }
 
-async fn idle_chat(fx: &Fx) -> (TestChat, Arc<Supervisor>) {
+pub(crate) async fn idle_chat(fx: &Fx) -> (TestChat, Arc<Supervisor>) {
     opened(
         fx,
         vec![],
@@ -88,7 +88,7 @@ async fn idle_chat(fx: &Fx) -> (TestChat, Arc<Supervisor>) {
     .await
 }
 
-fn press(c: &mut TestChat, code: KeyCode) {
+pub(crate) fn press(c: &mut TestChat, code: KeyCode) {
     c.on_event(key(code));
     c.draw().unwrap();
 }
@@ -101,40 +101,40 @@ fn shown(c: &mut TestChat) -> String {
 }
 
 /// The question once its keys work.
-fn question(c: &mut TestChat) -> String {
+pub(crate) fn question(c: &mut TestChat) -> String {
     assert!(c.app.warning.is_some(), "{:?}", c.app.notice);
     c.app.pause();
     c.draw().unwrap();
     shown(c)
 }
 
-fn confirm(c: &mut TestChat) {
+pub(crate) fn confirm(c: &mut TestChat) {
     question(c);
     press(c, KeyCode::Enter);
 }
 
 /// The transcript without its spaces, as its rows break inside words.
-struct Said(String);
+pub(crate) struct Said(pub(crate) String);
 
 impl Said {
-    fn times(&self, text: &str) -> usize {
+    pub(crate) fn times(&self, text: &str) -> usize {
         let text: String = text.split_whitespace().collect();
         self.0.matches(&text).count()
     }
 
-    fn contains(&self, text: &str) -> bool {
+    pub(crate) fn contains(&self, text: &str) -> bool {
         self.times(text) > 0
     }
 }
 
-fn said(c: &mut TestChat) -> Said {
+pub(crate) fn said(c: &mut TestChat) -> Said {
     c.draw().unwrap();
     let rows = c.committed();
     Said(rows.iter().flat_map(|r| r.split_whitespace()).collect())
 }
 
 /// Each delegated session's meta, in the order they started.
-fn attempts(fx: &Fx, c: &TestChat) -> Vec<SessionMeta> {
+pub(crate) fn attempts(fx: &Fx, c: &TestChat) -> Vec<SessionMeta> {
     let children = fx.store.children(&c.id).unwrap();
     children
         .ids
@@ -187,6 +187,7 @@ const LUNA_QUESTION: &str = "\
 Change the sidekick to GPT-6 Luna?
   Sent to    OpenAI, using your API key: new task briefs and the files they name
   When       from the next attempt
+  Effort     high, its default here
 Enter change · Esc keep Haiku 5.5";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -209,7 +210,8 @@ async fn a_typed_sidekick_changes_the_next_attempt_and_the_status() {
     assert_eq!(sup.sidekick_model(), luna());
     let text = said(&mut c);
     let note = "sidekick: openai:gpt-6-luna from the next attempt. New task briefs, and the \
-                files they name, are sent to OpenAI.";
+                files they name, are sent to OpenAI. Its effort is high, its default here. It \
+                was medium.";
     assert!(text.contains(note), "{}", text.0);
     assert!(c.app.status_line().contains("Sidekick: GPT-6 Luna"));
     for command in ["/status", "/cost"] {
@@ -274,7 +276,10 @@ async fn a_sidekick_at_a_new_destination_is_asked_about_even_before_the_first_re
     assert_eq!(sup.sidekick_model().model, "claude-sonnet-5-5");
     press(&mut c, KeyCode::Enter);
     let asked = question(&mut c);
-    assert_eq!(asked, LUNA_QUESTION.replace("Haiku 5.5", "Sonnet 5.5"));
+    // Sonnet has the effort Luna gets, so the question says nothing of it.
+    let expected = LUNA_QUESTION.replace("Haiku 5.5", "Sonnet 5.5");
+    let expected = expected.replace("  Effort     high, its default here\n", "");
+    assert_eq!(asked, expected);
     // There is no conversation to compact.
     press(&mut c, KeyCode::Char('c'));
     assert!(c.app.warning.is_some());

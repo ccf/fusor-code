@@ -13,6 +13,7 @@ mod complete;
 mod cursor;
 mod diff;
 mod editor;
+mod effort;
 mod highlight;
 mod landings;
 mod markdown;
@@ -134,6 +135,8 @@ pub struct InUse {
     pub sidekick: Option<ModelRef>,
     /// A full reference, `auto` or `none`. `None` when nothing ever chose one.
     pub critic: Option<String>,
+    /// The effort the person set for both roles in this chat, `None` when they set none.
+    pub effort: Option<Effort>,
 }
 
 type Save = Box<dyn Fn() -> Result<Vec<String>, String> + Send>;
@@ -169,12 +172,14 @@ pub trait ModelRoles: Send + Sync {
     fn save(&self, models: &InUse) -> Vec<SaveOffer>;
 }
 
-/// The managed policy that sets a role, by the name to show, which a chat cannot change.
-/// The critic's is [`ModelRoles::fixed`].
+/// The managed policy that sets a role or its effort, by the name to show, which a chat
+/// cannot change. The critic's is [`ModelRoles::fixed`].
 #[derive(Clone, Debug, Default)]
 pub struct FixedRoles {
     pub lead: Option<String>,
     pub sidekick: Option<String>,
+    pub lead_effort: Option<String>,
+    pub sidekick_effort: Option<String>,
 }
 
 /// Text `fusor-code` formats, passed in so this crate need not depend on it.
@@ -858,10 +863,7 @@ impl<B: Backend + Clone> Chat<B> {
             (deps.provider.access() == fusor_provider::Access::Plan).then_some(cfg.model.provider);
         let status = Status {
             model: cfg.model.model.clone(),
-            effort: serde_json::to_value(cfg.effort)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default(),
+            effort: None,
             window: deps
                 .prices
                 .lookup_ref(&cfg.model)
@@ -980,6 +982,7 @@ impl<B: Backend + Clone> Chat<B> {
         }
         // The resumed session has rebuilt its prefix and repaired unanswered calls.
         app.status.context = session.context();
+        app.status.effort = Some(session.effort_switch());
         app.has_answered = session.has_answered();
         let id = *session.id();
         if plan_hooks.is_some() && (key_before || resumed && plan_prompt::moved_before(&store, &id))
@@ -994,6 +997,8 @@ impl<B: Backend + Clone> Chat<B> {
             plan_provider,
             plan_hooks,
             switch: session.model_switch(),
+            effort: session.effort_switch(),
+            chosen_effort: None,
             access: session.access_switch(),
             openai_key: None,
             providers,

@@ -283,8 +283,18 @@ impl App {
         }
     }
 
-    pub fn note_board_floor(&mut self, focus: models::Role) {
-        match focus {
+    pub fn note_board_floor(&mut self, focus: models::Focus) {
+        let role = match focus {
+            models::Focus::Column(role) => role,
+            models::Focus::Effort => {
+                let stays = self.ctl.as_ref().and_then(|ctl| ctl.effort_stays());
+                return match stays {
+                    Some(why) => self.transcript.aside_note(&why),
+                    None => self.note_menu_floor("/effort low, medium or high"),
+                };
+            }
+        };
+        match role {
             models::Role::Lead => self.note_menu_floor("/model NAME"),
             models::Role::Sidekick => {
                 let stays = self.ctl.as_ref().and_then(|ctl| ctl.sidekick_stays());

@@ -645,6 +645,18 @@ struct FileChoice {
     value: String,
     source: (Scope, PathBuf),
     pointer: &'static str,
+    /// From this folder's entry in `importedFolders`.
+    imported: bool,
+}
+
+/// A choice a chat can save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    LeadModel,
+    SidekickModel,
+    CriticModel,
+    LeadEffort,
+    SidekickEffort,
 }
 
 impl FileChoice {
@@ -663,7 +675,8 @@ struct RoleChoices {
     lead: Vec<FileChoice>,
     sidekick: Vec<FileChoice>,
     critic: Vec<FileChoice>,
-    effort_pointer: Option<&'static str>,
+    lead_effort: Vec<FileChoice>,
+    sidekick_effort: Vec<FileChoice>,
 }
 
 impl RoleChoices {
@@ -686,12 +699,13 @@ impl RoleChoices {
             if let Some(model) = role("critic") {
                 choices.critic.push(layer.choice("/critic/model", model));
             }
-            if choices.effort_pointer.is_none() {
-                choices.effort_pointer = if value.contains_key("pairEffort") {
-                    Some("/pairEffort")
-                } else {
-                    value.contains_key("effortLevel").then_some("/effortLevel")
-                };
+            let effort = |key: &str| value.get(key).and_then(Value::as_str);
+            if let Some(both) = effort("pairEffort") {
+                let choice = layer.choice("/pairEffort", both);
+                choices.lead_effort.push(choice.clone());
+                choices.sidekick_effort.push(choice);
+            } else if let Some(lead) = effort("effortLevel") {
+                choices.lead_effort.push(layer.choice("/effortLevel", lead));
             }
         }
         choices
@@ -819,6 +833,23 @@ impl MergedSettings {
         self.roles.critic.iter().map(FileChoice::setting)
     }
 
+    /// The choice a later launch would still read before one saved in `target`'s file, and
+    /// whether it is this folder's entry in `importedFolders`. That entry comes before the
+    /// rest of the personal file. A flag's file belongs to this run alone.
+    pub fn read_before(&self, target: Scope, saved: Saved) -> Option<(Setting<'_, &str>, bool)> {
+        let choices = match saved {
+            Saved::LeadModel => &self.roles.lead,
+            Saved::SidekickModel => &self.roles.sidekick,
+            Saved::CriticModel => &self.roles.critic,
+            Saved::LeadEffort => &self.roles.lead_effort,
+            Saved::SidekickEffort => &self.roles.sidekick_effort,
+        };
+        let first = choices.iter().find(|c| c.source.0 != Scope::Flag)?;
+        let scope = first.source.0;
+        let before = scope < target || (scope == target && first.imported);
+        before.then(|| (first.setting(), first.imported))
+    }
+
     pub fn critic_depth(&self) -> Option<Setting<'_, &str>> {
         self.setting("/critic/depth", Value::as_str)
     }
@@ -917,7 +948,7 @@ impl MergedSettings {
 
     /// The lead's request, taking `pairEffort` before `effortLevel` within each file.
     pub fn lead_effort(&self) -> Option<Setting<'_, Effort>> {
-        self.setting(self.roles.effort_pointer?, effort_of)
+        self.setting(self.roles.lead_effort.first()?.pointer, effort_of)
     }
 
     /// Only `pairEffort` applies to the sidekick.
@@ -1119,6 +1150,8 @@ struct Layer {
     /// The JSON text of the person's own `permissions.defaultMode` when it is present and
     /// not a string, read before `sanitise`. Never set for a folder's file.
     bad_mode: Option<String>,
+    /// This folder's entry in `importedFolders`, not a file of its own.
+    imported: bool,
 }
 
 impl Layer {
@@ -1127,6 +1160,7 @@ impl Layer {
             value: value.to_owned(),
             source: (self.scope, self.file.clone()),
             pointer,
+            imported: self.imported,
         }
     }
 }
@@ -1357,6 +1391,7 @@ fn load(
                     base_dir: base_dir.clone(),
                     value: imported,
                     bad_mode: None,
+                    imported: true,
                 });
             }
         }
@@ -1366,6 +1401,7 @@ fn load(
             base_dir,
             value,
             bad_mode,
+            imported: false,
         });
     }
     let mut merged = merge(layers, cache_pins);

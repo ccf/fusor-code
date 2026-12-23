@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use fusor_agent::{ContextReading, FakeProvider, SpendMeter};
+use fusor_agent::{ContextReading, EffortSwitch, FakeProvider, SpendMeter};
 use fusor_policy::PermissionMode;
-use fusor_protocol::ProviderId;
+use fusor_protocol::{Effort, ProviderId};
 use fusor_provider::catalogue::MODELS;
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 use ratatui::backend::TestBackend;
@@ -133,7 +133,7 @@ fn mode_names_are_readable_even_when_only_the_value_fits() {
 fn an_exhausted_budget_replaces_only_the_idle_state_even_when_cost_is_hidden() {
     let (mut a, _rx) = app(&env());
     a.status.model = "Opus 5.5".into();
-    a.status.effort = "medium".into();
+    a.status.effort = Some(EffortSwitch::new(Effort::Medium));
     for limit in [Decimal::ZERO, Decimal::ONE] {
         let meter = Arc::new(SpendMeter::new(Some(limit), None));
         meter.charge(limit);

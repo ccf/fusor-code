@@ -2944,12 +2944,15 @@ impl crate::ModelRoles for TestRoles {
         let offer = |file: &&'static str| {
             let saved = self.saved.clone();
             let file = (*file).to_owned();
-            let line = format!(
+            let mut line = format!(
                 "{} / {:?} / {:?}",
                 models.lead,
                 models.sidekick.as_ref().map(ToString::to_string),
                 models.critic
             );
+            if let Some(effort) = models.effort {
+                line.push_str(&format!(" / effort {}", effort.as_str()));
+            }
             crate::SaveOffer {
                 label: if file.starts_with('~') {
                     "Save for me"

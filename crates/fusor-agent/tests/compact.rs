@@ -907,6 +907,121 @@ async fn a_request_in_flight_is_answered_and_billed_on_the_old_model() {
     assert_eq!(s.spend_usd(), first + second + third);
 }
 
+fn is_summary(r: &ModelRequest) -> bool {
+    r.messages.last() == Some(&instruction())
+}
+
+/// Requests as their efforts and message counts.
+fn asked(sent: &[ModelRequest]) -> Vec<(Effort, usize)> {
+    sent.iter().map(|r| (r.effort, r.messages.len())).collect()
+}
+
+/// The effort each logged turn asked for.
+fn logged_efforts(e: &Env, s: &Session) -> Vec<Effort> {
+    let log = events(&e.store, s.id()).into_iter();
+    log.filter_map(|ev| match ev {
+        LogEvent::ModelTurn { request, .. } => Some(request.effort),
+        _ => None,
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn an_effort_change_during_a_request_leaves_that_request_alone() {
+    let e = env();
+    // The first attempt fails after the change, and its retry is still the same request.
+    let dropped = Err(ProviderError {
+        class: ErrorClass::Dropped,
+        status: None,
+        message: "cut".into(),
+        usage: None,
+    });
+    let held = Arc::new(HeldProvider::indexed(
+        vec![dropped, read("r", "f.txt", 50), end("one")],
+        vec![],
+    ));
+    let mut s = session_on(&e, held.clone(), Opts::default());
+    let effort = s.effort_switch();
+    assert_eq!(effort.get(), Effort::Medium);
+    let choose = async {
+        held.wait_for(0).await;
+        effort.set(Effort::High);
+        for i in 0..3 {
+            held.wait_for(i).await;
+            held.release_at(i);
+        }
+    };
+    let (outcome, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), choose);
+    assert_eq!(outcome, completed("one"));
+    assert_eq!(
+        asked(&held.requests()),
+        [(Effort::Medium, 1), (Effort::Medium, 1), (Effort::High, 3)]
+    );
+    // The log says what each asked for, so the requests can be rebuilt.
+    assert_eq!(logged_efforts(&e, &s), [Effort::Medium, Effort::High]);
+    let rebuilt = rebuild_requests(&e.store, s.id()).unwrap();
+    assert_eq!(rebuilt, held.requests()[1..]);
+}
+
+#[tokio::test]
+async fn an_effort_change_keeps_the_prefix_threshold_and_waiting_lead() {
+    let e = env();
+    let inbox = Arc::new(AtSafePoint::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    // The second prompt is under the threshold, and the third reaches it.
+    let (mut s, fake) = session(
+        &e,
+        vec![
+            read("r1", "f.txt", 50),
+            read("r2", "f.txt", AT),
+            end("SUMMARY"),
+            end("done"),
+        ],
+        Opts {
+            background: false,
+            inbox: Some(inbox.clone()),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let (switch, effort) = (s.model_switch(), s.effort_switch());
+    let new = openai_fake(end("never"));
+    let (waits, set) = (switch.clone(), effort.clone());
+    // A lead at another destination waits for the next turn, so it waits through this one.
+    *inbox.0.lock().unwrap() = Some(Box::new(move || {
+        waits.request(to_openai(new)).unwrap();
+        set.set(Effort::Low);
+    }));
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(outcome, completed("done"));
+    assert_eq!(switch.waiting(), Some(openai()));
+    let sent = fake.requests();
+    let efforts: Vec<_> = sent.iter().map(|r| r.effort).collect();
+    // The summary is a new request too.
+    assert_eq!(
+        efforts,
+        [Effort::Medium, Effort::Low, Effort::Low, Effort::Low]
+    );
+    for r in &sent {
+        assert_eq!(prefix_bytes(r), prefix_bytes(&sent[0]));
+        assert_eq!(r.model, sent[0].model);
+        assert_eq!(r.cache_intent, CacheIntent::Long);
+        assert_eq!(r.session_key, sent[0].session_key);
+        assert_eq!(r.max_tokens, sent[0].max_tokens);
+    }
+    // One summary, at the launch's threshold, and nothing said of the model.
+    let summaries = sent.iter().filter(|r| is_summary(r)).count();
+    assert_eq!(summaries, 1);
+    assert!(is_summary(&sent[2]));
+    while let Ok(ev) = rx.try_recv() {
+        let moved = matches!(
+            ev,
+            LiveEvent::ModelSwitched { .. } | LiveEvent::ModelSwitchDropped { .. }
+        );
+        assert!(!moved, "{ev:?}");
+    }
+}
+
 #[tokio::test]
 async fn spend_restored_on_resume_equals_live_spend_after_a_cross_provider_switch() {
     let e = env();

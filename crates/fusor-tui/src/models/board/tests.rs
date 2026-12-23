@@ -57,6 +57,12 @@ fn press(c: &mut Chat<TestBackend>, code: KeyCode) {
     c.draw().unwrap();
 }
 
+/// Tab, or Shift+Tab, between the lead and the critic, over the scale between them.
+fn across(c: &mut Chat<TestBackend>, code: KeyCode) {
+    press(c, code);
+    press(c, code);
+}
+
 fn shown(c: &mut Chat<TestBackend>) -> String {
     let live = c.live_region();
     let rows: Vec<_> = live.lines().map(str::trim_end).collect();
@@ -110,6 +116,7 @@ Lead                           Sidekick                       Critic
                                   None          new chats        Opus 5.5      lead
                                                                  GPT-6.2 Sol   $2/$10
 
+Effort     low ───── [medium] ───── high
 openai:gpt-6.3-astra · OpenAI, your API key · new destination
 ↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel"
     );
@@ -131,7 +138,7 @@ Lead                          Sidekick                 Critic
    GPT-6.2 Sol   $2/$10        ✓ GPT-6 Luna               GPT-6.3 Astra
                                  None                     Opus 5.5
                                                           GPT-6.2 Sol
-
+Effort     low ───── [medium] ───── high
 anthropic:claude-opus-5-5 · Anthropic, your API key
 ↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel"
     );
@@ -157,8 +164,9 @@ Lead
    GPT-6.2 Sol   $2/$10
 Sidekick GPT-6 Luna · Critic None
 
+Effort     low ───── [medium] ───── high
 anthropic:claude-opus-5-5 · Anthropic, your API key
-↑↓ move · ←→ column · Space pick · Enter use · Esc cancel"
+↑↓ move · Tab next · Space pick · Enter use · Esc cancel"
     );
     press(&mut c, KeyCode::Esc);
     c.quit().await;
@@ -189,12 +197,13 @@ async fn every_width_and_height_keeps_the_focused_name_and_the_keys() {
         for role in super::Role::ALL {
             let mut board = super::Board::open(role);
             let columns = crate::models::columns(ctl, &board, None);
+            let scale = crate::effort::scale(ctl, true);
             for row in &columns[role as usize].rows {
                 board.cursors[role as usize] = Some(row.choice.clone());
                 for width in 24..=100u16 {
                     for height in PICKER_FLOOR..=PICKER_CAP {
                         let (w, h) = (usize::from(width.min(96)), usize::from(height));
-                        let lines = board.lines(&columns, w, h, Default::default());
+                        let lines = board.lines(&columns, &scale, w, h, Default::default());
                         let lines: Vec<_> = lines.iter().map(ToString::to_string).collect();
                         let case = format!("{role:?} {} {width}x{height}", row.name);
                         assert!(lines.len() <= h, "{case} {lines:#?}");
@@ -240,20 +249,26 @@ async fn a_short_window_drops_blank_rows_then_the_subtitle_then_scrolls() {
     let subtitle = |rows: &[String]| rows[1].starts_with("Enter uses");
     let tall = drawn(&c, 96, 14);
     assert!(subtitle(&tall) && blank(&tall) >= 2);
-    let low = drawn(&c, 96, 11);
+    let low = drawn(&c, 96, 12);
     assert!(subtitle(&low), "{low:#?}");
-    let lowest = drawn(&c, 96, 10);
+    let lowest = drawn(&c, 96, 11);
     assert!(!subtitle(&lowest) && blank(&lowest) == 0, "{lowest:#?}");
     // Every row still shows there, so nothing says it scrolls.
     assert!(lowest[7].contains("GPT-6.2 Sol"), "{lowest:#?}");
-    let short = drawn(&c, 96, 9);
+    let short = drawn(&c, 96, 10);
     assert!(short[0].ends_with("1-5 of 6"), "{short:#?}");
     // The mark of a column that scrolls stays in sight.
     go_to(&mut c, "GPT-6.2 Sol");
-    let short = drawn(&c, 96, 7);
+    let short = drawn(&c, 96, 8);
     assert!(short[0].ends_with("4-6 of 6"), "{short:#?}");
     assert!(short.iter().any(|r| r.contains("✓ GPT-6 Luna")));
     assert!(short.iter().any(|r| r.contains("✓ Opus 5.5")));
+    // The scale stays until the reason under it would be cut.
+    for (height, scaled) in [(8, true), (6, true), (5, false)] {
+        let rows = drawn(&c, 96, height).join("\n");
+        assert_eq!(rows.contains("[medium]"), scaled, "{height}: {rows}");
+        assert!(rows.contains("OpenAI, your API key"), "{height}: {rows}");
+    }
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }
@@ -311,20 +326,29 @@ async fn moving_the_cursor_changes_nothing_and_sends_nothing() {
         }
         press(&mut c, KeyCode::Tab);
     }
-    for (code, role) in [
-        (KeyCode::Left, super::Role::Lead),
-        (KeyCode::Right, super::Role::Sidekick),
-        (KeyCode::Right, super::Role::Critic),
-        (KeyCode::Right, super::Role::Critic),
-        (KeyCode::Tab, super::Role::Lead),
+    // The fourth stop is the scale.
+    press(&mut c, KeyCode::Tab);
+    for (code, focus) in [
+        (KeyCode::Left, super::Role::Lead.into()),
+        (KeyCode::Right, super::Role::Sidekick.into()),
+        (KeyCode::Right, super::Role::Critic.into()),
+        (KeyCode::Right, super::Role::Critic.into()),
+        (KeyCode::Tab, super::Focus::Effort),
+        (KeyCode::Tab, super::Role::Lead.into()),
     ] {
         press(&mut c, code);
-        assert_eq!(c.app.picker.as_ref().unwrap().focus(), role);
+        assert_eq!(c.app.picker.as_ref().unwrap().focus(), focus);
     }
     c.on_event(Event::Key(back));
-    assert_eq!(c.app.picker.as_ref().unwrap().focus(), super::Role::Critic);
+    let focus = c.app.picker.as_ref().unwrap().focus();
+    assert_eq!(focus, super::Focus::Effort);
+    c.on_event(Event::Key(back));
+    assert_eq!(
+        c.app.picker.as_ref().unwrap().focus(),
+        super::Role::Critic.into()
+    );
     // Each column kept its own cursor. Enter over a row that was only visited picks nothing.
-    press(&mut c, KeyCode::Tab);
+    across(&mut c, KeyCode::Tab);
     assert!(shown(&mut c).contains("❯  GPT-6.2 Sol"));
     press(&mut c, KeyCode::Enter);
     let said = "Nothing is picked yet. Space picks GPT-6.2 Sol, then Enter uses it.";
@@ -423,7 +447,7 @@ async fn a_question_that_turns_the_critic_off_says_so_before_it_can_be_answered(
         assert_eq!(critic(&c).as_deref(), Some("claude-fable-5-2"));
         c.send("/model critic");
         pick(&mut c, "None");
-        press(&mut c, KeyCode::Tab);
+        across(&mut c, KeyCode::Tab);
         pick(&mut c, "GPT-6.3 Astra");
         press(&mut c, KeyCode::Enter);
         c.app.pause();
@@ -453,12 +477,12 @@ async fn the_critic_column_dims_the_lead_in_use_and_the_lead_picked() {
     assert!(screen.contains(why), "{screen}");
     assert!(!screen.contains("Space"), "{screen}");
     pick(&mut c, "GPT-6.3 Astra");
-    press(&mut c, KeyCode::Tab);
+    across(&mut c, KeyCode::Tab);
     pick(&mut c, "GPT-6.3 Astra");
     // The pick for the critic lapses, and its mark goes back to what stays in effect.
     let screen = shown(&mut c);
     assert!(screen.contains("✓ None"), "{screen}");
-    press(&mut c, KeyCode::BackTab);
+    across(&mut c, KeyCode::BackTab);
     go_to(&mut c, "GPT-6.3 Astra lead");
     let why = "GPT-6.3 Astra is your pick for the lead, and a model cannot review its own work.";
     let screen = shown(&mut c);
@@ -743,6 +767,7 @@ async fn a_window_too_short_for_the_screen_names_what_to_type() {
         ("/model", "Use /model NAME."),
         ("/model critic", "Use /model critic NAME."),
         ("/model sidekick", "Use /model sidekick NAME."),
+        ("/effort", "Use /effort low, medium or high."),
     ] {
         let mut c = sized(&e, 100, 9);
         c.send(command);
@@ -796,7 +821,7 @@ async fn the_auto_row_names_the_critic_in_use_after_the_lead_changes() {
     // A lead that is only picked does not choose again, and Enter leaves the critic.
     c.send("/model");
     pick(&mut c, "GPT-6.2 Sol");
-    press(&mut c, KeyCode::BackTab);
+    across(&mut c, KeyCode::BackTab);
     let screen = shown(&mut c);
     assert!(screen.contains("❯✓ Auto (GPT-6.3 Astra)"), "{screen}");
     assert!(screen.contains(chose), "{screen}");
@@ -857,7 +882,7 @@ async fn an_auto_critic_that_cannot_be_chosen_again_is_still_named() {
     assert!(screen.contains("Auto chose GPT-6.3 Astra · OpenAI, your API key"));
     assert!(!screen.contains("Space"), "{screen}");
     // The line under one column names it too.
-    press(&mut c, KeyCode::Tab);
+    across(&mut c, KeyCode::Tab);
     assert!(shown(&mut c).contains("Critic Auto (GPT-6.3 Astra)"));
     press(&mut c, KeyCode::Esc);
     c.quit().await;
@@ -967,7 +992,7 @@ async fn a_lead_that_waits_is_not_shown_as_the_one_in_use() {
     let picks = "Lead GPT-6.3 Astra (next turn) · Sidekick GPT-6 Luna";
     assert!(narrow.contains(picks), "{narrow}");
     // Its price moves to the detail.
-    press(&mut c, KeyCode::Tab);
+    across(&mut c, KeyCode::Tab);
     go_to(&mut c, "Opus 5.5");
     let screen = shown(&mut c);
     assert!(
@@ -977,7 +1002,7 @@ async fn a_lead_that_waits_is_not_shown_as_the_one_in_use() {
     // A new pick is a draft, and waits for nothing.
     pick(&mut c, "Fable 5.2");
     let narrow = {
-        press(&mut c, KeyCode::BackTab);
+        across(&mut c, KeyCode::BackTab);
         drawn(&c, 60, 14).join("\n")
     };
     assert!(narrow.contains("Lead Fable 5.2 · Sidekick"), "{narrow}");
@@ -992,7 +1017,7 @@ async fn a_question_under_a_plan_prompt_is_not_written_above_it() {
     let mut c = sized(&e, 80, 24);
     c.send("/model");
     pick(&mut c, "GPT-6.3 Astra");
-    press(&mut c, KeyCode::BackTab);
+    across(&mut c, KeyCode::BackTab);
     pick(&mut c, "Fable 5.2");
     press(&mut c, KeyCode::Enter);
     let question = shown(&mut c);

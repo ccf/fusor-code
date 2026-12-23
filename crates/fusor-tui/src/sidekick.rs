@@ -1,7 +1,7 @@
 //! Changing the sidekick of a running chat: what a change finds, what it does and its words.
 
 use fusor_protocol::journal::PlanCause;
-use fusor_protocol::{Access, ModelRef};
+use fusor_protocol::{Access, Effort, ModelRef};
 use fusor_provider::Destination;
 use fusor_supervisor::{Changed, SidekickChange, TaskCount, TaskCounts};
 
@@ -24,6 +24,9 @@ pub(crate) struct SidekickPick {
     pub(crate) tasks: TaskCounts,
     /// Its plan has stopped, so new tasks are refused there.
     pub(crate) refused: bool,
+    /// The effort its pair gives it, when that is not the one in force. An effort the
+    /// person set takes its place.
+    pub(crate) effort: Option<Effort>,
 }
 
 impl SidekickPick {
@@ -157,11 +160,17 @@ impl Controls {
         }
         let access = self.client(model.provider)?.access();
         let stopped = !sup.plan_stops().closed.is_empty();
+        let lead = lead
+            .cloned()
+            .or_else(|| self.waiting())
+            .unwrap_or_else(|| self.model.clone());
+        let effort = match self.effort_for_sidekick(None) {
+            Some(_) => None,
+            None => Some((self.pair)(&lead, model).sidekick_effort),
+        };
         Ok(SidekickPick {
-            lead: lead
-                .cloned()
-                .or_else(|| self.waiting())
-                .unwrap_or_else(|| self.model.clone()),
+            effort: effort.filter(|effort| *effort != sup.sidekick_effort()),
+            lead,
             from: sup.sidekick_model(),
             tasks: sup.task_counts(model),
             refused: stopped && access == Access::Plan,
@@ -192,19 +201,24 @@ impl Controls {
 }
 
 /// Uses a sidekick that was checked and, where it had to be, confirmed. It must run on the
-/// session's runtime, which the restarted tasks need.
+/// session's runtime, which the restarted tasks need. An effort the person set, with it as
+/// `picked` or before, holds for it. Otherwise it gets its pair's.
 pub(crate) fn use_sidekick(
     app: &mut App,
     pick: &SidekickPick,
+    picked: Option<Effort>,
     confirmed: bool,
 ) -> Result<Made, String> {
     let ctl = app.ctl.as_ref().ok_or("the session has not started")?;
     let sup = ctl.sup.clone().ok_or("the session does not delegate")?;
+    let was = sup.sidekick_effort();
     let pair = (ctl.pair)(&pick.lead, &pick.model);
     let change = SidekickChange {
         model: pick.model.clone(),
         provider: Some(ctl.client(pick.model.provider)?),
-        effort: pair.sidekick_effort,
+        effort: ctl
+            .effort_for_sidekick(picked)
+            .unwrap_or(pair.sidekick_effort),
         cache_intent: pair.cache_intent,
         fusion: None,
         profile: Some(pair.label),
@@ -228,6 +242,13 @@ pub(crate) fn use_sidekick(
             sent_to(&Destination::of(&pick.model))
         ));
     }
+    if let (Some(effort), None) = (pick.effort, picked) {
+        note.push_str(&format!(
+            " Its effort is {}, its default here. It was {}.",
+            effort.as_str(),
+            was.as_str()
+        ));
+    }
     if let Some(tasks) = tasks_text(&tasks, &pick.model) {
         note.push_str(&format!(" Tasks: {tasks}."));
     }
@@ -245,4 +266,4 @@ pub(crate) fn use_sidekick(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1,9 +1,10 @@
-//! The sidekick's model, which a person may change while the session runs.
+//! The sidekick's model and effort, which a person may change while the session runs.
 //!
 //! An attempt takes one snapshot of the [`Choice`] in the lock block that marks its session
 //! live, and runs on it to its end. The next attempt of any task, a retry included, takes the
 //! choice in force then. A change also starts a new attempt of each task it frees from a
-//! rate limit or a provider's pause. Limits, routing and permissions stay as launched.
+//! rate limit or a provider's pause. A change of the effort alone starts none. Limits, routing
+//! and permissions stay as launched.
 //!
 //! The locks are taken in this order: the state, the sidekick, the providers. None is held
 //! across an await.
@@ -267,6 +268,15 @@ impl Supervisor {
             tasks: counts(&found),
             stopped: None,
         })
+    }
+
+    /// Changes the effort for every attempt that starts from now, a retry included. It moves
+    /// no task and writes no record: each attempt's own log has the effort it asks for.
+    pub fn set_sidekick_effort(&self, effort: Effort) -> Result<(), ChangeRefused> {
+        let st = lock(&self.state);
+        still_open(&st)?;
+        lock(&self.sidekick).effort = effort;
+        Ok(())
     }
 
     /// Starts the new attempt of a task that `SidekickChanged` has just moved. A driver that

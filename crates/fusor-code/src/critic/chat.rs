@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use fusor_agent::critic::Client;
-use fusor_config::{MergedSettings, Scope};
-use fusor_protocol::{Access, AgentRole, LogEvent, ModelRef, ProviderId};
+use fusor_config::{MergedSettings, Saved, Scope};
+use fusor_protocol::{Access, Effort, LogEvent, ModelRef, ProviderId};
 use fusor_provider::Provider;
 use fusor_provider::models::same_model;
 use fusor_provider::pricing::PriceTable;
@@ -102,36 +102,54 @@ impl ChatRoles {
     }
 
     /// Settings read before `target` that would still choose another model next time.
-    fn overrides(&self, target: Scope, models: &Models) -> Vec<String> {
-        let settings = &self.settings;
-        let first = [
-            settings.model_choices(AgentRole::Lead).next(),
-            settings.model_choices(AgentRole::Sidekick).next(),
-            settings.critic_choices().next(),
-        ];
-        models
-            .iter()
-            .zip(first)
-            .filter_map(|((role, model), first)| {
-                let (model, first) = (model.as_ref()?, first?);
-                // A flag belongs to this run alone.
-                let wins = first.scope < target && first.scope != Scope::Flag;
-                (wins && first.value != model).then(|| {
-                    let source = ModelSource::File(first.scope, first.file.into());
-                    let (_, file) = model_label(None, &source, &self.process.paths);
-                    format!("{file} still sets {role}.model to {} here.", first.value)
-                })
-            })
-            .collect()
+    fn overrides(&self, target: Scope, models: &Models, effort: Option<Effort>) -> Vec<String> {
+        let [(_, lead), (_, sidekick), (_, critic)] = models;
+        let effort = effort.map(|e| e.as_str().to_owned());
+        let mut lines = Vec::new();
+        for (saved, value) in [
+            (Saved::LeadModel, lead),
+            (Saved::SidekickModel, sidekick),
+            (Saved::CriticModel, critic),
+            (Saved::LeadEffort, &effort),
+            (Saved::SidekickEffort, &effort),
+        ] {
+            let (Some(value), Some((first, imported))) =
+                (value, self.settings.read_before(target, saved))
+            else {
+                continue;
+            };
+            if first.value == value {
+                continue;
+            }
+            let source = ModelSource::File(first.scope, first.file.into());
+            let file = model_label(None, &source, &self.process.paths).1;
+            let key = match saved {
+                Saved::LeadModel => "lead.model",
+                Saved::SidekickModel => "sidekick.model",
+                Saved::CriticModel => "critic.model",
+                Saved::LeadEffort | Saved::SidekickEffort => first.pointer.trim_start_matches('/'),
+            };
+            let under = if imported {
+                ", under importedFolders"
+            } else {
+                ""
+            };
+            let line = format!("{file} still sets {key} to {} here{under}.", first.value);
+            // One `pairEffort` sets both roles.
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        lines
     }
 
     fn for_me(&self, in_use: &InUse, models: &Models) -> SaveOffer {
         let dir = self.process.paths.fusor_dir.clone();
         let file = shown_path(&dir.join("settings.json"), &self.process.paths.home);
-        let lines = defaults::preview_models(&dir, models.clone())
+        let lines = defaults::preview_models(&dir, models.clone(), in_use.effort)
             .map_err(carry::error)
             .map(|mut lines| {
-                lines.extend(self.overrides(Scope::FusorUser, models));
+                lines.extend(self.overrides(Scope::FusorUser, models, in_use.effort));
                 lines.iter().map(|l| self.safe(l)).collect()
             })
             .map_err(|e| self.safe(&e));
@@ -149,7 +167,7 @@ impl ChatRoles {
                         lead: Some(&in_use.lead),
                         sidekick: sidekick.as_deref(),
                         critic: in_use.critic.as_deref(),
-                        pair_effort: None,
+                        pair_effort: in_use.effort,
                     },
                 )
                 .map_err(|e| safe_line(&carry::error(e), &scanner))?;
@@ -158,7 +176,7 @@ impl ChatRoles {
         }
     }
 
-    fn for_repository(&self, models: &Models) -> Option<SaveOffer> {
+    fn for_repository(&self, in_use: &InUse, models: &Models) -> Option<SaveOffer> {
         const FILE: &str = ".fusor/settings.json";
         let trust = trusted(&self.process);
         if !self.loaded || trust == Ok(false) {
@@ -170,10 +188,10 @@ impl ChatRoles {
             let tracked = repo_settings::tracked(&paths.project_root)?;
             let [(_, lead), (_, sidekick), (_, critic)] = models.clone();
             let lead = lead.expect("a chat always has a lead");
-            let preview = repo_settings::Choices::in_use(lead, sidekick, critic)
+            let preview = repo_settings::Choices::in_use(lead, sidekick, critic, in_use.effort)
                 .preview(paths, &self.scanner)?;
             let mut lines = preview.lines().to_vec();
-            lines.extend(self.overrides(Scope::FusorProject, models));
+            lines.extend(self.overrides(Scope::FusorProject, models, in_use.effort));
             lines.push(format!(
                 "Git ignore rules: /{LOCAL} is added to .gitignore if needed."
             ));
@@ -331,7 +349,7 @@ impl ModelRoles for ChatRoles {
             ("critic", in_use.critic.clone()),
         ];
         std::iter::once(self.for_me(in_use, &models))
-            .chain(self.for_repository(&models))
+            .chain(self.for_repository(in_use, &models))
             .collect()
     }
 }

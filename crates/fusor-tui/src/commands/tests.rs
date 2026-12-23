@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use fusor_agent::{ContextReading, FakeProvider, LiveEvent, ScriptedTurn, SpendMeter, SwitchDrop};
+use fusor_agent::{
+    ContextReading, EffortSwitch, FakeProvider, LiveEvent, ScriptedTurn, SpendMeter, SwitchDrop,
+};
 use fusor_policy::PermissionMode;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
-    ContentBlock, ErrorClass, LogEvent, Message, ModelRef, ProviderId, Role, StopReason, Usage,
+    ContentBlock, Effort, ErrorClass, LogEvent, Message, ModelRef, ProviderId, Role, StopReason,
+    Usage,
 };
 use fusor_provider::ProviderError;
 use fusor_store::SessionId;
@@ -123,7 +126,7 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
     meter.charge("0.5".parse().unwrap());
     let mut status = Status {
         model: "claude-opus-5-5".into(),
-        effort: "medium".into(),
+        effort: Some(EffortSwitch::new(Effort::Medium)),
         window: Some(1_000),
         context: Some(ContextReading {
             tokens: 250,
@@ -1387,6 +1390,11 @@ async fn key_help_and_completion_are_unchanged() {
              NAME: at once inside its destination, from the next turn at another. /model A+B \
              sets the lead and sidekick, /model sidekick [name] and /model critic [name] choose \
              one role, and /model save keeps your models for new sessions",
+        ),
+        (
+            "/effort",
+            "[low, medium or high] choose one effort for the lead and sidekick in this chat, on \
+             the model screen or by name",
         ),
         (
             "/permissions",
