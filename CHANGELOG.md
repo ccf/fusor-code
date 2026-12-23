@@ -78,9 +78,6 @@ Entries are written for people who use Fusor or script against it.
 - A ChatGPT plan that lists GPT-6.3 Astra but not GPT-6 Luna no longer stops the
   launch. Chat offers the models your plan lists. If the list cannot be read,
   Fusor says so and offers no model on the plan.
-
-### Fixed
-
 - Making the window taller could erase the last lines of the conversation, most
   often when dragging a tmux pane border. The chat now redraws once the size has
   stayed the same for 0.3 seconds.
