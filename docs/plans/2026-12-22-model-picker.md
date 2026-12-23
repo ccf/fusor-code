@@ -49,7 +49,7 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 | 11b. Typed pair, one warning | Done | `/model A+B`, and one question for up to three roles, `tui/commands.rs` (`change`, `answer`) |
 | 12. The shared picker | Done | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns. A new chat opens with the same board, `tui/models/first.rs`, in the loop of `tui/ask.rs`, and so does `fusor setup` |
 | 13a. First run | Done | `ask_models` in `code/defaults.rs`, called from `with_defaults` and from `settle` in `code/launch_plan.rs` |
-| 13b. Setup | Done | `Screen` in `code/setup/screen.rs`, over the first-run board. Typed names are gone. What Esc leaves waits for the next setup, `left_in_setup` in `code/carry.rs` |
+| 13b. Setup | Done | `Screen` in `code/setup/screen.rs`, over the first-run board. Typed names are gone. The record names each setting that the person left for the next setup, `left_in_setup` in `code/carry.rs`. Without the screen, `Reach::offer` in `code/setup.rs` stands in for a default pairing that is missing or cannot run |
 | 14a. Open from chat | Done | `/model`, `/model critic`, `/model sidekick`, `/effort` and `/model save` ship, with both places to save |
 | 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, the last sidekick or None picked in chat or on the first-run screen without a save, whether that sidekick could not run, and the last critic. Policy, flags and `--settings` come first for the sidekick. The effort is resolved afresh |
 | 15. The critic | Done | Typed, picked in its column, saved and restored |

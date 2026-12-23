@@ -610,29 +610,34 @@ fn a_declined_alias_changes_no_saved_model() {
 }
 
 #[test]
-fn a_launch_still_refuses_an_alias_while_setup_holds_what_was_left() {
+fn an_alias_that_setup_refused_can_be_repaired_while_setup_holds_what_was_left() {
     let key = "sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE";
-    for (id, others, keys) in [("a bad id", true, "x"), (key, true, "x"), (key, false, "!")] {
+    for (id, others, keys) in [
+        ("a bad id", true, "x"),
+        (key, true, "x"),
+        (key, false, ">!"),
+    ] {
         let mut setup = Setup::new(&[Anthropic, OpenAi]);
         setup.others = others;
-        setup.own(json!({"lead":{"model":"opus"}}));
-        let env = json!({"ANTHROPIC_DEFAULT_OPUS_MODEL":id});
+        let own = json!({"lead":{"model":"opus"}, "sidekick":{"model":"haiku"}});
+        setup.own(own.clone());
         // Esc leaves the effort, and the declined cap is left on its own.
-        let left = if others {
-            "effortLevel"
+        let (left, value) = if others {
+            ("effortLevel", json!("high"))
         } else {
-            "maxBudgetUsd"
+            ("maxBudgetUsd", json!(7))
         };
-        let value = if others { json!("high") } else { json!(7) };
-        setup.claude(json!({"env":env, left:value}));
+        let claude = |id: &str| {
+            let env = json!({"ANTHROPIC_DEFAULT_OPUS_MODEL":id});
+            setup.claude(json!({"env":env, left:value}));
+        };
+        claude(id);
         setup.run(keys);
         let state = setup.read("settings-import.json").unwrap();
-        assert_eq!(state["left_in_setup"], true, "{state}");
+        assert_eq!(state["left_in_setup"], json!([left]), "{state}");
         for ask in [true, false] {
             let next = setup.launch(ask);
             assert!(next.is_empty() && !next.asks());
-            // Only Enter has settled the models.
-            assert_eq!(next.skip_defaults(), keys == "!", "{state}");
             for name in ["opus", "best", "opus[1m]"] {
                 let why = next.refused_alias(name).unwrap();
                 assert!(why.contains("cannot use alias opus"), "{why}");
@@ -647,10 +652,234 @@ fn a_launch_still_refuses_an_alias_while_setup_holds_what_was_left() {
             next.upgrade(&Scanner::empty());
             // Nothing that was left is done with.
             let after = setup.read("settings-import.json").unwrap();
-            assert_eq!(after["left_in_setup"], true);
+            assert_eq!(after["left_in_setup"], json!([left]));
             assert_eq!(after["personal"], state["personal"]);
         }
+        claude("claude-fable-5-2");
+        let next = setup.launch(false);
+        assert_eq!(next.refused_alias("opus"), None);
+        let (lines, _) = next.upgrade(&Scanner::empty());
+        has(
+            &lines.join("\n"),
+            &[
+                "Your modelAliases.opus was claude-fable-5-2 from ~/.claude/settings.json",
+                "Saved modelAliases.opus in ~/.fusor/settings.json.",
+            ],
+        );
+        let mut expected = own;
+        expected["modelAliases"] = json!({"opus":"claude-fable-5-2"});
+        assert_eq!(setup.saved(), expected);
+        assert!(setup.launch(false).is_empty());
     }
+}
+
+#[test]
+fn a_lead_that_waits_for_its_alias_is_carried_over_once_the_alias_is_repaired() {
+    let setup = Setup::new(&[Anthropic]);
+    let claude = |id: &str| {
+        let env = json!({"ANTHROPIC_DEFAULT_OPUS_MODEL":id});
+        setup.claude(json!({"model":"opus", "effortLevel":"high", "env":env}));
+    };
+    claude("a bad id");
+    let done = setup.run("x");
+    has(
+        &done.screen,
+        &["The opus lead is pending until the alias is fixed."],
+    );
+    let state = setup.read("settings-import.json").unwrap();
+    assert_eq!(state["left_in_setup"], json!(["effortLevel"]));
+    claude("claude-fable-5-2");
+    setup.launch(false).upgrade(&Scanner::empty());
+    let expected = json!({
+        "lead":{"model":"anthropic:claude-fable-5-2"}, "modelAliases":{"opus":"claude-fable-5-2"}
+    });
+    assert_eq!(setup.saved(), expected);
+}
+
+#[test]
+fn a_setting_that_policy_hid_from_setup_is_carried_over_later() {
+    let mut setup = Setup::new(&[Anthropic]);
+    setup.claude(json!({"effortLevel":"high", "maxBudgetUsd":7, "autoCompactEnabled":false}));
+    setup.others = false;
+    setup.file("policy/managed-settings.json", json!({"maxBudgetUsd":3}));
+    setup.launch.paths.managed_dir = Some(setup.home.path().join("policy"));
+    setup.run("x");
+    let left = json!(["autoCompactEnabled", "effortLevel"]);
+    let state = setup.read("settings-import.json").unwrap();
+    assert_eq!(state["left_in_setup"], left);
+
+    // What was left before stays left when a later setup cannot show it.
+    let policy = json!({"maxBudgetUsd":3, "autoCompactEnabled":true});
+    setup.file("policy/managed-settings.json", policy);
+    setup.run("x");
+    let state = setup.read("settings-import.json").unwrap();
+    assert_eq!(state["left_in_setup"], left);
+
+    setup.launch.paths.managed_dir = None;
+    let (lines, _) = setup.launch(false).upgrade(&Scanner::empty());
+    has(&lines.join("\n"), &["Your maxBudgetUsd was 7"]);
+    assert_eq!(setup.saved(), json!({"maxBudgetUsd":7}));
+}
+
+#[test]
+fn a_setting_that_was_left_stays_left_when_its_value_changes() {
+    let mut setup = Setup::new(&[Anthropic]);
+    setup.others = false;
+    let own = json!({"lead":{"model":"opus"}, "sidekick":{"model":"haiku"}});
+    setup.own(own.clone());
+    let claude = |id: &str, cap: u8| {
+        let env = json!({"ANTHROPIC_DEFAULT_OPUS_MODEL":id});
+        setup.file(
+            ".claude/settings.json",
+            json!({"env":env, "maxBudgetUsd":cap}),
+        );
+    };
+    claude("claude-fable-5-2", 7);
+    setup.run("x");
+    for id in ["claude-sonnet-5-5", "a bad id"] {
+        claude(id, 8);
+        let next = setup.launch(false);
+        assert!(next.is_empty());
+        assert_eq!(next.refused_alias("opus"), None);
+        next.upgrade(&Scanner::empty());
+        assert_eq!(setup.saved(), own);
+    }
+    // The next setup reads the values of the day, and says what it refuses.
+    setup.others = true;
+    assert_eq!(setup.run("x").code, exit::FAILED);
+    assert_eq!(setup.saved()["maxBudgetUsd"], 8);
+    assert!(setup.launch(false).refused_alias("opus").is_some());
+
+    // So does one with nothing else to record, whichever key ends the screen.
+    for keys in ["x", ">!"] {
+        let mut setup = Setup::new(&[Anthropic]);
+        setup.others = false;
+        setup.own(own.clone());
+        let claude = |id: &str| {
+            let env = json!({"ANTHROPIC_DEFAULT_OPUS_MODEL":id});
+            setup.claude(json!({"env":env}));
+        };
+        claude("claude-fable-5-2");
+        setup.run("x");
+        claude("a bad id");
+        assert_eq!(setup.launch(false).refused_alias("opus"), None);
+        assert_eq!(setup.run(keys).code, exit::FAILED);
+        let next = setup.launch(false);
+        assert!(next.refused_alias("opus").is_some(), "{keys}");
+        next.upgrade(&Scanner::empty());
+        claude("claude-fable-5-2");
+        setup.launch(false).upgrade(&Scanner::empty());
+        let mut expected = own.clone();
+        expected["modelAliases"] = json!({"opus":"claude-fable-5-2"});
+        assert_eq!(setup.saved(), expected, "{keys}");
+    }
+}
+
+#[test]
+fn a_no_to_the_other_settings_outlives_ctrl_c_on_the_screen() {
+    let env = json!({"ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-fable-5-2"});
+    let claude = json!({"env":env, "maxBudgetUsd":7, "effortLevel":"high"});
+    let own = json!({"lead":{"model":"opus"}, "sidekick":{"model":"haiku"}});
+    let mut setup = Setup::new(&[Anthropic]);
+    setup.others = false;
+    setup.own(own.clone());
+    setup.claude(claude);
+    // The second time there is a record already.
+    for _ in 0..2 {
+        assert_eq!(setup.run("c").code, exit::INTERRUPTED);
+        for ask in [true, false] {
+            let next = setup.launch(ask);
+            assert!(next.is_empty() && !next.asks());
+            let (lines, _) = next.upgrade(&Scanner::empty());
+            assert!(lines.is_empty(), "{lines:?}");
+            assert_eq!(setup.saved(), own);
+        }
+    }
+    setup.others = true;
+    let done = setup.run("!");
+    has(&done.screen, &["✓ Fable 5.2", "effort high"]);
+    assert_eq!(done.code, exit::OK, "{}", done.said);
+    let mut expected = own;
+    expected["modelAliases"] = json!({"opus":"claude-fable-5-2"});
+    expected["maxBudgetUsd"] = json!(7);
+    expected["effortLevel"] = json!("high");
+    assert_eq!(setup.saved(), expected);
+    let state = setup.read("settings-import.json").unwrap();
+    assert!(state.get("left_in_setup").is_none(), "{state}");
+}
+
+#[test]
+fn a_no_to_the_other_settings_that_cannot_be_recorded_is_an_error() {
+    let setup = Setup::new(&[Anthropic]);
+    setup.own(json!({"b":1}));
+    setup.claude(json!({"maxBudgetUsd":7}));
+    let paths = &setup.launch.paths;
+    let taken = format!(".settings-import.json.{}", std::process::id());
+    fs::create_dir(paths.fusor_dir.join(taken)).unwrap();
+    let fs = &setup.launch.fs;
+    let (settings, _) = load_settings(paths, fs, TrustState::Untrusted, None);
+    let available = [Anthropic].into();
+    let mut proposal = Proposal::personal(&setup.launch, fs, &settings, &available, false).unwrap();
+    let error = not_saved(proposal.leave_others().unwrap_err());
+    has(&error, &["Could not save", "settings-import.json"]);
+}
+
+#[test]
+fn a_saved_role_whose_alias_is_refused_cannot_run() {
+    for (role, keys) in [("lead", ">!"), ("lead", "x"), ("sidekick", "!")] {
+        let setup = Setup::new(&[Anthropic]);
+        let mut own = json!({"lead":{"model":"sonnet"}, "sidekick":{"model":"haiku"}});
+        own[role]["model"] = json!("opus");
+        setup.own(own.clone());
+        setup.claude(json!({"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"a bad id"}}));
+        let done = setup.run(keys);
+        let why = "cannot run: Fusor cannot use alias opus (anthropic:a bad id). Fusor skipped \
+                   env.ANTHROPIC_DEFAULT_OPUS_MODEL in ~/.claude/settings.json because it \
+                   contains whitespace or control characters.";
+        has(
+            &done.screen,
+            &[&format!(
+                "Your saved {role} opus {why} It stays unless you pick another."
+            )],
+        );
+        assert!(!done.screen.contains("✓ Opus"), "{}", done.screen);
+        assert_eq!(done.code, exit::FAILED, "{}", done.said);
+        has(
+            &done.said,
+            &[&format!("Kept your saved {role} opus, which {why}")],
+        );
+        assert!(!done.said.contains("claude-opus-5-5"), "{}", done.said);
+        assert_eq!(setup.saved(), own);
+    }
+
+    // A pick replaces it, also with the model that the alias would name.
+    let setup = Setup::new(&[Anthropic]);
+    setup.own(json!({"lead":{"model":"opus"}, "sidekick":{"model":"haiku"}}));
+    setup.claude(json!({"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"a bad id"}}));
+    let done = setup.run(" !");
+    assert_eq!(done.code, exit::OK, "{}", done.said);
+    assert!(
+        setup.saved()["lead"]["model"]
+            .as_str()
+            .unwrap()
+            .starts_with("anthropic:")
+    );
+
+    // One that policy sets is refused by the same launch.
+    let mut setup = Setup::new(&[Anthropic]);
+    setup.file("policy/managed-settings.json", json!({"model":"opus"}));
+    setup.launch.paths.managed_dir = Some(setup.home.path().join("policy"));
+    setup.claude(json!({"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"a bad id"}}));
+    let done = setup.run("x");
+    assert_eq!(done.code, exit::FAILED, "{}", done.said);
+    has(
+        &done.screen,
+        &["The lead opus that managed policy sets cannot run: Fusor cannot use alias opus"],
+    );
+    has(
+        &done.said,
+        &["The lead that managed policy sets cannot run."],
+    );
 }
 
 #[test]
@@ -665,8 +894,8 @@ fn a_default_claude_lead_without_a_default_pairing_leaves_the_suggestion_to_save
                 &[
                     "❯✓ GPT-6.3 Astra",
                     "✓ GPT-6.1 Terra",
-                    "There is no default pairing with this access, so Enter saves the models \
-                     marked here.",
+                    "No default pairing can run with this access. Enter saves the models marked \
+                     here.",
                 ],
             );
             assert!(!done.screen.contains("Only a pick"), "{}", done.screen);
@@ -841,4 +1070,81 @@ fn a_lead_offered_without_a_sidekick_is_saved_to_work_alone() {
         setup.saved(),
         json!({"lead":{"model":ASTRA}, "sidekick":{"model":"none"}, "maxBudgetUsd":7})
     );
+}
+
+#[test]
+fn a_plan_with_one_usable_model_offers_it_as_the_lead_alone_and_no_key_takes_its_place() {
+    let setup = Setup::new(&[OpenAi]);
+    let model = |full: &str| {
+        let (_, id) = full.split_once(':').unwrap();
+        ModelRef {
+            provider: if full.starts_with("openai") {
+                OpenAi
+            } else {
+                Anthropic
+            },
+            model: id.into(),
+        }
+    };
+    let offer = |selection, available: &[ProviderId], lead: Option<&ModelRef>| {
+        let reach = Reach {
+            selection,
+            available: available.iter().copied().collect(),
+            scanner: Scanner::empty().into(),
+        };
+        let pair = default_pairing(&reach.available).ok();
+        let access = (&setup.prices, &setup.providers);
+        let offer = reach.offer(access, pair.as_ref(), lead)?;
+        Some((offer.lead, offer.sidekick))
+    };
+    let both = [Anthropic, OpenAi];
+    let luna = || scripted(signed_in(), true, &["gpt-6-luna"]);
+    assert_eq!(offer(luna(), &[OpenAi], None), Some((model(LUNA), None)));
+    // The default pairing runs on this plan.
+    assert_eq!(offer(luna(), &both, None), None);
+    let terra = || scripted(signed_in(), true, &["gpt-6.1-terra"]);
+    let expected = Some((model(OPUS), Some(model(TERRA))));
+    assert_eq!(offer(terra(), &both, None), expected);
+    // Neither an empty nor a failed list is made up for by the key beside the plan.
+    let empty = || scripted(signed_in(), true, &[]);
+    assert_eq!(offer(empty(), &both, None), Some((model(OPUS), None)));
+    assert_eq!(offer(empty(), &[OpenAi], None), None);
+    for available in [&both[..], &[OpenAi]] {
+        assert_eq!(offer(failed(signed_in(), true), available, None), None);
+    }
+}
+
+#[test]
+fn no_other_pair_is_offered_when_the_anthropic_key_lacks_the_recommended_lead() {
+    let mut setup = Setup::new(&[OpenAi]);
+    let list = |ids: &[&str]| {
+        let ids: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
+        KeyStatus::Usable(Some(ids))
+    };
+    for (anthropic, openai, expected) in [
+        ("claude-haiku-5-5", "gpt-6.1-terra", None),
+        (
+            "claude-opus-5-5",
+            "gpt-6.1-terra",
+            Some((OPUS.to_owned(), Some(TERRA.to_owned()))),
+        ),
+        (
+            "claude-opus-5-5",
+            "gpt-6.3-astra",
+            Some((OPUS.to_owned(), None)),
+        ),
+    ] {
+        setup.providers.insert(Anthropic, list(&[anthropic]));
+        setup.providers.insert(OpenAi, list(&[openai]));
+        let reach = Reach {
+            selection: scripted(access::Snapshot::missing(), true, &[]),
+            available: [Anthropic, OpenAi].into(),
+            scanner: Scanner::empty().into(),
+        };
+        let pair = default_pairing(&reach.available).ok();
+        let access = (&setup.prices, &setup.providers);
+        let offer = reach.offer(access, pair.as_ref(), None);
+        let offer = offer.map(|o| (o.lead.to_string(), o.sidekick.map(|m| m.to_string())));
+        assert_eq!(offer, expected, "{anthropic}, {openai}");
+    }
 }

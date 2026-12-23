@@ -181,9 +181,9 @@ fn refused_alias_never_pins_a_different_model_and_can_be_repaired() {
     }
 }
 
-/// As `fusor setup` leaves the record when the person leaves its suggestions.
+/// As `fusor setup` leaves the record when the person leaves the suggested effort.
 #[test]
-fn refused_alias_stops_a_launch_while_its_settings_wait_for_setup() {
+fn refused_alias_stops_a_launch_until_it_is_repaired_while_setup_holds_other_settings() {
     for value in [TEST_KEY, "a bad id"] {
         for (own, flags) in [
             (json!({"lead":{"model":"opus"}}), &[][..]),
@@ -199,22 +199,27 @@ fn refused_alias_stops_a_launch_while_its_settings_wait_for_setup() {
             let env = home();
             env.write_fusor_settings(own.clone());
             let before = read(&env, "settings.json");
-            env.write_claude_settings(
-                json!({"effortLevel":"high","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":value}}),
-            );
+            let claude = |id: &str| {
+                env.write_claude_settings(
+                    json!({"effortLevel":"high","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":id}}),
+                );
+            };
+            claude(value);
             let state = json!({
                 "version": 1, "personal": ["effortLevel", "opus"], "folders": {},
                 "imported_lead": null, "defaults_chosen": false, "attribution_seeded": true,
-                "left_in_setup": true
+                "left_in_setup": ["effortLevel"]
             });
             fs::write(env.fusor_dir().join(STATE), state.to_string()).unwrap();
-            for _ in 0..2 {
-                let out = env
-                    .fusor()
+            let run = || {
+                env.fusor()
                     .args(["-p", "hello", "--trust", "--no-delegate"])
                     .args(flags)
                     .output()
-                    .unwrap();
+                    .unwrap()
+            };
+            for _ in 0..2 {
+                let out = run();
                 let err = String::from_utf8(out.stderr).unwrap();
                 assert_eq!(out.status.code(), Some(2), "{own}: {err}");
                 assert!(err.contains("cannot use alias opus"), "{own}: {err}");
@@ -224,7 +229,27 @@ fn refused_alias_stops_a_launch_while_its_settings_wait_for_setup() {
             assert_eq!(read(&env, "settings.json"), before);
             let state = read(&env, STATE);
             assert_eq!(state["personal"], json!(["effortLevel", "opus"]));
-            assert_eq!(state["left_in_setup"], true);
+            assert_eq!(state["left_in_setup"], json!(["effortLevel"]));
+
+            claude("claude-haiku-5-5");
+            let out = run();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{own}: {err}");
+            assert!(
+                err.contains("Your modelAliases.opus was claude-haiku-5-5")
+                    && err.contains("Saved modelAliases.opus in"),
+                "{own}: {err}"
+            );
+            assert!(
+                env.requests()
+                    .iter()
+                    .any(|r| body(r)["model"] == "claude-haiku-5-5"),
+                "{own}: {err}"
+            );
+            let mut expected = before;
+            expected["modelAliases"] = json!({"opus": "claude-haiku-5-5"});
+            assert_eq!(read(&env, "settings.json"), expected);
+            assert_eq!(read(&env, STATE)["left_in_setup"], json!(["effortLevel"]));
         }
     }
 }

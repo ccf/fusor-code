@@ -15,7 +15,7 @@ use fusor_config::{MergedSettings, Setting, TrustState, load_settings};
 use fusor_protocol::{AgentRole, Effort, ErrorClass, ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_provider::models::retired_replacement;
-use fusor_provider::pairing::{Pairing, default_pairing, suggest};
+use fusor_provider::pairing::{Pairing, PlanModels, Suggestion, default_pairing, suggest};
 use fusor_provider::pricing::PriceTable;
 use fusor_secrets::Scanner;
 use secrecy::SecretString;
@@ -629,7 +629,8 @@ pub fn run(non_interactive: bool) -> u8 {
         resuming: false,
         available: &available,
     };
-    let roles = saved_roles(&settings, &models, &outcome.providers, &prices);
+    let refused = proposal.refusals();
+    let roles = saved_roles(&settings, &models, &outcome.providers, &prices, &refused);
 
     // A kept model is checked against its provider's own list, as a recommended one is.
     let offered = |m: &ModelRef| {
@@ -668,19 +669,26 @@ pub fn run(non_interactive: bool) -> u8 {
 
     // The recommended pair fills a role that is not saved, and stands in for a saved
     // model that cannot run.
+    let default = default_pairing(&available);
+    let mut offer = None;
+    if !non_interactive
+        && roles.iter().all(Option::is_none)
+        && let Ok(reach) = reach(&keys, available.clone())
+    {
+        let access = (&prices, &outcome.providers);
+        offer = reach.offer(access, default.as_ref().ok(), None);
+    }
+    let offers = offer.is_some();
+    asks |= offers;
     let recommended = if roles.iter().all(|r| r.as_ref().is_some_and(Saved::kept)) {
         None
+    } else if let Some(offer) = offer {
+        Some((offer, None))
     } else {
-        match default_pairing(&available) {
-            Ok(p) => Some(p),
-            // OpenAI alone gives no pair to run unasked, but has one to offer.
-            Err(_)
-                if !non_interactive
-                    && roles.iter().all(Option::is_none)
-                    && let Some(pair) = offered_pair(&prices, reach(&keys, available.clone())) =>
-            {
-                asks = true;
-                Some(pair)
+        match default {
+            Ok(p) => {
+                let (lead, sidekick) = (p.lead, Some(p.sidekick));
+                Some((Suggestion { lead, sidekick }, p.label))
             }
             Err(e) => {
                 for saved in roles.iter().flatten() {
@@ -702,15 +710,18 @@ pub fn run(non_interactive: bool) -> u8 {
         }
     };
     let new_for = |role: &str| {
-        recommended.as_ref().map(|p| match role {
-            "lead" => &p.lead,
-            _ => &p.sidekick,
+        recommended.as_ref().and_then(|(p, _)| match role {
+            "lead" => Some(&p.lead),
+            _ => p.sidekick.as_ref(),
         })
     };
-    // Check the models setup is about to save are offered.
+    // Check the models setup is about to save are offered. An offer is checked already.
     for (i, role) in ["lead", "sidekick"].into_iter().enumerate() {
         let kept = roles[i].as_ref().is_some_and(Saved::kept);
-        if !kept && let Some(new) = new_for(role) {
+        if !kept
+            && !offers
+            && let Some(new) = new_for(role)
+        {
             missing |= !offered(new);
         }
     }
@@ -830,18 +841,25 @@ pub fn run(non_interactive: bool) -> u8 {
     // Say what was chosen. The label describes the recommended pair as a whole.
     let label = recommended
         .as_ref()
-        .and_then(|p| p.label)
+        .and_then(|(_, label)| *label)
         .filter(|_| write_lead && write_sidekick)
         .map(|l| format!(" ({l})"))
         .unwrap_or_default();
     let side = sidekick
         .as_ref()
         .map_or_else(|| "none".into(), ToString::to_string);
+    let alone = offers && sidekick.is_none();
+    if alone {
+        proposal.lead_alone();
+    }
     let pairing = format!("Pairing: lead {lead}, sidekick {side}{label}");
     // A replacement at another destination was confirmed above.
     let confirms = asks && moves.is_empty() && (write_lead || write_sidekick);
     if confirms {
         println!("{pairing}\nCode goes to: {where_to}");
+        if alone {
+            println!("{LEAD_ALONE}");
+        }
         if !confirm("Save these models? [y/N] ") {
             println!("No models saved.");
             return exit::FAILED;
@@ -877,21 +895,9 @@ pub fn run(non_interactive: bool) -> u8 {
 }
 
 /// Before what an answer saves in place of the default pairing.
-const NO_DEFAULT_PAIRING: &str = "There is no default pairing with this access, so";
+const NO_DEFAULT_PAIRING: &str = "No default pairing can run with this access.";
 
-/// The pair to offer where [`default_pairing`] has none.
-fn offered_pair(
-    prices: &Result<PriceTable, String>,
-    reach: Result<Reach, String>,
-) -> Option<Pairing> {
-    let (reach, prices) = (reach.ok()?, prices.as_ref().ok()?);
-    let suggested = suggest(&reach.available, reach.selection.plan_models(), prices)?;
-    Some(Pairing {
-        lead: suggested.lead,
-        sidekick: suggested.sidekick?,
-        label: None,
-    })
-}
+const LEAD_ALONE: &str = "No sidekick: the lead works alone.";
 
 fn save_failed(error: NotSaved) -> u8 {
     println!("{}", not_saved(error));
@@ -972,7 +978,59 @@ impl Reach {
             scanner,
         })
     }
+
+    /// Whether a launch can run this model, from the plan's list where the plan pays and from
+    /// the list of the key otherwise.
+    fn check(
+        &self,
+        (prices, providers): Access<'_>,
+        role: &str,
+        m: &ModelRef,
+    ) -> Result<(), String> {
+        crate::launch_plan::check_candidate(m, prices, &self.available)?;
+        if self.selection.uses_plan(m.provider) {
+            self.selection.check_role(role, m)?;
+        } else if let Some(KeyStatus::Usable(Some(list))) = providers.get(&m.provider)
+            && !list.contains(&m.model)
+        {
+            return Err(format!("is not offered to this {} key", m.provider));
+        }
+        Ok(())
+    }
+
+    /// What to offer a person who has saved no model, where the default pairing is missing or
+    /// cannot run. A `lead` that can run is chosen already, so only the sidekick counts then.
+    fn offer(
+        &self,
+        access: Access<'_>,
+        default: Option<&Pairing>,
+        lead: Option<&ModelRef>,
+    ) -> Option<Suggestion> {
+        let (prices, providers) = access;
+        let runs = |own: &ModelRef, sidekick: Option<&ModelRef>| {
+            (lead.is_some() || self.check(access, "lead", own).is_ok())
+                && sidekick.is_none_or(|m| self.check(access, "sidekick", m).is_ok())
+        };
+        if default.is_some_and(|pair| runs(&pair.lead, Some(&pair.sidekick))) {
+            return None;
+        }
+        let models = match (
+            self.selection.plan_models(),
+            providers.get(&ProviderId::OpenAi),
+        ) {
+            (PlanModels::Unused, Some(KeyStatus::Usable(Some(list)))) => PlanModels::Listed(list),
+            (plan, _) => plan,
+        };
+        suggest(&self.available, models, prices.as_ref().ok()?)
+            .filter(|offer| runs(&offer.lead, offer.sidekick.as_ref()))
+    }
 }
+
+/// The prices, and what the check of each key found.
+type Access<'a> = (
+    &'a Result<PriceTable, String>,
+    &'a BTreeMap<ProviderId, KeyStatus>,
+);
 
 struct Review<'a> {
     launch: &'a Launch,
@@ -1025,42 +1083,23 @@ impl Review<'_> {
             return Ok(Decision::DeferLead(safe(reason)));
         }
         let reach = Reach::new(self.launch, self.settings, &stored, self.available, rt)?;
-        let (selection, available) = (reach.selection, reach.available);
-        let check = |role, model: &ModelRef| {
-            crate::launch_plan::check_candidate(model, self.prices, &available)?;
-            if selection.uses_plan(model.provider) {
-                selection.check_role(role, model)?;
-            } else if let Some(KeyStatus::Usable(Some(list))) = self.providers.get(&model.provider)
-                && !list.contains(&model.model)
-            {
-                return Err(format!("is not offered to this {} key", model.provider));
-            }
-            Ok(())
-        };
+        let access = (self.prices, self.providers);
+        let check = |role, model: &ModelRef| reach.check(access, role, model);
         let choices = ModelChoices {
             session_sidekick: None,
             settings: proposal.settings(),
             env: &self.launch.env,
             flags: (None, None),
             resuming: false,
-            available: &available,
+            available: &reach.available,
         };
-        let [saved_lead, saved_sidekick] =
-            saved_roles(self.settings, &choices, self.providers, self.prices);
-        let defaults = default_pairing(&available).ok();
-        // OpenAI alone gives no pair to run unasked, but has models to offer.
-        let offered = (!non_interactive
-            && defaults.is_none()
-            && saved_lead.is_none()
-            && saved_sidekick.is_none())
-        .then(|| {
-            suggest(
-                &available,
-                selection.plan_models(),
-                self.prices.as_ref().ok()?,
-            )
-        })
-        .flatten();
+        let [saved_lead, saved_sidekick] = saved_roles(
+            self.settings,
+            &choices,
+            self.providers,
+            self.prices,
+            &proposal.refusals(),
+        );
         let suggested = if let Some(model) = proposal.lead() {
             match check("lead", model) {
                 Ok(()) => Some(model),
@@ -1076,6 +1115,14 @@ impl Review<'_> {
         } else {
             None
         };
+        let mut defaults = default_pairing(&reach.available).ok();
+        let mut offered = None;
+        if !non_interactive && saved_lead.is_none() && saved_sidekick.is_none() {
+            offered = reach.offer(access, defaults.as_ref(), suggested);
+        }
+        if offered.is_some() {
+            defaults = None;
+        }
         let (lead, edit_lead) = initial_choice(
             saved_lead.as_ref(),
             suggested
@@ -1125,8 +1172,8 @@ impl Review<'_> {
         }
 
         // The pairing behind `default` or `opusplan` depends on the keys at
-        // launch. Show it here, but save neither role. Without such a pairing
-        // only a saved lead can start a chat, so an offered one is saved.
+        // launch. Show it here, but save neither role. Where that pairing is
+        // missing or cannot run, an offered one is saved.
         let unset = proposal.leave_lead_unset() && offered.is_none();
         let write_lead = edit_lead && (saved_lead.is_some() || !unset);
         let write_sidekick = edit_sidekick && (saved_sidekick.is_some() || !unset);
@@ -1155,13 +1202,13 @@ impl Review<'_> {
                 return Ok(Decision::Cancel);
             }
         };
-        let where_to = destinations(&lead, sidekick.as_ref(), selection.label(), None);
+        let where_to = destinations(&lead, sidekick.as_ref(), reach.selection.label(), None);
         println!("Code goes to: {}", safe(&where_to));
         if alone {
-            println!("No sidekick: the lead works alone.");
+            println!("{LEAD_ALONE}");
         }
         if offered.is_some() && proposal.leave_lead_unset() {
-            println!("{NO_DEFAULT_PAIRING} yes saves these models.");
+            println!("{NO_DEFAULT_PAIRING} Answer y to save these models.");
         }
         let effort = proposal.effort().map(str::to_owned);
         if let Some(effort) = &effort {
@@ -1289,6 +1336,7 @@ fn saved_roles(
     models: &ModelChoices<'_>,
     providers: &BTreeMap<ProviderId, KeyStatus>,
     prices: &Result<PriceTable, String>,
+    refused_alias: &dyn Fn(&str) -> Option<String>,
 ) -> [Option<Saved>; 2] {
     // Only a model saved in the person's own Fusor settings counts as saved.
     let saved = |role: &'static str, choice: Option<Setting<'_, &str>>| {
@@ -1296,6 +1344,14 @@ fn saved_roles(
         let stored = setting.value.to_owned();
         let state = if role == "sidekick" && stored == "none" {
             State::Solo
+        } else if let Some(why) = refused_alias(&stored) {
+            let why = format!("Fusor {}", why.trim_end_matches('.'));
+            State::Cannot {
+                why,
+                model: None,
+                place: Place::Unknown,
+                key: None,
+            }
         } else {
             judge(setting, models, providers, prices)
         };

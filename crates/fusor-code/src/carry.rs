@@ -67,10 +67,11 @@ struct Pending {
     // version, so an older binary can still read the record.
     #[serde(default)]
     attribution_seeded: bool,
-    /// `fusor setup` showed the personal keys that are left here and the person left them.
-    /// Only setup offers them again: a launch neither asks about them nor carries them over.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    left_in_setup: bool,
+    /// The pending personal keys that `fusor setup` showed and the person left. Only setup
+    /// offers them again: a launch neither asks about them nor carries them over. An older
+    /// binary ignores this, and carries them over as it does any pending key.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    left_in_setup: BTreeSet<String>,
 }
 
 #[derive(PartialEq)]
@@ -206,7 +207,7 @@ impl Pending {
                 imported_lead: None,
                 defaults_chosen: false,
                 attribution_seeded: true,
-                left_in_setup: false,
+                left_in_setup: BTreeSet::new(),
             },
             history,
         ))
@@ -216,7 +217,6 @@ impl Pending {
     /// have finished a different repository or unmasked different flags.
     fn complete(&mut self, before: &Self, after: &Self) {
         self.version = STATE_VERSION;
-        self.left_in_setup = after.left_in_setup;
         self.reported_aliases
             .extend(after.reported_aliases.iter().cloned());
         for root in after.dynamic_folders.difference(&before.dynamic_folders) {
@@ -235,6 +235,10 @@ impl Pending {
         self.defaults_chosen |= after.defaults_chosen;
         self.personal
             .retain(|key| !before.personal.contains(key) || after.personal.contains(key));
+        let left = &mut self.left_in_setup;
+        left.retain(|key| !before.left_in_setup.contains(key));
+        left.extend(after.left_in_setup.iter().cloned());
+        left.retain(|key| self.personal.contains(key));
         self.folders.retain(|root, keys| {
             if let Some(prior) = before.folders.get(root) {
                 keys.retain(|key| {
@@ -247,6 +251,19 @@ impl Pending {
             }
             !keys.is_empty()
         });
+    }
+
+    /// Leave a personal key to the next setup.
+    fn leave(&mut self, key: &str) {
+        self.personal.insert(key.into());
+        self.left_in_setup.insert(key.into());
+    }
+
+    /// Keep a personal key pending because its value is refused. Setup says so, and the next
+    /// launch reads it again, also if an earlier setup left it.
+    fn refuse(&mut self, key: &str) {
+        self.personal.insert(key.into());
+        self.left_in_setup.remove(key);
     }
 
     fn save(&self, paths: &ConfigPaths) -> Result<(), NotSaved> {
@@ -446,7 +463,23 @@ impl Import<'_> {
             pending,
             original: Value::Null,
         };
-        match self.populate(&mut proposal, settings, available, ask, check) {
+        // A launch sets aside what setup left, so nothing here offers or retires it.
+        let pending = &mut proposal.pending;
+        let mut left = BTreeSet::new();
+        if self.args.is_some() {
+            let keys = &pending.left_in_setup;
+            left = pending
+                .personal
+                .extract_if(.., |k| keys.contains(k))
+                .collect();
+        }
+        let populated = self.populate(&mut proposal, settings, available, ask, check);
+        let pending = &mut proposal.pending;
+        pending.personal.extend(left);
+        // Setup offers all of it again, except what policy hides.
+        let keys = &pending.personal;
+        pending.left_in_setup.retain(|k| keys.contains(k));
+        match populated {
             Ok(()) => Ok(proposal),
             Err(error) => Err((error, proposal.diagnostics)),
         }
@@ -460,29 +493,6 @@ impl Import<'_> {
         ask: bool,
         check: impl Fn(&ModelRef) -> Result<(), String>,
     ) -> Result<(), String> {
-        if self.args.is_some() && proposal.pending.left_in_setup {
-            // Put back once the folder's own keys are done, so nothing here retires them.
-            let left = std::mem::take(&mut proposal.pending.personal);
-            let result = self.populate_from(proposal, settings, available, ask, check, &left);
-            proposal.pending.personal.extend(left);
-            return result;
-        }
-        // Setup offers all of it again. What the person leaves this time is marked anew.
-        proposal.pending.left_in_setup = false;
-        let left = BTreeSet::new();
-        self.populate_from(proposal, settings, available, ask, check, &left)
-    }
-
-    /// `left` is what only setup offers. An alias in it that is refused is refused here too.
-    fn populate_from(
-        &self,
-        proposal: &mut Proposal,
-        settings: &MergedSettings,
-        available: &BTreeSet<ProviderId>,
-        ask: bool,
-        check: impl Fn(&ModelRef) -> Result<(), String>,
-        left: &BTreeSet<String>,
-    ) -> Result<(), String> {
         let paths = &self.launch.paths;
         let root = &paths.project_root;
         let review = proposal.review;
@@ -491,8 +501,7 @@ impl Import<'_> {
         let folder = self.trust == TrustState::Trusted && pending.folders.contains_key(root);
         pending.version = STATE_VERSION;
         let dynamic = self.trust == TrustState::Trusted && pending.dynamic_folders.contains(root);
-        let no_alias = !MODEL_ALIASES.iter().any(|(alias, _)| left.contains(*alias));
-        if self.args.is_some() && pending.personal.is_empty() && no_alias && !folder && !dynamic {
+        if self.args.is_some() && pending.personal.is_empty() && !folder && !dynamic {
             return Ok(());
         }
         let doc = self
@@ -526,8 +535,7 @@ impl Import<'_> {
         let mut aliases = settings.clone();
         let scanner = self.scanner;
         for (alias, var) in MODEL_ALIASES {
-            let offered = pending.personal.remove(alias);
-            if !(offered || left.contains(alias)) || own["modelAliases"].get(alias).is_some() {
+            if !pending.personal.remove(alias) || own["modelAliases"].get(alias).is_some() {
                 continue;
             }
             let Some((source, id, malformed)) = [Scope::FusorUser, Scope::User]
@@ -542,10 +550,7 @@ impl Import<'_> {
                 continue;
             };
             if temporary(&format!("/modelAliases/{alias}")) {
-                // One that is left goes back into the record with the rest of `left`.
-                if offered {
-                    pending.personal.insert(alias.into());
-                }
+                pending.personal.insert(alias.into());
                 continue;
             }
             let secret = !scanner.redact(id).hits.is_empty();
@@ -562,9 +567,7 @@ impl Import<'_> {
                     format!("anthropic:{id}")
                 };
                 let warning = format!("skipped env.{var} in {file} because {reason}.");
-                if offered {
-                    pending.personal.insert(alias.into());
-                }
+                pending.refuse(alias);
                 // An active dependency always stops, even if the unused
                 // override was already reported on an earlier launch.
                 let failure = format!("cannot use alias {alias} ({value}). Fusor {warning}");
@@ -579,9 +582,6 @@ impl Import<'_> {
                     proposal.diagnostics.warnings.push(warning);
                     proposal.explained.push((source, "env"));
                 }
-                continue;
-            }
-            if !offered {
                 continue;
             }
             if !aliases.value["modelAliases"].is_object() {
@@ -747,7 +747,7 @@ impl Import<'_> {
                             if source.is_repo() {
                                 pending.folders.get_mut(root).unwrap().insert(key.into());
                             } else {
-                                pending.personal.insert(key.into());
+                                pending.refuse(key);
                             }
                             if !review {
                                 if folder_won {
@@ -776,7 +776,7 @@ impl Import<'_> {
                             }
                             Err(e) if review => {
                                 if !ask {
-                                    pending.personal.insert(key.into());
+                                    pending.refuse(key);
                                 }
                                 let file = change.file(paths);
                                 let reason = format!("model {name} from {file} cannot run: {e}");
@@ -1119,7 +1119,7 @@ impl Proposal {
     }
 
     pub fn defer_lead(&mut self) {
-        self.pending.personal.insert("model".into());
+        self.pending.refuse("model");
         self.pending
             .imported_lead
             .clone_from(&self.before.imported_lead);
@@ -1349,41 +1349,46 @@ impl Proposal {
         self.lines(|c| !c.on_screen())
     }
 
-    /// Save [`Self::others`]. A lead or an effort suggested beside them stays as setup would
-    /// leave it, so whatever ends the model screen loses neither.
+    /// Save [`Self::others`].
     pub fn save_others(&mut self) -> Result<(), NotSaved> {
+        let others = self.take_others();
+        self.answer_others(others)
+    }
+
+    /// Leave [`Self::others`] for the next setup.
+    pub fn leave_others(&mut self) -> Result<(), NotSaved> {
+        for change in self.take_others() {
+            self.pending.leave(change.pending_key());
+        }
+        self.answer_others(vec![])
+    }
+
+    fn take_others(&mut self) -> Vec<Change> {
+        self.changes.extract_if(.., |c| !c.on_screen()).collect()
+    }
+
+    /// Record the answer at once and save `others`. A lead or an effort suggested beside them
+    /// stays as setup would leave it, so whatever ends the model screen loses neither.
+    fn answer_others(&mut self, others: Vec<Change>) -> Result<(), NotSaved> {
         let answered = self.pending.clone();
         self.leave_models();
-        let (asked, others) = std::mem::take(&mut self.changes)
-            .into_iter()
-            .partition(Change::on_screen);
-        self.changes = others;
+        let asked = std::mem::replace(&mut self.changes, others);
         let saved = self.commit();
         self.pending = answered;
         self.changes = asked;
         saved
     }
 
-    /// Leave [`Self::others`] for the next setup.
-    pub fn leave_others(&mut self) {
-        let (asked, others): (Vec<_>, _) = std::mem::take(&mut self.changes)
-            .into_iter()
-            .partition(Change::on_screen);
-        self.changes = asked;
-        for change in &others {
-            self.pending.personal.insert(change.pending_key().into());
-        }
-        self.pending.left_in_setup |= !others.is_empty();
-    }
-
     /// Leave the lead and the effort that Claude Code's settings suggest for the next setup.
-    /// Without a suggestion nothing changes.
+    /// Without a suggestion nothing changes. A lead that waits for its alias was not offered.
     fn leave_models(&mut self) {
         let named = self.lead.is_some() || self.unavailable.is_some() || self.asks_for_default();
         for (key, suggested) in [("model", named), ("effortLevel", self.effort().is_some())] {
-            if suggested && self.before.personal.contains(key) {
-                self.pending.personal.insert(key.into());
-                self.pending.left_in_setup = true;
+            if suggested
+                && self.before.personal.contains(key)
+                && !self.pending.personal.contains(key)
+            {
+                self.pending.leave(key);
             }
         }
         self.pending.dynamic_lead = self.before.dynamic_lead;
@@ -1403,8 +1408,8 @@ impl Proposal {
     pub fn leave(mut self) -> Result<bool, NotSaved> {
         self.leave_models();
         self.changes.retain(|c| !c.on_screen());
-        let left = self.pending.left_in_setup;
-        if left {
+        let left = !self.pending.left_in_setup.is_empty();
+        if left || self.before.left_in_setup != self.pending.left_in_setup {
             self.commit()?;
         }
         Ok(left)
@@ -1419,7 +1424,12 @@ impl Proposal {
         picks: &Personal<'_>,
     ) -> Result<(Vec<String>, Option<NotSaved>), NotSaved> {
         // A write cut short leaves the rest to the next setup, not to a launch.
-        self.before.left_in_setup = true;
+        let answered = self.pending.clone();
+        self.leave_models();
+        // What an earlier setup left stays named here, so that a refusal clears its mark.
+        let left = self.pending.left_in_setup.iter().cloned();
+        self.before.left_in_setup.extend(left);
+        self.pending = answered;
         let effort = self.changes.extract_if(.., |c| c.target == "pairEffort");
         let effort: Vec<_> = effort.collect();
         self.select(picks.lead, None, picks.pair_effort.map(Effort::as_str));

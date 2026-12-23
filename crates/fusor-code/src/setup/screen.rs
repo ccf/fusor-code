@@ -204,8 +204,13 @@ impl<'a> Screen<'a> {
     fn open(&mut self) {
         let mut notes: Vec<String> = Vec::new();
         notes.extend(plan_note(&self.reach.selection, &self.reach.available));
-        let [lead, sidekick] =
-            saved_roles(self.settings, &self.choices(), self.providers, self.prices);
+        let [lead, sidekick] = saved_roles(
+            self.settings,
+            &self.choices(),
+            self.providers,
+            self.prices,
+            &self.refused_alias,
+        );
         // `usable` asks these whether a model was saved.
         self.lead.saved = lead;
         self.sidekick.saved = sidekick;
@@ -279,6 +284,33 @@ impl<'a> Screen<'a> {
             notes.push(format!("Only a pick saves {roles}."));
         }
 
+        let mut policy = |role, title: &str| {
+            let set = self.settings.model_choices(role).next();
+            let set = set.filter(|s| s.scope == Scope::Managed)?;
+            let source = ModelSource::File(set.scope, set.file.into());
+            let choice = match (role, set.value) {
+                (AgentRole::Sidekick, "none") => ModelChoice::None,
+                (_, name) => match (self.refused_alias)(name) {
+                    Some(why) => {
+                        notes.push(format!(
+                            "The {title} {name} that {POLICY} sets cannot run: Fusor {why}"
+                        ));
+                        ModelChoice::Open
+                    }
+                    None => self
+                        .choices()
+                        .resolve(role, Some(name), source)
+                        .ok()
+                        .and_then(|choice| choice.model)
+                        .map_or(ModelChoice::Open, |m| ModelChoice::Model(m.model)),
+                },
+            };
+            let by = POLICY.to_owned();
+            Some(FirstRole::Set { choice, by })
+        };
+        let lead_set = policy(AgentRole::Lead, "lead");
+        let sidekick_set = policy(AgentRole::Sidekick, "sidekick");
+
         let mut kept = |saved: &Saved, stands_for: ModelChoice| {
             let (role, stored) = (saved.role, &saved.stored);
             let choice = match &saved.state {
@@ -306,24 +338,7 @@ impl<'a> Screen<'a> {
             };
             FirstRole::Saved(choice)
         };
-        let policy = |role| {
-            let set = self.settings.model_choices(role).next();
-            let set = set.filter(|s| s.scope == Scope::Managed)?;
-            let source = ModelSource::File(set.scope, set.file.into());
-            let choice = match (role, set.value) {
-                (AgentRole::Sidekick, "none") => ModelChoice::None,
-                (_, name) => self
-                    .choices()
-                    .resolve(role, Some(name), source)
-                    .ok()
-                    .and_then(|choice| choice.model)
-                    .map_or(ModelChoice::Open, |m| ModelChoice::Model(m.model)),
-            };
-            let by = POLICY.to_owned();
-            Some(FirstRole::Set { choice, by })
-        };
-
-        let lead = match (policy(AgentRole::Lead), &self.lead.saved) {
+        let lead = match (lead_set, &self.lead.saved) {
             (Some(set), _) => set,
             (None, Some(saved)) => kept(saved, stands_for(|p| &p.lead)),
             (None, None) if unset => FirstRole::Saved(stands_for(|p| &p.lead)),
@@ -335,7 +350,7 @@ impl<'a> Screen<'a> {
                 FirstRole::Free(first.map_or(ModelChoice::Open, ModelChoice::Model))
             }
         };
-        let sidekick = match (policy(AgentRole::Sidekick), &self.sidekick.saved) {
+        let sidekick = match (sidekick_set, &self.sidekick.saved) {
             (Some(set), _) => set,
             (None, Some(saved)) => kept(saved, stands_for(|p| &p.sidekick)),
             (None, None) if unset => FirstRole::Saved(stands_for(|p| &p.sidekick)),
@@ -458,7 +473,11 @@ impl<'a> Screen<'a> {
             self.proposal.save_others()?;
             println!("Saved to {}.", self.file());
         } else {
-            self.proposal.leave_others();
+            self.proposal.leave_others().inspect_err(|_| {
+                eprintln!(
+                    "Could not record your No, so the next chat may still carry these settings over."
+                );
+            })?;
             self.declined = true;
             self.open();
             println!("Not saved. fusor setup shows them again.");
