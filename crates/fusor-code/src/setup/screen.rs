@@ -457,7 +457,7 @@ impl<'a> Screen<'a> {
 
     /// The settings from Claude Code that the screen does not ask about. They are answered
     /// before it opens, so that no key on it loses them.
-    fn review_others(&mut self) -> Result<(), NotSaved> {
+    fn review_others(&mut self, terminal: &Prechat) -> Result<(), NotSaved> {
         let others = self.proposal.others();
         if others.is_empty() {
             return Ok(());
@@ -465,7 +465,7 @@ impl<'a> Screen<'a> {
         for line in others {
             println!("{}", self.safe(&line));
         }
-        self.others(confirm("Save these settings? [y/N] "))
+        self.others(confirm("Save these settings? [y/N] ", Some(terminal)))
     }
 
     fn others(&mut self, yes: bool) -> Result<(), NotSaved> {
@@ -486,32 +486,22 @@ impl<'a> Screen<'a> {
     }
 
     /// Review, screen and save. Returns the exit code.
-    pub fn run(mut self, rt: &tokio::runtime::Runtime) -> u8 {
-        if let Err(e) = self.review_others() {
+    pub fn run(mut self, rt: &tokio::runtime::Runtime, pre: &mut Prechat) -> u8 {
+        if let Err(e) = self.review_others(pre) {
             return save_failed(e);
         }
         let Some(models) = self.models() else {
             return exit::FAILED;
         };
+        pre.end_by_signal(false);
         let answer = rt.block_on(async {
-            // A signal at the screen gives the terminal back before it ends setup.
-            let mut pre = match Prechat::new() {
-                Ok(pre) => pre,
-                Err(e) => {
-                    eprintln!("fusor: cannot set up the terminal or listen for signals: {e}");
-                    return None;
-                }
-            };
             let mut input = Input::default();
             let mut asker = Asker {
-                pre: &mut pre,
+                pre,
                 input: &mut input,
             };
-            Some(asker.pick_models(models).await)
+            asker.pick_models(models).await
         });
-        let Some(answer) = answer else {
-            return exit::FAILED;
-        };
         let (lines, code) = self.answer(answer);
         for line in lines {
             println!("{line}");

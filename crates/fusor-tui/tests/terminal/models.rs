@@ -1829,6 +1829,10 @@ fn draining_the_last_output_does_not_reset_the_modes_under_test() {
 /// Waits for the launch itself to end. `Rig::wait_for_exit` waits for the terminal to
 /// close, and on Linux a terminal the test also holds open never does.
 fn held_exit(rig: &mut Rig) -> u32 {
+    held_status(rig).exit_code()
+}
+
+fn held_status(rig: &mut Rig) -> portable_pty::ExitStatus {
     let deadline = Instant::now() + WAIT_LIMIT;
     let status = loop {
         if let Some(status) = rig.process.child.try_wait().unwrap() {
@@ -1842,7 +1846,7 @@ fn held_exit(rig: &mut Rig) -> u32 {
         );
         let step = deadline.min(Instant::now() + Duration::from_millis(20));
         if rig.read(step) == Err(mpsc::RecvTimeoutError::Disconnected) {
-            return rig.process.wait_until(deadline).exit_code();
+            return rig.process.wait_until(deadline);
         }
     };
     // On macOS the master gets EOF even with the slave held, and reopening
@@ -1867,7 +1871,7 @@ fn held_exit(rig: &mut Rig) -> u32 {
     if rig.output.ends_with('\0') {
         rig.output.pop();
     }
-    status.exit_code()
+    status
 }
 
 fn exits(rig: &mut Rig, code: u32) {
@@ -1894,6 +1898,12 @@ fn wait_for_key_reader(rig: &Rig) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Whether the terminal shows what is typed at this moment.
+fn echoes(rig: &Rig) -> bool {
+    let modes = rig.master.get_termios().unwrap().local_flags;
+    modes.iter_names().any(|(name, _)| name == "ECHO")
 }
 
 /// The terminal's settings as `stty` reads them, for a failure's message.
@@ -3429,6 +3439,7 @@ fn setup_at_models(
     cmd.arg("setup");
     let env = [NO_PAUSE, NO_BURST];
     let (mut rig, restored, tty) = held_in(open_size(cols, 40), home, cmd, &env, FIRST_KEY);
+    assert!(!echoes(&rig), "{}", stty(&rig));
     rig.send("sk-FAKE-typed\r");
     rig.see("OpenAI API key (Enter to skip):");
     assert!(anthropic.request().contains("x-api-key: sk-FAKE-typed"));
@@ -3480,6 +3491,568 @@ fn setup_saves_from_the_model_screen_and_starts_no_chat() {
         assert!(!rig.output.contains("sk-FAKE"));
         assert!(others.got_nothing());
     }
+}
+
+/// A key found in the environment is still being checked, so no prompt has been printed yet.
+#[test]
+fn setup_hides_typing_before_its_first_key_prompt() {
+    let (anthropic, others) = (mock_with(true, &["claude-opus-5-5"]), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("setup");
+    let env = [NO_PAUSE, NO_BURST, ("ANTHROPIC_API_KEY", "sk-FAKE-env")];
+    let (mut rig, restored, tty) = held_in(open_size(100, 40), home, cmd, &env, "Keys:");
+    anthropic.request();
+    assert!(!rig.output.contains("API key"), "{}", rig.output);
+    assert!(!echoes(&rig), "{}", stty(&rig));
+    rig.send("sk-FAKE-early\r");
+    assert!(fusor_tools::poll_input(&tty, WAIT_LIMIT).unwrap());
+    anthropic.release.send(()).unwrap();
+    for prompt in ["OpenAI API key (Enter to skip):", OPENROUTER_KEY] {
+        rig.see(prompt);
+        assert!(!echoes(&rig), "{prompt}\n{}", stty(&rig));
+        wait_for_key_reader(&rig);
+        rig.send("\r");
+    }
+    rig.see(SETUP_MODELS);
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig), "{}", stty(&rig));
+    assert!(!rig.output.contains("sk-FAKE"), "{}", rig.output);
+    assert!(others.got_nothing());
+    assert_eq!(stored(&rig), None);
+}
+
+#[test]
+fn a_paste_during_setups_last_key_check_is_not_shown_and_answers_no_question() {
+    let models = ["claude-opus-5-5", "claude-haiku-5-5"];
+    // Only OpenRouter gets a request here, and its answer is held.
+    let (anthropic, openrouter) = (mock_with(false, &models), mock(true));
+    let home = home_with_mocks(json!({}), &anthropic, &openrouter);
+    let claude = home.path().join(".claude/settings.json");
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    fs::write(claude, r#"{"maxBudgetUsd":7}"#).unwrap();
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("setup");
+    let env = [NO_PAUSE, NO_BURST, ("ANTHROPIC_API_KEY", "sk-FAKE-env")];
+    let first = "OpenAI API key (Enter to skip):";
+    let (mut rig, restored, tty) = held_in(open_size(100, 40), home, cmd, &env, first);
+    wait_for_key_reader(&rig);
+    rig.send("\r");
+    rig.see(OPENROUTER_KEY);
+    wait_for_key_reader(&rig);
+    rig.send("sk-FAKE-last\r");
+    assert!(openrouter.request().contains("sk-FAKE-last"));
+    assert!(!echoes(&rig), "{}", stty(&rig));
+    rig.send("y\rsk-FAKE-late\r");
+    assert!(fusor_tools::poll_input(&tty, WAIT_LIMIT).unwrap());
+    // The check reads the key's details, then the model list.
+    openrouter.release.send(()).unwrap();
+    openrouter.release.send(()).unwrap();
+    rig.see("Save these settings? [y/N]");
+    assert!(restored(&rig), "{}", stty(&rig));
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("Saved to"), "{}", rig.output);
+    assert!(!rig.output.contains("Not saved."), "{}", rig.output);
+    // The answer is shown as it is typed.
+    rig.send("n");
+    rig.see("Save these settings? [y/N] n");
+    rig.send("\r");
+    rig.see(SETUP_MODELS);
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig), "{}", stty(&rig));
+    assert!(!rig.output.contains("sk-FAKE"), "{}", rig.output);
+    assert_eq!(stored(&rig), Some(json!({"openrouter":"sk-FAKE-last"})));
+}
+
+/// Ctrl+C and signals still end setup as signals, which is what a script that runs it sees.
+#[test]
+fn every_way_out_of_setups_key_step_restores_the_terminal() {
+    for checking in [false, true] {
+        for (way, ended) in [
+            ("\x03", "Interrupt"),
+            ("-INT", "Interrupt"),
+            ("-TERM", "Terminated"),
+            ("-HUP", "Hangup"),
+        ] {
+            let (anthropic, others) = (mock(true), mock(false));
+            let home = home_with_mocks(json!({}), &anthropic, &others);
+            let mut cmd = CommandBuilder::new(fusor());
+            cmd.arg("setup");
+            let (mut rig, restored, _tty) = held_open(home, cmd, &[], &[], FIRST_KEY);
+            wait_for_key_reader(&rig);
+            rig.send("sk-FAKE-typed");
+            if checking {
+                rig.send("\r");
+                anthropic.request();
+            }
+            match way {
+                "\x03" => rig.send(way),
+                signal => rig.process.signal(signal),
+            }
+            let status = held_status(&mut rig);
+            let signal = status.signal().unwrap_or_default();
+            let case = format!("{way:?}, checking: {checking}, {status:?}\n{}", rig.output);
+            assert!(signal.starts_with(ended), "{case}");
+            assert!(restored(&rig), "{case}\n{}", stty(&rig));
+            assert!(!rig.output.contains("OpenAI API key"), "{case}");
+            assert!(!rig.output.contains("sk-FAKE"), "{case}");
+            assert_eq!(stored(&rig), None, "{case}");
+            // The shell's prompt gets a line of its own.
+            if way == "\x03" && !checking {
+                assert!(rig.output.ends_with("\n"), "{case}");
+            }
+        }
+    }
+
+    // Every key skipped: setup ends by itself with an error.
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("setup");
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &[], FIRST_KEY);
+    for prompt in [FIRST_KEY, "OpenAI API key (Enter to skip):", OPENROUTER_KEY] {
+        rig.see(prompt);
+        wait_for_key_reader(&rig);
+        rig.send("\r");
+    }
+    rig.see("No pairing:");
+    exits(&mut rig, 1);
+    assert!(restored(&rig), "{}", stty(&rig));
+}
+
+/// Between the last key check and a question setup can still be at work, for example on the
+/// plan's model list. Nothing typed then is shown or taken as the answer.
+#[test]
+fn typing_before_a_setup_question_is_not_shown_and_does_not_answer_it() {
+    const HOLD: (&str, &str) = ("FUSOR_RIG_HOLD_BEFORE_QUESTION", "1");
+    for (term, claude, question) in [
+        ("xterm-256color", true, "Save these settings? [y/N]"),
+        ("dumb", true, "Save these defaults? [y/N]"),
+        ("dumb", false, "Save these models? [y/N]"),
+    ] {
+        let (anthropic, others) = setup_mocks();
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        if claude {
+            let claude = home.path().join(".claude/settings.json");
+            fs::create_dir_all(claude.parent().unwrap()).unwrap();
+            fs::write(claude, r#"{"maxBudgetUsd":7,"model":"sonnet"}"#).unwrap();
+        }
+        let mut cmd = CommandBuilder::new(fusor());
+        cmd.arg("setup");
+        let env = [
+            NO_PAUSE,
+            NO_BURST,
+            HOLD,
+            ("TERM", term),
+            ("ANTHROPIC_API_KEY", "sk-FAKE-env"),
+        ];
+        let first = "OpenAI API key (Enter to skip):";
+        let (mut rig, restored, _tty) = held_in(open_size(100, 40), home, cmd, &env, first);
+        let before = settings_value(&rig);
+        wait_for_key_reader(&rig);
+        rig.send("\r");
+        rig.see(OPENROUTER_KEY);
+        wait_for_key_reader(&rig);
+        rig.send("\r");
+        rig.see("[rig before question]");
+        assert!(!echoes(&rig), "{question}\n{}", stty(&rig));
+        rig.send("y\rsk-FAKE-late\ry\r");
+        rig.see(question);
+        rig.settle(Duration::from_millis(300));
+        assert!(
+            rig.process.child.try_wait().unwrap().is_none(),
+            "{question}"
+        );
+        assert!(rig.output.trim_end().ends_with(question), "{}", rig.output);
+        assert!(restored(&rig), "{question}\n{}", stty(&rig));
+        // The answer itself is shown.
+        rig.send("n");
+        rig.see(&format!("{question} n"));
+        rig.send("\r");
+        if term == "dumb" {
+            exits(&mut rig, 1);
+        } else {
+            rig.see(SETUP_MODELS);
+            rig.send("\x03");
+            exits(&mut rig, 130);
+        }
+        assert!(restored(&rig), "{question}\n{}", stty(&rig));
+        assert!(!rig.output.contains("sk-FAKE"), "{}", rig.output);
+        assert_eq!(settings_value(&rig), before, "{question}");
+    }
+}
+
+/// Setup that ends without a question leaves nothing typed for the shell to show or run.
+#[test]
+fn typing_before_setup_ends_never_reaches_the_shell() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let mut cmd = CommandBuilder::new("bash");
+    cmd.args(["--norc", "--noprofile", "-i"]);
+    let env = [("PS1", "SH> "), ("FUSOR_RIG_HOLD_BEFORE_QUESTION", "1")];
+    let (mut rig, _, _tty) = held_open(home, cmd, &[], &env, "SH> ");
+    rig.send(&format!("'{}' setup\r", fusor().display()));
+    for prompt in [FIRST_KEY, "OpenAI API key (Enter to skip):", OPENROUTER_KEY] {
+        rig.see(prompt);
+        wait_for_key_reader(&rig);
+        rig.send("\r");
+    }
+    rig.see("[rig before question]");
+    let start = rig.output.len();
+    rig.send("sk-FAKE-late\r");
+    rig.wait_for("the shell again", |r| r.output[start..].contains("SH> "));
+    rig.send("echo code=$?\r");
+    rig.see("code=1");
+    assert!(!rig.output.contains("sk-FAKE"), "{}", rig.output);
+    rig.send("exit\r");
+    exits(&mut rig, 0);
+}
+
+/// The prompt is due after the signal has restored the terminal and before the process ends.
+#[test]
+fn a_prompt_due_while_a_signal_ends_fusor_never_opens() {
+    for (arg, signal, ended) in [
+        ("setup", "-INT", Some("Interrupt")),
+        ("setup", "-TERM", Some("Terminated")),
+        ("--trust", "-INT", None),
+        ("--trust", "-TERM", None),
+    ] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let mut cmd = CommandBuilder::new(fusor());
+        cmd.arg(arg);
+        let env = [
+            ("FUSOR_RIG_HOLD_BEFORE_PROMPT_MS", "800"),
+            ("FUSOR_RIG_HOLD_AFTER_RESTORE_MS", "2000"),
+        ];
+        let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, "[rig before prompt]");
+        rig.process.signal(signal);
+        rig.see("[rig after restore]");
+        let status = held_status(&mut rig);
+        let case = format!("{arg}, {signal}, {status:?}\n{}", rig.output);
+        match ended {
+            Some(ended) => {
+                let signal = status.signal().unwrap_or_default();
+                assert!(signal.starts_with(ended), "{case}");
+            }
+            None => assert_eq!(status.exit_code(), 130, "{case}"),
+        }
+        assert!(!rig.output.contains(FIRST_KEY), "{case}");
+        assert!(restored(&rig), "{case}\n{}", stty(&rig));
+    }
+}
+
+/// The signal arrives when a prompt is about to change the terminal itself.
+#[test]
+fn a_signal_while_a_key_prompt_opens_leaves_the_terminal_restored() {
+    for arg in ["setup", "--trust"] {
+        for signal in ["-INT", "-TERM"] {
+            let (anthropic, others) = (mock(false), mock(false));
+            let home = home_with_mocks(json!({}), &anthropic, &others);
+            let mut cmd = CommandBuilder::new(fusor());
+            cmd.arg(arg);
+            let env = [
+                ("FUSOR_RIG_HOLD_AT_PROMPT_MS", "300"),
+                ("FUSOR_RIG_HOLD_AFTER_RESTORE_MS", "600"),
+            ];
+            let first = "[rig at prompt]";
+            let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, first);
+            rig.process.signal(signal);
+            let status = held_status(&mut rig);
+            let case = format!("{arg}, {signal}, {status:?}\n{}", rig.output);
+            assert!(!status.success(), "{case}");
+            assert!(restored(&rig), "{case}\n{}", stty(&rig));
+        }
+    }
+}
+
+/// The screen is held just before raw mode until the signal has restored the terminal, and
+/// is let go while the process is still ending.
+#[test]
+fn a_screen_due_while_a_signal_ends_fusor_never_opens() {
+    const RESTORED: &str = "[rig after restore]";
+    for (screen, args) in [
+        (SETUP_MODELS, &["setup"][..]),
+        (TRUST_FOOTER, &[]),
+        (READY, &["--trust", "--model", "claude-opus-5-5"]),
+    ] {
+        for signal in ["-INT", "-TERM"] {
+            let (anthropic, others) = setup_mocks();
+            let home = home_with_mocks(json!({}), &anthropic, &others);
+            let env = [
+                NO_PAUSE,
+                NO_BURST,
+                ("ANTHROPIC_API_KEY", "sk-FAKE-env"),
+                ("FUSOR_RIG_HOLD_SCREEN", "before raw mode"),
+                ("FUSOR_RIG_HOLD_AFTER_RESTORE_MS", "2000"),
+            ];
+            let setup = args == ["setup"];
+            let first = if setup {
+                "OpenAI API key (Enter to skip):"
+            } else {
+                "[rig before raw mode]"
+            };
+            let cmd = CommandBuilder::new(fusor());
+            let (mut rig, restored, _tty) = held_open(home, cmd, args, &env, first);
+            if setup {
+                wait_for_key_reader(&rig);
+                rig.send("\r");
+                rig.see(OPENROUTER_KEY);
+                wait_for_key_reader(&rig);
+                rig.send("\r");
+                rig.see("[rig before raw mode]");
+            }
+            rig.process.signal(signal);
+            if screen == READY {
+                // The chat has the signals: the first only cancels, and the second ends it.
+                let deadline = Instant::now() + WAIT_LIMIT;
+                while !rig.output.contains(RESTORED) {
+                    assert!(Instant::now() < deadline, "{}", rig.output);
+                    rig.settle(Duration::from_millis(200));
+                    if !rig.output.contains(RESTORED) {
+                        rig.process.signal(signal);
+                    }
+                }
+            }
+            rig.see(RESTORED);
+            rig.send("\r");
+            let status = held_status(&mut rig);
+            let case = format!("{args:?}, {signal}, {status:?}\n{}", rig.output);
+            assert!(restored(&rig), "{case}\n{}", stty(&rig));
+            assert_eq!(status.exit_code(), 130, "{case}");
+            assert!(!rig.output.contains(screen), "{case}");
+            // Bracketed paste, which each screen turns on as it opens.
+            assert!(!rig.output.contains("\x1b[?2004h"), "{case}");
+            assert!(!rig.output.contains("panicked"), "{case}");
+        }
+    }
+}
+
+/// Asking where the cursor is turns raw mode on for the length of the question when the
+/// terminal is not in it. A signal that comes first has just put the terminal back.
+#[test]
+fn a_cursor_query_due_while_a_signal_ends_fusor_leaves_the_terminal_restored() {
+    for signal in ["-INT", "-TERM"] {
+        let (anthropic, others) = setup_mocks();
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let env = [
+            NO_PAUSE,
+            NO_BURST,
+            ("ANTHROPIC_API_KEY", "sk-FAKE-env"),
+            ("FUSOR_RIG_HOLD_SCREEN", "before cursor query"),
+            // Shorter than the wait for the answer, which never comes.
+            ("FUSOR_RIG_HOLD_AFTER_RESTORE_MS", "1000"),
+        ];
+        let first = "[rig before cursor query]";
+        let cmd = CommandBuilder::new(fusor());
+        let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, first);
+        rig.parser.callbacks_mut().answer_cursor = false;
+        rig.process.signal(signal);
+        rig.see("[rig after restore]");
+        rig.send("\r");
+        let status = held_status(&mut rig);
+        let case = format!("{signal}, {status:?}\n{}", rig.output);
+        assert!(restored(&rig), "{case}\n{}", stty(&rig));
+        assert_eq!(status.exit_code(), 130, "{case}");
+    }
+}
+
+/// The prompt's raw mode takes Ctrl+C as a byte, and one sent with the Enter is read by no
+/// prompt.
+#[test]
+fn ctrl_c_right_after_enter_at_a_setup_prompt_ends_setup() {
+    for last in [false, true] {
+        let (anthropic, others) = setup_mocks();
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let mut cmd = CommandBuilder::new(fusor());
+        cmd.arg("setup");
+        let env = [("ANTHROPIC_API_KEY", "sk-FAKE-env")];
+        let first = "OpenAI API key (Enter to skip):";
+        let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, first);
+        wait_for_key_reader(&rig);
+        if last {
+            rig.send("\r");
+            rig.see(OPENROUTER_KEY);
+            wait_for_key_reader(&rig);
+        }
+        rig.send("\r\x03");
+        let status = held_status(&mut rig);
+        let case = format!("last: {last}, {status:?}\n{}", rig.output);
+        // The signal can be handled only once the model screen is opening, which ends with
+        // its own code.
+        let interrupted = status.signal().unwrap_or_default().starts_with("Interrupt");
+        assert!(interrupted || last && status.exit_code() == 130, "{case}");
+        assert!(restored(&rig), "{case}\n{}", stty(&rig));
+    }
+}
+
+/// An interactive bash to run `fusor` in as a job, with Claude Code settings that setup asks
+/// about if `claude` is set.
+fn shell_job(env: &[(&str, &str)], claude: bool) -> (Rig, fs::File, [Mock; 2]) {
+    let (anthropic, others) = setup_mocks();
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    if claude {
+        let claude = home.path().join(".claude/settings.json");
+        fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        fs::write(claude, r#"{"maxBudgetUsd":7,"model":"sonnet"}"#).unwrap();
+    }
+    let mut cmd = CommandBuilder::new("bash");
+    cmd.args(["--norc", "--noprofile", "-i"]);
+    let all = [&[NO_PAUSE, NO_BURST, ("PS1", "SH> ")], env].concat();
+    let (rig, _, tty) = held_open(home, cmd, &[], &all, "SH> ");
+    (rig, tty, [anthropic, others])
+}
+
+/// The settings bash has at its prompt, once it has written the prompt that follows `start`.
+fn at_the_shell(rig: &mut Rig, start: usize) -> String {
+    rig.wait_for("the shell's prompt", |r| {
+        r.output[start..].trim_end().ends_with("SH>")
+    });
+    rig.settle(Duration::from_millis(300));
+    format!("{:?}", rig.master.get_termios().unwrap())
+}
+
+/// The shell has the terminal then. A handler that changed it would stop the job again, or
+/// undo the shell's own settings.
+#[test]
+fn a_signal_ends_a_stopped_or_background_fusor() {
+    const QUESTION: &str = "Save these defaults? [y/N]";
+    let dumb = [("TERM", "dumb"), ("ANTHROPIC_API_KEY", "sk-FAKE-env")];
+    let color = [("TERM", "xterm-256color"), dumb[1]];
+    let chat = "--trust --model claude-opus-5-5";
+    for (args, env, stop_at, signals) in [
+        ("setup", &dumb[..], QUESTION, &["TERM", "HUP", "INT"][..]),
+        ("setup", &dumb[..1], FIRST_KEY, &["TERM", "HUP", "INT"]),
+        ("setup &", &dumb[..], "", &["TERM", "HUP", "INT"]),
+        ("", &color[..], TRUST_FOOTER, &["TERM", "HUP"]),
+        (chat, &color[..], READY, &["TERM", "HUP"]),
+    ] {
+        for signal in signals {
+            let case = format!("fusor {args}, stopped at {stop_at:?}, {signal}");
+            let (mut rig, _tty, _mocks) = shell_job(env, args.starts_with("setup"));
+            let before = at_the_shell(&mut rig, 0);
+            let mut start = rig.output.len();
+            rig.send(&format!("'{}' {args}\r", fusor().display()));
+            if stop_at == QUESTION {
+                for prompt in ["OpenAI API key (Enter to skip):", OPENROUTER_KEY] {
+                    rig.see(prompt);
+                    wait_for_key_reader(&rig);
+                    rig.send("\r");
+                }
+                rig.see(QUESTION);
+                start = rig.output.len();
+                rig.send("\x1a");
+            } else if !stop_at.is_empty() {
+                rig.see(stop_at);
+                // Bash runs one job here, in its own process group.
+                let shell = rig.process.child.process_id().unwrap().to_string();
+                let found = Command::new("pgrep").args(["-P", &shell]).output().unwrap();
+                let job = String::from_utf8(found.stdout).unwrap();
+                start = rig.output.len();
+                let stop = Command::new("kill").args(["-STOP", job.trim()]).status();
+                assert!(stop.unwrap().success(), "{case}, {job:?}");
+            }
+            at_the_shell(&mut rig, start);
+            start = rig.output.len();
+            rig.send("echo job=$(jobs -p)=\r");
+            at_the_shell(&mut rig, start);
+            let job = rig.output[start..].rsplit("job=").next().unwrap();
+            let job = job.split('=').next().unwrap().to_owned();
+            assert!(
+                job.parse::<u32>().is_ok(),
+                "{case}, {job:?}\n{}",
+                rig.output
+            );
+            // Bash continues a stopped job after TERM and HUP only. An INT that nothing
+            // catches ends one on macOS. Otherwise it waits until the job is continued.
+            let waits = stop_at == FIRST_KEY || cfg!(target_os = "linux");
+            let then = if *signal == "INT" && waits {
+                "; kill -CONT %1"
+            } else {
+                ""
+            };
+            rig.send(&format!("kill -{signal} %1{then}\r"));
+            let deadline = Instant::now() + WAIT_LIMIT;
+            loop {
+                let state = Command::new("ps")
+                    .args(["-o", "stat=", "-p", &job])
+                    .output();
+                let state = String::from_utf8(state.unwrap().stdout).unwrap();
+                if state.trim().is_empty() {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    let _ = Command::new("kill").args(["-KILL", &job]).status();
+                    panic!("{case}: still there in state {state:?}\n{}", rig.output);
+                }
+                rig.settle(Duration::from_millis(50));
+            }
+            // The chat's last words can follow the shell's prompt.
+            start = rig.output.len();
+            rig.send("\r");
+            assert_eq!(
+                at_the_shell(&mut rig, start),
+                before,
+                "{case}\n{}",
+                rig.output
+            );
+            rig.send("exit\r");
+            held_status(&mut rig);
+            assert!(!rig.output.contains("panicked"), "{case}\n{}", rig.output);
+        }
+    }
+}
+
+/// Setup reads the terminal's settings as it starts, and in the background those are the
+/// ones the shell edits its own line with.
+#[test]
+fn setup_started_in_the_background_works_in_the_foreground() {
+    let env = [("TERM", "dumb"), ("ANTHROPIC_API_KEY", "sk-FAKE-env")];
+    let (mut rig, _tty, _mocks) = shell_job(&env, true);
+    at_the_shell(&mut rig, 0);
+    let start = rig.output.len();
+    rig.send(&format!("'{}' setup &\r", fusor().display()));
+    at_the_shell(&mut rig, start);
+    rig.settle(Duration::from_millis(1000));
+    assert!(!rig.output.contains("Keys:"), "{}", rig.output);
+    rig.send("fg\r");
+    for prompt in ["OpenAI API key (Enter to skip):", OPENROUTER_KEY] {
+        rig.see(prompt);
+        wait_for_key_reader(&rig);
+        rig.send("\r");
+    }
+    rig.see("Save these defaults? [y/N]");
+    rig.settle(Duration::from_millis(100));
+    assert!(echoes(&rig), "{}", stty(&rig));
+    let start = rig.output.len();
+    rig.send("n\r");
+    at_the_shell(&mut rig, start);
+    rig.send("echo code=$?\r");
+    rig.see("code=1");
+    rig.send("exit\r");
+    held_status(&mut rig);
+}
+
+/// A key check that gave up can leave a name lookup behind, which nothing can cancel.
+#[test]
+fn setup_returns_while_a_lookup_is_still_stuck() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("setup");
+    let env = [("FUSOR_RIG_STUCK_LOOKUP_MS", "600000")];
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, FIRST_KEY);
+    for prompt in [FIRST_KEY, "OpenAI API key (Enter to skip):", OPENROUTER_KEY] {
+        rig.see(prompt);
+        wait_for_key_reader(&rig);
+        rig.send("\r");
+    }
+    rig.see("No pairing:");
+    exits(&mut rig, 1);
+    assert!(rig.output.contains("[rig stuck lookup]"), "{}", rig.output);
+    assert!(restored(&rig), "{}", stty(&rig));
 }
 
 /// Esc saves no model and keeps the key, and the other settings from Claude Code have their

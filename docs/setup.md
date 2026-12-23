@@ -1021,8 +1021,10 @@ picks. It starts no chat.
 1. **Keys.** Setup finds your provider keys in the environment and in
    `~/.fusor/credentials.json`, asks for each missing one with hidden input (Enter
    skips it) and tests each. When a stored key is refused, it asks for a
-   replacement (Enter keeps the stored one). A key you typed is saved before the
-   next step.
+   replacement (Enter keeps the stored one). Nothing you type is shown until
+   setup asks a `[y/N]` question or opens the model screen, and what you type before
+   a prompt appears answers nothing. Until then Ctrl+C stops setup, but Ctrl+Z and
+   Ctrl+\ do nothing. A key you typed is saved before the next step.
 2. **Other settings from Claude Code.** On the first import, setup lists your
    [compaction, dollar cap, aliases and attribution](#claude-code-settings) and
    asks `Save these settings? [y/N]`. If you answer No, the next `fusor setup`
