@@ -1361,6 +1361,43 @@ async fn lead_ending_turn_with_task_in_review_does_not_hang() {
     review_then_end_turns(false).await;
 }
 
+/// The session can refuse a command, so only one it accepted lets the lead hear again of
+/// the tasks it left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_does_not_bring_a_reminder_back_until_it_is_accepted() {
+    let h = H::new(Opts {
+        attended: true,
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let reminds = |events: &[fusor_agent::LeadEvent]| {
+        events.len() == 1 && events[0].text.contains("kind=\"waiting\" tasks=\"t1\"")
+    };
+    let cancel = CancellationToken::new();
+    assert!(reminds(&h.next_events().await.unwrap()));
+    // A second wait at the end of the same turn, as after a refused message.
+    assert_eq!(h.next_events().await, None);
+    assert_eq!(h.next_events().await, None);
+
+    let command = [fusor_agent::LeadEvent::human("/shell")];
+    h.sup.human_message("/shell").unwrap();
+    assert_eq!(h.next_events().await.unwrap(), command);
+    assert_eq!(h.next_events().await, None);
+    h.sup.human_message("/shell").unwrap();
+    assert_eq!(h.inbox.at_safe_point().await.events, command);
+    assert!(h.inbox.before_review(&cancel).await.is_empty());
+    assert_eq!(h.next_events().await, None);
+
+    h.inbox.accepted("/shell");
+    assert!(reminds(&h.next_events().await.unwrap()));
+    assert_eq!(h.next_events().await, None);
+    h.sup.human_message("go on").unwrap();
+    assert!(h.next_events().await.unwrap()[0].human);
+    assert!(reminds(&h.next_events().await.unwrap()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wait_blocks_while_a_task_is_running() {
     let h = H::new(Opts::default()).await;

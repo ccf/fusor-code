@@ -241,7 +241,9 @@ pub(crate) struct State {
     pub steps: BTreeMap<StepId, StepState>,
     pub(crate) events: Vec<LeadEvent>,
     pub human: Vec<String>,
-    /// The tasks the last reminder named (Ruling 51).
+    /// The tasks the last reminder named (Ruling 51), until an event is queued or a message
+    /// is accepted. A command waits for the session to accept it, so a refused one does not
+    /// bring the reminder back.
     reminded: Option<Vec<TaskId>>,
     pub stopped: Option<String>,
     /// The last snapshot applied to the tip, and its tree.
@@ -1311,9 +1313,10 @@ impl Supervisor {
     }
 
     /// Journals a human message that the session accepted. From here on it admits an
-    /// acceptance command it holds.
+    /// acceptance command it holds, and the lead can be reminded again of the tasks it left.
     pub fn message_accepted(&self, text: &str) {
         let mut st = lock(&self.state);
+        st.reminded = None;
         let e = JournalEntry::HumanMessage {
             text: text.to_owned(),
         };
@@ -1330,7 +1333,8 @@ impl Supervisor {
         let mut st = lock(&self.state);
         if typed_command(text).is_some() {
             if st.stopped.is_none() {
-                self.queue(&mut st, LeadEvent::human(text));
+                st.events.push(LeadEvent::human(text));
+                self.notify.notify_waiters();
             }
             return Ok(());
         }
@@ -4314,7 +4318,6 @@ impl Supervisor {
                     continue;
                 }
                 if !st.events.is_empty() {
-                    st.reminded = None;
                     return Some(std::mem::take(&mut st.events));
                 }
                 if why != Pause::EndTurn || st.stopped.is_some() {
@@ -4356,11 +4359,13 @@ impl Supervisor {
                                 }
                             }
                         }
-                        st.reminded = None;
                         st.events.clear();
                         if self.attended {
+                            // The reminder stays spent: this wait can start again with
+                            // nothing new for the lead, after a refused message.
                             return None;
                         }
+                        st.reminded = None;
                         end = true;
                     } else {
                         let text = self.reminder(&st, &waiting);
@@ -4458,9 +4463,6 @@ impl Supervisor {
         }
         // A lead tool-call boundary: a takeover past its budget ends here (review M1).
         self.check_takeovers_locked(&mut st);
-        if !st.events.is_empty() {
-            st.reminded = None;
-        }
         Some(SafePoint {
             events: std::mem::take(&mut st.events),
             deadline: false,

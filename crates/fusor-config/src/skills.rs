@@ -514,8 +514,8 @@ impl SkillCatalog {
         if self.disabled.contains(name) {
             return "it is turned off".into();
         }
-        "it was added after this session started. Press r in /extensions in a chat to use it, \
-         or start a new session"
+        "it was added after this session started. Press r in /extensions in a chat and \
+         send a message there to use it, or start a new session"
             .into()
     }
 

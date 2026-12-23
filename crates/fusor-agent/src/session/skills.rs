@@ -176,6 +176,15 @@ pub(super) struct LeadSkills {
     nonces: Arc<Nonces>,
 }
 
+/// Whether the wait for `why` goes on once messages of the person were refused and `kept` is
+/// left. After an interrupt or a plan stop only the person ends it.
+pub(super) fn still_waits(why: &Pause, kept: &[LeadEvent]) -> bool {
+    match why {
+        Pause::Interrupted | Pause::PlanStopped(_) => !kept.iter().any(|event| event.human),
+        _ => kept.is_empty(),
+    }
+}
+
 fn rows(catalog: &SkillCatalog, scanner: &Scanner) -> SkillRows {
     catalog
         .eligible()
@@ -764,7 +773,7 @@ impl Session {
 
     /// Run what the person's messages among `events` name, and take out those that cannot
     /// run: they go back to the person with the reason. `pause`: what the session waits for,
-    /// and goes on waiting for with nothing left. After an interrupt only the person ends it.
+    /// and may go on waiting for, see [`still_waits`].
     pub(super) async fn run_typed_events(
         &mut self,
         events: Vec<LeadEvent>,
@@ -795,10 +804,7 @@ impl Session {
             }
         }
         let more = kept.iter().any(|event| event.human);
-        let waiting = pause.is_some_and(|why| match why {
-            Pause::Interrupted => !more,
-            _ => kept.is_empty(),
-        });
+        let waiting = pause.is_some_and(|why| still_waits(why, &kept));
         let last = refused.len().saturating_sub(1);
         for (i, (text, reason)) in refused.into_iter().enumerate() {
             self.show(LiveEvent::Refused {

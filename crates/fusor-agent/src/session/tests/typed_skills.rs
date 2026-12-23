@@ -2,8 +2,12 @@
 
 use super::skills::*;
 use super::*;
+use crate::critic::Client;
 use crate::{Answered, ChannelApprover, FakeProvider, SafePoint, rebuild_requests};
-use fusor_config::TrustState;
+use fusor_config::{ConfigPaths, TrustState};
+use fusor_git::fusorignore::SessionIgnore;
+use fusor_policy::PermissionMode;
+use fusor_protocol::critic::Depth;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::fs;
@@ -18,6 +22,11 @@ struct Script {
     safe: Mutex<VecDeque<Vec<LeadEvent>>>,
     waits: Mutex<VecDeque<Vec<LeadEvent>>>,
     accepted: Arc<Mutex<Vec<String>>>,
+    /// What comes before a review, which clears the closing mark as the chat's inbox does.
+    reviews: Mutex<VecDeque<Vec<LeadEvent>>>,
+    closing: Mutex<bool>,
+    /// The mark at the start of each wait before a review.
+    marked: Arc<Mutex<Vec<bool>>>,
 }
 
 #[async_trait::async_trait]
@@ -31,6 +40,19 @@ impl Inbox for Script {
 
     fn accepted(&self, text: &str) {
         guard(&self.accepted).push(text.to_owned());
+    }
+
+    fn set_request_closing(&self, closing: bool) {
+        *guard(&self.closing) = closing;
+    }
+
+    async fn before_review(&self, _: &CancellationToken) -> Vec<LeadEvent> {
+        guard(&self.marked).push(*guard(&self.closing));
+        let events = guard(&self.reviews).pop_front().unwrap_or_default();
+        if !events.is_empty() {
+            *guard(&self.closing) = false;
+        }
+        events
     }
 
     async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
@@ -419,6 +441,106 @@ async fn a_refused_message_after_an_interrupt_does_not_restart_the_lead() {
 }
 
 #[tokio::test]
+async fn a_refused_message_at_a_plan_stop_does_not_send_the_request_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    skill(root, "look", "Look only.");
+    let script = Script::default();
+    guard(&script.waits).push_back(vec![
+        LeadEvent::human("/nope"),
+        LeadEvent::runtime("the task finished"),
+    ]);
+    guard(&script.waits).push_back(vec![LeadEvent::human("hello")]);
+    let stop = ProviderError {
+        class: ErrorClass::PlanLimit,
+        status: None,
+        message: "limit".into(),
+        usage: None,
+    };
+    let done = reply(vec![text("done".into())]);
+    let fake = Arc::new(FakeProvider::new(vec![Err(stop), done]));
+    let mut chat = Chat::with(root, 0, script, |d| d.provider = fake.clone());
+    chat.run("start").await;
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = format!("{:?}", requests[1].messages);
+    assert!(sent.contains("the task finished") && sent.contains("hello"));
+    let mut shown = Vec::new();
+    while let Ok(event) = chat.live.try_recv() {
+        match event {
+            LiveEvent::Refused { waiting, .. } => shown.push(format!("refused {waiting}")),
+            LiveEvent::Paused(Pause::PlanStopped(_)) => shown.push("stopped".into()),
+            LiveEvent::Resumed => shown.push("resumed".into()),
+            _ => {}
+        }
+    }
+    assert_eq!(shown, ["stopped", "refused true", "stopped", "resumed"]);
+}
+
+#[tokio::test]
+async fn a_refused_message_does_not_end_the_wait_before_a_review() {
+    let temp = tempfile::tempdir().unwrap();
+    for at_safe_point in [false, true] {
+        let root = &temp.path().canonicalize().unwrap().join(if at_safe_point {
+            "a/repo"
+        } else {
+            "b/repo"
+        });
+        skill(root, "look", "Look only.");
+        let script = Script::default();
+        let nope = vec![LeadEvent::human("/nope")];
+        if at_safe_point {
+            guard(&script.safe).extend([vec![], nope]);
+        } else {
+            guard(&script.reviews).push_back(nope);
+        }
+        let result = vec![LeadEvent::runtime("the task finished")];
+        guard(&script.reviews).push_back(result);
+        let marked = script.marked.clone();
+        let critic = Arc::new(FakeProvider::new(vec![reply(vec![text(
+            r#"{"findings":[]}"#.into(),
+        )])]));
+        let mut chat = Chat::with(root, 0, script, |d| {
+            let write = json!({"file_path":"note.txt","content":"new\n"});
+            d.provider = Arc::new(FakeProvider::new(vec![
+                reply(vec![call("w", "Write", write)]),
+                reply(vec![text("waiting".into())]),
+                reply(vec![text("done".into())]),
+            ]));
+            d.policy.mode = PermissionMode::BypassPermissions;
+            let home = root.parent().unwrap().join("home");
+            let env = BTreeMap::from([("HOME".into(), home.display().to_string())]);
+            let paths = ConfigPaths::from_env(&env, root, &StdFs::new(&env));
+            let ignore = SessionIgnore::load(root, &paths.fusor_dir, None, None).unwrap();
+            let model = ModelRef {
+                provider: critic.id(),
+                model: "claude-fable-5-2".into(),
+            };
+            d.session = d.session.take().map(|s| {
+                s.with_snapshots(paths, TrustState::Trusted, true)
+                    .with_critic(Client {
+                        depth: Depth::Diff,
+                        provider: critic.clone(),
+                        model,
+                        ignore: Arc::new(ignore),
+                        context_percent: 75,
+                        limits: Default::default(),
+                    })
+            });
+        });
+        chat.run("start").await;
+        // The task's result goes to the lead before the review, not after it.
+        let history = format!("{:?}", chat.session.history);
+        assert!(history.contains("the task finished"), "{history}");
+        assert_eq!(critic.requests().len(), 1);
+        let waits = if at_safe_point { 2 } else { 3 };
+        assert_eq!(*guard(&marked), vec![true; waits]);
+        let refused = chat.refused();
+        assert!(refused.len() == 1 && !refused[0].2, "{refused:?}");
+    }
+}
+
+#[tokio::test]
 async fn only_an_accepted_command_counts_as_said() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
@@ -467,6 +589,34 @@ async fn a_command_added_before_a_resume_is_refused_and_not_sent_as_text() {
         why.starts_with("/fresh: it was added after this session started"),
         "{why}"
     );
+}
+
+#[tokio::test]
+async fn a_refresh_in_a_resumed_chat_lasts_once_a_message_follows() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship it now.");
+    let mut chat = Chat::new(root, 1, Script::default());
+    chat.run("start").await;
+    let id = *chat.session.id();
+    drop(chat);
+    // The lead's list does not change, so only the message itself can carry the refresh.
+    let mine = "---\ndisable-model-invocation: true\n---\nFresh.";
+    command(root, "fresh", mine);
+    let resume = || {
+        let (mut d, cfg) = setup(root, Some(id), TrustState::Trusted);
+        d.provider = Arc::new(FakeProvider::new(vec![reply(vec![text("done".into())])]));
+        Session::resume(d, cfg).unwrap()
+    };
+    let cancel = CancellationToken::new;
+    for (message, known) in [(None, false), (Some("hello"), false), (None, true)] {
+        let mut session = resume();
+        assert_eq!(session.accept_prompt("/fresh", &cancel()).await, known);
+        session.extensions().unwrap().refresh();
+        if let Some(message) = message {
+            session.run(message.into(), cancel()).await;
+        }
+    }
 }
 
 #[tokio::test]

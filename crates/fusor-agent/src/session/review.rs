@@ -115,7 +115,7 @@ impl Session {
             .zip(self.reviews.client())
             .filter(|_| self.reviews.disabled().is_none());
         let mut progress = false;
-        if let Some(inbox) = self.inbox.clone() {
+        while let Some(inbox) = self.inbox.clone() {
             let events = tokio::select! {
                 biased;
                 _ = self.turn.cancelled() => {
@@ -131,9 +131,17 @@ impl Session {
                     }
                 } => events,
             };
+            let arrived = !events.is_empty();
             let events = self.run_typed_events(events, None).await?;
             progress = !events.is_empty();
+            if arrived && !progress && !self.turn.is_cancelled() {
+                // All of them were refused, so the answer still waits and is still the
+                // request's last. The events had cleared that mark.
+                inbox.set_request_closing(self.changes.is_some());
+                continue;
+            }
             self.queue_events(events);
+            break;
         }
         let mut decision = AnswerReview::Release;
         if !progress

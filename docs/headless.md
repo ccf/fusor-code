@@ -242,8 +242,9 @@ A prompt that starts with the name of one, as in `fusor -p "/release Friday"`,
 runs it. This needs an allow rule for `Skill`. If it cannot run, Fusor sends
 nothing, gives the reason on stderr and exits 1. A resumed session
 cannot run one added since it started. Start a new session, or resume it as a
-chat and press `r` in `/extensions` first. Other text that starts with a slash is
-sent as it is.
+chat, press `r` in `/extensions` and send a message before you close it. The
+session keeps the refresh only with a message that follows it. Other text that
+starts with a slash is sent as it is.
 A call that needs a person's approval is refused. Named rules such as
 `Skill(release)` cannot grant access. A bare `Skill` allow applies to all
 eligible skills. File reads still need to pass the ordinary read checks.

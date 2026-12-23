@@ -2238,7 +2238,6 @@ impl Session {
                     }
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
-                    let arrived = !ev.is_empty();
                     let asked = ev.iter().any(|event| event.human);
                     // A command is judged as a new request, without the old restrictions.
                     // Those hold on if none of the person's messages is accepted.
@@ -2269,9 +2268,7 @@ impl Session {
                     let new_request = matches!(why, Pause::Interrupted)
                         || matches!(why, Pause::EndTurn)
                             && ev.iter().any(|e| e.human && !e.steering);
-                    // After an interrupt only the person restarts the lead.
-                    let interrupted = asked && !spoken && why == Pause::Interrupted;
-                    if arrived && ev.is_empty() || interrupted {
+                    if asked && skills::still_waits(&why, &ev) {
                         // Their messages went back to them, and anything else waits for the
                         // next one. That wait is a new one.
                         self.queue_events(ev);
