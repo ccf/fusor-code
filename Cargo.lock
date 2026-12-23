@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-agent"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-code"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "assert_cmd",
  "async-trait",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-config"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "fusor-config",
  "fusor-protocol",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-eval"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "fusor-agent",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-git"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "caseless",
  "fastrand",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-policy"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "caseless",
  "fusor-config",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-protocol"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "rust_decimal",
  "schemars",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-provider"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-sandbox"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "fusor-config",
  "fusor-policy",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-secrets"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "fastrand",
  "fusor-config",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-store"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "fusor-protocol",
  "fusor-store",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-supervisor"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-tools"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "fusor-config",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "fusor-tui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "crossterm",

@@ -5,6 +5,8 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
 ### Added
 
 - A new chat with no saved lead or sidekick opens with the `/model` screen: the

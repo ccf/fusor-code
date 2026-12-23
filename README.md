@@ -17,7 +17,7 @@ best single model on the same budget per task. It is off by default. Turn it on
 with `/model critic` in chat, `--critic-model auto` or `critic.model` in settings.
 
 > [!NOTE]
-> Fusor is at version 0.7.0, an early release for macOS and Linux. Lines marked
+> Fusor is at version 0.8.0, an early release for macOS and Linux. Lines marked
 > <sup>soon</sup> describe planned features. See [Status](#status).
 
 ## Install
@@ -325,11 +325,12 @@ and instructions and run the lead alone. Read
 
 ## Status
 
-The current release is 0.7.0. It supports interactive chat, unattended runs, delegation
+The current release is 0.8.0. It supports interactive chat, unattended runs, delegation
 and landings on macOS on Apple silicon and on Linux. A critic can review finished work
 before you see it. A sidekick can edit in any trusted folder, with or without git
-history, and the lead can load skills when it needs them. See the
-[0.7.0 notes](CHANGELOG.md#070---2026-12-22).
+history, and the lead can load skills when it needs them. One screen sets the lead,
+sidekick, critic and effort, and you can change them in a running chat. See the
+[0.8.0 notes](CHANGELOG.md#080---2026-12-23).
 Lines marked <sup>soon</sup> are not in a release yet.
 See the [roadmap](docs/roadmap.md) for what's planned and in what order.
 
