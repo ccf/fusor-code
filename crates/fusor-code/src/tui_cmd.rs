@@ -393,6 +393,7 @@ async fn chat(
         sidekick: launch.sidekick,
         critic: launch.critic,
         roles: launch.roles,
+        fixed: launch.fixed,
         profile: launch.profile,
         text: TuiText {
             describe: output::describe,

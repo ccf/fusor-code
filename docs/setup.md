@@ -333,9 +333,35 @@ Run `fusor --model openai:gpt-6.3-astra --no-delegate` to start Astra alone.
 In chat, choose it from `/model` or type `/model astra`. This changes only
 the lead for this session.
 
+`/model` opens one screen with Lead, Sidekick and Critic side by side. Each row
+shows the list price in USD per million input and output tokens. A dim row
+cannot be picked. The line under the columns gives the reason, or says where
+the model runs and who pays.
+
+| Key | What it does |
+|---|---|
+| Up, Down | move within the column |
+| Left, Right, Tab, Shift+Tab | move between columns |
+| Space | pick the row, marked `✓` |
+| Enter | use your picks in this chat |
+| Esc | close the screen and change nothing |
+
+Moving picks nothing. Enter works from any row once you have picked something. It
+changes only the roles you picked anew, and one question covers both if Fusor has
+to ask. While a new lead waits, the one still working is marked `in use`. In a window under 90 columns wide only
+the column you are in shows prices. Under 66, only that column is shown, with your
+other two picks below it. A model priced only in your own
+`~/.fusor/prices.json` is not listed, but you can type its name.
+
+`/model sidekick` opens the screen on the sidekick. You can read that column but
+not change it. The sidekick stays the same for the whole chat. For another, start
+Fusor with `--sidekick-model` or set `sidekick.model`.
+
 Type `/model critic` to choose who reviews finished work, with or without a
-sidekick. The list has None, Auto and the lead-tier models other than your
-lead. You can also type a name, `auto` or `none`, as in `/model critic astra`.
+sidekick. It opens the screen on the critic, with None, Auto and the lead-tier
+models. Your lead is dim there, and so is one you have just picked. You can also type a name, `auto` or `none`, as in `/model critic astra`.
+Auto shows the critic it chose. A later change of lead does not choose again.
+Pick Auto again for that. Pick None to remove a critic that has stopped.
 If the critic would send code somewhere new, Fusor first asks. It compares the
 destination with the critic in use, or with the lead when there is none. Your
 sidekick's destination does not count, because a sidekick gets only task briefs
@@ -362,8 +388,8 @@ one chosen at launch.
 
 The critic must differ from the lead. If you make the critic's model the
 lead, or Fusor goes back to it after a failed change, the critic turns off
-and Fusor says why. You cannot change a critic set by a flag, the
-`--settings` file or managed policy from chat. If you move OpenAI from your
+and Fusor says why. You can change a lead or critic set by a flag or the
+`--settings` file from chat. One set by managed policy stays. If you move OpenAI from your
 ChatGPT plan to your API key during a chat, an OpenAI critic moves too. If
 it had stopped at the plan's limit, it starts again and Fusor says so.
 `/status` shows the critic, who pays and the review depth, or `Critic: Off`.
@@ -461,7 +487,8 @@ settings, the first source that makes a choice wins.
 1. Managed policy.
 2. A specific flag (`--model`, `--sidekick-model`, `--critic-model`, `--effort`
    or `--level`), then the file passed with `--settings`.
-3. A lead or critic chosen in chat with `/model`.
+3. A lead or critic chosen in chat with `/model`. In a running chat this replaces
+   a choice from any source except managed policy. When you resume, a flag wins.
 4. `.fusor/settings.local.json` in the repository.
 5. `.fusor/settings.json` in the repository.
 6. Your personal `~/.fusor/settings.json`.

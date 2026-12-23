@@ -168,6 +168,7 @@ pub(crate) fn launch(
         sidekick: None,
         critic: crate::CriticChoice::Off("built-in default".into()),
         roles: Arc::new(TestRoles::default()),
+        fixed: Default::default(),
         profile: "generic@2/standard".into(),
         text: test_text(),
         cache_note: None,
@@ -186,7 +187,6 @@ pub(crate) fn launch(
 
 pub(crate) fn no_providers() -> LeadProviders {
     LeadProviders {
-        keyed: BTreeSet::new(),
         openai_label: OpenAiLabel::Plain,
         check_model: None,
         build: Arc::new(|id| {
@@ -2951,6 +2951,34 @@ pub(crate) fn with_snapshots(e: &Env, l: &mut TuiLaunch) {
             .unwrap()
             .with_snapshots(paths, TrustState::Trusted, true),
     );
+}
+
+/// Moves the model screen's cursor to `name` in the column it is in. Moving picks nothing.
+pub(crate) fn go_to(c: &mut Chat<TestBackend>, name: &str) {
+    let press = |c: &mut Chat<TestBackend>, code| {
+        c.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        c.draw().unwrap();
+    };
+    for _ in 0..12 {
+        press(c, KeyCode::Up);
+    }
+    for _ in 0..12 {
+        let live = c.live_region();
+        let row = live.lines().find_map(|l| Some(l.split_once('❯')?.1));
+        let row = row.unwrap_or_else(|| panic!("no cursor: {live}"));
+        if row.trim_start_matches('✓').trim_start().starts_with(name) {
+            return;
+        }
+        press(c, KeyCode::Down);
+    }
+    panic!("no row for {name}: {}", c.live_region());
+}
+
+/// Picks `name` in the column the cursor is in.
+pub(crate) fn pick(c: &mut Chat<TestBackend>, name: &str) {
+    go_to(c, name);
+    c.type_str(" ");
+    c.draw().unwrap();
 }
 
 /// Start with this OpenAI provider as the critic, as launch does.

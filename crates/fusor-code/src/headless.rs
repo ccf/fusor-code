@@ -1417,6 +1417,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         role_lines: _,
         critic: _,
         roles: _,
+        fixed: _,
     } = launch;
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();

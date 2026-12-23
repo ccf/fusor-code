@@ -515,6 +515,8 @@ pub(crate) struct Launch {
     pub critic: fusor_tui::CriticChoice,
     /// Checks and builds what `/model critic` and `/model save` choose.
     pub roles: Arc<dyn fusor_tui::ModelRoles>,
+    /// The roles managed policy sets, which chat leaves alone.
+    pub fixed: fusor_tui::FixedRoles,
     /// The sidekicks' model, when the run delegates.
     pub sidekick: Option<ModelRef>,
     /// Personal and higher-priority alias overrides for typed /model choices.
@@ -2044,20 +2046,7 @@ async fn assemble(
     let update_check = update_check && !launch.env.contains_key("FUSOR_FAKE_PROVIDER");
     let switch_prices = prices.clone();
     // Delegation has its own copy. Only the lead's map can gain clients from here on.
-    let mut keyed = selection.available(&keys);
     let on_plan = selection.uses_plan(ProviderId::OpenAi);
-    if on_plan && opened.is_none() {
-        keyed.remove(&ProviderId::OpenAi);
-    }
-    #[cfg(all(feature = "test-rig", debug_assertions))]
-    let keyed = if scripted {
-        ProviderId::ALL
-            .into_iter()
-            .filter(|&id| providers.get(id).is_ok())
-            .collect()
-    } else {
-        keyed
-    };
     let clients = Mutex::new(providers);
     let blocked = selection.blocked_reason();
     let openai_label = selection.label();
@@ -2085,6 +2074,10 @@ async fn assemble(
             Ok(client)
         })
     };
+    let fixed = fusor_tui::FixedRoles {
+        lead: critic::chat::fixed(&models.lead_source, &launch),
+        sidekick: critic::chat::fixed(&models.sidekick_source, &launch),
+    };
     let roles = critic::chat::ChatRoles {
         process: Process {
             env: launch.env.clone(),
@@ -2107,12 +2100,12 @@ async fn assemble(
     Ok(Launch {
         critic: critic.role(paths, &scanner),
         roles: Arc::new(roles),
+        fixed,
         deps,
         cfg,
         plan: source,
         openai_key,
         providers: fusor_tui::LeadProviders {
-            keyed,
             openai_label,
             check_model: if on_plan {
                 Some(Arc::new(move |m| selection.check_role("lead", m)))
@@ -3497,7 +3490,6 @@ pub(crate) mod tests {
                 let run = run.unwrap();
                 assert_eq!(run.cfg.model.provider, ProviderId::Anthropic);
                 assert_eq!(run.profile, "opus-luna@2/standard");
-                assert!(!run.providers.keyed.contains(&OpenAi));
                 assert!((run.providers.build)(OpenAi).is_err());
                 run.cancel.cancel();
             }
@@ -3954,7 +3946,6 @@ pub(crate) mod tests {
     async fn a_provider_with_no_key_is_not_built_and_says_what_to_set() {
         let f = Fixture::new();
         let launch = switch_launch(&f, None, json!({})).await;
-        assert_eq!(launch.providers.keyed, [ProviderId::Anthropic].into());
         assert_eq!(
             (launch.providers.build)(ProviderId::OpenAi).err().unwrap(),
             "set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
@@ -3966,10 +3957,6 @@ pub(crate) mod tests {
         let f = Fixture::new();
         let launch = switch_launch(&f, Some(ProviderId::OpenAi), json!({})).await;
         let build = launch.providers.build;
-        assert_eq!(
-            launch.providers.keyed,
-            [ProviderId::Anthropic, ProviderId::OpenAi].into()
-        );
         assert!(Arc::ptr_eq(
             &build(ProviderId::Anthropic).unwrap(),
             &launch.deps.provider
@@ -4020,7 +4007,6 @@ pub(crate) mod tests {
             let launch = prepare_in(process, &flags, LaunchMode::Interactive)
                 .await
                 .unwrap();
-            assert_eq!(launch.providers.keyed.contains(&ProviderId::OpenAi), second);
             let build = launch.providers.build;
             assert!(Arc::ptr_eq(
                 &build(ProviderId::Anthropic).unwrap(),
@@ -5663,7 +5649,7 @@ pub(crate) mod tests {
                 })
                 .await
                 .unwrap();
-                assert!(!run.providers.keyed.contains(&ProviderId::OpenAi));
+                assert!((run.providers.build)(ProviderId::OpenAi).is_err());
                 assert_eq!(run.cfg.model.provider, ProviderId::Anthropic);
                 assert_solo_launch(run, why).await;
             }

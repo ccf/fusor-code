@@ -238,10 +238,11 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
     rig.see("No critic yet.");
     rig.see(READY);
     rig.send("/model critic\r");
-    rig.see("Select critic");
-    rig.see("None ✓");
-    rig.send("4");
-    rig.see("OpenAI API key · new destination");
+    rig.see("❯✓ None");
+    rig.send("\x1b[B\x1b[B\x1b[B");
+    rig.see("OpenAI, your API key · new destination");
+    rig.send(" ");
+    rig.see("❯✓ GPT-6.3 Astra");
     rig.send("\r");
     // The new destination is named before anything is sent there.
     rig.see("Change the critic to GPT-6.3 Astra?");
@@ -258,7 +259,7 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
     rig.see(READY);
     let history = rig.screen_with_history();
     assert_eq!(history.matches("Critic found").count(), 1, "{history}");
-    assert!(!history.contains("Select critic"), "{history}");
+    assert!(!history.contains("Choose models"), "{history}");
     rig.quit();
 
     let mut rig = repository_chat(&home, &[&flags[..], &["--continue"]].concat(), &env);
@@ -290,9 +291,9 @@ fn a_repository_critic_can_be_replaced_on_a_narrow_screen_and_saved() {
     rig.assert_launch_row("Critic GPT-6.3 Astra .fusor/settings.json OpenAI API key");
     rig.resize(44, 14);
     rig.send("/model critic\r");
-    rig.see("GPT-6.3 Astra ✓");
-    rig.send("3");
-    rig.see("❯   3. Fable 5.2");
+    rig.see("❯✓ GPT-6.3 Astra");
+    rig.send("\x1b[A ");
+    rig.see("❯✓ Fable 5.2");
     rig.send("\r");
     // Another destination than the critic in use, asked about on this screen too.
     rig.see("Change the critic to Fable 5.2?");
@@ -315,6 +316,57 @@ fn a_repository_critic_can_be_replaced_on_a_narrow_screen_and_saved() {
         fs::read_to_string(dir.join("settings.json")).unwrap(),
         shared
     );
+    rig.quit();
+}
+
+#[test]
+fn the_picker_changes_the_lead_and_critic_with_one_answer() {
+    let home = Rig::home(false, vec![reply("From opus.")]);
+    trust::commit(&home);
+    let openai = home.path().join("openai.json");
+    let script = (false, vec![reply("From astra.")]);
+    fs::write(&openai, serde_json::to_vec(&script).unwrap()).unwrap();
+    let mut rig = repository_chat(
+        &home,
+        &["--model", "opus", "--critic-model", "none", "--no-delegate"],
+        &[
+            KEY,
+            ("OPENAI_API_KEY", "sk-FAKE-openai"),
+            ("FUSOR_FAKE_PROVIDER_OPENAI", openai.to_str().unwrap()),
+        ],
+    );
+    rig.send("First.\r");
+    rig.see("From opus.");
+    rig.see(READY);
+    rig.send("/model\r");
+    rig.see("❯✓ Opus 5.5");
+    rig.send("\x1b[A ");
+    rig.see("❯✓ GPT-6.3 Astra");
+    // Shift+Tab goes from the lead to the critic. Its cursor starts on None.
+    rig.send("\x1b[Z");
+    rig.see("❯✓ None");
+    rig.send("\x1b[B\x1b[B ");
+    rig.see("❯✓ Fable 5.2");
+    rig.send("\r");
+    rig.see("Change the lead to GPT-6.3 Astra?");
+    rig.see("Change the critic to Fable 5.2?");
+    rig.see("enter change");
+    rig.send("\r");
+    rig.see("critic claude-fable-5-2 from session");
+    rig.see("Opus 5.5 (GPT-6.3 Astra next turn)");
+    rig.send("Second.\r");
+    rig.see("From astra.");
+    rig.see("This conversation is now sent to OpenAI.");
+    let history = rig.screen_with_history();
+    for gone in [
+        "Choose models",
+        "Change the lead to",
+        "Change the critic to",
+    ] {
+        assert!(!history.contains(gone), "{gone}: {history}");
+    }
+    rig.send("/status\r");
+    rig.see("Critic: Fable 5.2 · Anthropic API key");
     rig.quit();
 }
 

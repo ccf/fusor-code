@@ -179,16 +179,16 @@ async fn the_plan_list_limits_the_choice_until_the_person_moves_to_their_key() {
 }
 
 #[tokio::test]
-async fn only_flags_and_policy_fix_the_critic() {
+async fn only_managed_policy_fixes_a_role() {
     let f = Fixture::new();
     let policy = f.repo_path().join("policy");
     write(
         &policy.join("managed-settings.json"),
-        r#"{"critic":{"model":"none"}}"#,
+        r#"{"lead":{"model":"opus"},"sidekick":{"model":"haiku"},"critic":{"model":"none"}}"#,
     );
     write(
         &f.repo_path().join("extra.json"),
-        r#"{"critic":{"model":"fable"}}"#,
+        r#"{"lead":{"model":"sol"},"critic":{"model":"fable"}}"#,
     );
     write(
         &f.repo_path().join(".fusor/settings.json"),
@@ -196,30 +196,22 @@ async fn only_flags_and_policy_fix_the_critic() {
     );
     for (more, managed, fixed, chosen) in [
         (&[][..], false, None, "openai:gpt-6.3-astra"),
-        (
-            &["--critic-model", "auto"],
-            false,
-            Some("--critic-model"),
-            "auto",
-        ),
-        (
-            &["--critic-model", "none"],
-            false,
-            Some("--critic-model"),
-            "none",
-        ),
+        (&["--critic-model", "auto"], false, None, "auto"),
+        (&["--critic-model", "none"], false, None, "none"),
         (
             &["--settings", "extra.json"],
             false,
-            Some("--settings extra.json"),
+            None,
             "anthropic:claude-fable-5-2",
         ),
         (&[], true, Some("managed policy"), "none"),
     ] {
         let mut process = with_openai(&f);
         process.paths.managed_dir = managed.then(|| policy.clone());
-        let run = chat(process, &[SOLO, more].concat()).await;
+        let run = chat(process, &[&["--trust"], more].concat()).await;
         assert_eq!(run.roles.fixed().as_deref(), fixed);
+        assert_eq!(run.fixed.lead.as_deref(), fixed);
+        assert_eq!(run.fixed.sidekick.as_deref(), fixed);
         assert_eq!(run.roles.chosen().as_deref(), Some(chosen));
     }
 }
@@ -255,7 +247,7 @@ async fn a_resume_restores_the_critic_chosen_in_chat() {
         let shown = run.critic.active().map(|c| c.model.model.as_str());
         assert_eq!(shown, expected);
         assert!(run.role_lines.contains(source), "{}", run.role_lines);
-        assert_eq!(run.roles.fixed().is_some(), expected.is_none());
+        assert_eq!(run.roles.fixed(), None);
         let resumed = Session::resume(run.deps, run.cfg).unwrap();
         assert_eq!(
             resumed.critic_switch().model().is_some(),

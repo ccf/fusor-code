@@ -59,9 +59,8 @@ fn texts(rows: &[Row]) -> Vec<String> {
 }
 
 impl crate::LeadProviders {
-    /// Return the script for its provider, keeping the launch refusal for unkeyed ones.
+    /// Return the script for its provider, keeping the launch refusal for the others.
     pub(crate) fn add_fake(&mut self, fake: Arc<dyn fusor_provider::Provider>) {
-        self.keyed.insert(fake.id());
         let previous = self.build.clone();
         self.build = Arc::new(move |id| {
             if id == fake.id() {
@@ -985,26 +984,16 @@ async fn model_switch_takes_the_new_models_cache_tier() {
 }
 
 #[tokio::test]
-async fn forms_of_later_steps_answer_not_available_in_this_build() {
+async fn a_named_pair_answers_not_available_in_this_build() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("one")]));
     let mut c = chat(launch_with_other(&e, fake.clone()));
     c.draw().unwrap();
     let before = c.committed();
-    for command in [
-        "/model sidekick",
-        "/model sidekick haiku",
-        "/model opus+luna",
-    ] {
-        c.send(command);
-        assert_eq!(
-            c.app.notice.as_deref(),
-            Some("not available in this build"),
-            "{command}"
-        );
-        assert_eq!(c.committed(), before, "{command}");
-        assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
-    }
+    c.send("/model opus+luna");
+    assert_eq!(c.app.notice.as_deref(), Some("not available in this build"));
+    assert_eq!(c.committed(), before);
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
     c.send(&format!("/model {OTHER}"));
     c.send("hello");
     c.idle().await;
@@ -1340,7 +1329,7 @@ fn help_says_a_change_is_at_once_only_inside_its_destination() {
     let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         help.contains(
-            "switch to NAME: at once inside its destination, from the next turn at another"
+            "switch the lead to NAME: at once inside its destination, from the next turn at another"
         ),
         "{help}"
     );
@@ -1382,9 +1371,10 @@ async fn key_help_and_completion_are_unchanged() {
         ("/help", "list the commands"),
         (
             "/model",
-            "[name] choose the lead's model from a list, or switch to NAME: at once inside its \
-             destination, from the next turn at another. /model critic [name] chooses the critic, \
-             and /model save keeps your models for new sessions",
+            "[name] choose the lead and critic on one screen, or switch the lead to NAME: at \
+             once inside its destination, from the next turn at another. /model critic [name] \
+             chooses the critic, /model sidekick shows the sidekick, and /model save keeps your \
+             models for new sessions",
         ),
         (
             "/permissions",

@@ -36,20 +36,17 @@ pub(crate) struct ChatRoles {
     pub refused: RefusedAlias,
     pub build: BuildProvider,
     pub client: NewClient,
-    /// The flag or policy that chose the critic, or turned it off.
+    /// The managed policy that chose the critic, or turned it off.
     pub fixed: Option<String>,
     pub chosen: Option<String>,
     /// This folder's files are loaded, so its settings may be shared.
     pub loaded: bool,
 }
 
-/// A policy or a flag stays in force for the whole run.
+/// Managed policy stays in force for the whole run. A flag only sets where a chat starts.
 pub(crate) fn fixed(source: &ModelSource, process: &Process) -> Option<String> {
-    matches!(
-        source,
-        ModelSource::Flag(_) | ModelSource::File(Scope::Managed | Scope::Flag, _)
-    )
-    .then(|| model_label(None, source, &process.paths).1)
+    matches!(source, ModelSource::File(Scope::Managed, _))
+        .then(|| model_label(None, source, &process.paths).1)
 }
 
 impl ChatRoles {

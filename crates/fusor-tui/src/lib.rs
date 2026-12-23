@@ -29,7 +29,7 @@ mod tool_rows;
 mod transcript;
 mod tty;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -148,7 +148,7 @@ pub struct SaveOffer {
 /// Choosing and saving models by launch's rules. `key` says that OpenAI requests moved
 /// to the person's API key during this chat.
 pub trait ModelRoles: Send + Sync {
-    /// The flag or policy that sets the critic, which a chat cannot change.
+    /// The managed policy that sets the critic, which a chat cannot change.
     fn fixed(&self) -> Option<String>;
     /// The critic asked for at launch, as [`InUse::critic`] has it.
     fn chosen(&self) -> Option<String>;
@@ -165,6 +165,14 @@ pub trait ModelRoles: Send + Sync {
         key: Option<Arc<dyn Provider>>,
     ) -> Result<CriticPick, String>;
     fn save(&self, models: &InUse) -> Vec<SaveOffer>;
+}
+
+/// The managed policy that sets a role, by the name to show, which a chat cannot change.
+/// The critic's is [`ModelRoles::fixed`].
+#[derive(Clone, Debug, Default)]
+pub struct FixedRoles {
+    pub lead: Option<String>,
+    pub sidekick: Option<String>,
 }
 
 /// Text `fusor-code` formats, passed in so this crate need not depend on it.
@@ -194,8 +202,6 @@ type KeyProvider = Arc<dyn Fn() -> Result<Arc<dyn Provider>, String> + Send + Sy
 /// The provider clients a change of the lead may use.
 #[derive(Clone)]
 pub struct LeadProviders {
-    /// Providers with a key or usable plan access at launch.
-    pub keyed: BTreeSet<ProviderId>,
     pub openai_label: OpenAiLabel,
     /// Checks the launch's plan model list without another request.
     pub check_model: Option<CheckModel>,
@@ -278,6 +284,7 @@ pub struct TuiLaunch {
     /// Independent of the sidekick, including in a solo chat.
     pub critic: CriticChoice,
     pub roles: Arc<dyn ModelRoles>,
+    pub fixed: FixedRoles,
     /// The pairing profile and level, as in the headless JSON result.
     pub profile: String,
     pub text: TuiText,
@@ -785,6 +792,7 @@ impl<B: Backend + Clone> Chat<B> {
             sidekick,
             critic,
             roles,
+            fixed,
             profile,
             text,
             cache_intent,
@@ -970,6 +978,7 @@ impl<B: Backend + Clone> Chat<B> {
             critic_choice: roles.chosen(),
             critic_switch: session.critic_switch(),
             roles,
+            fixed,
             delegation_off,
             profile,
             text,

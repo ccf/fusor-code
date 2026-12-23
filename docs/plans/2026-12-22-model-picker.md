@@ -24,8 +24,9 @@ dims the other rows. The detail line gives the reason and what works now:
 This chat keeps GPT-6 Luna. For another, start with --sidekick-model or set sidekick.model.
 ```
 
-A chat with no sidekick marks `None` and gives the reason delegation is off. Space and Enter
-do nothing on these rows and their hints are hidden. The effort scale stays off the screen until
+A chat with no sidekick marks `None` and gives the reason delegation is off. Space does nothing
+on these rows, and Enter only uses picks made in another column. A key that does nothing has no
+hint. The effort scale stays off the screen until
 it works (part 9). `/status` already shows the lead's effort. A control that does nothing would
 not be honest.
 
@@ -45,14 +46,14 @@ not be honest.
 | 8b. Wake and restart | Not started | A limit wait ends only by cancel, end of run or timer, `supervisor/supervisor.rs:2664-2669` |
 | 9. Lead change across destinations at the next request | Not started | Another destination waits for the next turn, `agent/session.rs:1240`. Inside one destination it is the next request, as before |
 | 10. Shared effort and `/effort` | Settings done, chat not started | No `/effort` in `tui/commands.rs:134`. The session's effort is fixed, `agent/session.rs:2357` |
-| 11a. Status and typed sidekick | Not started | `/model sidekick` answers `not available in this build`, `tui/commands.rs:301-303`. `/status` has no sidekick line, `tui/commands.rs:826` |
+| 11a. Status and typed sidekick | Partly | `/model sidekick NAME` says why the sidekick stays, `tui/models.rs` (`sidekick_stays`). `/status` has no sidekick line |
 | 11b. Typed pair, one warning | Not started | Same refusal. A warning holds one lead, `tui/models.rs:882` |
-| 12. The shared picker | Not started | `/model` opens a list of leads by provider, `tui/models.rs:777`. A second list serves the critic, `tui/models/menu.rs:40` |
+| 12. The shared picker | In chat | `/model` opens one screen for three roles, `tui/models/board.rs`. The Sidekick column is there to read. There is no effort scale yet |
 | 13a. First run | Not started | A single list of pairs, `code/defaults.rs:309` and `:336` |
 | 13b. Setup | Not started | Typed names at a prompt, `code/setup.rs:1072-1079` |
-| 14a. Open from chat | Partly | `/model critic` and `/model save` ship, with both places to save, `tui/commands.rs:290-295` and `code/critic/chat.rs:323` |
+| 14a. Open from chat | Partly | `/model`, `/model critic`, `/model sidekick` and `/model save` ship, with both places to save. There is no `/effort` |
 | 14b. Restore the last pair | Partly | The critic comes back, `code/critic.rs:102`. The lead goes back to the session's first one, `code/launch.rs:975`, pinned by the test at `code/launch.rs:4180` |
-| 15. The critic | Done except the column | Typed, listed, saved and restored. `tui/commands.rs:354` changes it and `tui/commands.rs:432` clears it when it becomes the lead |
+| 15. The critic | Done | Typed, picked in its column, saved and restored |
 
 ## Where the spec gives way
 
@@ -109,14 +110,14 @@ Lead                           Sidekick                       Critic
    GPT-6.3 Astra $8/$40           GPT-6.1 Terra $1/$5            Auto
  ✓ Opus 5.5      $4/$20           Haiku 5.5     $0.10/$0.50      Fable 5.2     $8/$40
    GPT-6.2 Sol   $2/$10         ✓ GPT-6 Luna    $0.10/$0.50   ❯✓ GPT-6.3 Astra $8/$40
-                                  None                           GPT-6.2 Sol   $2/$10
-
+                                  None                           Opus 5.5      lead
+                                                                 GPT-6.2 Sol   $2/$10
 Effort     low ───── [medium] ───── high
-openai:gpt-6.3-astra · OpenAI, your API key · new destination · goal, changes, commands, draft
+openai:gpt-6.3-astra · OpenAI, your API key · new destination
 ↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel
 ```
 
-That is 13 rows, inside today's cap of 14 (`tui/models.rs:30`) and width of 96 (`tui/models.rs:31`).
+The critic's question says what it will see, so the detail line does not. That is 13 rows, inside today's cap of 14 (`tui/models.rs:30`) and width of 96 (`tui/models.rs:31`).
 
 - **Three widths.** From 90 columns show every price. From 66 show prices in the focused column
   only, which keeps all three columns side by side at 80. Below that show the focused column and
@@ -126,6 +127,8 @@ That is 13 rows, inside today's cap of 14 (`tui/models.rs:30`) and width of 96 (
 - **Marks.** `❯` is the cursor and `✓` the draft. A dim row shows its reason in place of the price,
   with the remedy on the detail line. The reasons are the ones `ModelRoles::usable` gives now
   (`tui/lib.rs:156`), plus `lead` in the Critic column and `too large` as today.
+  While a new lead waits, the one still working is marked `in use`. Auto names the critic it
+  chose, `Auto (GPT-6.3 Astra)`, and chooses again only when picked.
 - **A model outside its column.** Give it a row at the top of the column while it is in use, as the
   critic list does (`tui/models/menu.rs:101`). Pick any other by typing it.
 - **Keys** follow the spec's table, without `r`, `s` or digits. Moving selects nothing.
@@ -531,27 +534,21 @@ The shortest way there is A, B, C, D, H. Setup is the last and least urgent.
 
 `crates/fusor-policy` needs no change in any part.
 
-## Decisions for the owner
+## Decisions
 
-1. **Leave out the blended rate and usage tally?** Recommended: yes. The spec and the roadmap
-   promise them, and they cost more than any other line on the screen. `/stats` and `/cost`
-   already show use and cost per model. They can be added later without changing the rest.
-2. **Keep a lead change to another provider at the next turn?** Recommended: yes, and drop the
-   spec's part 9. It works today and the status line says when. Changing in the middle of a turn
-   needs new handling and live checks on every provider path. Esc stops a long turn already.
-3. **Should Enter in chat also save the picks as defaults?** Recommended: no. The spec says yes and
-   gives `s` to the session. Today Enter in the lead and critic lists lasts for the session, and
-   `/model save` shows the changes and asks where to write them. Keep one way to save. On first run
-   and in setup, Enter saves.
-4. **Can a role set by a flag be changed in chat?** Recommended: yes, for all three. A flag then sets
-   the start and only managed policy fixes a role. Today the code disagrees with itself. `/model`
-   changes a lead named by `--model` or by policy, while `/model critic` refuses for a flag, a
-   `--settings` file or policy. The settings spec puts flags above chat.
-5. **Which pair to suggest with OpenAI access alone?** Recommended: Astra with Terra, as the spec
-   proposes. Show the rates and require an answer.
+Settled by the owner on 2026-12-22.
 
-Parts 2, 5, 9 and 11 follow decision 4. Part 12 follows decision 5. Nothing in A or C waits for an
-answer.
+1. **No blended rate or usage tally.** The screen shows list rates. `/stats` and `/cost`
+   already show use and cost per model.
+2. **A lead change to another provider waits for the next turn.** The status line says when, and
+   Esc stops a long turn. The spec's part 9 is dropped.
+3. **Enter in chat changes this chat only.** `/model save` stays the one way to save defaults from
+   a chat. On first run and in setup, Enter saves.
+4. **Chat can change a lead, sidekick or critic that a flag or a `--settings` file set.** A flag
+   sets the start. Only managed policy fixes a role, for the lead as well as the critic.
+5. **With OpenAI access alone, suggest Astra with Terra.** Show the rates and require an answer.
+
+Parts 2, 5, 9 and 11 follow decision 4. Part 12 follows decision 5.
 
 ## Checks before release
 

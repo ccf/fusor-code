@@ -7,6 +7,18 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- `/model` opens one screen with the lead, sidekick and critic side by side, with
+  list prices. `/model critic` and `/model sidekick` open it on their own column.
+  Space picks, Enter uses your picks in this chat, and one question covers a new
+  lead and a new critic. The screen replaces the list of leads by provider, with
+  its filter and number keys, and the separate critic list. The sidekick column
+  is there to read: a chat keeps its sidekick, and the screen says how to start
+  with another. Models priced only in `~/.fusor/prices.json` are no longer listed.
+  You can still type their names.
+- You can now change a critic in chat when `--critic-model` or a `--settings`
+  file chose it. The flag still wins when you resume.
+- A lead or critic set by managed policy cannot be changed in chat. `/model` used
+  to move a lead that policy had set.
 - `/model critic` asks before a critic sends code somewhere new, whether you type
   a name or pick one. The question names the model, where code goes, who pays and
   what the critic will see. Press Esc to keep the critic you have. A critic at the

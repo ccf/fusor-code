@@ -548,13 +548,13 @@ fn the_picker_opens_and_closes_on_a_real_terminal() {
     rig.see(READY);
     let before = rig.trimmed_screen();
     rig.send("/model\r");
-    rig.see("Select lead");
+    rig.see("Choose models");
     assert!(!ready(&rig.screen()), "{}", rig.screen());
     rig.send("\x1b");
     rig.see(READY);
     assert_eq!(rig.trimmed_screen(), before);
     let history = rig.screen_with_history();
-    assert!(!history.contains("Select lead"), "{history}");
+    assert!(!history.contains("Choose models"), "{history}");
     assert_eq!(history.matches("hello").count(), 1, "{history}");
     assert_eq!(history.matches('─').count(), 200, "{history}");
     assert!(!rig.output.contains("\x1b[1;1r"), "{history}");
@@ -563,15 +563,24 @@ fn the_picker_opens_and_closes_on_a_real_terminal() {
 
 #[test]
 fn the_picker_lists_the_bundled_models_on_a_real_terminal() {
-    let mut rig = Rig::spawn(open_size(100, 30), false, vec![], false);
+    let mut rig = Rig::launch(
+        open_size(100, 30),
+        false,
+        Rig::home(false, vec![]),
+        &[],
+        None,
+        &[("ANTHROPIC_API_KEY", "sk-FAKE-anthropic")],
+    );
     rig.send("/model\r");
-    rig.see("▾ Anthropic");
-    rig.see("Opus 5.5 ✓");
-    rig.see("$4 in / $20 out");
-    rig.send("\x1b[B\r");
+    rig.see("❯✓ Opus 5.5      $4/$20");
+    rig.see("Sonnet 5.5    $2/$10");
+    rig.see("Fable 5.2     $8/$40");
+    rig.send("\x1b[A\x1b[A ");
+    rig.see("❯✓ Fable 5.2");
+    rig.send("\r");
     rig.see("from the next request");
     let history = rig.screen_with_history();
-    assert!(!history.contains("Select lead"), "{history}");
+    assert!(!history.contains("Choose models"), "{history}");
     rig.quit();
 }
 
@@ -637,7 +646,7 @@ fn the_lead_moves_to_another_provider_on_a_real_terminal() {
     rig.see("This conversation is now sent to OpenAI.");
     let history = rig.screen_with_history();
     assert!(!history.contains("Change the lead to"), "{history}");
-    assert!(!history.contains("Select lead"), "{history}");
+    assert!(!history.contains("Choose models"), "{history}");
     rig.quit();
 }
 
@@ -750,7 +759,7 @@ fn a_resize_under_the_picker_keeps_the_rows_that_arrived_while_it_was_open() {
     for rows in [30, 14] {
         let (mut rig, mut release) = gated_tool(open(120));
         rig.send("/model\r");
-        rig.see("Select lead");
+        rig.see("Choose models");
         writeln!(release, "tool done").unwrap();
         rig.see("finished the tool");
         rig.resize(120, rows);
@@ -775,29 +784,20 @@ fn a_terminal_made_shorter_than_the_open_picker_keeps_none_of_it_after_it_closes
         .collect::<Vec<_>>()
         .join("\n");
     for (answer, last) in [("hello", "hello"), (long.as_str(), "line-30.")] {
-        for (rows, filter) in [(11, false), (10, false), (11, true), (10, true)] {
+        for rows in [11, 10] {
             let mut rig = Rig::spawn(open_size(120, 24), false, vec![reply(answer)], false);
             rig.send("start\r");
             rig.see(last);
             rig.see(READY);
             rig.send("/model\r");
-            rig.see("Select lead");
-            if filter {
-                rig.send("/son");
-                rig.see("1 match");
-            }
+            rig.see("Choose models");
             rig.resize(120, rows);
-            rig.see("Select lead");
-            if filter {
-                // Two Escs sent together would be read as one key.
-                rig.send("\x1b");
-                rig.wait_for("the filter cleared", |r| !r.screen().contains("1 match"));
-            }
+            rig.see("Choose models");
             rig.send("\x1b");
             rig.see(READY);
             let history = rig.screen_with_history();
-            let case = format!("{rows} rows, filter {filter}");
-            for text in ["Select lead", "/son", "▾ Anthropic", "esc close"] {
+            let case = format!("{rows} rows");
+            for text in ["Choose models", "Esc cancel"] {
                 assert!(!history.contains(text), "{case}: {text}\n{history}");
             }
             for line in answer.lines().chain(["› start"]) {
@@ -2056,7 +2056,7 @@ fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String, String)> {
     rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
     let before = rig.pane();
     rig.send("/model\r");
-    rig.pane_shows("the picker", |pane| pane.contains("❯   2. Opus 5.5"));
+    rig.pane_shows("the picker", |pane| pane.contains("❯✓ Opus 5.5"));
     let open = rig.pane();
     Some((rig, before, open))
 }
@@ -2074,7 +2074,7 @@ fn closed_over(before: &str, open: &str) -> String {
     };
     // The chat's area starts under the reply's last line, the picker at its title.
     let chat = below(before, "line-30.") - 1;
-    let picker = below(open, "Select lead");
+    let picker = below(open, "Choose models");
     assert!(
         picker > chat,
         "the picker is no taller than the chat:\n{open}"
@@ -2104,7 +2104,7 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
     };
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        ready(pane) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Choose models")
     });
     assert_one_copy_in_tmux(&rig, "close");
     assert_eq!(rig.pane(), closed_over(&before, &open));
@@ -2112,22 +2112,21 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
 }
 
 // Closing the picker over a full screen leaves blank rows under the input: as many as the
-// picker is taller than the chat's own 10 rows. The picker is capped at 14, so 4 at most,
-// however many providers and models it lists.
+// picker is taller than the chat's own 10 rows. The picker takes 14, so 4 at most, however
+// many models it lists.
 #[test]
 fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
     let Some((mut rig, _before, open)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     let rows: Vec<_> = open.lines().collect();
-    let top = rows.iter().position(|row| row.contains("Select lead"));
+    let top = rows.iter().position(|row| row.contains("Choose models"));
     let picker = rows.len() - top.expect("the picker's title");
     assert!(picker <= 14, "the picker takes {picker} rows:\n{open}");
-    // The bundled table lists more than fits 14 rows with its blank ones.
     assert_eq!(picker, 14, "{open}");
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        ready(pane) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Choose models")
     });
     let pane = rig.pane();
     let blank = pane.lines().rev().take_while(|row| row.is_empty()).count();
@@ -2138,7 +2137,7 @@ fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
 /// Nothing of the closed picker, and one copy of everything else, in the pane and its history.
 fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
     let history = rig.pane_history();
-    for text in ["Select lead", "▾ Anthropic", "Sonnet 5.5", "esc close"] {
+    for text in ["Choose models", "Sonnet 5.5", "Esc cancel"] {
         assert!(!history.contains(text), "{case}: {text}\n{history}");
     }
     for line in long_reply().lines().chain(["› start", READY]) {
@@ -2160,16 +2159,14 @@ fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
     rig.resize_pane(120, 10);
     rig.send("\x1b[B");
     rig.pane_shows("the picker at 10 rows", |pane| {
-        pane.contains("❯   3. Sonnet 5.5")
+        pane.contains("❯  GPT-6.2 Sol")
     });
     rig.resize_pane(120, 24);
     rig.send("\x1b[A");
-    rig.pane_shows("the picker at 24 rows", |pane| {
-        pane.contains("❯   2. Opus 5.5")
-    });
+    rig.pane_shows("the picker at 24 rows", |pane| pane.contains("❯✓ Opus 5.5"));
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        ready(pane) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Choose models")
     });
     assert_one_copy_in_tmux(&rig, "shrink, grow, close");
     // The live area is under the end of the reply again, where closing the picker leaves
@@ -2186,11 +2183,11 @@ fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
     rig.resize_pane(120, 10);
     rig.send("\x1b[B");
     rig.pane_shows("the picker at 10 rows", |pane| {
-        pane.contains("❯   3. Sonnet 5.5")
+        pane.contains("❯  GPT-6.2 Sol")
     });
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        ready(pane) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Choose models")
     });
     assert_one_copy_in_tmux(&rig, "shrink, close");
     rig.resize_pane(120, 24);

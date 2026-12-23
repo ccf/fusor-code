@@ -923,10 +923,7 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
     assert!(sidekick_change.contains("_ if held => None"));
 
     let tui = sources("fusor-tui/");
-    // The picker's no-key detail uses only the error and cannot install a client.
-    let diagnostic = "(facts.ctl.providers.build)(group.provider)\n                    .err()";
-    assert!(files["fusor-tui/src/models.rs"].contains(diagnostic));
-    assert_eq!(tui.matches("providers.build)(").count(), 2);
+    assert_eq!(tui.matches("providers.build)(").count(), 1);
     assert!(body(commands, "fn lead_provider(").contains("providers.build)("));
     assert_eq!(tui.matches("openai_key = Some(").count(), 1);
     assert!(confirmed.contains("openai_key = Some("));
