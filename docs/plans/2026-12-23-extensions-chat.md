@@ -26,9 +26,9 @@ come later.
   parameter or folder has that name, the question comes and names the rule.
 - During a turn it waits like any other message and is checked when the lead
   reaches it. A permission question keeps the keys and the draft waits. Plan
-  mode keeps its limits. Restrictions of a skill already in use hold until the
-  request ends. A refused one returns to the input line with the reason, and
-  nothing of it is sent. It starts no request, lifts no restriction and does not
+  mode keeps its limits. What a skill already in use allows or blocks holds until
+  the request ends. A refused one returns to the input line with the reason, and
+  nothing of it is sent. It starts no request, ends no skill's use and does not
   count as something the person said. A landing result that was already
   waiting in an idle chat can still reach the lead then.
 - Built-in commands always win, and the skill's entry says so. An entry with
@@ -55,7 +55,7 @@ come later.
   chat, with redacted text prepared on change, so that no key press reads a
   file. The lead hears of changes with the next message, after the history.
 - `fusor-agent/src/session/skills.rs`: typed use. It shares the decision,
-  expansion, restrictions and history record with the lead's call. In a chat the
+  expansion, tool lists and history record with the lead's call. In a chat the
   decision gets one more allow rule, for `Skill`, which is never kept. Only text
   from the person is looked at, never events or model output.
 - `fusor-tui/src/extensions.rs` and `commands.rs`: the screen, menu and help.
@@ -76,7 +76,7 @@ come later.
   `an_ask_rule_still_asks_about_a_typed_name`,
   `a_rule_with_a_colon_still_covers_a_typed_name`,
   `only_the_persons_messages_run_commands`,
-  `a_refused_message_leaves_the_running_request_and_its_restrictions_alone`,
+  `a_refused_message_leaves_the_running_request_and_its_skill_alone`,
   `only_an_accepted_command_counts_as_said`,
   `a_typed_command_survives_a_summary_and_a_resume`,
   `an_unattended_prompt_runs_a_known_name_and_sends_an_unknown_one`.
@@ -97,7 +97,8 @@ come later.
 - Each command is an ordinary `Bash` call. It shows in the chat, and asks if
   no rule allows it. The question shows the command with its values, the
   folder, and the skill or command and file it comes from.
-- A command that a project supplies also needs approval once. The same
+- A command that the file's own `allowed-tools` covers runs without a question.
+- Any other command that a project supplies also needs approval once. The same
   question covers both. Yes approves it until the file changes.
   A script that the command runs is not covered.
 - If one is refused, fails, times out or is stopped with Esc, nothing is sent.
@@ -117,14 +118,15 @@ come later.
   Otherwise, as inside quotes or a here-document, the body is refused.
 - Plan mode runs none, not even one that only reads.
 - Before the first command runs, all of them are checked. A deny, a
-  tool limit of this or an active skill, a secret in the command or a switch
+  `disallowed-tools` of this or an active skill, a secret in the command or a switch
   that is off stops the whole body. Each one is decided again when its turn
   comes, in the folder the last one left.
 - An approval is a hash of the project root, the file's path, header and body,
   and the command as written. Any change to the file asks again. Arguments are
   not part of it, because a new one would ask forever. They can only be quoted
   words, and the permission rules judge the full command each time. Personal
-  and managed files need no approval.
+  and managed files need no approval, nor does a command that the file's own
+  `allowed-tools` covers, all but parts that only read.
 - A run without a person refuses a command that has no rule or no approval, and
   names what is missing. `dontAsk` mode refuses one without an approval too.
 - Output is labelled as data and redacted. All outputs of a body share the size
@@ -150,6 +152,7 @@ come later.
   `the_argument_text_is_refused_where_only_one_word_fits`,
   `commands_fill_in_the_body_before_the_message_is_sent`,
   `a_projects_command_is_approved_once_until_its_file_changes`,
+  `a_projects_command_that_its_own_list_covers_runs_without_a_question`,
   `one_question_covers_the_approval_and_the_call`,
   `a_typed_projects_command_asks_one_question_and_runs_nothing_before_it`,
   `a_loop_over_the_words_runs_once_for_each`,

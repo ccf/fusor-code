@@ -61,6 +61,11 @@ pub(super) fn report(
     doc["skill_diagnostics"] = catalog
         .diagnostics()
         .iter()
+        .map(|(source, reason)| (source.as_path(), reason.clone()))
+        .chain(catalog.all().filter_map(|s| {
+            let ignored = fusor_agent::ignored_tools(s, &paths.project_root)?;
+            Some((s.source.as_path(), ignored))
+        }))
         .map(|(source, reason)| json!({"source":source.to_string_lossy(),"reason":reason}))
         .collect();
 }

@@ -158,14 +158,59 @@ approval, so Fusor asks first only if an `ask` rule says so. A `deny` rule still
 refuses it. In these two lists `Skill(name:deploy)` covers one skill or command and
 `Skill(name:review:*)` a folder of commands, but a plain name such as `Skill(deploy)`
 covers all of them. If Fusor cannot tell what a rule with a colon covers, it asks
-about every name you type. Before the lead uses one, Fusor asks unless a rule allows `Skill`, and a
-`fusor -p` prompt that names one needs that rule. In plan mode one that you type
-still runs, within the limits of that mode. In `dontAsk` mode it runs too, but one
-that an `ask` rule covers is refused. File reads also follow `Read` rules. An active
-skill can further restrict tools for the rest of the request. One you type
-while the lead works waits its turn, and if it cannot run it comes back to the
-input line with the reason. A skill that needs hooks does not run in this
-release.
+about every name you type. Before the lead uses one, Fusor asks unless a rule allows
+`Skill`, and a `fusor -p` prompt that names one needs that rule. In plan mode one
+that you type still runs, within the limits of that mode. In `dontAsk` mode it runs
+too, but one that an `ask` rule covers is refused. File reads also follow `Read`
+rules. One you type while the lead works waits its turn, and if it cannot run it
+comes back to the input line with the reason. A skill that needs hooks does not run
+in this release.
+
+### Tools a skill can use without asking
+
+List tools in `allowed-tools` and they run without a question while the skill or
+command is in use:
+
+```markdown
+---
+description: Commit the current changes.
+allowed-tools: Bash(git add *), Bash(git commit *), Edit
+---
+```
+
+The list takes the names and patterns of `permissions.allow`, separated by commas or
+spaces or as a YAML list. In a `Bash` pattern, `${CLAUDE_SKILL_DIR}` and
+`${CLAUDE_PROJECT_DIR}` stand for the skill's folder and the project. It adds to your
+rules until the request ends, and two skills in use add up. Tools it does not list
+follow your rules as before. To block tools, name them in `disallowed-tools`. A skill
+that you turn off meanwhile adds nothing from then on.
+
+**A skill in a project can let its own commands run without asking once you trust the
+folder.** That includes the commands in its text and any the lead then runs. Look at
+the project's skills before you trust it. In `/extensions`, each entry shows its file
+and what runs without asking. The chat says so under the message or call that starts
+the skill, for example `release, without asking: git add, git commit, edit files`.
+The question before the lead uses one lists everything. If the lead later brings back
+the text of an earlier use, only what the file lists then runs without asking, and
+nothing from a file that says `disable-model-invocation: true`.
+
+A listed tool is treated as if you had an allow rule for it. Your own and managed `deny`
+and `ask` rules come first, and plan mode, scouts and queries keep their limits. Fusor
+also still asks, or refuses with `-p` and in `dontAsk` mode, before:
+
+- `git push`, `sudo`, force operations and deploy tools;
+- reading secret files, or writing protected ones such as `.git` and settings;
+- a command it cannot read word for word, for example with a variable, double quotes, a
+  here-document or a redirect to a file.
+
+An entry for a tool that Fusor does not have, such as `WebFetch`, or that it cannot
+read adds nothing. The rest of the list still counts. `/extensions` says how many
+entries were ignored and `fusor config` names them.
+
+If managed settings set `allowManagedPermissionRulesOnly`, Fusor ignores
+`allowed-tools` in every skill and command that is not a managed one, and says so in
+both places. The setting has no other effect in Fusor. Your own `permissions.allow`
+still counts.
 
 ### Shell substitutions
 
@@ -185,11 +230,13 @@ is sent. Add `|| true` where an error is fine. What earlier commands changed
 stays, and a critic sees it with your next request in the same session. In plan
 mode none of them run, so a skill or command that needs one is refused.
 
-A command from the project's files also needs your approval the first time and
-whenever its file changes. The question shows the command, its folder and the
-file it comes from. One yes covers both the approval and that run. The approval
-covers the skill or command file, not a script that its command runs. If such a
-script changes, Fusor does not ask for approval again.
+A command that the file's own
+[`allowed-tools`](#tools-a-skill-can-use-without-asking) covers runs without a
+question. Any other command from the project's files also needs your approval the
+first time and whenever its file changes. The question shows the command, its folder
+and the file it comes from. One yes covers both the approval and that run. The
+approval covers the skill or command file, not a script that its command runs. If
+such a script changes, Fusor does not ask for approval again.
 
 Values such as `$0` and `${CLAUDE_SKILL_DIR}` go into a command as quoted
 words, so do not put quotes around them. Inside quotes, `$(...)`, a comment or a
@@ -222,8 +269,8 @@ files, and nothing else. It loads one only when it needs it. If a named one is g
 when the task starts or tries again, the sidekick is told and says so in its report.
 
 The permission rules above hold there too. Without an allow rule for `Skill` you
-get a question from the task, and with `-p` the skill is refused. Its limits on
-tools last until that attempt ends.
+get a question from the task, and with `-p` the skill is refused. The tools it allows
+or blocks stay so until that attempt ends, for that task alone.
 
 A task that edits works in a private copy, so it uses the project's skills as they
 were in that copy when it started. A skill that Git ignores, or that is a link, is not

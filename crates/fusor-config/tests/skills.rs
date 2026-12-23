@@ -106,7 +106,7 @@ fn both_formats_are_indexed_without_collecting_bodies() {
     let review = c.get("review").unwrap();
     assert_eq!(review.scope, Scope::User);
     assert_eq!(review.description, "Review changes.");
-    assert_eq!(review.allowed_tools.as_ref().unwrap(), &["Read", "Grep"]);
+    assert_eq!(review.allowed_tools, ["Read", "Grep"]);
     assert_eq!(review.license.as_deref(), Some("MIT"));
     assert_eq!(review.compatibility.as_deref(), Some("local"));
     assert!(review.metadata.as_deref().unwrap().contains("version"));
@@ -118,6 +118,60 @@ fn both_formats_are_indexed_without_collecting_bodies() {
     assert_eq!(release.disallowed_tools, ["Edit", "Bash"]);
     assert!(!release.user_invocable);
     assert_eq!(release.body(&t.fs).unwrap(), "\nPrepare notes.\nPrivate.");
+}
+
+#[test]
+fn a_pattern_in_allowed_tools_is_one_entry_and_nothing_there_skips_the_file() {
+    let t = Tree::new();
+    for (i, (value, expected)) in [
+        (
+            "Bash(git add:*), Bash(git status *) Read",
+            &["Bash(git add:*)", "Bash(git status *)", "Read"][..],
+        ),
+        (
+            "['Bash(npm run a, b)', Read Grep, 3]",
+            &[
+                "Bash(npm run a, b)",
+                "Read",
+                "Grep",
+                "a value that is not text",
+            ],
+        ),
+        ("Read, Bash(echo (a b) *)", &["Read", "Bash(echo (a b) *)"]),
+        ("Read, Bash(git *, Grep", &["Read", "Bash(git *, Grep"]),
+        ("{Read: yes}", &["a value that is not text"]),
+        ("", &[]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("skill{i}");
+        t.skill(
+            "cc",
+            &name,
+            &format!("---\nallowed-tools: {value}\n---\nB."),
+        );
+        assert_eq!(t.launch().get(&name).unwrap().allowed_tools, expected);
+    }
+}
+
+#[test]
+fn managed_settings_can_ignore_every_other_list_in_a_task_too() {
+    let t = Tree::new();
+    let text = "---\nallowed-tools: Read\n---\nB.";
+    t.skill("cc", "own", text);
+    t.skill("repo/.claude", "project", text);
+    t.skill("managed", "central", text);
+    for (value, expected) in [("true", [true, true, false]), ("false", [false; 3])] {
+        let only = format!(r#"{{"allowManagedPermissionRulesOnly":{value}}}"#);
+        t.write("managed/managed-settings.json", &only);
+        let names = ["own", "project", "central"];
+        let (task, _) = t.task(&t.paths.project_root, &names, &[]);
+        for c in [t.launch(), task] {
+            assert_eq!(names.map(|n| c.get(n).unwrap().list_ignored), expected);
+            assert_eq!(c.get("own").unwrap().allowed_tools, ["Read"]);
+        }
+    }
 }
 
 #[test]
@@ -182,7 +236,6 @@ fn broken_headers_and_unsupported_restrictions_fail_closed() {
         "description: a\ndescription: b",
         "disable-model-invocation: 'false'",
         "user-invocable: 0",
-        "allowed-tools: [Read, 3]",
         "disallowed-tools: Bash(ls *)",
         "hooks: {PreToolUse: []}",
         "shell: fish",

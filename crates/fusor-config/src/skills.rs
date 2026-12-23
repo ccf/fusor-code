@@ -73,7 +73,10 @@ pub struct Skill {
     pub scope: Scope,
     pub description: String,
     pub version: String,
-    pub allowed_tools: Option<Vec<String>>,
+    /// What runs without a question while it is active, as the file writes it.
+    pub allowed_tools: Vec<String>,
+    /// Managed settings keep allow rules to themselves, so that list grants nothing.
+    pub list_ignored: bool,
     pub disallowed_tools: Vec<String>,
     pub arguments: Vec<String>,
     pub argument_hint: Option<String>,
@@ -215,6 +218,12 @@ impl MergedSettings {
     /// A personal off switch cannot be overridden by a repository.
     pub fn skill_shell(&self) -> bool {
         self.skill_shell_off().is_none()
+    }
+
+    /// Whether only managed files may bring allow rules.
+    fn managed_rules_only(&self) -> bool {
+        let only = self.value.get("allowManagedPermissionRulesOnly");
+        only.is_some_and(|v| v != false)
     }
 
     /// The setting that turns shell substitutions off.
@@ -426,6 +435,7 @@ pub struct SkillCatalog {
     unavailable: bool,
     /// The setting that turned shell substitutions off at launch.
     shell_off: Option<&'static str>,
+    managed_rules_only: bool,
     /// Names of files that the session has not taken up, until a refresh.
     added: BTreeSet<String>,
     /// For a task, the only commands to read. A command is never offered for its files.
@@ -456,6 +466,7 @@ impl SkillCatalog {
             disabled: BTreeSet::new(),
             unavailable: false,
             shell_off: settings.skill_shell_off(),
+            managed_rules_only: settings.managed_rules_only(),
             added: BTreeSet::new(),
             wanted: None,
         };
@@ -486,6 +497,7 @@ impl SkillCatalog {
             disabled: BTreeSet::new(),
             unavailable: false,
             shell_off: self.shell_off,
+            managed_rules_only: self.managed_rules_only,
             added: BTreeSet::new(),
             wanted: Some(view.names.iter().cloned().collect()),
         };
@@ -1318,6 +1330,7 @@ impl SkillCatalog {
             description: h.description,
             version: h.version,
             allowed_tools: h.allowed_tools,
+            list_ignored: self.managed_rules_only && c.scope != Scope::Managed,
             disallowed_tools: h.disallowed_tools,
             arguments: h.arguments,
             argument_hint: h.argument_hint,

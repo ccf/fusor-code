@@ -1,14 +1,16 @@
 //! Shell substitutions: the commands whose output becomes part of a skill's or command's
 //! text. Each one is an ordinary `Bash` call of the session, with its decision, question,
-//! limits and record. One that a project supplies also needs a person's approval.
+//! limits and record. One that a project supplies also needs a person's
+//! approval, unless the `allowed-tools` of its file cover it.
 
-use super::skills::Limits;
 use super::*;
 use crate::skill_template::{self, Command, Piece};
 use crate::tag_escaped;
 use fusor_config::skills::Skill;
 use fusor_config::{ContentKind, TrustStore};
-use fusor_policy::{PermissionMode, UNATTENDED_PREFIX};
+use fusor_policy::{
+    PermissionMode, Rule, RuleKind, UNATTENDED_PREFIX, is_read_only, split_commands,
+};
 use fusor_tools::envelope::untrusted;
 use serde_json::json;
 
@@ -90,6 +92,14 @@ pub(super) fn starts_request(pause: Option<&Pause>, event: &LeadEvent) -> bool {
         }
 }
 
+/// Whether a skill's own `rules` cover `command`, all but parts that only read.
+fn lists(rules: &[Rule], command: &str) -> bool {
+    let listed = |c: &_| rules.iter().any(|r| r.matches_command(c, RuleKind::Allow));
+    split_commands(command).is_ok_and(|commands| {
+        commands.iter().any(listed) && commands.iter().all(|c| listed(c) || is_read_only(c))
+    })
+}
+
 /// The command as a refusal names it.
 fn shown(command: &str) -> String {
     let mut line = command.lines().next().unwrap_or_default().trim_end();
@@ -125,14 +135,15 @@ impl Session {
         Ok(expansion)
     }
 
-    /// The ordinary decision for a `Bash` call in the current folder, under the limits of
-    /// this skill too, joined with the approval that a project's command needs.
+    /// The ordinary decision for a `Bash` call in the current folder, under the tool lists
+    /// of this skill too, joined with the approval that a project's command needs.
     fn check_command(&self, skill: &Skill, body: &str, command: &Command) -> Result<Check, String> {
         let name = shown(&command.run);
         let skills = self.skills.as_ref().ok_or("skills unavailable")?;
         if skills.text_only() {
             return Err(format!("{name} did not run, a query runs no commands"));
         }
+        let mut policy = self.with_skill_rules(self.overlay.apply(&self.policy, self.task));
         let catalog = skills.shared.catalog();
         if let Some(setting) = catalog.shell_off(&*skills.shared.fs()) {
             return Err(format!("{name} did not run, {setting} turns this off"));
@@ -141,7 +152,9 @@ impl Session {
             return Err("a command in it did not run, it holds a secret".into());
         }
         let paths = catalog.paths();
-        let policy = self.overlay.apply(&self.policy, self.task);
+        // Its own list covers its commands, as it does the calls that follow.
+        let own = self.skill_rules(skill);
+        policy.allow.extend(own.iter().cloned());
         let input = json!({"command":command.run});
         if policy.mode == PermissionMode::Plan {
             return Err(format!("{name} did not run, plan mode is on"));
@@ -153,7 +166,7 @@ impl Session {
             cwd: &cwd,
         };
         let mut decision = self.restrict_skill("Bash", evaluate(&policy, &call));
-        if !Limits::of(skill).permits("Bash") {
+        if skill.disallowed_tools.iter().any(|t| t == "Bash") {
             decision = Decision::Deny {
                 reason: "its own header excludes Bash".into(),
             };
@@ -168,6 +181,7 @@ impl Session {
         // A trust file that cannot be read approves nothing.
         let approve = catalog
             .shell_approval(skill, body, &command.written)
+            .filter(|_| !lists(&own, &command.run))
             .filter(|hash| {
                 !TrustStore::load(&paths.fusor_dir, &paths.home)
                     .is_ok_and(|t| t.is_content_trusted(ContentKind::SkillCommand, hash))

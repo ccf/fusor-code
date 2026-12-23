@@ -30,7 +30,7 @@ fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
     let vars = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
     let files = StdFs::new(&vars);
     let mut paths = ConfigPaths::from_env(&vars, &e.root, &files);
-    paths.managed_dir = None;
+    paths.managed_dir = Some(e.base.join("managed"));
     let trust = TrustState::Trusted;
     let (settings, _) = load_settings(&paths, &files, trust, None);
     let catalog = SkillCatalog::new(&paths, &files, trust, &settings, Arc::new(|_| true));
@@ -334,6 +334,98 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
         );
         assert!(fake.requests().is_empty());
         c.app.editor.take();
+        c.quit().await;
+    }
+}
+
+/// The question, the line under the message or call, and the entry in `/extensions`.
+#[tokio::test]
+async fn a_skill_with_a_list_says_what_it_may_do_without_asking() {
+    for cols in [100, 60] {
+        let e = env();
+        let list = "Bash(git log:*), Bash(node *), Bash(npm run:*), Edit, WebFetch";
+        let text = format!("---\ndescription: Draft the notes.\nallowed-tools: {list}\n---\nGo.");
+        put(&e.base, "project/.claude/skills/release/SKILL.md", &text);
+        let load = fusor_protocol::ContentBlock::ToolUse {
+            id: "k1".into(),
+            name: "Skill".into(),
+            input: serde_json::json!({"name":"release"}),
+            extra: Default::default(),
+        };
+        let mut turn = end("").unwrap();
+        turn.message.content = vec![load];
+        turn.stop = fusor_protocol::StopReason::ToolUse;
+        let fake = Arc::new(FakeProvider::new(vec![end("one"), Ok(turn), end("two")]));
+        let mut c = chat_sized(with_skills(&e, fake), cols, 30);
+        let tools = "git log, node, npm run, edit files";
+        // Indented, and never cut.
+        let under = |shown: &[String], above: &str| {
+            let at = shown.iter().position(|l| l.contains(above)).unwrap();
+            let rows = shown[at + 1..].iter().take_while(|l| !l.trim().is_empty());
+            let rows: Vec<_> = rows.collect();
+            assert!(rows.iter().all(|l| l.starts_with("  ")), "{rows:?}");
+            let words: Vec<_> = rows.iter().flat_map(|l| l.split_whitespace()).collect();
+            assert_eq!(words.join(" "), format!("release, without asking: {tools}"));
+        };
+        c.send("/release");
+        c.idle().await;
+        under(&c.committed(), "› /release");
+        c.send("use it yourself");
+        c.pump_until(|c| c.app.approvals.current().is_some()).await;
+        let screen = c.screen();
+        let words = screen.split_whitespace().collect::<String>();
+        let said = format!("Yes also allows, without asking: {tools}").replace(' ', "");
+        assert!(words.contains(&said), "{screen}");
+        c.app.pause();
+        press(&mut c, KeyCode::Char('y'));
+        c.idle().await;
+        under(&c.committed(), "└ release");
+        c.type_str("/extensions");
+        press(&mut c, KeyCode::Enter);
+        let screen = c.live_region();
+        let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        let about =
+            format!("Draft the notes. Without asking: {tools}. 1 ignored, see fusor config. ");
+        assert!(words.contains(&about), "{screen}");
+        press(&mut c, KeyCode::Esc);
+        c.quit().await;
+    }
+}
+
+/// A long list or description leaves room for the other and for the file.
+#[tokio::test]
+async fn the_description_the_tools_and_the_file_all_show_for_a_long_list() {
+    for cols in [100, 60] {
+        let e = env();
+        let gh = [
+            "pr view",
+            "pr diff",
+            "pr list",
+            "issue view",
+            "search",
+            "api",
+        ];
+        let gh = gh.map(|c| format!("Bash(gh {c}:*)")).join(", ");
+        let long = "Review a pull request and say what matters. ".repeat(8);
+        let text = format!(
+            "---\ndescription: {long}\nallowed-tools: {gh}, Edit, mcp__inline__comment, Task\n---\nGo."
+        );
+        put(&e.base, "project/.claude/commands/review-pr.md", &text);
+        let fake = Arc::new(FakeProvider::new(vec![]));
+        let mut c = chat_sized(with_skills(&e, fake), cols, 30);
+        c.type_str("/extensions");
+        press(&mut c, KeyCode::Enter);
+        let screen = c.live_region();
+        let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "Review a pull request and say",
+            "Without asking: gh pr view, gh pr diff, gh pr list, 3 more commands, edit files.",
+            "2 ignored",
+            ".claude/commands/review-pr.md",
+        ] {
+            assert!(words.contains(part), "{part}: {screen}");
+        }
+        press(&mut c, KeyCode::Esc);
         c.quit().await;
     }
 }

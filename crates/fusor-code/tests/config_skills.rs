@@ -34,7 +34,8 @@ fn config_shows_selected_headers_and_redacted_metadata_without_running_or_loadin
         ("denied", "denied text".into()),
         (
             "manual",
-            "---\ndisable-model-invocation: true\n---\nManual.".into(),
+            "---\ndisable-model-invocation: true\nallowed-tools: Read, Bash(git *), WebFetch, mcp__x\n---\nManual."
+                .into(),
         ),
     ] {
         let folder = repo.join(".claude/skills").join(name);
@@ -79,6 +80,10 @@ fn config_shows_selected_headers_and_redacted_metadata_without_running_or_loadin
         }
     }
     assert!(text.contains("skills.hidden.enabled"), "{text}");
+    for output in [&text, &json] {
+        let ignored = "ignored in allowed-tools: WebFetch, mcp__x";
+        assert!(output.contains(ignored), "{output}");
+    }
     assert!(!text.contains("Nothing was skipped."));
     let doc: Value = serde_json::from_str(&json).unwrap();
     let skills = doc["skills"].as_array().unwrap();

@@ -516,49 +516,40 @@ async fn an_approval_for_the_live_file_covers_only_the_same_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn limits_last_through_an_answer_and_end_with_the_attempt() {
-    let look = "---\ndescription: Look.\nallowed-tools: Read\n---\nOnly look.";
+async fn the_tools_of_a_skill_last_through_an_answer_and_end_with_the_attempt() {
+    let look = "---\ndescription: Look.\nallowed-tools: Bash(mkdir *)\n---\nLook.";
     let h = harness(&[(".claude/skills/look/SKILL.md", look)], opts(&["Skill"])).await;
     let blocked = json!({"claimed_status": "blocked", "findings": [],
         "open_questions": ["which?"], "notes": "stuck"});
-    let edit = |id: &str| {
-        let input = json!({"file_path": "done.txt", "content": "done\n"});
-        call(id, "Write", input)
-    };
-    h.router.sidekick(
-        "t1",
-        vec![
-            load("k1", "look"),
-            call("r1", "Report", blocked),
-            edit("w1"),
-            call("r2", "Report", report("could not")),
-            edit("w2"),
-            call("r3", "Report", report("did it")),
-        ],
-    );
+    let mkdir = |name: &str| call(name, "Bash", json!({"command": format!("mkdir {name}")}));
+    let mut script = vec![
+        load("k1", "look"),
+        mkdir("one"),
+        call("r1", "Report", blocked),
+        mkdir("two"),
+        call("r2", "Report", report("could not")),
+        mkdir("three"),
+    ];
+    script.extend(writes_done("did it"));
+    h.router.sidekick("t1", script);
     let s = h.add_step("one").await;
     assert!(!h.start(&s, &naming(done_brief(), &["look"])).await.is_error);
     finished(&h).await;
     let out = review(&h, "answer", "t1", json!({"text": "this one"})).await;
     assert!(!out.is_error, "{}", out.content);
     let event = finished(&h).await;
-    let excluded = "an active skill excludes Write";
-    assert!(
-        sent(&h, "t1", 4).contains(excluded),
-        "{}",
-        sent(&h, "t1", 4)
-    );
     // The gate failed, so the next attempt starts by itself or on a rejection.
-    if h.router.sidekick_requests("t1").len() < 5 {
+    if h.router.sidekick_requests("t1").len() < 6 {
+        assert!(h.approver.asked().is_empty(), "{:?}", h.approver.asked());
         let out = review(&h, "reject", "t1", json!({"hints": ["again"]})).await;
         assert!(!out.is_error, "{} after {event}", out.content);
         finished(&h).await;
     }
-    let requests = h.router.sidekick_requests("t1");
-    assert_eq!(requests.len(), 6);
-    assert!(sent(&h, "t1", 5).contains("look: Look."));
-    assert!(!sent(&h, "t1", 6).contains(excluded));
     assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 2);
+    // Only the command of the second attempt was a question.
+    let asked = h.approver.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].input, json!({"command": "mkdir three"}));
 }
 
 #[tokio::test(flavor = "multi_thread")]

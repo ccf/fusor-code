@@ -54,9 +54,9 @@ and other roles come later.
   arguments, relative supporting-file reads and retrieval by invocation id. Apply the
   current policy to every call and the ordinary file-read decision to every
   selected file. Keep named asks and denials, warn on generic matcher limits
-  and never promote a named allow. Intersect active restrictions for the rest
-  of the request, including later calls in the same reply. No field can add
-  permissions or change the caller's execution choices.
+  and never promote a named allow. Active `allowed-tools` add allow rules and
+  `disallowed-tools` block, for the rest of the request, including later calls
+  in the same reply. No field can change the caller's execution choices.
 - Read and validate the selected body only on use. Expand plain text once
   in `skill_template.rs`. Return the skill's name, then place
   the redacted expansion once after all results, outside human text. Attach
@@ -79,13 +79,15 @@ Record a local snapshot of trust, source and version pairs, visited paths
 and usage counts when discovery changes. Link it from the history record
 without exposing it as a readable result. Track typed `SkillPlacement`
 records separately from ordinary files in `skill_history.rs`, `rebuild.rs`
-and `session/compaction.rs`. Restore lost changes within budget.
-Restore whole expansions newest first within two percent of the window,
-capped at 4,000 tokens or the cap when unknown. Identify the rest by name
-and invocation id. Never repeat the retained tail. Restrictions survive
-compaction independently. On resume check current trust and disables, recover
-the original listing and replay saved redacted text. Recovery never executes
-a command or reads a body to recreate an invocation.
+and `session/compaction.rs`. Restore lost changes within budget. Restore
+whole expansions newest first within two percent of the window, capped at
+4,000 tokens or the cap when unknown. Identify the rest by name and
+invocation id. Never repeat the retained tail. The tool lists of active
+skills survive compaction independently and end with a resume. On resume
+check current trust and disables, recover the original listing and replay
+saved redacted text. Recovery never executes a command or reads a body to
+recreate an invocation. A recall adds allow rules only from the current
+file, if its header is unchanged and the model may use it.
 
 ## Acceptance
 
