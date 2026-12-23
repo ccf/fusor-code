@@ -431,6 +431,10 @@ the list of pairs (`code/defaults.rs:336`) and the question that offers Luna alo
 for this run only. Esc starts a launch that can already run and quits one that cannot. Open when the
 lead or sidekick is unset, with the rules `with_defaults` has now (`code/launch_plan.rs:473`).
 
+Also open it for an Anthropic key and a plan with neither Luna nor Terra, where the spec asks for an
+answer. Part 13 only prints why Opus starts alone, and prints nothing when a flag or a settings file
+names the lead and the plan has Terra. Say it in both cases here.
+
 **Tests**
 - `first_run_with_an_openai_key_offers_astra_and_terra_and_enter_saves_both`
 - `first_run_on_a_plan_dims_what_the_plan_lacks`

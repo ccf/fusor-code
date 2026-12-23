@@ -2157,6 +2157,41 @@ fn p_with_no_key_names_the_keys_that_work() {
 }
 
 #[test]
+fn print_with_an_openai_key_alone_still_needs_a_named_model() {
+    let run = |flags: &[&str]| {
+        let env = Env::git(&[]);
+        env.script_openai(vec![
+            openai_end_turn("hello", openai_usage(10, 0, 5, 0)).into(),
+        ]);
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+            .args(RUN)
+            .arg("--trust")
+            .args(flags)
+            .output()
+            .unwrap();
+        (out, env)
+    };
+    // The pair offered in chat is neither used nor named here.
+    for flags in [&[][..], &["--no-delegate"], &["--model", "default"]] {
+        let (out, env) = run(flags);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = stderr_of(&out);
+        assert!(
+            err.contains("an OpenAI key alone cannot run the lead"),
+            "{err}"
+        );
+        assert!(!err.contains("Astra") && !err.contains("Terra"), "{err}");
+        assert!(env.openai_requests().is_empty() && env.sessions().is_empty());
+    }
+    let (out, env) = run(&["--model", "astra", "--sidekick-model", "terra"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(body(&env.openai_requests()[0])["model"], "gpt-6.3-astra");
+}
+
+#[test]
 fn p_named_lead_with_no_default_pair_works_alone() {
     // The lead is named and its key is present; only the pairing's sidekick is missing.
     let env = Env::git(&[]);

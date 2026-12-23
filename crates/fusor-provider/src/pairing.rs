@@ -6,6 +6,8 @@ use std::fmt;
 
 use fusor_protocol::{ModelRef, ProviderId};
 
+use crate::pricing::PriceTable;
+
 /// The pairing's lead, Opus 5.5.
 pub const LEAD: &str = "claude-opus-5-5";
 /// The pairing's sidekick, GPT-6 Luna.
@@ -18,6 +20,10 @@ pub const OPENROUTER_LEAD: &str = "anthropic/claude-opus-5.5";
 pub const OPENROUTER_SIDEKICK: &str = "openai/gpt-6-luna";
 /// The label of the Anthropic-only pairing.
 pub const FALLBACK_LABEL: &str = "same-vendor fallback";
+/// The leads to suggest when OpenAI is the only access, best first.
+const OPENAI_LEADS: [&str; 2] = ["gpt-6.3-astra", "gpt-6.2-sol"];
+/// The sidekicks for the same case, best first.
+const OPENAI_SIDEKICKS: [&str; 2] = ["gpt-6.1-terra", SIDEKICK];
 
 /// A lead and a sidekick, and what to call the pair when it is not the spec's default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,4 +104,76 @@ pub fn pairings(available: &BTreeSet<ProviderId>) -> Vec<Pairing> {
         });
     }
     pairs
+}
+
+/// What a ChatGPT plan can run, for a launch that has one selected.
+#[derive(Debug, Clone, Copy)]
+pub enum PlanModels<'a> {
+    /// OpenAI, if it is available at all, runs on a key.
+    Unused,
+    Listed(&'a [String]),
+    /// The list could not be read. That says nothing about what the plan covers.
+    Failed,
+}
+
+/// Models to offer a person. Nothing may run them, or save them, without an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub lead: ModelRef,
+    pub sidekick: Option<ModelRef>,
+}
+
+/// The models to offer when none is saved or named. `available` counts a selected plan as
+/// OpenAI access. Unlike [`default_pairing`], this looks at the plan's list and the prices.
+///
+/// A model the plan leaves out is never replaced by one that a key pays for.
+pub fn suggest(
+    available: &BTreeSet<ProviderId>,
+    plan: PlanModels<'_>,
+    prices: &PriceTable,
+) -> Option<Suggestion> {
+    let has = |p| available.contains(&p);
+    let usable = |m: &ModelRef| {
+        let listed = match plan {
+            _ if m.provider != ProviderId::OpenAi => true,
+            PlanModels::Unused => true,
+            PlanModels::Listed(ids) => ids.contains(&m.model),
+            PlanModels::Failed => false,
+        };
+        has(m.provider) && listed && prices.lookup_ref(m).is_some()
+    };
+    let openai = |ids: [&str; 2]| {
+        ids.map(|id| at(ProviderId::OpenAi, id))
+            .into_iter()
+            .find(usable)
+    };
+    let direct = at(ProviderId::Anthropic, LEAD);
+    if has(ProviderId::OpenAi) && usable(&direct) {
+        if matches!(plan, PlanModels::Failed) {
+            return None;
+        }
+        let [terra, luna] = OPENAI_SIDEKICKS;
+        return Some(Suggestion {
+            lead: direct,
+            sidekick: openai([luna, terra]),
+        });
+    }
+    if let Some(pair) = pairings(available)
+        .into_iter()
+        .find(|pair| usable(&pair.lead) && usable(&pair.sidekick))
+    {
+        return Some(Suggestion {
+            lead: pair.lead,
+            sidekick: Some(pair.sidekick),
+        });
+    }
+    let sidekick = openai(OPENAI_SIDEKICKS);
+    match openai(OPENAI_LEADS) {
+        Some(lead) => Some(Suggestion { lead, sidekick }),
+        // Only sidekick models are left. One of them can still lead alone.
+        None => sidekick.map(|lead| Suggestion {
+            lead,
+            sidekick: None,
+        }),
+    }
 }

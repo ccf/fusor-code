@@ -170,8 +170,9 @@ Run fusor to start.
 ```
 
 If you copy the settings URL, stop at `usage`. A plan alone gives no
-default pair. With no named lead, choose GPT-6 Luna alone for this session
-if your plan lists it, or add an Anthropic key to get a choice of pairs.
+default pair. With no named lead, Fusor offers GPT-6.3 Astra with GPT-6.1
+Terra, or [what your plan lists](#choosing-default-models), and waits for
+your answer. You can also add an Anthropic key to get a choice of pairs.
 The prices shown are list rates per million input and output tokens.
 Plan turns use your allowance and any credits you authorised in ChatGPT.
 They do not count towards a dollar budget. For an unattended run, pass
@@ -278,9 +279,10 @@ With a split index, Git can still update the modification time of
 If your personal lead needs a missing key, has no price, or uses a provider
 this build doesn't support, Fusor normally asks what to run. Each option
 shows where your code goes and the rates per million input and output tokens.
-With only an OpenAI key and no named lead, you can choose GPT-6 Luna alone
-or enter an Anthropic key. No row starts marked. Use ↑ or ↓ or a number to
-mark a row, then press Enter. Esc and Ctrl+C here quit with code 2.
+With only an OpenAI key and no named lead, you can choose GPT-6.3 Astra with
+GPT-6.1 Terra, choose GPT-6 Luna alone or enter an Anthropic key. No row
+starts marked. Use ↑ or ↓ or a number to mark a row, then press Enter. Esc
+and Ctrl+C here quit with code 2.
 
 Choosing models here leaves your saved defaults unchanged. The choice lasts
 through `/clear` and `/resume`. A resumed session is offered only models at
@@ -633,11 +635,27 @@ starts with the pair your keys give. On such a terminal the
 question about a lead or required sidekick that cannot run is skipped too.
 Fusor prints the reason in one line and exits with code 2.
 
-With only an OpenAI key, Fusor has no default pair and skips this question.
-You can name both models yourself with `fusor --model astra --sidekick-model terra`.
-If you leave the lead unset, Fusor offers GPT-6 Luna alone at each launch.
-To make that your default, set `lead.model` to `openai:gpt-6-luna` in
-`~/.fusor/settings.json`.
+With OpenAI as your only access, Fusor has no default pair. It first asks what
+to use for this session and suggests GPT-6.3 Astra with GPT-6.1 Terra. Choose
+that pair and Fusor then offers to save it for new chats. GPT-6 Luna alone
+costs less. To make it your default, set `lead.model` to `openai:gpt-6-luna`
+in `~/.fusor/settings.json`. For a script, name the models, as in
+`fusor -p "..." --model astra --sidekick-model terra`.
+
+A ChatGPT plan may not list every model. Fusor checks its list before it
+suggests anything.
+
+| Your plan | What Fusor suggests |
+|---|---|
+| No Astra | GPT-6.2 Sol as the lead |
+| No Terra | GPT-6 Luna as the sidekick, or none if Luna is missing too |
+| Only Terra or Luna | That model as the lead, with no sidekick. Terra comes first |
+| No Luna, and you have an Anthropic key | Opus 5.5 with Terra. If Terra is missing too, Opus starts alone and Fusor says why. A lead you saved stays |
+| The list cannot be read | No model on the plan. Fusor shows the reason |
+
+An API key never pays for a suggestion that replaces a model your plan lacks.
+You can still choose another row that uses a key. Each row shows where your
+code goes.
 
 The chat and `fusor setup` both keep other settings and the file's existing
 permissions. They replace the file in one rename and never write through

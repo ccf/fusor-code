@@ -174,8 +174,8 @@ Your ChatGPT sign-in takes precedence over an OpenAI API key, including in scrip
 `fusor login --status` shows which access a launch would use. Pass `--openai-auth api-key`
 for metered access on one run or set `providers.openai.auth` to `"apiKey"` in
 `~/.fusor/settings.json` to keep using the key. `fusor logout` signs out.
-With only a plan, choose GPT-6 Luna alone for this session if your plan lists
-it, or add an Anthropic key to save a pair.
+With only a plan, Fusor suggests GPT-6.3 Astra with GPT-6.1 Terra if your plan
+lists them. You can also add an Anthropic key for other pairs.
 
 Fusor checks the key you enter with input hidden and saves it in
 `~/.fusor/credentials.json`. A key in your shell takes priority over a saved
@@ -189,7 +189,8 @@ Fusor recommends a pair.
 | OpenRouter, without both direct providers | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-With only an OpenAI key and no lead named, Fusor offers GPT-6 Luna alone.
+With only an OpenAI key and no lead named, chat offers GPT-6.3 Astra with GPT-6.1
+Terra, or GPT-6 Luna alone.
 For either role you can name GPT-6.3 Astra (`astra`), GPT-6.2 Sol (`sol`),
 GPT-6.1 Terra (`terra`) or GPT-6 Luna (`luna`). Run `fusor --model astra --no-delegate`
 to start Astra alone, or `fusor --model astra --sidekick-model terra` to give it a sidekick.
