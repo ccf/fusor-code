@@ -372,6 +372,7 @@ fn the_last_sidekick_is_only_one_chosen_in_chat() {
         role,
         from: None,
         unavailable: false,
+        at_start: false,
     };
     let sonnet = "anthropic:claude-sonnet-5-5";
     for (events, last) in [
@@ -405,10 +406,12 @@ fn the_last_sidekick_is_only_one_chosen_in_chat() {
             role: AgentRole::Sidekick,
             from: Some(luna.clone()),
             unavailable,
+            at_start: false,
         }]);
         let last = LastSidekick {
             model: unavailable.then(|| luna.clone()),
             unavailable,
+            at_start: false,
         };
         assert_eq!(last_sidekick(&log), Some(last));
     }
@@ -422,11 +425,19 @@ async fn none_typed_in_a_chat_without_a_sidekick_is_kept_for_a_resume() {
         role: AgentRole::Sidekick,
         from: None,
         unavailable: true,
+        at_start: false,
     };
     let none = LogEvent::RoleDisabled {
         role: AgentRole::Sidekick,
         from: None,
         unavailable: false,
+        at_start: false,
+    };
+    let at_start = LogEvent::RoleDisabled {
+        role: AgentRole::Sidekick,
+        from: None,
+        unavailable: false,
+        at_start: true,
     };
     let kept = "A resume of this session now starts without a sidekick.";
     let why = "t1 is not finished. To keep None, resume with --sidekick-model NAME.";
@@ -434,6 +445,8 @@ async fn none_typed_in_a_chat_without_a_sidekick_is_kept_for_a_resume() {
     for (last, recoverable) in [
         (switch(AgentRole::Sidekick, LUNA), false),
         (lost, false),
+        // Picked before the session, so not yet one that `/model save` offers.
+        (at_start, false),
         // Recorded already, in a chat that is alone for another reason.
         (none.clone(), false),
         (switch(AgentRole::Sidekick, LUNA), true),
@@ -472,6 +485,7 @@ async fn none_typed_in_a_chat_without_a_sidekick_is_kept_for_a_resume() {
             role: AgentRole::Sidekick,
             from,
             unavailable: false,
+            at_start: false,
         };
         let made = log.iter().filter(|r| r.event == none).count();
         assert_eq!(made, usize::from(!recoverable));

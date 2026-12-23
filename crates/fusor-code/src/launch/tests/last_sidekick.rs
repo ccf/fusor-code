@@ -513,7 +513,7 @@ async fn a_last_sidekick_without_its_key_asks_in_chat_and_stops_in_print() {
                 role: AgentRole::Sidekick, from: Some(from), to: now, ..
             } if *from == luna() && now == to)),
             None => assert!(matches!(&last, LogEvent::RoleDisabled {
-                role: AgentRole::Sidekick, from: Some(from), unavailable: true,
+                role: AgentRole::Sidekick, from: Some(from), unavailable: true, ..
             } if *from == luna())),
         }
         // Nothing is asked again, in chat or in print.
@@ -563,4 +563,70 @@ async fn a_sidekick_changed_during_launch_stops_the_resume() {
     let stale = reopen(&store, &id, &prices, &meter, Some(&planned));
     assert_eq!(stale.err(), Some(exit::USAGE));
     assert!(reopen(&store, &id, &prices, &meter, Some(&now)).is_ok());
+}
+
+/// Starts the session as a chat does, and leaves it for a resume.
+async fn begin(run: Launch) -> SessionId {
+    let store = run.store.clone();
+    run.cancel.cancel();
+    drop(run.sup);
+    let session = Session::new(run.deps, run.cfg).unwrap();
+    let id = *session.id();
+    drop(session);
+    wait_for_lead_lock(&store, &id).await;
+    id
+}
+
+/// No file holds what `s` picks, so the session does. `/clear` starts another with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_keeps_the_sidekick_or_none_picked_for_one_run() {
+    let sonnet = model(ProviderId::Anthropic, "claude-sonnet-5-5");
+    // Haiku is marked, so neither is what a launch would take unasked.
+    for (keys, picked) in [(">vv s", None), (">^^ s", Some(sonnet))] {
+        for flags in [&[][..], &["--no-delegate"]] {
+            let f = Fixture::new();
+            let mut io = Screen::new(unexpected_login);
+            io.keys = keys;
+            for first in [true, false] {
+                io.first = first;
+                let run = asked(&f, flags, None, &mut io).await;
+                assert_eq!(run.sidekick(), picked.clone().filter(|_| flags.is_empty()));
+                assert!(run.own_sidekick && !run.none_chosen);
+                let id = begin(run).await;
+                let store = SessionStore::open(&f.process().paths.fusor_dir).unwrap();
+                let log = store.read_log(&id).unwrap();
+                assert!(matches!(log[0].event, LogEvent::SessionStarted { .. }));
+                // Twice, as a resume records nothing of its own.
+                for _ in 0..2 {
+                    let mut later = Screen::new(unexpected_login);
+                    let run = asked(&f, &[], Some(id), &mut later).await;
+                    assert!(later.screens.is_empty() && later.questions.is_empty());
+                    assert_eq!(run.sidekick(), picked, "{flags:?} {first}");
+                    assert!(side_row(&run).contains("session"), "{}", run.role_lines);
+                    // `/model save` leaves this None out here as well.
+                    assert!(run.own_sidekick && !run.none_chosen);
+                    close(run, &id).await;
+                }
+                assert_eq!(store.read_log(&id).unwrap(), log);
+            }
+            assert_eq!(io.screens.len(), 1);
+        }
+    }
+}
+
+/// Enter saved it, so the session reads the file as it is at the resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_pick_is_not_the_sessions_own() {
+    let f = Fixture::new();
+    let mut io = Screen::new(unexpected_login);
+    io.keys = ">vv !";
+    let run = asked(&f, &[], None, &mut io).await;
+    assert!(!run.own_sidekick);
+    let id = begin(run).await;
+    save(&f, json!({"sidekick": {"model": "sonnet"}}));
+    let mut later = Screen::new(unexpected_login);
+    let run = asked(&f, &[], Some(id), &mut later).await;
+    let sonnet = model(ProviderId::Anthropic, "claude-sonnet-5-5");
+    assert_eq!(run.sidekick(), Some(sonnet));
+    close(run, &id).await;
 }

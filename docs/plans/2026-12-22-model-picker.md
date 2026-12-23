@@ -35,8 +35,8 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 |---|---|---|
 | 1. Models and tiers | Done | One table of eight rows in `provider/catalogue.rs:36`, with tier and `highest_effort` at `:19-20`. `effort_for` reads it at `provider/openai/request.rs:81`. Tests in `provider/tests/models.rs:49` and `provider/tests/pricing.rs:35`. Astra leads from the list or by ID, `tui/models/tests.rs:3062` |
 | 2. Repository models and effort | Done | Per-role choices at `config/settings.rs:809`, efforts at `:913` and `:918`. Each file is tried in turn at `code/headless.rs:205`. Efforts resolve apart at `code/launch.rs:1386-1391`. Test at `code/tests/delegation.rs:2756` |
-| 3. Suggested choices | Not started | `pairings` knows three pairs and none for OpenAI alone, `provider/pairing.rs:76`. The Luna check is still at `code/launch_plan.rs:158-161`. A failed plan list and a short one are already told apart, `code/access.rs:269` and `:293` |
-| 4. Save solo and shared effort | Partly | Both are read. `fusor init` writes both for a repository, `code/repo_settings.rs:34` and `:43`. The personal writer takes a model or `"none"` for the sidekick and writes `pairEffort`, `code/defaults.rs`. Only `/model save` passes those two |
+| 3. Suggested choices | Done | `suggest` in `provider/pairing.rs` reads the plan's list and the prices, OpenAI alone included. `ask_models` in `code/defaults.rs` marks what it returns. A failed plan list suggests nothing on the plan |
+| 4. Save solo and shared effort | Done | Both are read. `fusor init` writes both for a repository, `code/repo_settings.rs`. The personal writer in `code/defaults.rs` takes `"none"` and `pairEffort`, from `/model save` and from Enter on the first-run screen. |
 | 5a. Pair names and usage tally | Not started | No table of names and no tally. `A+B` reads two model names, `tui/commands.rs` (`named_pair`). The usage summary already splits tokens by role, `code/stats.rs:234` |
 | 5b. Starting record and replay | Not started | The record has a role, `protocol/event.rs:501`. Only the lead's is written, `agent/session.rs:1388` |
 | 6. Replaceable sidekick | Done | `change_sidekick` in `supervisor/sidekick.rs` |
@@ -51,7 +51,7 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 | 13a. First run | Done | `ask_models` in `code/defaults.rs`, called from `with_defaults` and from `settle` in `code/launch_plan.rs` |
 | 13b. Setup | Not started | Typed names at a prompt, `code/setup.rs:1072-1079` |
 | 14a. Open from chat | Done | `/model`, `/model critic`, `/model sidekick`, `/effort` and `/model save` ship, with both places to save |
-| 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, sidekick or None, and critic from the log. The effort is resolved afresh |
+| 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, the last sidekick or None picked in chat or on the first-run screen without a save, whether that sidekick could not run, and the last critic. Policy, flags and `--settings` come first for the sidekick. The effort is resolved afresh |
 | 15. The critic | Done | Typed, picked in its column, saved and restored |
 
 ## Where the spec gives way
@@ -420,6 +420,10 @@ closed.
 An answer that goes on without a sidekick that cannot run is a `role_disabled` with `unavailable`
 set. Resumes then start alone without asking, until that sidekick can run again. It is no choice of
 None, so `/model save` leaves the sidekick out.
+
+A sidekick or None from the first-run screen that no file holds is recorded right after the new
+session starts, so a resume keeps it. That None has `at_start` set, and `/model save` leaves it out
+as well. The screen's critic is for the run's new sessions only, never for one it resumes.
 
 A launch without a supervisor names every unfinished task. It suggests `--sidekick-model` only for
 those a supervisor could still finish or cancel, not for one that only recovery can settle.

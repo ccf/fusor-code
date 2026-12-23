@@ -1091,6 +1091,7 @@ async fn none_works_alone_until_a_sidekick_is_picked() {
             role: AgentRole::Sidekick,
             from: Some(from),
             unavailable: false,
+            at_start: false,
         }] if *from == haiku()
     ));
     let line = c.app.status_line();

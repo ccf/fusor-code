@@ -157,22 +157,23 @@ impl Host {
                 format!("Nothing is picked yet. Space picks {name}, then Enter uses it.")
             }
             Self::First { .. } if row.usable => {
-                format!("Enter takes the models marked ✓. Space picks {name}.")
+                format!("Enter and s take the models marked ✓. Space picks {name}.")
             }
             Self::First { .. } => {
-                "Enter takes the models marked ✓. Move to one, then press Enter.".to_owned()
+                "Enter and s take the models marked ✓. Move to one first.".to_owned()
             }
         }
     }
 }
 
 impl Choice {
-    /// The name a typed command takes.
-    pub fn typed(&self) -> String {
+    /// The name a typed command takes. Nothing picked yet has none.
+    pub fn typed(&self) -> Option<String> {
         match self {
-            Self::Open | Self::None => "none".to_owned(),
-            Self::Auto => "auto".to_owned(),
-            Self::Model(model) => model.to_string(),
+            Self::Open => None,
+            Self::None => Some("none".to_owned()),
+            Self::Auto => Some("auto".to_owned()),
+            Self::Model(model) => Some(model.to_string()),
         }
     }
 }

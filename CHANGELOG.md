@@ -12,9 +12,10 @@ Entries are written for people who use Fusor or script against it.
   opens with a suggestion marked, and names where each model sends code and who
   pays. Enter saves your picks to `~/.fusor/settings.json` and starts the chat. `s`
   uses them for this run only. Esc starts the chat as it is, or quits if it has no
-  lead to start with. It replaces the list of pairs and its **Not now** row, the
-  question about a new destination, and the question that offered GPT-6 Luna alone.
-  That question could also ask for an Anthropic key. Run `fusor setup` to add one.
+  lead to start with or a critic that is set would stop it. It replaces the list of
+  pairs and its **Not now** row, the question about a new destination, and the
+  question that offered GPT-6 Luna alone. That question could also ask for an
+  Anthropic key. Run `fusor setup` to add one.
 - Change the sidekick in a running chat, with `/model sidekick NAME` or from the
   Sidekick column of `/model`. Its next attempt uses the new model, and an attempt
   already running finishes on its own. Fusor asks first if code would go somewhere
@@ -69,8 +70,9 @@ Entries are written for people who use Fusor or script against it.
 - A resume also takes the last sidekick, or None, that you chose in chat with
   `/model`, under the same rules. Managed policy, `--sidekick-model` and a
   `--settings` file still come first, for that launch only. Pick the sidekick in use
-  with `/model` to keep it for later resumes. If you never chose one in chat, the
-  sidekick comes from your settings as before. An effort you set in chat is not
+  with `/model` to keep it for later resumes. One you picked on the first
+  screen without saving it, as with `s`, is kept too. Otherwise the sidekick comes
+  from your settings as before. An effort you set in chat is not
   restored.
 - If a session's sidekick cannot run on resume and you choose the lead alone, later
   resumes start alone without asking until the sidekick can run again, and say why it

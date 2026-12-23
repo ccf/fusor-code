@@ -100,7 +100,7 @@ pub(crate) struct Refused {
 
 impl Refused {
     /// Only the person's own choice can be replaced by an answer.
-    fn replaceable(&self) -> bool {
+    pub fn replaceable(&self) -> bool {
         matches!(
             self.source,
             ModelSource::File(Scope::FusorUser, _) | ModelSource::Session
@@ -177,6 +177,7 @@ pub(crate) fn explain(lead: &ModelRef, chosen: Option<&ModelRef>) -> String {
 
 /// The critic that a launch led by one model would start with, for the model screen.
 pub(crate) fn beside(
+    lead: &ModelRef,
     chosen: Result<(RoleChoice, bool), Refused>,
     skipped: &[String],
     paths: &ConfigPaths,
@@ -207,7 +208,14 @@ pub(crate) fn beside(
         Err(refused) => {
             let refusal = if refused.replaceable() {
                 let reason = refused.reason(paths, scanner);
-                notes.push(format!("{reason} Fusor asks for another one next."));
+                let until = match &refused.model {
+                    Some(m) if same_model(lead, &m.model) => "critic.model or the lead changes",
+                    Some(_) => "it can run or critic.model changes",
+                    None => "critic.model changes",
+                };
+                notes.push(format!(
+                    "{reason} Fusor asks for another one next, and in every new chat until {until}."
+                ));
                 Refusal::Asks
             } else {
                 Refusal::Stops

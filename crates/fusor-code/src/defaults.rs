@@ -50,7 +50,8 @@ pub(crate) fn write_personal(fusor_dir: &Path, choices: &Personal<'_>) -> Result
 }
 
 /// `write_personal` for values that were not in the file when the person chose. It replaces
-/// none that has come since, or that launch could not read and so did not show.
+/// none that has come since, or that launch could not read and so did not show. A value that
+/// settings read as unset was shown so, and is replaced.
 pub(crate) fn write_unset(fusor_dir: &Path, choices: &Personal<'_>) -> Result<(), NotSaved> {
     write(fusor_dir, choices, true)
 }
@@ -64,17 +65,21 @@ fn write(fusor_dir: &Path, choices: &Personal<'_>, unset: bool) -> Result<(), No
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
         });
     SettingsLock::acquire(fusor_dir)?.update_settings(&claude_dir, |doc, file| {
-        // Neither names a model, so the screen has shown a role that holds one as not chosen.
-        let open =
-            |old: &Value| old.is_null() || matches!(old.as_str(), Some("default" | "opusplan"));
+        // None of these names a model, so the screen has shown a role that holds one as not
+        // chosen.
+        let open = |old: &Value| {
+            old.as_str()
+                .is_none_or(|name| matches!(name, "default" | "opusplan"))
+        };
         let taken = |old: Option<&Value>, new: &Value, key| match old {
             Some(old) if unset && !open(old) && old != new => {
                 Err(NotSaved::Taken(file.to_owned(), key))
             }
             _ => Ok(()),
         };
-        if let Some(lead) = choices.lead {
-            // The lead's other spelling.
+        let lead = doc.get("lead").and_then(|lead| lead.get("model"));
+        if let Some(lead) = choices.lead.filter(|_| !lead.is_some_and(Value::is_string)) {
+            // The lead's other spelling, read only without the first.
             taken(doc.get("model"), &json!(lead.to_string()), "model")?;
         }
         for (key, model) in [
@@ -92,8 +97,12 @@ fn write(fusor_dir: &Path, choices: &Personal<'_>, unset: bool) -> Result<(), No
             entry["model"] = json!(model);
         }
         if let Some(effort) = choices.pair_effort {
-            for key in ["pairEffort", "effortLevel"] {
-                taken(doc.get(key), &json!(effort), key)?;
+            // A value that is no effort is read as unset, and the first that is one counts.
+            let known = |old: &&Value| serde_json::from_value::<Effort>((*old).clone()).is_ok();
+            let mut keys = ["pairEffort", "effortLevel"].into_iter();
+            let read = keys.find_map(|key| Some((key, doc.get(key).filter(known)?)));
+            if let Some((key, old)) = read {
+                taken(Some(old), &json!(effort), key)?;
             }
             doc.insert("pairEffort".into(), json!(effort));
         }
@@ -247,8 +256,11 @@ pub(crate) fn any_model(ctx: &Interactive<'_>, available: &BTreeSet<ProviderId>)
 
 /// Every route to every model of the catalogue, the leads first.
 fn all_models() -> impl Iterator<Item = ModelRef> {
-    let tiers = [Tier::Lead, Tier::Sidekick].into_iter();
-    let rows = tiers.flat_map(|tier| MODELS.iter().filter(move |m| m.tier == tier));
+    [Tier::Lead, Tier::Sidekick].into_iter().flat_map(tier)
+}
+
+fn tier(tier: Tier) -> impl Iterator<Item = ModelRef> {
+    let rows = MODELS.iter().filter(move |m| m.tier == tier);
     rows.flat_map(|row| row.references())
         .map(|(provider, id)| ModelRef {
             provider,
@@ -316,7 +328,7 @@ pub(crate) async fn ask_models(
     let critic = |lead: &ModelRef| {
         let mut skipped = vec![];
         let chosen = choose_critic(lead, &mut skipped);
-        critic::beside(chosen, &skipped, paths, scanner)
+        critic::beside(lead, chosen, &skipped, paths, scanner)
     };
     let suggested = suggest(available, ctx.selection.plan_models(), prices);
     // The leads this launch could start with, the first to mark before the rest.
@@ -332,10 +344,16 @@ pub(crate) async fn ask_models(
     let mut starts = leads
         .iter()
         .filter(|lead| critic(lead).refusal != Some(Refusal::Stops));
+    // Beside its own critic a lead would have Fusor ask for another in every new chat.
+    let mut quiet = starts
+        .clone()
+        .filter(|lead| critic(lead).refusal.is_none() && tier(Tier::Lead).any(|m| m == **lead));
     // A model already set as the sidekick is not suggested for the lead as well, unless
     // nothing else can run.
-    let other = starts.clone().find(|m| Some(*m) != named_sidekick);
-    let Some(marked) = other.or_else(|| starts.next()) else {
+    let other = |m: &&ModelRef| Some(*m) != named_sidekick;
+    let marked = quiet.clone().find(other).or_else(|| quiet.next());
+    let marked = marked.or_else(|| starts.clone().find(other));
+    let Some(marked) = marked.or_else(|| starts.next()) else {
         // Whichever lead is picked, launch would stop on the critic, so it stops here.
         let Some(Err(refused)) = leads.first().map(|m| choose_critic(m, &mut vec![])) else {
             return Ok(None);
@@ -358,6 +376,11 @@ pub(crate) async fn ask_models(
             })
         }
     };
+    // Launch stops on a critic that is set and cannot review for the lead it starts with.
+    let stop = running.and_then(|m| {
+        let refused = choose_critic(&m.lead.model, &mut vec![]).err()?;
+        (!refused.replaceable()).then(|| refused.reason(paths, scanner))
+    });
     let no_sidekick = match &set_sidekick {
         Some(Ok(_)) => named_sidekick
             .and_then(|m| Some(format!("{} {}", fusor_tui::model_name(m), check(m).err()?))),
@@ -373,11 +396,17 @@ pub(crate) async fn ask_models(
     let sidekick = match &set_sidekick {
         Some(_) if repick => {
             let why = no_sidekick.as_deref().unwrap_or_default();
+            let why = why.trim_end_matches('.');
+            let (why, until) = match named_sidekick.map(fusor_tui::model_name) {
+                Some(name) => (
+                    why.replacen(&name, &format!(", {name},"), 1),
+                    format!("{name} can run or "),
+                ),
+                None => (format!(" cannot run: {why}"), String::new()),
+            };
             notes.push(safe(&format!(
-                "The sidekick from {} cannot run: {}. The file keeps it, and one picked here \
-                 is for this run only.",
-                by(&sidekick_source),
-                why.trim_end_matches('.')
+                "Your saved sidekick{why}. One picked here is for this run only. If you save \
+                 a lead, new chats start with it alone until {until}you change sidekick.model."
             )));
             FirstRole::Free(ModelChoice::None)
         }
@@ -438,12 +467,17 @@ pub(crate) async fn ask_models(
             };
             format!("{why} A sidekick you save is for other chats.")
         }),
+        keeps_sidekick: repick,
         file: path.clone(),
-        starts: running.is_some(),
+        starts: running.is_some() && stop.is_none(),
     };
     let (picks, save) = match io.pick_models(screen).await {
         FirstAnswer::Interrupt => return Err(exit::INTERRUPTED),
         FirstAnswer::Esc => {
+            if let Some(reason) = stop {
+                io.say(&format!("fusor: {reason}"));
+                return Err(exit::USAGE);
+            }
             if running.is_some() {
                 io.say("No default saved. Fusor will ask again next time.");
             }
@@ -465,6 +499,13 @@ pub(crate) async fn ask_models(
     } else {
         io.say("Using these models for this run. Nothing was saved, so Fusor will ask again next time.");
     }
+    // None beside a saved sidekick that cannot run is no pick: that one is used again when it
+    // can run.
+    let unsaved_sidekick = match &picks.sidekick {
+        Some(ModelChoice::None) => !saved && !repick,
+        Some(_) => !saved || repick,
+        None => false,
+    };
     let Some(lead) = picks
         .lead
         .or_else(|| set_lead.map(|models| models.lead.model.clone()))
@@ -500,12 +541,14 @@ pub(crate) async fn ask_models(
         models.without_scout(why);
         note = None;
     }
-    let (critic, effort) = (picks.critic.map(|choice| choice.typed()), picks.effort);
+    let (critic, effort) = (picks.critic.and_then(|choice| choice.typed()), picks.effort);
     // A later chat reads what was saved from the file, where it can change.
     if !saved {
         answer.critic.clone_from(&critic);
         answer.effort = effort;
     }
+    answer.unsaved_sidekick = unsaved_sidekick;
+    let picked_sidekick = answer.picked_sidekick();
     *io.models() = Some(answer);
     Ok(Some(Settled {
         models,
@@ -513,13 +556,14 @@ pub(crate) async fn ask_models(
         said,
         critic,
         effort,
+        picked_sidekick,
     }))
 }
 
 /// Save what the person chose, and say what was saved or why nothing was.
 fn save_picks(dir: &Path, path: &str, picks: &FirstPicks) -> Result<String, String> {
-    let sidekick = picks.sidekick.as_ref().map(ModelChoice::typed);
-    let critic = picks.critic.as_ref().map(ModelChoice::typed);
+    let sidekick = picks.sidekick.as_ref().and_then(ModelChoice::typed);
+    let critic = picks.critic.as_ref().and_then(ModelChoice::typed);
     let saved = write_unset(
         dir,
         &Personal {
@@ -1046,6 +1090,7 @@ pub(crate) mod tests {
         prices: Result<PriceTable, String>,
         flags: (Option<&'static str>, Option<&'static str>),
         recorded: Option<ModelRef>,
+        recorded_sidekick: Option<&'static str>,
         delegate: bool,
         first_chat: bool,
         draws: bool,
@@ -1073,6 +1118,7 @@ pub(crate) mod tests {
                 io: Script::default(),
                 flags: (None, None),
                 recorded: None,
+                recorded_sidekick: None,
                 delegate: true,
                 first_chat: true,
                 draws: true,
@@ -1114,7 +1160,7 @@ pub(crate) mod tests {
                 sidekick_refusal: None,
                 scout_only: false,
                 recorded: self.recorded.as_ref(),
-                recorded_sidekick: None,
+                recorded_sidekick: self.recorded_sidekick,
                 draws: self.draws,
             };
             self.io.keys = keys.into_iter().collect();
@@ -1268,7 +1314,10 @@ pub(crate) mod tests {
             "{screen}"
         );
         assert!(
-            screen.contains("No sidekick: the lead works alone."),
+            screen.contains(
+                "No sidekick: the lead works alone.\n\
+                 Enter saves None, so new chats start without a sidekick."
+            ),
             "{screen}"
         );
         assert_eq!(
@@ -1378,6 +1427,7 @@ pub(crate) mod tests {
         assert_eq!(pair(&settled), named(FABLE, None));
         assert_eq!(settled.critic.as_deref(), Some(ASTRA));
         assert!(settled.note.is_some() && settled.said.is_empty());
+        assert_eq!(settled.picked_sidekick, Some(None));
         assert!(!chat.home.path().join(SETTINGS).exists());
         assert_eq!(
             chat.io.lines,
@@ -1390,6 +1440,7 @@ pub(crate) mod tests {
         let settled = chat.run([]).await.unwrap();
         assert_eq!(pair(&settled), named(FABLE, None));
         assert_eq!(settled.critic.as_deref(), Some(ASTRA));
+        assert_eq!(settled.picked_sidekick, Some(None));
         // The next run asks again.
         chat.io = Script::default();
         chat.first_chat = true;
@@ -1415,6 +1466,68 @@ pub(crate) mod tests {
             assert!(!chat.home.path().join(SETTINGS).exists());
         }
     }
+
+    /// The chat that Esc would start runs into the critic, so Esc quits and says why.
+    #[tokio::test]
+    async fn esc_quits_when_a_critic_that_is_set_would_stop_the_chat() {
+        for managed in [false, true] {
+            let mut chat = Chat::new(&[Anthropic]);
+            if managed {
+                chat.launch.paths.managed_dir = Some(chat.home.path().join("managed"));
+                chat.file(
+                    "managed/managed-settings.json",
+                    json!({"critic":{"model":"opus"}}),
+                );
+            } else {
+                chat.critic.critic_model = Some("opus".into());
+            }
+            assert_eq!(chat.run(["x"]).await.err(), Some(crate::exit::USAGE));
+            let screen = &chat.io.screens[0];
+            assert!(screen.ends_with("Esc quit"), "{screen}");
+            let [line] = &chat.io.lines[..] else {
+                panic!("{:?}", chat.io.lines);
+            };
+            assert!(line.starts_with("fusor: Critic from "), "{line}");
+            assert!(
+                line.ends_with(": Opus 5.5 must be different from the lead."),
+                "{line}"
+            );
+            assert!(!chat.home.path().join(SETTINGS).exists());
+            // Another lead starts beside it.
+            let settled = chat.run(["!"]).await.unwrap();
+            assert_eq!(pair(&settled), named(FABLE, HAIKU));
+        }
+        // One from the personal file only asks, so Esc starts.
+        let mut chat = Chat::new(&[Anthropic]);
+        chat.file(SETTINGS, json!({"critic":{"model":"opus"}}));
+        assert_eq!(pair(&chat.run(["x"]).await.unwrap()), named(OPUS, HAIKU));
+        assert!(chat.io.screens[0].ends_with("Esc start"));
+        assert_eq!(chat.io.lines, [AGAIN]);
+    }
+
+    /// Saved together, a lead and a critic that are one model ask in every new chat.
+    #[tokio::test]
+    async fn a_lead_that_is_not_the_saved_critic_is_marked_where_one_can_run() {
+        let mut chat = Chat::new(&[Anthropic]);
+        chat.file(SETTINGS, json!({"critic":{"model":"opus"}}));
+        let settled = chat.run(["!"]).await.unwrap();
+        assert_eq!(pair(&settled), named(FABLE, HAIKU));
+        let screen = chat.io.screens[0].replace('\n', " ");
+        assert!(!screen.contains("Fusor asks"), "{screen}");
+
+        // A saved lead leaves nothing else to mark.
+        let mut chat = Chat::new(&[Anthropic]);
+        chat.file(
+            SETTINGS,
+            json!({"lead":{"model":"opus"},"critic":{"model":"opus"}}),
+        );
+        chat.run(["!"]).await.unwrap();
+        let screen = chat.io.screens[0].replace('\n', " ");
+        assert!(screen.contains(CLASH), "{screen}");
+    }
+
+    const CLASH: &str = "Fusor asks for another one next, and in every new chat until \
+                         critic.model or the lead changes.";
 
     #[tokio::test]
     async fn a_pair_can_be_saved_where_this_folder_cannot_delegate() {
@@ -1535,8 +1648,13 @@ pub(crate) mod tests {
         let settled = chat.run(["!"]).await.unwrap();
         assert_eq!(pair(&settled), named(ASTRA, None));
         let screen = chat.io.screens[0].replace('\n', " ");
-        let why = "The sidekick from ~/.fusor/settings.json cannot run: GPT-6 Luna is absent";
+        let why = "Your saved sidekick, GPT-6 Luna, is absent from your plan. One picked here is \
+                   for this run only. If you save a lead, new chats start with it alone until \
+                   GPT-6 Luna can run or you change sidekick.model.";
         assert!(screen.contains(why), "{screen}");
+        // Enter saves no None here, and Luna is the session's sidekick once it can run.
+        assert!(!screen.contains("Enter saves None"), "{screen}");
+        assert_eq!(settled.picked_sidekick, None);
         assert!(settled.models.scout_failure.is_some());
         assert_eq!(chat.saved()["sidekick"], json!({"model":LUNA}));
     }
@@ -1662,6 +1780,8 @@ pub(crate) mod tests {
             "{:?}",
             settled.said
         );
+        // Nor does the file hold the sidekick.
+        assert_eq!(settled.picked_sidekick, Some(settled.models.sidekick));
     }
 
     #[test]
@@ -1683,6 +1803,7 @@ pub(crate) mod tests {
             r#"{"critic":{"model":"auto"}}"#,
             r#"{"effortLevel":"low"}"#,
             r#"{"pairEffort":"low"}"#,
+            r#"{"pairEffort":"hgih","effortLevel":"low"}"#,
         ] {
             fs::write(&file, text).unwrap();
             let error = write_unset(dir.path(), &choices).unwrap_err();
@@ -1696,6 +1817,67 @@ pub(crate) mod tests {
         let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved["critic"], json!({"rounds":2,"model":"none"}));
         assert_eq!(saved["pairEffort"], "high");
+    }
+
+    /// Settings read none of these as a choice, so the screen shows the role or the effort as
+    /// unset, and the picks have to be savable.
+    #[tokio::test]
+    async fn a_value_that_settings_read_as_unset_does_not_block_the_save() {
+        for text in [
+            json!({"pairEffort":"hgih"}),
+            json!({"effortLevel":"hgih"}),
+            json!({"pairEffort":5}),
+            // `lead.model` is read before `model`.
+            json!({"model":"fable","lead":{"model":"default"}}),
+            json!({"lead":{"model":5}}),
+        ] {
+            let mut chat = Chat::new(&[OpenAi]);
+            chat.file(SETTINGS, text.clone());
+            let settled = chat.run([">>>u !"]).await.unwrap();
+            assert!(
+                settled.said[0].starts_with("Saved to"),
+                "{text}: {:?}",
+                settled.said
+            );
+            let saved = chat.saved();
+            assert_eq!(saved["lead"]["model"], ASTRA, "{text}");
+            assert_eq!(saved["pairEffort"], "high", "{text}");
+            chat.io = Script::default();
+            assert_eq!(pair(&chat.run([]).await.unwrap()), named(ASTRA, TERRA));
+        }
+    }
+
+    /// `s` holds for the run. A session resumed in it keeps what it chose for itself.
+    #[tokio::test]
+    async fn picks_for_one_run_leave_a_resumed_sessions_own_sidekick() {
+        let mut chat = Chat::new(&[Anthropic]);
+        // Fable, no sidekick, Opus as the critic and high.
+        let settled = chat.run(["^^ >vv >v >u s"]).await.unwrap();
+        assert_eq!(pair(&settled), named(FABLE, None));
+        let picked = (settled.critic, settled.effort);
+        assert!(picked.0.is_some());
+        assert_eq!(picked.1, Some(Effort::High));
+        chat.first_chat = false;
+        for own in [None, Some(HAIKU), Some("none"), Some(LUNA)] {
+            chat.flags.0 = Some(OPUS);
+            chat.recorded = Some(default_pairing(&[Anthropic].into()).unwrap().lead);
+            chat.recorded_sidekick = own;
+            // Luna has no key, so this asks. The first row is Opus with Haiku.
+            let asks = own == Some(LUNA);
+            chat.io.answers.extend(asks.then_some(Answer::Row(0)));
+            let settled = chat.run([]).await.unwrap();
+            let sidekick = own.filter(|name| *name != "none").map(|_| HAIKU);
+            assert_eq!(pair(&settled), named(OPUS, sidekick), "{own:?}");
+            assert_eq!((settled.critic, settled.effort), picked, "{own:?}");
+            assert_eq!(chat.io.questions.len(), usize::from(asks));
+            // /clear starts a session with no choice of its own.
+            chat.flags.0 = None;
+            chat.recorded = None;
+            chat.recorded_sidekick = None;
+            let settled = chat.run([]).await.unwrap();
+            assert_eq!((settled.critic, settled.effort), picked, "{own:?}");
+        }
+        assert_eq!(chat.io.screens.len(), 1);
     }
 
     #[tokio::test]
@@ -1797,7 +1979,7 @@ pub(crate) mod tests {
                 "repo/.fusor/settings.json",
                 "Critic not used: GPT-6.3 Astra from",
             ),
-            (SETTINGS, "Fusor asks for another one next."),
+            (SETTINGS, CLASH),
         ] {
             let mut chat = on_plan(&[], &["gpt-6.3-astra", "gpt-6.1-terra"]);
             chat.file(file, json!({"critic":{"model":"astra"}}));
@@ -1845,7 +2027,10 @@ pub(crate) mod tests {
             "{screen}"
         );
         assert!(
-            screen.contains("Fusor asks for another one next."),
+            screen.contains(
+                "Fusor asks for another one next, and in every new chat until it can run or \
+                 critic.model changes."
+            ),
             "{screen}"
         );
     }
@@ -1903,12 +2088,19 @@ pub(crate) mod tests {
                 let keys = if key == "!" { ">^^^ !" } else { ">^^^ s" };
                 let settled = chat.run([keys]).await.unwrap();
                 assert_eq!(pair(&settled), named(ASTRA, TERRA));
+                assert_eq!(
+                    settled.picked_sidekick,
+                    Some(settled.models.sidekick.clone())
+                );
                 assert!(settled.models.scout_failure.is_none());
                 let screen = chat.io.screens[0].replace('\n', " ");
-                assert!(
-                    screen.contains("one picked here is for this run only."),
-                    "{screen}"
-                );
+                let why = if sidekick == HAIKU {
+                    "Your saved sidekick, Haiku 5.5, cannot run because no Anthropic API key was \
+                     found. One picked here is for this run only."
+                } else {
+                    "Your saved sidekick cannot run: "
+                };
+                assert!(screen.contains(why), "{screen}");
                 assert_eq!(chat.saved()["sidekick"], json!({"model":sidekick}));
                 assert_eq!(chat.saved().get("lead").is_some(), key == "!");
                 // A later chat of this run keeps it.

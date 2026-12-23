@@ -319,6 +319,7 @@ fn chosen(model: Option<ModelRef>) -> Option<LastSidekick> {
     Some(LastSidekick {
         model,
         unavailable: false,
+        at_start: false,
     })
 }
 
@@ -358,6 +359,7 @@ pub(crate) fn keep_sidekick(app: &mut App) -> Result<Option<String>, String> {
                 role,
                 from,
                 unavailable: false,
+                at_start: false,
             };
             let note = "A resume of this session now starts without a sidekick.";
             (record, note.into())

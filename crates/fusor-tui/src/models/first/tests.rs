@@ -65,6 +65,7 @@ fn first<'a>(
         prices,
         notes: vec![],
         alone: None,
+        keeps_sidekick: false,
         file: FILE.into(),
         starts: false,
     }
@@ -327,7 +328,7 @@ fn enter_beside_the_mark_says_what_it_would_take() {
     assert_eq!(press(&mut screen, &down), None);
     let text = shown(&screen, 100);
     assert!(
-        text.contains("Enter takes the models marked ✓. Space picks GPT-6.2 Sol."),
+        text.contains("Enter and s take the models marked ✓. Space picks GPT-6.2 Sol."),
         "{text}"
     );
     assert_eq!(press(&mut screen, &[KeyCode::Char('s')]), None);
@@ -363,6 +364,29 @@ fn a_role_without_a_mark_has_to_be_picked() {
         panic!("{}", shown(&screen, 100));
     };
     assert_eq!(picks.sidekick, Some(Choice::None));
+}
+
+/// Only a pick answers for an open role. The screen never turns it into None.
+#[test]
+fn an_open_role_is_never_answered_as_none() {
+    assert_eq!(Choice::Open.typed(), None);
+    assert_eq!(Choice::None.typed().as_deref(), Some("none"));
+    // Nor does the running chat's screen, which shares the choices.
+    assert_eq!(sidekick_pick(&Choice::Open), None);
+    assert_eq!(sidekick_pick(&Choice::None), Some(None));
+    let prices = prices();
+    for lead in [true, false] {
+        for key in [KeyCode::Enter, KeyCode::Char('s')] {
+            let open = FirstRole::Free(Choice::Open);
+            let models = if lead {
+                first(&prices, BOTH, open, free("luna"))
+            } else {
+                first(&prices, BOTH, free("opus"), open)
+            };
+            let mut screen = FirstScreen::new(models);
+            assert_eq!(press(&mut screen, &[key, key]), None);
+        }
+    }
 }
 
 #[test]
@@ -459,7 +483,7 @@ fn enter_and_s_on_a_row_that_cannot_run_say_what_they_take() {
         assert!(text.contains("Enter save · s just once"), "{text}");
         assert_eq!(press(&mut screen, &[enter]), None);
         let text = shown(&screen, 100);
-        let said = "Enter takes the models marked ✓. Move to one, then press Enter.";
+        let said = "Enter and s take the models marked ✓. Move to one first.";
         assert!(text.contains(said), "{text}");
         assert!(press(&mut screen, &[KeyCode::Down, enter]).is_some());
     }
@@ -503,4 +527,26 @@ fn a_sidekick_for_other_chats_is_not_said_to_be_sent_code_here() {
         ),
         "{text}"
     );
+}
+
+#[test]
+fn a_none_that_fusor_marked_says_that_enter_saves_it() {
+    let prices = prices();
+    let said = "Enter saves None, so new chats start without a sidekick.";
+    let models = || {
+        first(
+            &prices,
+            OPENAI,
+            free("astra"),
+            FirstRole::Free(Choice::None),
+        )
+    };
+    let mut screen = FirstScreen::new(models());
+    assert!(shown(&screen, 100).contains(said));
+    // Picked with Space, it is the person's own.
+    press(&mut screen, &[KeyCode::Tab, SPACE]);
+    assert!(!shown(&screen, 100).contains(said));
+    let mut kept = models();
+    kept.keeps_sidekick = true;
+    assert!(!shown(&FirstScreen::new(kept), 100).contains(said));
 }

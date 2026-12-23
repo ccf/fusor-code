@@ -62,6 +62,8 @@ pub struct FirstModels<'a> {
     pub notes: Vec<String>,
     /// Why this chat cannot use a sidekick. One can still be marked for other chats.
     pub alone: Option<String>,
+    /// Enter leaves the sidekick in the file as it is.
+    pub keeps_sidekick: bool,
     /// The file Enter saves to.
     pub file: String,
     /// Esc starts the chat, as it can run without an answer. Otherwise it quits.
@@ -353,6 +355,14 @@ impl<'a> FirstScreen<'a> {
                 facts.push("No sidekick: the lead works alone.".to_owned());
             }
             None => {}
+        }
+        // Fusor's own mark, which Enter saves as if it were picked.
+        if matches!(self.models.sidekick, FirstRole::Free(_))
+            && sidekick.mark == Choice::None
+            && self.board.pick(Role::Sidekick).is_none()
+            && !self.models.keeps_sidekick
+        {
+            facts.push("Enter saves None, so new chats start without a sidekick.".to_owned());
         }
         facts.extend(notes);
         facts.extend(self.models.notes.iter().cloned());

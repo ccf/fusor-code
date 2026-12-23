@@ -191,7 +191,8 @@ impl From<&TurnOutcome> for SessionOutcome {
 pub struct CreatedSession {
     /// All holders of this lock must claim from the same set of rounds.
     reviews: Arc<Mutex<crate::critic::Book>>,
-    critic_choice: Option<Box<LogEvent>>,
+    /// Models chosen before the session, logged once it has started.
+    choices: Vec<LogEvent>,
     rounds: u8,
     /// Where to capture from, and whether to from the first request.
     snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState, bool)>,
@@ -213,7 +214,7 @@ impl CreatedSession {
             skills: None,
             snapshots: None,
             reviews: Arc::default(),
-            critic_choice: None,
+            choices: vec![],
             rounds: 1,
         })
     }
@@ -233,7 +234,7 @@ impl CreatedSession {
             skills: None,
             snapshots: None,
             reviews: Arc::default(),
-            critic_choice: None,
+            choices: vec![],
             rounds: 1,
         })
     }
@@ -256,7 +257,7 @@ impl CreatedSession {
             skills: None,
             snapshots: None,
             reviews: Arc::default(),
-            critic_choice: None,
+            choices: vec![],
             rounds: 1,
         })
     }
@@ -327,7 +328,27 @@ impl CreatedSession {
     /// Log the resolved choice immediately after opening the lead log.
     pub fn with_critic_choice(mut self, event: LogEvent) -> Self {
         if self.meta.role == AgentRole::Lead && matches!(event, LogEvent::CriticChanged { .. }) {
-            self.critic_choice = Some(Box::new(event));
+            self.choices.push(event);
+        }
+        self
+    }
+
+    /// Log the sidekick, or None, that was picked before a new session, so that a resume
+    /// starts on it.
+    pub fn with_sidekick_choice(mut self, event: LogEvent) -> Self {
+        if self.meta.role == AgentRole::Lead
+            && matches!(
+                event,
+                LogEvent::ModelSwitch {
+                    role: AgentRole::Sidekick,
+                    ..
+                } | LogEvent::RoleDisabled {
+                    role: AgentRole::Sidekick,
+                    ..
+                }
+            )
+        {
+            self.choices.push(event);
         }
         self
     }
@@ -825,7 +846,7 @@ impl Session {
             lock,
             skills: catalog,
             snapshots,
-            critic_choice,
+            choices,
             rounds,
             reviews,
             ..
@@ -936,7 +957,7 @@ impl Session {
             } else {
                 Vec::new()
             };
-            if let Some(event) = critic_choice {
+            for event in choices {
                 deps.store.append(&lock, &event)?;
             }
             book.lead = Some(cfg.model.clone());

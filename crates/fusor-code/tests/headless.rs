@@ -2014,6 +2014,7 @@ fn print_resumes_on_the_last_sidekick_or_none_chosen_in_chat() {
         role,
         from: Some(from.clone()),
         unavailable,
+        at_start: false,
     };
     let unpriced = ModelRef {
         provider: ProviderId::Anthropic,
@@ -2098,6 +2099,7 @@ fn print_on_a_recorded_none_names_an_unfinished_task() {
         role: AgentRole::Sidekick,
         from: None,
         unavailable: false,
+        at_start: false,
     };
     store.append(&lock, &none).unwrap();
     let claim = JournalEntry::TaskClaimed {

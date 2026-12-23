@@ -137,13 +137,8 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             };
             let picks = Picks {
                 lead: model(lead),
-                sidekick: sidekick.change().and_then(|choice| match choice {
-                    Choice::Model(model) => Some(Some(model.clone())),
-                    Choice::None | Choice::Auto => Some(None),
-                    // Nothing picked is no change, never None.
-                    Choice::Open => None,
-                }),
-                critic: critic.change().map(Choice::typed),
+                sidekick: sidekick.change().and_then(sidekick_pick),
+                critic: critic.change().and_then(Choice::typed),
                 effort,
             };
             commands::change(app, picks);
@@ -151,6 +146,15 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
                 app.close_overlay_by(key);
             }
         }
+    }
+}
+
+/// The sidekick to change to, or `Some(None)` for None. Nothing picked is no change.
+fn sidekick_pick(choice: &Choice) -> Option<Option<ModelRef>> {
+    match choice {
+        Choice::Model(model) => Some(Some(model.clone())),
+        Choice::None | Choice::Auto => Some(None),
+        Choice::Open => None,
     }
 }
 

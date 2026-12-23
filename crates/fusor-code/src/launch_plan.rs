@@ -535,6 +535,9 @@ pub(crate) struct Settled {
     /// As the settings spell it.
     pub critic: Option<String>,
     pub effort: Option<Effort>,
+    /// The sidekick, or None, that the person picked and no file holds. It can differ from
+    /// `models`, as where this chat cannot delegate.
+    pub picked_sidekick: Option<Option<ModelRef>>,
 }
 
 impl Settled {
@@ -545,6 +548,7 @@ impl Settled {
             said: vec![],
             critic: None,
             effort: None,
+            picked_sidekick: None,
         }
     }
 }
@@ -618,8 +622,10 @@ async fn settle(
     let dir = &launch.paths.fusor_dir;
     // The sidekick of an earlier answer that this launch cannot reuse as it stands.
     let mut preferred = None;
-    // The rest of that answer holds whichever lead starts.
-    let (mut critic, mut effort) = (None, None);
+    // The rest of that answer holds whichever lead and sidekick start.
+    let earlier = io.models().as_ref();
+    let (critic, effort) = earlier.map_or((None, None), |a| (a.critic.clone(), a.effort));
+    let picked_sidekick = earlier.and_then(Answered::picked_sidekick);
     // A previous answer cannot overrule policy or a file selected by
     // --settings on a later /clear or /resume. The session's own lead
     // comes before that file, but not before policy.
@@ -648,8 +654,6 @@ async fn settle(
         if let Some(own) = session_sidekick {
             restored.sidekick = own;
         }
-        critic.clone_from(&restored.critic);
-        effort = restored.effort;
         // A later /resume keeps the chosen sidekick or solo answer, unless that session
         // chose its own in chat. Unless --model overrides it, the history supplies its lead.
         if let Some(recorded) = ctx.recorded
@@ -687,6 +691,7 @@ async fn settle(
                         return Ok(Settled {
                             critic,
                             effort,
+                            picked_sidekick,
                             ..Settled::new((models, None))
                         });
                     }
@@ -701,6 +706,7 @@ async fn settle(
             return Ok(Settled {
                 critic,
                 effort,
+                picked_sidekick,
                 ..Settled::new(restored.selected(&ctx))
             });
         }
@@ -714,21 +720,32 @@ async fn settle(
             return Ok(Settled {
                 critic,
                 effort,
+                picked_sidekick,
                 ..Settled::new(kept.selected(&ctx))
             });
         }
         let available = ctx.selection.available(&access.0);
         let step = match planned {
-            Plan::Run(models) => return Ok(Settled::new((models, None))),
+            Plan::Run(models) => {
+                return Ok(Settled {
+                    critic,
+                    effort,
+                    picked_sidekick,
+                    ..Settled::new((models, None))
+                });
+            }
             // The question cannot be drawn here, so the launch stops as one that cannot
             // ask does, with the same line.
             Plan::Cannot(c) if !available.is_empty() && !ctx.draws => {
                 io.say(&format!("fusor: {}", c.remedy(ctx.selection, false)));
                 return Err(exit::USAGE);
             }
-            // Nothing can start until the person picks a lead.
+            // Nothing can start until the person picks a lead. A resumed session has had one,
+            // and its history limits the choice, so the question below asks.
             Plan::Cannot(c)
-                if c.which == Which::NoFusion && crate::defaults::any_model(&ctx, &available) =>
+                if c.which == Which::NoFusion
+                    && ctx.recorded.is_none()
+                    && crate::defaults::any_model(&ctx, &available) =>
             {
                 let picked =
                     crate::defaults::ask_models(io, &ctx, &first, None, &available, &access.1);
@@ -758,6 +775,12 @@ async fn settle(
                 }
                 match choice {
                     Some(Choice::Run(row)) => {
+                        let row = Answered {
+                            critic,
+                            effort,
+                            unsaved_sidekick: picked_sidekick.is_some(),
+                            ..row
+                        };
                         let mut selected = row.selected(&ctx);
                         if let Some(reason) = scout_failure {
                             selected.0.without_scout(reason);
@@ -781,8 +804,14 @@ async fn settle(
                                 fusor_tui::shown_safely(&row.name())
                             ));
                         }
+                        let settled = Settled {
+                            critic: row.critic.clone(),
+                            effort,
+                            picked_sidekick: row.picked_sidekick(),
+                            ..Settled::new(selected)
+                        };
                         *io.models() = Some(row);
-                        return Ok(Settled::new(selected));
+                        return Ok(settled);
                     }
                     Some(Choice::Key(p)) => KeyStep::One(p),
                     _ => return Err(exit::USAGE),
@@ -1068,6 +1097,8 @@ pub(crate) struct Answered {
     /// A critic and an effort that no file holds.
     pub critic: Option<String>,
     pub effort: Option<Effort>,
+    /// The sidekick, or None, was picked on the model screen and no file holds it.
+    pub unsaved_sidekick: bool,
 }
 
 enum Choice {
@@ -1083,7 +1114,12 @@ impl Answered {
             sidekick,
             critic: None,
             effort: None,
+            unsaved_sidekick: false,
         }
+    }
+
+    pub fn picked_sidekick(&self) -> Option<Option<ModelRef>> {
+        self.unsaved_sidekick.then(|| self.sidekick.clone())
     }
 
     fn name(&self) -> String {
@@ -1231,6 +1267,7 @@ fn launch_question(
         }
     };
     let suggested = suggest(available, ctx.selection.plan_models(), prices);
+    let nothing_runs = suggested.is_none();
     let suggested = suggested.map(|s| (s.lead, s.sidekick));
     let mut pairs: Vec<_> = pairings(available)
         .into_iter()
@@ -1289,7 +1326,8 @@ fn launch_question(
     }
     let mut text = vec![fusor_tui::shown_safely(&text)];
     text.extend(note.map(|note| fusor_tui::shown_safely(&note)));
-    if stop.which == Which::NoFusion && ctx.selection.uses_plan(ProviderId::OpenAi) {
+    if stop.which == Which::NoFusion && ctx.selection.uses_plan(ProviderId::OpenAi) && nothing_runs
+    {
         text.push(PLAN_LISTS_NONE.into());
     }
     if let Why::NoKey(_) = stop.why
@@ -3248,6 +3286,32 @@ mod tests {
         let (models, _) = chat.run().await.unwrap();
         assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
         assert_eq!(chat.io.questions.len(), 1);
+    }
+
+    /// Policy that names no model leaves a resume without a lead of its own to start on.
+    #[tokio::test]
+    async fn a_resume_never_opens_the_model_screen() {
+        for first_chat in [true, false] {
+            let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
+            chat.first_chat = first_chat;
+            chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+            chat.file("managed/managed-settings.json", json!({"model":"default"}));
+            chat.lead = Some(LUNA);
+            chat.recorded = Some(luna());
+            chat.io.keys = Some("x");
+            chat.io.answer = Some(Answer::Esc);
+            assert_eq!(chat.run().await.err(), Some(2));
+            assert!(chat.io.screens.is_empty());
+            let [question] = &chat.io.questions[..] else {
+                panic!("{} questions", chat.io.questions.len());
+            };
+            assert_eq!(
+                question.rows[0].label,
+                "Use GPT-6 Luna alone for this session"
+            );
+            let text = question.text.join("\n");
+            assert!(!text.contains(PLAN_LISTS_NONE), "{text}");
+        }
     }
 
     /// The history says what that session used, whatever an earlier chat was answered.
