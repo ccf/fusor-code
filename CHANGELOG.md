@@ -13,8 +13,14 @@ Entries are written for people who use Fusor or script against it.
   new or if there are unfinished tasks, and says which finish, restart or stay. A
   task stuck on a rate limit, or paused by its provider, restarts if the change
   removes the cause. This also works for a sidekick that `--sidekick-model` or a
-  `--settings` file chose, but not one set by managed policy. A resumed session
-  takes its sidekick from flags and settings again.
+  `--settings` file chose, but not one set by managed policy.
+- Choose None for the sidekick in a running chat, in the Sidekick column of
+  `/model`, with `/model sidekick none` or with a pair such as `/model opus+none`.
+  The lead is told to do the work itself, new tasks are refused, and what the lead
+  may do without asking stays the same. Finished work can still land. If a task is
+  unfinished, Fusor names it and waits for it to finish or be cancelled. Pick a
+  sidekick to delegate again. Fusor asks first if it would send code anywhere the
+  lead does not. `/model save` saves None only if you chose it.
 - `/model A+B`, as in `/model astra+terra`, sets the lead and sidekick with one
   question. If either model cannot run, neither changes.
 - Change the effort of the lead and sidekick together in a running chat, with
@@ -36,8 +42,7 @@ Entries are written for people who use Fusor or script against it.
   list prices. `/model critic` and `/model sidekick` open it on their own column.
   Space picks, Enter uses your picks in this chat, and one question covers every
   role you change. The screen replaces the list of leads by provider, with its
-  filter and number keys, and the separate critic list. A running chat cannot drop
-  its sidekick, so None says to start with `--no-delegate`. Models priced only in
+  filter and number keys, and the separate critic list. Models priced only in
   `~/.fusor/prices.json` are no longer listed. You can still type their names.
 - You can now change a critic in chat when `--critic-model` or a `--settings`
   file chose it. The flag still wins when you resume.
@@ -53,6 +58,16 @@ Entries are written for people who use Fusor or script against it.
   first lead, which could send the conversation back to an earlier provider.
   `--model` still overrides the last lead. If that lead has lost its key,
   price or place on your plan, chat asks what to run and `-p` stops.
+- A resume also takes the last sidekick, or None, that you chose in chat with
+  `/model`, under the same rules. Managed policy, `--sidekick-model` and a
+  `--settings` file still come first. If you never chose one in chat, the sidekick
+  comes from your settings as before. An effort you set in chat is not restored.
+- A resume without delegation now names every task the session left unfinished, not
+  only the ones a crash interrupted. With `-p` they are on stderr and in
+  `fusor.unfinished_tasks`.
+- Opening the session store upgrades it to schema 8 for a sidekick turned off in
+  chat. This version reads earlier sessions. Older versions refuse to open the
+  upgraded store.
 - A resume with `--model` is refused if it would send the conversation to a
   provider, or an upstream vendor on OpenRouter, other than the last one. The
   session's first provider used to be allowed, and so was any vendor on

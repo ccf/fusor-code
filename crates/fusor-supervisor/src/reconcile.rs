@@ -66,6 +66,16 @@ pub fn close_interrupted_scouts(
     Ok(())
 }
 
+/// The tasks a session's journal leaves to finish or cancel, parked ones included. Scouts
+/// are left out: [`close_interrupted_scouts`] withdraws them.
+pub fn unfinished_tasks(journal: &[JournalRecord]) -> Vec<TaskId> {
+    fold_tasks(journal.iter().map(|r| &r.entry))
+        .into_iter()
+        .filter(|(_, t)| t.scout.is_none() && !t.state.is_terminal())
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// A completed scout has both a checked final report and a Delivered move.
 /// Older writers moved first. A blocked report from an earlier turn is not a
 /// final result. Ignore private queries, whose pinned bases survive a restart.

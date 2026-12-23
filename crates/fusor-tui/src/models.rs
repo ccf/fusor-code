@@ -24,7 +24,7 @@ use crate::banner;
 use crate::commands::{self, Change, Controls, Picks, change_time, payer};
 use crate::effort::{effort_change, scale};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
-use crate::sidekick::{NO_NONE, SidekickPick, tasks_text};
+use crate::sidekick::{SidekickPick, SidekickTo, tasks_text};
 
 mod board;
 mod menu;
@@ -130,7 +130,10 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             };
             let picks = Picks {
                 lead: model(lead),
-                sidekick: model(sidekick),
+                sidekick: sidekick.change().map(|choice| match choice {
+                    Choice::Model(model) => Some(model.clone()),
+                    Choice::None | Choice::Auto => None,
+                }),
                 critic: critic.change().map(Choice::typed),
                 effort,
             };
@@ -336,9 +339,12 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
                 Err(no) => (no.mark, format!("{} {}.", name(&model), no.why), false),
                 Ok(access) => {
                     let to = Destination::of(&model);
-                    let new = match &sidekick {
-                        Some(now) if Destination::of(now) != to => " · new destination",
-                        _ => "",
+                    // With no sidekick, code goes where the lead's does.
+                    let now = sidekick.as_ref().unwrap_or(&ctl.model);
+                    let new = if Destination::of(now) != to {
+                        " · new destination"
+                    } else {
+                        ""
                     };
                     let sent = sent_and_paid(&model, access);
                     ("", format!("{model} · {sent}{new}"), true)
@@ -355,20 +361,19 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
             }
         })
         .collect();
-    let mut none = plain_row(
-        Choice::None,
-        "None",
-        crate::status::capitalized(NO_NONE),
-        false,
-    );
-    none.reason = "new chats";
     let now = sidekick.map_or(Choice::None, Choice::Model);
+    let alone = "The lead does the work itself. New tasks are refused until you pick a sidekick.";
     if let Some(why) = ctl.sidekick_stays() {
-        none.reason = "";
-        rows.push(none);
+        rows.push(plain_row(Choice::None, "None", String::new(), false));
         return read_only(rows, now, &why);
     }
-    rows.push(none);
+    rows.push(match ctl.unfinished_tasks() {
+        None => plain_row(Choice::None, "None", alone.to_owned(), true),
+        Some(why) => Row {
+            reason: "busy",
+            ..plain_row(Choice::None, "None", why, false)
+        },
+    });
     Column::new(rows, now, pick)
 }
 
@@ -591,7 +596,7 @@ fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
 #[derive(Clone, Default)]
 pub(crate) struct RoleChanges {
     pub(crate) lead: Option<ModelRef>,
-    pub(crate) sidekick: Option<SidekickPick>,
+    pub(crate) sidekick: Option<SidekickTo>,
     pub(crate) critic: Option<CriticChange>,
     /// Never asked about by itself. An answer that changes a model sets it too.
     pub(crate) effort: Option<Effort>,
@@ -737,9 +742,12 @@ impl Warning {
         let mut parts: Vec<_> = lead
             .map(WarningFacts::part)
             .into_iter()
-            .chain(sidekick.map(|pick| {
-                let default = pick.effort.filter(|_| self.changes.effort.is_none());
-                sidekick_part(pick, default, waits)
+            .chain(sidekick.map(|to| match to {
+                SidekickTo::Model(pick) => {
+                    let default = pick.effort.filter(|_| self.changes.effort.is_none());
+                    sidekick_part(pick, default, waits)
+                }
+                SidekickTo::None { from } => no_sidekick_part(from, waits),
             }))
             .chain(critic.map(|c| critic_part(c.role.as_ref(), ctl.critic_role().as_ref(), waits)))
             .collect();
@@ -754,7 +762,12 @@ impl Warning {
                 None => Some("the lead".to_owned()),
                 Some(lead) => (busy && lead.crosses()).then(|| name(lead.lead)),
             };
-            let row = format!("  Effort     {}", effort_change(ctl, effort, rereads));
+            let delegates = match sidekick {
+                Some(to) => to.model().is_some(),
+                None => ctl.sidekick().is_some(),
+            };
+            let change = effort_change(ctl, effort, rereads, delegates);
+            let row = format!("  Effort     {change}");
             // The lead's rows end with a blank one.
             let blank = part.rows.last().is_some_and(|(n, _)| *n == RowName::Blank);
             let at = part.rows.len() - usize::from(blank);
@@ -903,7 +916,22 @@ fn sidekick_part(pick: &SidekickPick, effort: Option<Effort>, waits: bool) -> Pa
         needs: &[RowName::Briefs, RowName::Tasks, RowName::Lead],
         keys: "Enter change · ",
         short: "Enter · Esc",
-        keep: format!("Esc keep {}", name(&pick.from)),
+        keep: format!(
+            "Esc keep {}",
+            pick.from.as_ref().map_or("None".to_owned(), name)
+        ),
+        waits,
+    }
+}
+
+/// None beside a role that is asked about. By itself it asks nothing.
+fn no_sidekick_part(from: &ModelRef, waits: bool) -> Part {
+    Part {
+        rows: vec![(RowName::Title, "Turn the sidekick off?".to_owned())],
+        needs: &[RowName::Lead],
+        keys: "Enter change · ",
+        short: "Enter · Esc",
+        keep: format!("Esc keep {}", name(from)),
         waits,
     }
 }

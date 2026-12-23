@@ -595,6 +595,7 @@ pub fn run(non_interactive: bool) -> u8 {
         return exit::FAILED;
     }
     let models = ModelChoices {
+        session_sidekick: None,
         settings: &settings,
         env: &launch.env,
         flags: (None, None),
@@ -931,6 +932,7 @@ impl Review<'_> {
             Ok(())
         };
         let choices = ModelChoices {
+            session_sidekick: None,
             settings: proposal.settings(),
             env: &self.launch.env,
             flags: (None, None),

@@ -9,9 +9,46 @@ use crate::app::App;
 use crate::commands::{Controls, fixed_by};
 use crate::models::{name, sent_to};
 
-/// Why None cannot be chosen, to follow a refusal or a row.
-pub(crate) const NO_NONE: &str =
-    "a running chat keeps its sidekick. For a lead alone, start with --no-delegate.";
+/// What a sidekick question or pick changes to.
+#[derive(Clone)]
+pub(crate) enum SidekickTo {
+    Model(Box<SidekickPick>),
+    /// The lead works alone, in place of this sidekick.
+    None {
+        from: ModelRef,
+    },
+}
+
+impl SidekickTo {
+    pub(crate) fn model(&self) -> Option<&ModelRef> {
+        match self {
+            Self::Model(pick) => Some(&pick.model),
+            Self::None { .. } => None,
+        }
+    }
+
+    /// The lead a model was picked for.
+    pub(crate) fn lead(&self) -> Option<&ModelRef> {
+        match self {
+            Self::Model(pick) => Some(&pick.lead),
+            Self::None { .. } => None,
+        }
+    }
+
+    /// Whether a person is asked first. None sends nothing anywhere and stops no task.
+    pub(crate) fn asks(&self) -> bool {
+        matches!(self, Self::Model(pick) if pick.asks())
+    }
+
+    /// Whether the change does more than `asked` told the person.
+    pub(crate) fn exceeds(&self, asked: &Self) -> bool {
+        match (self, asked) {
+            (Self::Model(now), Self::Model(asked)) => now.exceeds(asked),
+            (Self::None { from: now }, Self::None { from: asked }) => now != asked,
+            _ => true,
+        }
+    }
+}
 
 /// A sidekick checked against launch's rules, and what a change to it finds now.
 #[derive(Clone)]
@@ -19,7 +56,10 @@ pub(crate) struct SidekickPick {
     pub(crate) model: ModelRef,
     /// The lead chosen with it, or the one it will work for, whose pair sets its effort.
     pub(crate) lead: ModelRef,
-    pub(crate) from: ModelRef,
+    /// The sidekick in use, `None` where there is none.
+    pub(crate) from: Option<ModelRef>,
+    /// The lead in use, whose destination gets the code while there is no sidekick.
+    pub(crate) in_use: ModelRef,
     pub(crate) access: Access,
     pub(crate) tasks: TaskCounts,
     /// Its plan has stopped, so new tasks are refused there.
@@ -32,7 +72,8 @@ pub(crate) struct SidekickPick {
 impl SidekickPick {
     /// Whether it sends task briefs somewhere they are not sent now.
     pub(crate) fn crosses(&self) -> bool {
-        Destination::of(&self.model) != Destination::of(&self.from)
+        let now = self.from.as_ref().unwrap_or(&self.in_use);
+        Destination::of(&self.model) != Destination::of(now)
     }
 
     /// Whether a person is asked first.
@@ -48,6 +89,7 @@ impl SidekickPick {
         };
         let (now, then) = (&self.tasks, &asked.tasks);
         self.from != asked.from
+            || self.crosses() && !asked.crosses()
             || self.access != asked.access
             || self.refused != asked.refused
             || more(&now.in_progress, &then.in_progress)
@@ -103,7 +145,56 @@ impl Controls {
         if self.sup.is_none() {
             return self.stand_in.clone();
         }
-        Some(self.sup.as_ref()?.sidekick_model())
+        self.sup.as_ref()?.sidekick()
+    }
+
+    /// Whether the person chose None in this chat, which can delegate again.
+    pub(crate) fn dropped_sidekick(&self) -> bool {
+        self.sup.is_some() && self.sidekick().is_none()
+    }
+
+    /// The sidekick as `/model save` writes it. None is saved only where the person chose it
+    /// in this session.
+    pub(crate) fn sidekick_choice(&self) -> Option<String> {
+        match self.sidekick() {
+            Some(model) => Some(model.to_string()),
+            None => (self.none_chosen || self.dropped_sidekick()).then(|| "none".to_owned()),
+        }
+    }
+
+    /// Which tasks keep None from being chosen, and what to do about them.
+    pub(crate) fn unfinished_tasks(&self) -> Option<String> {
+        const SHOWN: usize = 3;
+        let sup = self.sup.as_ref()?;
+        let ids = sup.unfinished();
+        let rows = sup.task_rows();
+        let mut names: Vec<_> = rows
+            .iter()
+            .filter(|row| ids.contains(&row.id))
+            .map(|row| {
+                let state = crate::panel::state_text(row.state, row.paused.as_ref());
+                format!("{} ({state})", row.id)
+            })
+            .collect();
+        let count = names.len();
+        if count > SHOWN {
+            names.truncate(SHOWN);
+            names.push(format!("{} more", count - SHOWN));
+        }
+        let last = names.pop()?;
+        let names = match names.as_slice() {
+            [] => last,
+            _ => format!("{} and {last}", names.join(", ")),
+        };
+        let (is, them) = if count == 1 {
+            ("is", "it")
+        } else {
+            ("are", "them")
+        };
+        Some(format!(
+            "{names} {is} not finished. Ask the lead to finish or cancel {them}, then choose \
+             None."
+        ))
     }
 
     /// The profile of the models in use. A lead that waits may never lead.
@@ -115,7 +206,7 @@ impl Controls {
     pub(crate) fn profile_with(&self, lead: &ModelRef) -> String {
         match self.sidekick() {
             Some(sidekick) => (self.pair)(lead, &sidekick).label,
-            None => self.solo_profile.clone(),
+            None => (self.solo)(lead),
         }
     }
 
@@ -131,26 +222,39 @@ impl Controls {
                 Some(format!("This chat has no sidekick: {}.", fixed_by(source)))
             }
             (None, Some(_), _) => None,
-            (None, None, Some(why)) => Some(format!(
-                "This chat has no sidekick. Delegation is off: {}.",
-                why.trim_end_matches('.')
-            )),
-            (None, None, None) => Some("This chat has no sidekick. Delegation is off.".to_owned()),
+            (None, None, _) if self.sup.is_some() => None,
+            (None, None, why) => {
+                let why = why.as_ref().map_or_else(String::new, |why| {
+                    format!(": {}", why.trim_end_matches('.'))
+                });
+                Some(format!(
+                    "This chat started without a sidekick and cannot add one. Delegation is \
+                     off{why}."
+                ))
+            }
         }
     }
 
-    /// Checks a sidekick by launch's rules and builds its client, sending nothing. `lead` is
-    /// one chosen with it, ahead of one that waits.
+    /// Checks a sidekick by launch's rules and builds its client, sending nothing. `None` is
+    /// no sidekick. `lead` is one chosen with it, ahead of one that waits.
     pub(crate) fn pick_sidekick(
         &self,
-        model: &ModelRef,
+        model: Option<&ModelRef>,
         lead: Option<&ModelRef>,
-    ) -> Result<SidekickPick, String> {
+    ) -> Result<SidekickTo, String> {
         if let Some(why) = self.sidekick_stays() {
             return Err(why);
         }
         let sup = self.sup.as_ref().ok_or("the session does not delegate")?;
         sup.can_change_sidekick().map_err(|no| no.to_string())?;
+        let Some(model) = model else {
+            return match self.unfinished_tasks() {
+                Some(why) => Err(why),
+                None => Ok(SidekickTo::None {
+                    from: sup.sidekick_model(),
+                }),
+            };
+        };
         // A plan that leaves the model out refuses it here. No key takes its place.
         self.roles
             .usable(model, self.openai_key.is_some())
@@ -168,15 +272,18 @@ impl Controls {
             Some(_) => None,
             None => Some((self.pair)(&lead, model).sidekick_effort),
         };
-        Ok(SidekickPick {
-            effort: effort.filter(|effort| *effort != sup.sidekick_effort()),
+        let from = sup.sidekick();
+        Ok(SidekickTo::Model(Box::new(SidekickPick {
+            // After None there is none in force to compare it with.
+            effort: effort.filter(|effort| from.is_some() && *effort != sup.sidekick_effort()),
             lead,
-            from: sup.sidekick_model(),
+            from,
+            in_use: self.model.clone(),
             tasks: sup.task_counts(model),
             refused: stopped && access == Access::Plan,
             model: model.clone(),
             access,
-        })
+        })))
     }
 
     /// Destinations besides the sidekick's that its tasks still send code to: each attempt
@@ -200,6 +307,23 @@ impl Controls {
     }
 }
 
+/// Leaves the chat without a sidekick, where no task is unfinished.
+pub(crate) fn use_no_sidekick(app: &mut App) -> Result<Made, String> {
+    let ctl = app.ctl.as_ref().ok_or("the session has not started")?;
+    let sup = ctl.sup.clone().ok_or("the session does not delegate")?;
+    // A task may have started since the check.
+    sup.choose_no_sidekick()
+        .map_err(|no| ctl.unfinished_tasks().unwrap_or_else(|| no.to_string()))?;
+    app.plan_prompt.sidekick_moved(false);
+    app.status.delegating = sup.accepting_tasks();
+    app.transcript.aside_note(
+        "sidekick: None. The lead does the work itself, and new tasks are refused until you \
+         pick a sidekick.",
+    );
+    app.close_overlay();
+    Ok(Made::Changed)
+}
+
 /// Uses a sidekick that was checked and, where it had to be, confirmed. It must run on the
 /// session's runtime, which the restarted tasks need. An effort the person set, with it as
 /// `picked` or before, holds for it. Otherwise it gets its pair's.
@@ -215,6 +339,7 @@ pub(crate) fn use_sidekick(
     let pair = (ctl.pair)(&pick.lead, &pick.model);
     let change = SidekickChange {
         model: pick.model.clone(),
+        lead: ctl.model.clone(),
         provider: Some(ctl.client(pick.model.provider)?),
         effort: ctl
             .effort_for_sidekick(picked)
@@ -235,7 +360,11 @@ pub(crate) fn use_sidekick(
         app.close_overlay();
         return Ok(Made::Stopped);
     }
-    let mut note = format!("sidekick: {} from the next attempt.", pick.model);
+    let mut note = match pick.from {
+        Some(_) => format!("sidekick: {} from the next attempt.", pick.model),
+        None if pick.refused => format!("sidekick: {}.", pick.model),
+        None => format!("sidekick: {}. The lead can delegate again.", pick.model),
+    };
     if pick.crosses() {
         note.push_str(&format!(
             " New task briefs, and the files they name, are sent to {}.",

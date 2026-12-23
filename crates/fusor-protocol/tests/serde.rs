@@ -765,6 +765,13 @@ fn log_events_match_golden_lines() {
             estimate_usd: Some(Decimal::new(42, 2)),
             confirmed: true,
         },
+        LogEvent::RoleDisabled {
+            role: AgentRole::Sidekick,
+            from: Some(ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6-luna".into(),
+            }),
+        },
         LogEvent::CriticChanged {
             choice: "auto".into(),
             source: "--critic-model".into(),

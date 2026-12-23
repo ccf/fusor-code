@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::events;
 use crate::gates::{GateReport, LogAt};
 use crate::machine::Event;
+use crate::plan_access::no_sidekick;
 use crate::supervisor::{
     Extra, MoveError, ReapSite, State, Stopped, Supervisor, blocking, cut_notes, lock,
 };
@@ -111,6 +112,14 @@ impl Supervisor {
             return Err(
                 "TaskReview rebrief: a restart (rebrief with no brief) is attended only".into(),
             );
+        }
+        // Before the task's own state: with no sidekick these can do nothing in any of them.
+        if matches!(
+            d,
+            Decision::Rebrief { .. } | Decision::Restart | Decision::Split { .. }
+        ) {
+            no_sidekick(&lock(&self.state))
+                .map_err(|e| format!("TaskReview {} refused: {e}", d.name()))?;
         }
         if self
             .critic
@@ -430,7 +439,7 @@ impl Supervisor {
         // Rebriefing a private proposal keeps the version under review.
         let private = !self.is_scout(task);
         let name = if split { "split" } else { "rebrief" };
-        self.plan_refusal(&lock(&self.state))
+        self.delegation_refusal(&lock(&self.state))
             .map_err(|e| format!("TaskReview {name} refused: {e}"))?;
         for (i, b) in briefs.iter().enumerate() {
             self.admit_for(step, b, private || b.kind == TaskKind::Edit)
@@ -448,7 +457,7 @@ impl Supervisor {
             .await?;
         let ids = {
             let mut st = lock(&self.state);
-            self.plan_refusal(&st)
+            self.delegation_refusal(&st)
                 .map_err(|e| format!("TaskReview {name} refused: {e}"))?;
             let ev = if split { Event::Split } else { Event::Rebrief };
             self.move_locked(&mut st, task, ev)
@@ -515,7 +524,7 @@ impl Supervisor {
     /// the tip with the step's attempt count and what is left of its budget. The old task's
     /// work is then discarded and the new task launched.
     async fn restart(self: &Arc<Self>, task: TaskId, step: StepId) -> Result<Reviewed, String> {
-        self.plan_refusal(&lock(&self.state))
+        self.delegation_refusal(&lock(&self.state))
             .map_err(|e| format!("TaskReview rebrief refused: {e}"))?;
         let brief = lock(&self.state)
             .tasks
@@ -531,7 +540,7 @@ impl Supervisor {
         // longer restartable; one before it stops once the task is cancelled (Task 17).
         let new = self
             .when_not_committing(task, |st| -> Result<TaskId, String> {
-                self.plan_refusal(st)
+                self.delegation_refusal(st)
                     .map_err(|e| format!("TaskReview rebrief refused: {e}"))?;
                 // Still live and from before the rebuild: it may have finished meanwhile.
                 if !st.tasks.get(&task).is_some_and(|t| self.restartable(st, t)) {

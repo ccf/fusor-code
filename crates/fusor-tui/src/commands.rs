@@ -20,7 +20,7 @@ use fusor_supervisor::{ModeSwitch, Supervisor};
 use crate::app::App;
 use crate::effort::{self, use_effort};
 use crate::models::{Board, CriticChange, Focus, Menu, PICKER_FLOOR, Role, RoleChanges, Warning};
-use crate::sidekick::{Made, NO_NONE, SidekickPick, use_sidekick};
+use crate::sidekick::{Made, SidekickTo, use_no_sidekick, use_sidekick};
 use crate::status::SANDBOX;
 use crate::{
     CriticChoice, CriticPick, CriticRole, FixedRoles, InUse, ModelRoles, OpenAiLabel, TuiText,
@@ -63,8 +63,9 @@ pub struct Controls {
     pub roles: Arc<dyn ModelRoles>,
     pub fixed: FixedRoles,
     pub delegation_off: Option<String>,
-    /// Launch's profile, for a chat without a sidekick.
-    pub solo_profile: String,
+    /// The person chose None in an earlier run of this session, which has no supervisor now.
+    pub none_chosen: bool,
+    pub solo: crate::SoloOf,
     pub pair: crate::PairOf,
     pub text: TuiText,
     pub cache_intent: crate::TierChoice,
@@ -151,7 +152,8 @@ pub const COMMANDS: [(&str, &str); 14] = [
         "[name] choose the lead, sidekick and critic on one screen, or switch the lead to \
          NAME: at once inside its destination, from the next turn at another. /model A+B sets \
          the lead and sidekick, /model sidekick [name] and /model critic [name] choose one \
-         role, and /model save keeps your models for new sessions",
+         role, none leaves out a sidekick or critic, and /model save keeps your models for new \
+         sessions",
     ),
     (
         "/effort",
@@ -435,7 +437,8 @@ fn show_refusal(app: &mut App, text: String) {
 #[derive(Default)]
 pub(crate) struct Picks {
     pub(crate) lead: Option<ModelRef>,
-    pub(crate) sidekick: Option<ModelRef>,
+    /// `Some(None)` is no sidekick.
+    pub(crate) sidekick: Option<Option<ModelRef>>,
     /// A name, `auto` or `none`.
     pub(crate) critic: Option<String>,
     /// For the lead and the sidekick at once.
@@ -448,22 +451,26 @@ impl Controls {
         parsed.map_err(|e| e.to_string())
     }
 
-    fn named_sidekick(&self, text: &str) -> Result<ModelRef, String> {
-        match (self.sidekick_stays(), text) {
+    /// A sidekick's name, or `none`.
+    fn named_sidekick(&self, text: &str) -> Result<Option<ModelRef>, String> {
+        let named = match text {
+            "none" => Ok(None),
+            _ => self.named(text).map(Some),
+        };
+        match self.sidekick_stays() {
             // The one in use is no change, so nothing refuses it.
-            (Some(why), _) => {
-                let named = self.named(text).ok();
-                let in_use = named.filter(|m| Some(m) == self.sidekick().as_ref());
+            Some(why) => {
+                let in_use = named.ok().filter(|m| *m == self.sidekick());
                 in_use.ok_or(why)
             }
-            (None, "none") => Err(NO_NONE.into()),
-            (None, _) => self.named(text),
+            None => named,
         }
     }
 
     /// The lead and sidekick of `A+B`. The id of a priced model can hold a plus too, so the
-    /// names are split at the first one that leaves two of those, or else at the first.
-    fn named_pair(&self, text: &str) -> Result<(ModelRef, ModelRef), String> {
+    /// names are split at the first one that leaves two of those, or else at the first. `B`
+    /// may be `none`.
+    fn named_pair(&self, text: &str) -> Result<(ModelRef, Option<ModelRef>), String> {
         let split = |at: usize| {
             let lead = self.named(text[..at].trim())?;
             Ok((lead, self.named_sidekick(text[at + 1..].trim())?))
@@ -473,7 +480,7 @@ impl Controls {
             let pair = split(at);
             if let Ok((lead, sidekick)) = &pair
                 && self.priced(lead)
-                && self.priced(sidekick)
+                && sidekick.as_ref().is_none_or(|m| self.priced(m))
             {
                 return pair;
             }
@@ -501,7 +508,7 @@ pub(crate) fn change(app: &mut App, mut picks: Picks) {
     ];
     let several = several.into_iter().filter(|p| *p).count() > 1;
     // Only a choice of one role is told that it is in use already.
-    if picks.sidekick.is_some() && picks.sidekick == ctl.sidekick() {
+    if picks.sidekick == Some(ctl.sidekick()) {
         let sidekick = picks.sidekick.take();
         let lead = picks.lead.take_if(|_| picks.critic.is_none());
         let chosen = ctl.waiting().unwrap_or_else(|| ctl.model.clone());
@@ -510,10 +517,14 @@ pub(crate) fn change(app: &mut App, mut picks: Picks) {
                 picks.lead = Some(lead);
                 None
             }
-            (Some(lead), Some(sidekick)) => Some(format!(
+            (Some(lead), Some(Some(sidekick))) => Some(format!(
                 "models: already {lead} with the sidekick {sidekick}"
             )),
-            (None, Some(sidekick)) if !several => Some(format!("sidekick: already {sidekick}")),
+            (Some(lead), Some(None)) => Some(format!("models: already {lead} with no sidekick")),
+            (None, Some(sidekick)) if !several => {
+                let now = sidekick.map_or("None".to_owned(), |m| m.to_string());
+                Some(format!("sidekick: already {now}"))
+            }
             _ => None,
         };
         if let Some(note) = note {
@@ -556,7 +567,7 @@ pub(crate) fn change(app: &mut App, mut picks: Picks) {
     }
     let sidekick = match &picks.sidekick {
         None => None,
-        Some(model) => match ctl.pick_sidekick(model, picks.lead.as_ref()) {
+        Some(choice) => match ctl.pick_sidekick(choice.as_ref(), picks.lead.as_ref()) {
             Ok(pick) => {
                 asks |= pick.asks();
                 Some(pick)
@@ -570,7 +581,7 @@ pub(crate) fn change(app: &mut App, mut picks: Picks) {
         let chosen = ctl.waiting().unwrap_or_else(|| ctl.model.clone());
         if picks.lead.as_ref() == Some(&chosen) {
             picks.lead = None;
-            asks = sidekick.as_ref().is_some_and(SidekickPick::asks);
+            asks = sidekick.as_ref().is_some_and(SidekickTo::asks);
         }
     }
     let lead = picks.lead;
@@ -671,7 +682,7 @@ pub(crate) fn answer(app: &mut App, mut changes: RoleChanges, answer: Change) {
     // The answer was to another question when one of these has changed since.
     let mut again = false;
     if let Some(asked) = &mut changes.sidekick {
-        let now = match ctl.pick_sidekick(&asked.model, Some(&asked.lead)) {
+        let now = match ctl.pick_sidekick(asked.model(), asked.lead()) {
             Ok(now) => now,
             Err(why) => return refuse_role(app, &changes, Role::Sidekick, &[], why),
         };
@@ -704,12 +715,19 @@ pub(crate) fn answer(app: &mut App, mut changes: RoleChanges, answer: Change) {
         return ask(app, changes);
     }
 
-    let sidekick_was = ctl.sidekick_effort();
+    // Kept through None, so a change from it to another effort is told apart too.
+    let last = ctl.sup.as_ref().map(|sup| sup.sidekick_effort());
+    let sidekick_was = ctl.sidekick_effort().or(last);
     let mut done: Vec<Done> = Vec::new();
-    if let Some(pick) = &changes.sidekick {
-        match use_sidekick(app, pick, changes.effort, asked_first) {
+    if let Some(to) = &changes.sidekick {
+        let made = match to {
+            SidekickTo::Model(pick) => use_sidekick(app, pick, changes.effort, asked_first),
+            SidekickTo::None { .. } => use_no_sidekick(app),
+        };
+        match made {
             Ok(Made::Changed) => {
-                done.push((Role::Sidekick.into(), crate::model_name(&pick.model)));
+                let name = to.model().map_or("None".into(), crate::model_name);
+                done.push((Role::Sidekick.into(), name));
             }
             Ok(Made::Stopped) => {
                 let left = others(&changes, Role::Sidekick.into(), &[]);
@@ -836,7 +854,7 @@ fn save(app: &mut App) {
     }
     let offers = ctl.roles.save(&InUse {
         lead: ctl.model.clone(),
-        sidekick: ctl.sidekick(),
+        sidekick: ctl.sidekick_choice(),
         critic: ctl.critic_choice.clone(),
         effort: ctl.chosen_effort,
     });
@@ -1213,8 +1231,13 @@ impl Controls {
 
 /// The sidekick the next attempt runs on, for `/status` and `/cost`.
 fn sidekick_line(sup: &Supervisor) -> String {
-    let effort = sup.sidekick_effort().as_str();
-    format!("sidekick: {} · effort {effort}", sup.sidekick_model())
+    let Some(model) = sup.sidekick() else {
+        return "sidekick: None".to_owned();
+    };
+    format!(
+        "sidekick: {model} · effort {}",
+        sup.sidekick_effort().as_str()
+    )
 }
 
 fn status(app: &mut App) {
@@ -1252,6 +1275,9 @@ fn status(app: &mut App) {
     }
     lines.push(match (s.delegating, &ctl.delegation_off) {
         (true, _) => "delegation: on".into(),
+        _ if ctl.dropped_sidekick() => {
+            "delegation: off (you chose no sidekick; /model sidekick NAME turns it on)".into()
+        }
         (false, Some(reason)) => format!("delegation: off ({reason})"),
         (false, None) => "delegation: off".into(),
     });

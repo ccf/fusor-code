@@ -209,6 +209,7 @@ impl Resolution {
             }
         };
         let choices = ModelChoices {
+            session_sidekick: None,
             resuming: false,
             flags: model_flags,
             settings: &settings,

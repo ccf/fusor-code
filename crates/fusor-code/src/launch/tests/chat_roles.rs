@@ -469,6 +469,45 @@ async fn only_managed_policy_fixes_an_effort() {
 }
 
 #[tokio::test]
+async fn saving_writes_a_chosen_none_for_the_sidekick_and_leaves_out_one_not_chosen() {
+    let f = Fixture::new();
+    let process = with_openai(&f);
+    let root = f.repo_path();
+    let mut store = first_run::load_store(&process.paths).unwrap();
+    store.remember(&root, &Default::default()).unwrap();
+    let mine = process.paths.fusor_dir.join("settings.json");
+    let shared = root.join(".fusor/settings.json");
+    write(&mine, r#"{"sidekick":{"model":"openai:gpt-6-luna"}}"#);
+    let run = chat(process, SOLO).await;
+    let read =
+        |file| -> serde_json::Value { serde_json::from_slice(&fs::read(file).unwrap()).unwrap() };
+    // Forced solo by the flag: nothing was chosen, so the saved sidekick stays.
+    assert!(!run.none_chosen);
+    for offer in run.roles.save(&in_use(None)) {
+        (offer.save)().unwrap();
+    }
+    assert_eq!(read(&mine)["sidekick"]["model"], "openai:gpt-6-luna");
+    assert_eq!(read(&shared).get("sidekick"), None);
+
+    let none = InUse {
+        sidekick: Some("none".into()),
+        ..in_use(None)
+    };
+    let offers = run.roles.save(&none);
+    assert_eq!(offers.len(), 2);
+    for (offer, line) in offers.iter().zip([
+        r#"sidekick.model: "openai:gpt-6-luna" -> "none""#,
+        r#"sidekick.model: "none""#,
+    ]) {
+        let lines = offer.lines.as_ref().unwrap();
+        assert!(lines.iter().any(|l| l.contains(line)), "{lines:?}");
+        (offer.save)().unwrap();
+    }
+    assert_eq!(read(&mine)["sidekick"]["model"], "none");
+    assert_eq!(read(&shared)["sidekick"]["model"], "none");
+}
+
+#[tokio::test]
 async fn saving_writes_the_effort_a_person_set_and_no_other() {
     use fusor_protocol::Effort;
 

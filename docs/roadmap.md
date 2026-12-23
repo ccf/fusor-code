@@ -45,8 +45,8 @@ tool definitions on demand.
 - **[Model picker][picker].** `/model` shows the lead, sidekick and
   [critic](setup.md#model-names) side by side and changes any of them. New attempts
   use the sidekick you pick and running ones keep their model. One scale, also at
-  `/effort`, sets the effort of the lead and sidekick. Next, choose None in a running
-  chat and restore the last sidekick on resume.
+  `/effort`, sets the effort of the lead and sidekick. Choose None to leave the lead
+  to work alone. A resume restores the last sidekick, or None, that you chose.
 - **[Named pairs][pairs].** `/model opus+luna` or [`/model astra+terra`][models] sets
   both models in chat. Next, give each pair a name to choose by.
 
@@ -112,7 +112,7 @@ tool definitions on demand.
   opt-in, read-only access to memory under `~/.claude`.
 - **[Saved pairs][save].** Name your own pairs. `/model save` already sets
   personal defaults or [shares your models](setup.md#repository-settings).
-  Restore the last pair on resume and use `--fusion` in scripts.
+  Next, use `--fusion` in scripts.
   At a [plan limit][limit], `/model sidekick` already switches for this session only.
 - **Gemini (no design yet).** Use a Google API key to choose Gemini as lead or sidekick.
 - **[Cache counts for scripts][tiers].** Retire `cache_write_5m` and `cache_write_1h`.

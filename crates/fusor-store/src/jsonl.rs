@@ -298,7 +298,13 @@ mod tests {
                 }
             ));
         };
-        refused(crate::schema::check(root, 6).unwrap_err());
+        assert!(matches!(
+            crate::schema::check(root, 6),
+            Err(StoreError::NewerSchema {
+                found: SCHEMA_VERSION,
+                supported: 6
+            })
+        ));
         let path = root.join("log.jsonl");
         for event in [
             LogEvent::CriticSkipped {
@@ -360,7 +366,7 @@ mod tests {
                 supported: 3
             })
         ));
-        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":7}"#);
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":8}"#);
 
         // Copy a committed line and a torn tail. Test both paths in the
         // scanner: a readable event with new fields and an unknown variant.

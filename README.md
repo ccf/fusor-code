@@ -221,7 +221,7 @@ Set `pairEffort` for both models or `effortLevel` for the lead alone.
 | `/model` | choose the lead, sidekick and critic on one screen, or type `/model NAME` to switch the lead. Fusor asks first for a new destination or a long conversation |
 | `/model A+B` | set the lead and sidekick together, as in `/model astra+terra` |
 | `/model critic` | open that screen on the critic, or type `/model critic NAME`, `auto` or `none`. It starts with the next review |
-| `/model sidekick` | open it on the sidekick, or type `/model sidekick NAME`. It starts with the next attempt at a task |
+| `/model sidekick` | open it on the sidekick, or type `/model sidekick NAME` or `none`. It starts with the next attempt at a task |
 | `/model save` | keep the models in use, and an effort you set in chat, for new sessions, for you or for this repository |
 | `/effort` | choose one effort for the lead and sidekick on the same screen, or type `/effort low`, `medium` or `high` |
 | `/sidekick` | bring back a dismissed ChatGPT plan prompt in a chat with plan access |

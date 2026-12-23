@@ -398,6 +398,7 @@ pub(crate) async fn ask_defaults(
     // As in the launch question, reject every folder candidate. Resolve a
     // sidekick even for a solo session, solely for the list of future defaults.
     let choices = ModelChoices {
+        session_sidekick: None,
         resuming: false,
         flags: (None, None),
         settings: ctx.settings,
@@ -1007,6 +1008,7 @@ mod tests {
                 sidekick_refusal: None,
                 scout_only: false,
                 recorded: self.recorded.as_ref(),
+                recorded_sidekick: None,
                 draws: self.draws,
             };
             self.io.answers = answers.into_iter().collect();

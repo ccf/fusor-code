@@ -369,8 +369,8 @@ For a different route, put its name beside the model, wrapping if needed.
 | `unknown` | `Could not check your plan's models. Try again later.` |
 | `limit` | `Plan allowance used up. Wait for a reset or choose another provider.` |
 | `no price` | `No price. Add a row to ~/.fusor/prices.json before use.` |
-| `solo` | `This chat has no sidekick. Choose one when starting a new chat with delegation.` |
-| `busy` | `Finish or cancel outstanding tasks before choosing None.` |
+| `solo` | `This chat started without a sidekick and cannot add one. Delegation is off:`, then why |
+| `busy` | `t1 (running) is not finished. Ask the lead to finish or cancel it, then choose None.` |
 
 Keep the columns side by side. From 90 columns show every price, and from 66 only those in the
 focused column. Below that show the focused column and one line with the other picks. Wrap

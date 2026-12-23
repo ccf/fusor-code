@@ -561,6 +561,7 @@ impl Import<'_> {
             });
         }
         let models = ModelChoices {
+            session_sidekick: None,
             settings: &aliases,
             available,
             flags: (None, None),
@@ -957,7 +958,8 @@ impl Proposal {
             ctx.launch,
             ctx.flags,
             ctx.recorded.is_some(),
-            ctx.may_delegate,
+            // A sidekick chosen in chat was recorded by its full name, not an alias.
+            ctx.may_delegate && ctx.session_sidekick().is_none(),
             available,
             |m| ctx.check_folder(m, available),
         )
@@ -985,6 +987,7 @@ impl Proposal {
             .filter_map(|(_, var)| Some((var.to_owned(), launch.env.get(var)?.clone())))
             .collect();
         let choices = ModelChoices {
+            session_sidekick: None,
             settings: &self.settings,
             flags,
             env: &env,

@@ -34,6 +34,8 @@ pub(crate) struct Choice {
 #[derive(Clone)]
 pub struct SidekickChange {
     pub model: ModelRef,
+    /// The lead in use. After None its destination is the one known to the person.
+    pub lead: ModelRef,
     /// The client for the model's provider. Used only when the supervisor has none for that
     /// provider, so a change never undoes the choice of an API key over a plan.
     pub provider: Option<Arc<dyn Provider>>,
@@ -42,8 +44,8 @@ pub struct SidekickChange {
     /// Written to the record as given.
     pub fusion: Option<String>,
     pub profile: Option<String>,
-    /// A person confirmed this change. One to another destination than the sidekick's now is
-    /// refused without it.
+    /// A person confirmed this change. One to another destination than the sidekick's now, or
+    /// after None than the lead's, is refused without it.
     pub confirmed: bool,
 }
 
@@ -104,6 +106,8 @@ pub enum ChangeRefused {
     Stopped(String),
     /// The run is ending.
     Ending,
+    /// These tasks are unfinished, so the sidekick cannot be dropped.
+    Busy(Vec<TaskId>),
     NoPrice(ModelRef),
     /// The model is at another destination, and no person confirmed it.
     Unconfirmed,
@@ -120,6 +124,11 @@ impl fmt::Display for ChangeRefused {
         match self {
             Self::Stopped(why) => f.write_str(why),
             Self::Ending => f.write_str("the run is ending"),
+            Self::Busy(tasks) => {
+                let names: Vec<_> = tasks.iter().map(TaskId::to_string).collect();
+                let verb = if names.len() == 1 { "is" } else { "are" };
+                write!(f, "{} {verb} not finished", names.join(", "))
+            }
             Self::NoPrice(model) => write!(f, "no price for {model}"),
             Self::Unconfirmed => {
                 f.write_str("sending the sidekick's work to a new destination was not confirmed")
@@ -140,7 +149,13 @@ impl fmt::Display for ChangeRefused {
 impl std::error::Error for ChangeRefused {}
 
 impl Supervisor {
-    /// The model an attempt that starts now would run on.
+    /// The sidekick, or `None` once the person chose to have none.
+    pub fn sidekick(&self) -> Option<ModelRef> {
+        let st = lock(&self.state);
+        (!st.no_sidekick).then(|| self.sidekick_model())
+    }
+
+    /// The model an attempt that starts now would run on, or the last one chosen before None.
     pub fn sidekick_model(&self) -> ModelRef {
         lock(&self.sidekick).model.clone()
     }
@@ -161,10 +176,64 @@ impl Supervisor {
         still_open(&lock(&self.state))
     }
 
+    /// The tasks that keep None from being chosen: every one still to finish or cancel, with
+    /// those that wait for the lead. One pending reconciliation cannot move, and is left out.
+    pub fn unfinished(&self) -> Vec<TaskId> {
+        unfinished(&lock(&self.state))
+    }
+
+    /// Closes delegation to new tasks until a sidekick is picked, and tells the lead. The
+    /// supervisor goes on: finished work can still land, and what the lead may do itself stays
+    /// as it was. Refused while a task is unfinished. Chosen again it changes nothing.
+    ///
+    /// The state stays locked from the check to the last write, as in [`change_sidekick`], so
+    /// a task that starts at the same moment is either found here or refused.
+    ///
+    /// [`change_sidekick`]: Self::change_sidekick
+    pub fn choose_no_sidekick(&self) -> Result<(), ChangeRefused> {
+        let mut st = lock(&self.state);
+        still_open(&st)?;
+        if st.no_sidekick {
+            return Ok(());
+        }
+        let busy = unfinished(&st);
+        if !busy.is_empty() {
+            return Err(ChangeRefused::Busy(busy));
+        }
+        let record = LogEvent::RoleDisabled {
+            role: AgentRole::Sidekick,
+            from: Some(self.sidekick_model()),
+        };
+        self.store
+            .append(self.lead.lock(), &record)
+            .map_err(|e| ChangeRefused::Record(e.to_string()))?;
+        st.no_sidekick = true;
+        self.queue(
+            &mut st,
+            LeadEvent::runtime(
+                "<fusor_event kind=\"delegation\" status=\"closed\">\nthe person chose no \
+                 sidekick for this chat: new tasks are refused. Do the work yourself. Fusor says \
+                 when tasks are accepted again\n</fusor_event>",
+            ),
+        );
+        Ok(())
+    }
+
+    /// Tells the lead that it can delegate, in a session resumed with a sidekick after None:
+    /// the last it was told may be that new tasks are refused.
+    pub fn reopened_after_none(&self) {
+        let mut st = lock(&self.state);
+        if self.delegation_refusal(&st).is_ok() {
+            let model = self.sidekick_model();
+            self.delegation_open(&mut st, &format!(", on the sidekick {model}."));
+        }
+    }
+
     /// Changes the sidekick for every attempt that starts from now, and restarts each task
     /// that waits on a rate limit or a pause the change removes, unless the new sidekick is on
     /// a plan that has stopped. The model in use is no change: nothing is written, its effort
-    /// included.
+    /// included. After None any model is a change, and opens delegation again unless a plan
+    /// stop still closes it.
     ///
     /// The state stays locked from the first check to the last write, so no attempt can take
     /// its snapshot between the record and the change it describes. The record is one short
@@ -177,9 +246,10 @@ impl Supervisor {
     ) -> Result<Changed, ChangeRefused> {
         let mut st = lock(&self.state);
         still_open(&st)?;
-        let from = self.sidekick_model();
+        let from = (!st.no_sidekick).then(|| self.sidekick_model());
         let SidekickChange {
             model,
+            lead,
             provider,
             effort,
             cache_intent,
@@ -188,7 +258,7 @@ impl Supervisor {
             confirmed,
         } = change;
         let mut found = self.found(&st, &model);
-        if model == from {
+        if from.as_ref() == Some(&model) {
             return Ok(Changed {
                 tasks: counts(&found),
                 stopped: None,
@@ -197,7 +267,8 @@ impl Supervisor {
         if self.prices.lookup_ref(&model).is_none() {
             return Err(ChangeRefused::NoPrice(model));
         }
-        if !confirmed && Destination::of(&model) != Destination::of(&from) {
+        if !confirmed && Destination::of(&model) != Destination::of(from.as_ref().unwrap_or(&lead))
+        {
             return Err(ChangeRefused::Unconfirmed);
         }
         let held = lock(&self.providers).get(model.provider).is_ok();
@@ -211,7 +282,7 @@ impl Supervisor {
         };
         let record = LogEvent::ModelSwitch {
             role: AgentRole::Sidekick,
-            from: Some(from),
+            from,
             to: model.clone(),
             fusion,
             profile,
@@ -224,7 +295,8 @@ impl Supervisor {
             .map_err(|e| ChangeRefused::Record(e.to_string()))?;
 
         // Only memory until the tasks move, so the change cannot be made by half.
-        let was_closed = self.plan_refusal(&st).is_err();
+        let was_closed = self.delegation_refusal(&st).is_err();
+        st.no_sidekick = false;
         if let Some(inner) = install {
             self.install_provider(inner);
         }
@@ -250,7 +322,7 @@ impl Supervisor {
         for f in found.iter().filter(|f| f.restarts) {
             self.restart_locked(&mut st, f.task);
         }
-        if was_closed && self.plan_refusal(&st).is_ok() {
+        if was_closed && self.delegation_refusal(&st).is_ok() {
             self.delegation_open(&mut st, &format!(", on the sidekick {model}."));
         }
         for f in found.iter().filter(|f| f.restarts) {
@@ -345,6 +417,14 @@ impl Supervisor {
         }
         found
     }
+}
+
+fn unfinished(st: &State) -> Vec<TaskId> {
+    st.tasks
+        .values()
+        .filter(|t| !t.unreconciled && !t.state.is_terminal())
+        .map(|t| t.id)
+        .collect()
 }
 
 fn still_open(st: &State) -> Result<(), ChangeRefused> {

@@ -513,6 +513,13 @@ pub enum LogEvent {
         #[serde(default)]
         confirmed: bool,
     },
+    /// A person left a role without a model in a running session. A later `ModelSwitch` for
+    /// the role gives it one again. Written to the lead's log when it takes effect.
+    RoleDisabled {
+        role: AgentRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<ModelRef>,
+    },
 }
 
 /// The start sequence and the number of messages captured for a summary request.

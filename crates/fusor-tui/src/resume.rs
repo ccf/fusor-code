@@ -33,6 +33,8 @@ pub const TAIL_LINES: usize = 200;
 pub struct Resumed {
     /// What reconcile did before the session was reopened, when it ran (Ruling T16).
     pub reconciled: Option<ReconcileReport>,
+    /// Names the tasks left unfinished, when the chat has no supervisor for them.
+    pub unfinished: Option<String>,
 }
 
 /// The chat's line for a session resumed from another directory. The original environment
@@ -76,6 +78,22 @@ pub fn last_lead(records: &[LogRecord]) -> Option<&ModelRef> {
             to: model,
             ..
         } => Some(model),
+        _ => None,
+    })
+}
+
+/// The last sidekick chosen in chat, `Some(None)` for None, or `None` when chat never chose.
+pub fn last_sidekick(records: &[LogRecord]) -> Option<Option<&ModelRef>> {
+    records.iter().rev().find_map(|r| match &r.event {
+        LogEvent::ModelSwitch {
+            role: AgentRole::Sidekick,
+            to,
+            ..
+        } => Some(Some(to)),
+        LogEvent::RoleDisabled {
+            role: AgentRole::Sidekick,
+            ..
+        } => Some(None),
         _ => None,
     })
 }
@@ -241,11 +259,6 @@ pub fn resume_notes(
         out.push(format!(
             "delegation is off because this session could not be reconciled. {error}"
         ));
-    }
-    match report.session(&id).map_or(0, |s| s.orphaned.len()) {
-        0 => {}
-        1 => out.push("delegation is off. 1 task remains parked".into()),
-        n => out.push(format!("delegation is off. {n} tasks remain parked")),
     }
     out
 }

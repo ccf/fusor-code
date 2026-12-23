@@ -10,7 +10,7 @@ use crate::{StoreError, write_atomic};
 
 /// The store root's schema and the highest record version this build can read.
 /// Each log and journal line records the minimum version its body needs.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// One migration step over the store root. `steps[v]` migrates schema `v` to `v + 1`.
 pub type Migration = fn(&Path) -> io::Result<()>;
@@ -24,6 +24,7 @@ const MIGRATIONS: &[Migration] = &[
     v4_to_v5,
     v5_to_v6,
     v6_to_v7,
+    v7_to_v8,
 ];
 
 /// Index 0 is never run: a new store is written at the current schema directly, so no store
@@ -68,6 +69,12 @@ fn v5_to_v6(_root: &Path) -> io::Result<()> {
 /// Older readers cannot recover critic rounds or recognise delivered findings.
 /// Sessions without a critic keep their original records.
 fn v6_to_v7(_root: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Older readers do not know a role that was left without a model. Sessions that never did
+/// that keep their original records.
+fn v7_to_v8(_root: &Path) -> io::Result<()> {
     Ok(())
 }
 

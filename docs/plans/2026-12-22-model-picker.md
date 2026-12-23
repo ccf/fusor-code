@@ -26,7 +26,7 @@ This chat keeps GPT-6 Luna: managed policy sets it for this session.
 
 A chat with no sidekick marks `None` and gives the reason delegation is off. Space does nothing
 on these rows, and Enter only uses picks made in another column. A key that does nothing has no
-hint. In any other chat only the `None` row is dim, until part 11. The effort scale has its own
+hint. In any other chat `None` can be picked once no task is unfinished. The effort scale has its own
 place in Tab's order. Where managed policy sets both efforts it is there to read.
 
 ## What is built
@@ -36,7 +36,7 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 | 1. Models and tiers | Done | One table of eight rows in `provider/catalogue.rs:36`, with tier and `highest_effort` at `:19-20`. `effort_for` reads it at `provider/openai/request.rs:81`. Tests in `provider/tests/models.rs:49` and `provider/tests/pricing.rs:35`. Astra leads from the list or by ID, `tui/models/tests.rs:3062` |
 | 2. Repository models and effort | Done | Per-role choices at `config/settings.rs:809`, efforts at `:913` and `:918`. Each file is tried in turn at `code/headless.rs:205`. Efforts resolve apart at `code/launch.rs:1386-1391`. Test at `code/tests/delegation.rs:2756` |
 | 3. Suggested choices | Not started | `pairings` knows three pairs and none for OpenAI alone, `provider/pairing.rs:76`. The Luna check is still at `code/launch_plan.rs:158-161`. A failed plan list and a short one are already told apart, `code/access.rs:269` and `:293` |
-| 4. Save solo and shared effort | Partly | Both are read. `fusor init` writes both for a repository, `code/repo_settings.rs:34` and `:43`. The personal writer takes only a model for the sidekick, `code/defaults.rs:41`. It writes `pairEffort`, but only `/model save` passes one |
+| 4. Save solo and shared effort | Partly | Both are read. `fusor init` writes both for a repository, `code/repo_settings.rs:34` and `:43`. The personal writer takes a model or `"none"` for the sidekick and writes `pairEffort`, `code/defaults.rs`. Only `/model save` passes those two |
 | 5a. Pair names and usage tally | Not started | No table of names and no tally. `A+B` reads two model names, `tui/commands.rs` (`named_pair`). The usage summary already splits tokens by role, `code/stats.rs:234` |
 | 5b. Starting record and replay | Not started | The record has a role, `protocol/event.rs:501`. Only the lead's is written, `agent/session.rs:1388` |
 | 6. Replaceable sidekick | Done | `change_sidekick` in `supervisor/sidekick.rs` |
@@ -47,11 +47,11 @@ place in Tab's order. Where managed policy sets both efforts it is there to read
 | 10. Shared effort and `/effort` | Done | `/effort` and the scale, `tui/effort.rs` and `tui/models/board.rs`. The session reads `EffortSwitch` for each request, `agent/session.rs` |
 | 11a. Status and typed sidekick | Done | `/model sidekick NAME`, `tui/sidekick.rs`. `/status`, `/cost` and the status line read the supervisor |
 | 11b. Typed pair, one warning | Done | `/model A+B`, and one question for up to three roles, `tui/commands.rs` (`change`, `answer`) |
-| 12. The shared picker | In chat | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role. None waits for part 11. The effort scale is under the columns |
+| 12. The shared picker | In chat | `/model` opens one screen for three roles, `tui/models/board.rs`. All three columns change their role, None included. The effort scale is under the columns |
 | 13a. First run | Not started | A single list of pairs, `code/defaults.rs:309` and `:336` |
 | 13b. Setup | Not started | Typed names at a prompt, `code/setup.rs:1072-1079` |
 | 14a. Open from chat | Done | `/model`, `/model critic`, `/model sidekick`, `/effort` and `/model save` ship, with both places to save |
-| 14b. Restore the last pair | Partly | The critic comes back, `code/critic.rs:102`. The lead goes back to the session's first one, `code/launch.rs:975`, pinned by the test at `code/launch.rs:4180` |
+| 14b. Restore the last pair | Done | `Recorded` in `code/launch.rs` reads the last lead, sidekick or None, and critic from the log. The effort is resolved afresh |
 | 15. The critic | Done | Typed, picked in its column, saved and restored |
 
 ## Where the spec gives way

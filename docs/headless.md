@@ -95,7 +95,8 @@ fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`
 
 With just an OpenAI key and `--model openai:gpt-6-luna`, Luna works alone
 because there is no default pair. In a supported Git checkout with history,
-a sidekick named by `--sidekick-model` or managed policy is required. If
+a sidekick named by `--sidekick-model` or managed policy is required, and so
+is one you picked in chat in the session `--resume` names. If
 that sidekick cannot run, `-p` exits 2. In a folder without history or where
 only scouting is available, the lead can still run alone.
 
@@ -205,6 +206,10 @@ paused or left waiting on a rate limit, each with its `error_class` and `fix`.
 A run whose turn completed keeps `subtype: success` and
 `fusor.outcome.kind: completed` even when it exits 7.
 
+If a resumed run has no delegation and an earlier run of the session left tasks
+unfinished, stderr names them and `fusor.unfinished_tasks` lists them. The exit
+code does not change.
+
 `subtype` is `success`, `error_max_turns`, `error_max_budget_usd` or
 `error_during_execution`. Under `fusor`, the result also has
 `outcome.exit_code`, `outcome.error_class` (for a paused or failed run),
@@ -307,7 +312,8 @@ with no metered entry. If Fusor cannot read the log, `fusor.plan_usage` is
 The `stream-json` line for a plan turn has `"billing": "plan"` and a `cost_usd`
 of `0`, a placeholder because Fusor cannot price the turn. Its `request` has
 `"max_tokens": null`. The new error classes are `sign_in_ended` and `plan_limit`.
-Opening the store upgrades it to schema 7 for folder identities and critic records.
+Opening the store upgrades it to schema 8 for folder identities, critic records and a
+sidekick turned off in chat.
 Older versions refuse the upgraded store. Log and journal lines keep the
 earliest schema that can read them.
 

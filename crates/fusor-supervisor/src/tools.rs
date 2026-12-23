@@ -381,6 +381,9 @@ impl DelegateTool {
         )?;
         match action {
             "start" => {
+                // Before the brief and the routing advice, which offer a way to start anyway.
+                crate::plan_access::no_sidekick(&crate::supervisor::lock(&sup.state))
+                    .map_err(|e| ToolOutput::error(format!("Delegate start refused: {e}")))?;
                 let step = step_id("Delegate", need_str("Delegate", action, m, "step")?)?;
                 let raw = need("Delegate", action, m, "brief")?;
                 // The nonce check runs on the brief as written, before it is parsed.

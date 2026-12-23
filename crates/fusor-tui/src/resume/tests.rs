@@ -42,7 +42,10 @@ fn resumed(
 ) -> crate::TuiLaunch {
     let mut l = launch(e, fake, None);
     l.deps.session = Some(CreatedSession::reopen(&e.store, id).unwrap());
-    l.resume = Some(Resumed { reconciled });
+    l.resume = Some(Resumed {
+        reconciled,
+        unfinished: None,
+    });
     l
 }
 
@@ -363,6 +366,34 @@ fn the_last_lead_is_the_newest_that_took_effect() {
     }
 }
 
+#[test]
+fn the_last_sidekick_is_only_one_chosen_in_chat() {
+    let none = |role| LogEvent::RoleDisabled { role, from: None };
+    let sonnet = "anthropic:claude-sonnet-5-5";
+    for (events, last) in [
+        (vec![], None),
+        (vec![switch(AgentRole::Lead, LUNA)], None),
+        (vec![none(AgentRole::Lead)], None),
+        (vec![switch(AgentRole::Sidekick, LUNA)], Some(LUNA)),
+        (
+            vec![switch(AgentRole::Sidekick, LUNA), none(AgentRole::Sidekick)],
+            Some("none"),
+        ),
+        (
+            vec![
+                none(AgentRole::Sidekick),
+                switch(AgentRole::Sidekick, sonnet),
+                switch(AgentRole::Lead, LUNA),
+            ],
+            Some(sonnet),
+        ),
+    ] {
+        let log = records(events);
+        let found = last_sidekick(&log).map(|m| m.map_or("none".into(), ToString::to_string));
+        assert_eq!(found.as_deref(), last);
+    }
+}
+
 #[tokio::test]
 async fn resume_shows_the_changed_working_directory() {
     let e = env();
@@ -378,7 +409,7 @@ async fn resume_shows_the_changed_working_directory() {
 }
 
 #[tokio::test]
-async fn resume_without_a_supervisor_reports_tasks_left_parked() {
+async fn resume_without_a_supervisor_names_the_unfinished_tasks() {
     let e = env();
     let id = one_exchange(&e, "done").await;
     let report = ReconcileReport {
@@ -396,12 +427,13 @@ async fn resume_without_a_supervisor_reports_tasks_left_parked() {
             .map(|s| format!("reconciled session {}: parked t1, t2", s.session))
             .collect()
     };
+    let note = "t1 and t2 are not finished, and delegation is off.";
+    l.resume.as_mut().unwrap().unfinished = Some(note.into());
     let mut c = chat(l);
     c.draw().unwrap();
     let lines = c.committed();
     assert!(has(&lines, "parked t1, t2"), "{}", c.screen());
-    assert!(has(&lines, "delegation is off"), "{}", c.screen());
-    assert!(has(&lines, "2 tasks remain parked"), "{}", c.screen());
+    assert!(has(&lines, note), "{}", c.screen());
     assert!(!has(&lines, "this build does not restart"));
     c.quit().await;
 }

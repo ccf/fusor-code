@@ -826,6 +826,7 @@ mod resume {
         h.sup
             .change_sidekick(fusor_supervisor::SidekickChange {
                 model: haiku.clone(),
+                lead: haiku.clone(),
                 provider: None,
                 effort: Effort::Medium,
                 cache_intent: CacheIntent::Long,

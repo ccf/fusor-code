@@ -285,6 +285,7 @@ impl ModelRoles for ChatRoles {
         key: Option<Arc<dyn Provider>>,
     ) -> Result<CriticPick, String> {
         let choices = ModelChoices {
+            session_sidekick: None,
             resuming: false,
             flags: (None, None),
             settings: &self.settings,

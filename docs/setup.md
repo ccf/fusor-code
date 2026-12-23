@@ -289,7 +289,8 @@ through `/clear` and `/resume`. A resumed session is offered only models at
 the provider it last used and, on OpenRouter, at the same upstream vendor. When
 `/resume` opens a session whose lead cannot run with your keys, or one at
 another destination than the lead you chose, Fusor asks again and keeps the
-sidekick, or the lead alone, that you chose before. The key option asks only for the missing key and saves it if it passes the check.
+sidekick, or the lead alone, that you chose before. If you had picked a sidekick or None
+with `/model` in that session, it keeps that choice instead. The key option asks only for the missing key and saves it if it passes the check.
 
 ## Model names
 
@@ -397,10 +398,20 @@ API key, and a model your plan does not list is refused. An effort you set with
 Type both models to set the lead and sidekick with one question, as in
 `/model astra+terra`. If either cannot run, neither changes.
 
-A running chat cannot drop its sidekick, so None is dim. For the lead alone, start with
-`--no-delegate`. A chat that started without a sidekick cannot add one, and the screen
-says why delegation is off. The change lasts for this chat. A resumed session takes its
-sidekick from your flags and settings again, so use `/model save` to keep one.
+Pick None, or type `/model sidekick none`, to have the lead do the work itself.
+`/model opus+none` sets the lead too. The lead is told, and new tasks are refused until you
+pick a sidekick. Its permissions stay as they were, and finished work can still land. None
+has to wait until every task is finished or cancelled. Until then its row is dim, and Fusor
+names the tasks. Ask the lead to finish or cancel them. When you pick a sidekick again,
+Fusor compares its destination with the lead's and asks first if they differ, even for the
+sidekick you had before.
+
+A chat that started without a sidekick cannot add one, and the screen says why delegation
+is off. That includes a chat started with `--no-delegate` or with None saved, and a
+session resumed after you picked None. Start or resume with `--sidekick-model NAME`
+instead.
+
+The choice lasts for this chat, and a resume restores it. Use `/model save` to keep it for new sessions.
 
 Type `/model critic` to choose who reviews finished work, with or without a
 sidekick. It opens the screen on the critic, with None, Auto and the lead-tier
@@ -448,8 +459,10 @@ a repository you have trusted, **Save for this repository** in
 this chat is saved as `pairEffort`. If you set none, effort is left as it is. The list also
 names any other setting that will still win in this folder, such as one you imported
 from Claude Code. It leaves out
-a lead change that has not happened yet, and keeps a saved sidekick if the
-lead is working alone.
+a lead change that has not happened yet. It saves None for the sidekick only if you
+picked None in this chat, or resumed a session whose last choice was None. If the lead works
+alone for any other reason, such as `--no-delegate` or an answer at launch because the
+sidekick could not run, your saved sidekick stays.
 
 ## Repository settings
 
@@ -603,7 +616,20 @@ you send one and quit before the new lead has answered, it resumes on the new
 lead. If that model then refuses the conversation, resume in chat and use
 `/model` to go back.
 
-Fusor resolves the sidekick, both efforts and the level again at launch.
+A resume also starts on the last sidekick, or None, that you picked with `/model` in that
+session. Managed policy, `--sidekick-model`, `--no-delegate` and a `--settings` file come
+first. They apply to that launch and leave the session's own choice as it was. If the
+sidekick has lost its key, price or place on your plan, chat asks what to run and remembers
+your answer for the session, and `-p` stops. In a folder where the sidekick can only scout,
+the lead starts alone instead. If you never picked one in chat, the sidekick comes from your
+settings.
+
+If the lead starts alone while the session still has unfinished tasks, Fusor names them.
+Resume with `--sidekick-model NAME` to finish or cancel them. An answer that leaves out the
+sidekick is then used for that launch only, so the next resume tries the sidekick again.
+
+Fusor resolves both efforts and the level again at launch, so an effort you set in chat is
+not restored.
 
 ### Effort and level
 

@@ -226,6 +226,9 @@ pub(crate) enum MoveError {
 
 pub(crate) struct State {
     pub(crate) plan_access: crate::plan_access::PlanState,
+    /// The person chose no sidekick. It closes delegation beside a plan stop, and only a new
+    /// sidekick opens it.
+    pub(crate) no_sidekick: bool,
     pub plan: Vec<PlanEntry>,
     pub next_step: u32,
     pub next_task: u32,
@@ -657,6 +660,7 @@ impl Supervisor {
             stop_after_ref: Mutex::new(None),
             state: Mutex::new(State {
                 plan_access: Default::default(),
+                no_sidekick: false,
                 plan: Vec::new(),
                 next_step: 1,
                 next_task: 1,
@@ -1588,7 +1592,7 @@ impl Supervisor {
             if let Some(r) = st.stopped.clone() {
                 return Err(Stopped(r).message());
             }
-            self.plan_refusal(&st)?;
+            self.delegation_refusal(&st)?;
             Self::step_free(&st, step)?;
         }
         self.admit_for(step, &brief, private)
@@ -1608,7 +1612,7 @@ impl Supervisor {
             let mut st = lock(&self.state);
             // Again under the claim's lock: another start may have claimed the step while
             // this one was admitted and synced.
-            self.plan_refusal(&st)?;
+            self.delegation_refusal(&st)?;
             Self::step_free(&st, step)?;
             if let Some((advice, reason)) = overriding {
                 let e = JournalEntry::RouterOverride {
@@ -1732,7 +1736,7 @@ impl Supervisor {
         tip: Option<GitSha>,
         share: Option<Decimal>,
     ) -> Result<TaskId, String> {
-        self.plan_refusal(st)?;
+        self.delegation_refusal(st)?;
         let id = TaskId(st.next_task);
         let envelope = TaskEnvelope {
             task_id: id,

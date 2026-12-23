@@ -1990,6 +1990,129 @@ fn print_stops_when_the_last_lead_lost_its_key_or_price() {
     }
 }
 
+/// The sidekick last chosen in chat is this session's as its lead is, and None is no error.
+#[test]
+fn print_resumes_on_the_last_sidekick_or_none_chosen_in_chat() {
+    use fusor_protocol::{AgentRole, LogEvent, ModelRef, ProviderId};
+
+    let luna = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let role = AgentRole::Sidekick;
+    let switch = LogEvent::ModelSwitch {
+        role,
+        from: None,
+        to: luna.clone(),
+        fusion: None,
+        profile: None,
+        prompt_tokens: 0,
+        estimate_usd: None,
+        confirmed: true,
+    };
+    let none = LogEvent::RoleDisabled {
+        role,
+        from: Some(luna),
+    };
+    for (event, stops) in [(switch, true), (none, false)] {
+        let env = Env::git(&[]);
+        env.script(vec![(
+            "claude-opus-5-5",
+            vec![
+                end_turn("one", usage(10, 0, 0, 5)).into(),
+                end_turn("two", usage(10, 0, 0, 5)).into(),
+            ],
+        )]);
+        let run = |prompt, more: &[&str]| {
+            let mut cmd = env.fusor();
+            cmd.args(["-p", prompt, "--trust"]).args(more);
+            cmd.output().unwrap()
+        };
+        let out = run("first", &["--sidekick-model", "haiku"]);
+        assert!(out.status.success(), "{out:?}");
+        let store = fusor_store::SessionStore::open(&env.fusor_dir()).unwrap();
+        let id = store.sessions().unwrap().sessions[0].0;
+        store
+            .append(&store.lock_session(&id).unwrap().unwrap(), &event)
+            .unwrap();
+        let out = run("second", &["--resume", &id.to_string()]);
+        let err = stderr_of(&out);
+        if stops {
+            // Only an Anthropic key is set.
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert_eq!(
+                line_starting(&err, "fusor: this session's"),
+                "fusor: this session's sidekick, openai:gpt-6-luna, cannot run: set \
+                 OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
+            );
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                line_starting(&err, "fusor: you chose"),
+                "fusor: you chose no sidekick in this session, so the lead works alone. \
+                 Resume it with --sidekick-model NAME to delegate."
+            );
+        }
+        assert_eq!(env.requests().len(), if stops { 1 } else { 2 });
+    }
+}
+
+/// A run without a supervisor says what an earlier one left, on stderr and in its result.
+#[test]
+fn print_on_a_recorded_none_names_an_unfinished_task() {
+    use fusor_protocol::journal::JournalEntry;
+    use fusor_protocol::task::{GitSha, PlanRef, StepId, TaskEnvelope, TaskId};
+    use fusor_protocol::{AgentRole, LogEvent};
+
+    let env = Env::git(&[]);
+    let turns = ["one", "two"].map(|text| end_turn(text, usage(10, 0, 0, 5)).into());
+    env.script(vec![("claude-opus-5-5", turns.into())]);
+    let run = |prompt, more: &[&str]| {
+        let mut cmd = env.fusor();
+        cmd.args(["-p", prompt, "--trust", "--output-format", "json"]);
+        let out = cmd.args(more).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (stderr_of(&out), result)
+    };
+    let (_, result) = run("first", &["--sidekick-model", "haiku"]);
+    assert!(result["fusor"].get("unfinished_tasks").is_none());
+    let store = fusor_store::SessionStore::open(&env.fusor_dir()).unwrap();
+    let id = store.sessions().unwrap().sessions[0].0;
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    let none = LogEvent::RoleDisabled {
+        role: AgentRole::Sidekick,
+        from: None,
+    };
+    store.append(&lock, &none).unwrap();
+    let claim = JournalEntry::TaskClaimed {
+        task: TaskId(1),
+        envelope: TaskEnvelope {
+            task_id: TaskId(1),
+            base_sha: Some(GitSha::parse(&"a".repeat(40)).unwrap()),
+            plan_ref: PlanRef {
+                step: StepId(1),
+                version: 1,
+            },
+        },
+        brief: serde_json::from_value(json!({
+            "kind":"query","goal":"Read README.md","files":["README.md"],
+            "constraints":[],"acceptance":[],"may_edit_tests":false,"capabilities":{},
+            "budget":{"usd_cents":100,"wall_clock_s":60}
+        }))
+        .unwrap(),
+    };
+    store.journal_append(&lock, &claim).unwrap();
+    drop(lock);
+    let (err, result) = run("second", &["--resume", &id.to_string()]);
+    assert_eq!(
+        line_starting(&err, "fusor: t1"),
+        "fusor: t1 is not finished, and delegation is off. Resume this session with \
+         --sidekick-model NAME to finish or cancel it."
+    );
+    assert_eq!(result["fusor"]["unfinished_tasks"], json!(["t1"]));
+}
+
 const NO_KEY: &str = "fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
                       OPENROUTER_API_KEY, or run fusor setup.";
 

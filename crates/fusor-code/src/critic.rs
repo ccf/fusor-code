@@ -229,6 +229,7 @@ impl Interactive<'_> {
         let available = self.selection.available(keys);
         let check = |model: &ModelRef| self.check_folder(model, &available);
         let choices = ModelChoices {
+            session_sidekick: self.recorded_sidekick,
             resuming: self.recorded.is_some(),
             settings: self.settings,
             env: &self.launch.env,
