@@ -154,6 +154,15 @@ fn waiting(c: &TestChat) -> Option<String> {
     ctl.waiting().map(|m| m.model)
 }
 
+/// Starts a turn and waits for the lead's change to take effect. In a [`busy`] chat the news of
+/// the restarted task starts a turn too, just before or after the change is requested, so
+/// whether the change is still waiting is not certain.
+async fn until_led_by(c: &mut TestChat, model: &str) {
+    c.send("go on");
+    c.pump_until(|c| c.app.ctl.as_ref().unwrap().model.model == model)
+        .await;
+}
+
 fn failed(class: ErrorClass) -> Result<ScriptedTurn, ProviderError> {
     Err(ProviderError {
         class,
@@ -890,7 +899,7 @@ async fn a_typed_pair_can_be_answered_in_a_narrow_window() {
     assert!(!asked.contains("too small"), "{asked}");
     press(&mut c, KeyCode::Enter);
     assert_eq!(sup.sidekick_model(), luna());
-    assert_eq!(waiting(&c).as_deref(), Some("gpt-6.3-astra"));
+    until_led_by(&mut c, "gpt-6.3-astra").await;
     c.quit().await;
 }
 
@@ -940,9 +949,9 @@ async fn one_question_holds_a_lead_a_sidekick_and_a_critic() {
     confirm(&mut c);
     assert!(c.app.warning.is_none() && c.app.picker.is_none());
     let ctl = c.app.ctl.as_ref().unwrap();
-    assert_eq!(waiting(&c).as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(ctl.critic_switch.model().unwrap().model, "claude-fable-5-2");
     assert_eq!(sup.sidekick_model(), luna());
+    until_led_by(&mut c, "gpt-6.3-astra").await;
     c.quit().await;
 }
 
