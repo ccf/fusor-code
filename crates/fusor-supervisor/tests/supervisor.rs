@@ -436,6 +436,38 @@ async fn denied_class_acceptance_refused_even_if_user_typed_it() {
     assert!(h.approver.asked().is_empty());
 }
 
+/// The session can still refuse a message that starts with a slash. Only one it accepted
+/// admits a command that it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slash_message_admits_acceptance_only_once_accepted() {
+    let h = H::new(Opts::default()).await;
+    let mut b = done_brief();
+    b.acceptance[0].command = "sh release.sh".into();
+    let typed = "/deploy\nsh release.sh";
+    h.sup.record_human_message(typed);
+    h.sup.human_message(typed).unwrap();
+    let events = h.inbox.at_safe_point().await.events;
+    assert!(events.len() == 1 && events[0].human && events[0].text == typed);
+    let said = |h: &H| {
+        let journal = h.journal();
+        let said = journal
+            .iter()
+            .filter(|e| matches!(e, JournalEntry::HumanMessage { text } if text == typed));
+        said.count()
+    };
+    assert_eq!(said(&h), 0);
+    let s = h.add_step("the step").await;
+    h.start(&s, &b).await;
+    assert_eq!(h.approver.asked().len(), 1);
+
+    let h = H::new(Opts::default()).await;
+    h.inbox.accepted(typed);
+    assert_eq!(said(&h), 1);
+    let s = h.add_step("the step").await;
+    h.start(&s, &b).await;
+    assert!(h.approver.asked().is_empty());
+}
+
 /// A Denied-class command inside a nested script that cannot be parsed is not judged, so
 /// the acceptance command is refused as unparseable (PR #50, G2).
 #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,364 @@
+//! Skills and commands in a chat, driven by keys.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use crossterm::event::{Event, KeyModifiers};
+use fusor_agent::{CreatedSession, FakeProvider, HeldProvider};
+use fusor_config::skills::SkillCatalog;
+use fusor_config::{ConfigPaths, RuleOrigin, StdFs, TrustState, load_settings};
+use fusor_policy::parse_rule;
+use fusor_protocol::AgentRole;
+use fusor_provider::Provider;
+use ratatui::backend::TestBackend;
+
+use super::*;
+use crate::tests::{Env, chat_sized, end, env, has, launch};
+use crate::{Chat, TuiLaunch};
+
+fn put(base: &Path, path: &str, text: &str) {
+    let path = base.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// A chat over the files under `home` and `project`. `allow` adds a rule for `Skill`.
+fn with_skills(e: &Env, provider: Arc<dyn Provider>, allow: bool) -> TuiLaunch {
+    let mut l = launch(e, provider, None);
+    let home = e.base.join("home");
+    let vars = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
+    let files = StdFs::new(&vars);
+    let mut paths = ConfigPaths::from_env(&vars, &e.root, &files);
+    paths.managed_dir = None;
+    let trust = TrustState::Trusted;
+    let (settings, _) = load_settings(&paths, &files, trust, None);
+    let catalog = SkillCatalog::new(&paths, &files, trust, &settings, Arc::new(|_| true));
+    let now = l.deps.clock.utc_now();
+    let meta = l
+        .cfg
+        .meta(&e.root, &e.root, false, now, AgentRole::Lead, None);
+    let session = CreatedSession::lead(&e.store, meta).unwrap();
+    l.deps.session = Some(session.with_skills(catalog));
+    if allow {
+        let origin = RuleOrigin {
+            scope: Scope::FusorUser,
+            base_dir: home.clone(),
+        };
+        l.deps
+            .policy
+            .allow
+            .push(parse_rule("Skill", origin).unwrap());
+    }
+    l.switch_extension = Arc::new(move |name, on| {
+        if name == "fails" {
+            return Err("the disk is full".into());
+        }
+        let text = format!(r#"{{"skills":{{"{name}":{{"enabled":{on}}}}}}}"#);
+        put(&home, ".fusor/settings.json", &text);
+        Ok(())
+    });
+    l
+}
+
+fn files(e: &Env) {
+    let skill = "---\ndescription: Write the release notes from the merged changes.\nargument-hint: '[day]'\n---\nWrite the notes for $0.";
+    put(&e.base, "project/.claude/skills/release/SKILL.md", skill);
+    put(
+        &e.base,
+        "project/.fusor/commands/review/links.md",
+        "Check every link in the docs.",
+    );
+    put(
+        &e.base,
+        "home/.claude/commands/standup.md",
+        "---\ndescription: Summarise yesterday.\ndisable-model-invocation: true\n---\nWhat changed?",
+    );
+    put(
+        &e.base,
+        "home/.claude/skills/release/SKILL.md",
+        "---\npaths\n---\nBroken.",
+    );
+    put(&e.base, "home/.claude/commands/help.md", "Mine.");
+}
+
+fn press(c: &mut Chat<TestBackend>, code: KeyCode) {
+    c.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    c.draw().unwrap();
+}
+
+fn row(screen: &str, text: &str) -> String {
+    let found = screen.lines().find(|l| l.contains(text));
+    found
+        .unwrap_or_else(|| panic!("{text} missing in\n{screen}"))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn skills_follow_the_built_in_commands_in_the_menu() {
+    let e = env();
+    files(&e);
+    // The broken personal one keeps its place, so take it away for this menu.
+    fs::remove_dir_all(e.base.join("home/.claude/skills")).unwrap();
+    for (cols, cut) in [(100, false), (60, true)] {
+        let fake = Arc::new(FakeProvider::default());
+        let mut c = chat_sized(with_skills(&e, fake, true), cols, 30);
+        c.type_str("/");
+        c.draw().unwrap();
+        let screen = c.live_region();
+        let at = |s: &str| {
+            screen
+                .find(s)
+                .unwrap_or_else(|| panic!("{s} missing in\n{screen}"))
+        };
+        assert!(at("/help") < at("/quit") && at("/quit") < at("/release"));
+        assert!(row(&screen, "/release").contains("[day] Write the release notes"));
+        assert_eq!(row(&screen, "/release").ends_with('…'), cut);
+        c.type_str("re");
+        c.draw().unwrap();
+        let screen = c.live_region();
+        assert!(row(&screen, "/resume").contains("pick one to continue"));
+        assert!(screen.contains("/review:links"));
+        press(&mut c, KeyCode::Char('v'));
+        press(&mut c, KeyCode::Tab);
+        assert_eq!(c.app.editor.text(), "/review:links ");
+        c.app.editor.take();
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn many_skills_never_push_the_built_in_commands_away() {
+    let e = env();
+    for i in 0..300 {
+        put(
+            &e.base,
+            &format!("home/.claude/commands/task{i:03}.md"),
+            "Do it.",
+        );
+    }
+    let fake = Arc::new(FakeProvider::default());
+    let mut c = chat_sized(with_skills(&e, fake, true), 80, 30);
+    c.type_str("/");
+    c.draw().unwrap();
+    let screen = c.live_region();
+    for (name, _) in crate::commands::COMMANDS {
+        assert!(
+            name == "/sidekick" || screen.contains(name),
+            "{name} missing in\n{screen}"
+        );
+    }
+    assert!(
+        screen.contains("/task000") && screen.contains("more, type to narrow"),
+        "{screen}"
+    );
+    c.type_str("task29");
+    c.draw().unwrap();
+    assert!(c.live_region().contains("/task290"));
+    c.app.editor.take();
+    c.send("/help");
+    let help = c.committed();
+    assert!(has(&help, "skills and commands:") && has(&help, "260 more"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_extensions_screen_switches_and_refreshes() {
+    let e = env();
+    files(&e);
+    put(&e.base, "home/.claude/commands/fails.md", "Never saved.");
+    for cols in [100, 60] {
+        let fake = Arc::new(FakeProvider::default());
+        let mut c = chat_sized(with_skills(&e, fake, true), cols, 30);
+        c.type_str("/extensions");
+        press(&mut c, KeyCode::Enter);
+        let screen = c.live_region();
+        assert!(row(&screen, "/standup").ends_with("on, you only"));
+        assert!(row(&screen, "/review:links").ends_with("on"));
+        assert!(screen.contains("Personal") && screen.contains("This project"));
+        assert!(screen.contains("space turn off"));
+        // The first is the one whose settings cannot be saved.
+        press(&mut c, KeyCode::Char(' '));
+        assert!(c.live_region().contains("Not changed: the disk is full"));
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            press(&mut c, KeyCode::Down);
+            seen.push(c.live_region());
+        }
+        let all = seen.join("\n");
+        assert!(all.contains("Skipped: "), "{all}");
+        let words = all.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("/help is a built-in command, which always wins"),
+            "{all}"
+        );
+        for _ in 0..9 {
+            press(&mut c, KeyCode::Up);
+        }
+        while !row(&c.live_region(), "❯").contains("/standup") {
+            press(&mut c, KeyCode::Down);
+        }
+        // Enter chooses in the other lists, so it switches nothing here.
+        press(&mut c, KeyCode::Enter);
+        assert!(row(&c.live_region(), "/standup").ends_with("on, you only"));
+        press(&mut c, KeyCode::Char(' '));
+        let screen = c.live_region();
+        assert!(row(&screen, "/standup").ends_with("off"), "{screen}");
+        assert!(row(&screen, "❯").contains("/standup"));
+        assert!(screen.contains("space turn on"));
+        press(&mut c, KeyCode::Char(' '));
+        assert!(row(&c.live_region(), "/standup").ends_with("on, you only"));
+        put(&e.base, "home/.claude/commands/added.md", "New here.");
+        press(&mut c, KeyCode::Char('r'));
+        let screen = c.live_region();
+        assert!(screen.contains("Read again: "), "{screen}");
+        assert!(row(&screen, "/added").ends_with("on, new"), "{screen}");
+        assert!(row(&screen, "❯").contains("/standup"));
+        press(&mut c, KeyCode::Esc);
+        assert!(c.app.extensions.is_none());
+        fs::remove_file(e.base.join("home/.claude/commands/added.md")).unwrap();
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn the_extensions_screen_needs_its_rows_and_can_be_empty() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::default());
+    let mut c = chat_sized(with_skills(&e, fake.clone(), true), 80, 30);
+    c.send("/extensions");
+    assert!(c.live_region().contains("None found."));
+    press(&mut c, KeyCode::Char(' '));
+    press(&mut c, KeyCode::Down);
+    c.app.set_rows(9);
+    assert!(c.app.extensions.is_none());
+    c.app.pause();
+    c.send("/extensions");
+    assert!(c.app.extensions.is_none());
+    c.app.set_rows(30);
+    c.draw().unwrap();
+    assert!(has(&c.committed(), "Use fusor config."));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_first_command_shows_once_and_a_refused_one_returns_to_the_editor() {
+    let e = env();
+    files(&e);
+    put(&e.base, "home/.claude/commands/shell.md", "Now: !`date`");
+    let fake = Arc::new(FakeProvider::new(vec![end("noted"), end("done")]));
+    let mut c = chat_sized(with_skills(&e, fake.clone(), true), 100, 30);
+    c.send("/shell");
+    c.idle().await;
+    assert_eq!(c.app.editor.text(), "/shell");
+    let notice = c.app.notice.clone().unwrap();
+    assert!(notice.contains("not supported yet"), "{notice}");
+    assert!(!has(&c.committed(), "› /shell"));
+    c.app.editor.take();
+    c.send("/review:links  now");
+    c.idle().await;
+    c.send("plain words");
+    c.idle().await;
+    let shown = c.committed();
+    for text in ["› /review:links  now", "› plain words"] {
+        let count = shown.iter().filter(|l| l.contains(text)).count();
+        assert_eq!(count, 1, "{shown:#?}");
+    }
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = format!("{:?}", requests[0].messages);
+    assert!(sent.contains("Check every link") && !sent.contains("/shell"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_message_after_a_refused_first_command_is_sent_and_shown() {
+    let e = env();
+    put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
+    let fake = Arc::new(FakeProvider::new(vec![end("done"), end("done")]));
+    // No rule, so the person is asked, and types on while the question is open.
+    let mut c = chat_sized(with_skills(&e, fake.clone(), false), 100, 30);
+    c.send("/ship");
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    assert!(c.screen().contains("you typed /ship"), "{}", c.screen());
+    c.app.steer_for_test("first of two");
+    c.app.steer_for_test("second of two");
+    c.app.pause();
+    press(&mut c, KeyCode::Char('n'));
+    press(&mut c, KeyCode::Enter);
+    c.pump_until(|c| has(&c.committed(), "› second of two"))
+        .await;
+    c.idle().await;
+    assert_eq!(c.app.editor.text(), "/ship");
+    let shown = c.committed();
+    for text in ["› first of two", "› second of two"] {
+        assert!(has(&shown, text), "{shown:#?}");
+    }
+    assert!(!format!("{:?}", fake.requests()).contains("<skill name="));
+    c.app.editor.take();
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_command_typed_during_a_turn_waits_for_the_lead() {
+    let e = env();
+    put(&e.base, "home/.claude/commands/ship.md", "Ship $ARGUMENTS.");
+    let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+    let mut c = chat_sized(with_skills(&e, held.clone(), true), 100, 30);
+    c.send("start");
+    held.wait_for(0).await;
+    c.send("/ship it");
+    assert_eq!(c.app.queued(), ["/ship it"]);
+    held.release();
+    let provider = held.clone();
+    let second = tokio::spawn(async move { provider.wait_for(1).await });
+    c.pump_until(|_| second.is_finished()).await;
+    let sent = format!("{:?}", second.await.unwrap().messages);
+    assert!(
+        sent.contains("/ship it") && sent.contains("Ship it."),
+        "{sent}"
+    );
+    held.release();
+    c.idle().await;
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_unknown_name_offers_the_nearest_and_says_why_a_known_one_cannot_run() {
+    let e = env();
+    files(&e);
+    put(
+        &e.base,
+        "home/.claude/skills/lead/SKILL.md",
+        "---\nuser-invocable: false\n---\nLead.",
+    );
+    let fake = Arc::new(FakeProvider::default());
+    let mut c = chat_sized(with_skills(&e, fake.clone(), true), 100, 30);
+    for (typed, said) in [
+        (
+            "/standpu now",
+            "unknown command /standpu; did you mean /standup? /help lists",
+        ),
+        ("/stauts", "did you mean /stats?"),
+        (
+            "/nothing-like-it",
+            "unknown command /nothing-like-it; /help lists the commands. Nothing was sent",
+        ),
+        (
+            "/usr/bin/env is missing",
+            "unknown command /usr/bin/env; /help lists the commands. Nothing was sent",
+        ),
+        (
+            "/lead",
+            "/lead did not run: only the lead can use this skill",
+        ),
+        ("/release", "/release did not run: "),
+    ] {
+        c.send(typed);
+        let notice = c.app.notice.clone().unwrap();
+        assert!(notice.contains(said), "{typed}: {notice}");
+        assert!(!c.app.busy);
+    }
+    assert!(fake.requests().is_empty());
+    c.quit().await;
+}

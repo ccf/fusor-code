@@ -1,0 +1,600 @@
+//! Skills and commands that the person runs by typing their name.
+
+use super::skills::*;
+use super::*;
+use crate::{Answered, ChannelApprover, FakeProvider, SafePoint, rebuild_requests};
+use fusor_config::TrustState;
+use serde_json::json;
+use std::collections::VecDeque;
+use std::fs;
+
+fn command(root: &Path, name: &str, text: &str) {
+    put(root, &format!(".claude/commands/{name}.md"), text);
+}
+
+/// Hands out the scripted events, then ends the session.
+#[derive(Default)]
+struct Script {
+    safe: Mutex<VecDeque<Vec<LeadEvent>>>,
+    waits: Mutex<VecDeque<Vec<LeadEvent>>>,
+    accepted: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Inbox for Script {
+    async fn at_safe_point(&self) -> SafePoint {
+        SafePoint {
+            events: guard(&self.safe).pop_front().unwrap_or_default(),
+            deadline: false,
+        }
+    }
+
+    fn accepted(&self, text: &str) {
+        guard(&self.accepted).push(text.to_owned());
+    }
+
+    async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        guard(&self.waits).pop_front()
+    }
+}
+
+struct Chat {
+    session: Session,
+    fake: Arc<FakeProvider>,
+    live: mpsc::UnboundedReceiver<LiveEvent>,
+}
+
+impl Chat {
+    /// A chat with an allow rule for `Skill`, whose lead answers `replies` times.
+    fn new(root: &Path, replies: usize, script: Script) -> Self {
+        Self::with(root, replies, script, |_| {})
+    }
+
+    fn with(
+        root: &Path,
+        replies: usize,
+        script: Script,
+        change: impl FnOnce(&mut SessionDeps),
+    ) -> Self {
+        let (mut d, cfg) = setup(root, None, TrustState::Trusted);
+        let done = |_| reply(vec![text("done".into())]);
+        let fake = Arc::new(FakeProvider::new((0..replies).map(done).collect()));
+        let (tx, live) = mpsc::unbounded_channel();
+        d.provider = fake.clone();
+        d.policy.unattended = false;
+        d.inbox = Some(Arc::new(script));
+        d.live = Some(tx);
+        change(&mut d);
+        let session = Session::new(d, cfg).unwrap();
+        Self {
+            session,
+            fake,
+            live,
+        }
+    }
+
+    async fn run(&mut self, prompt: &str) -> TurnOutcome {
+        let cancel = CancellationToken::new();
+        self.session.run(prompt.into(), cancel).await
+    }
+
+    fn refused(&mut self) -> Vec<(Vec<String>, String, bool)> {
+        let mut out = Vec::new();
+        while let Ok(event) = self.live.try_recv() {
+            if let LiveEvent::Refused {
+                texts,
+                reason,
+                waiting,
+                ..
+            } = event
+            {
+                out.push((texts, reason, waiting));
+            }
+        }
+        out
+    }
+}
+
+fn repo(temp: &tempfile::TempDir) -> PathBuf {
+    temp.path().canonicalize().unwrap().join("repo")
+}
+
+#[tokio::test]
+async fn a_typed_command_follows_the_message_once_and_keeps_the_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(
+        root,
+        "review/links",
+        &format!(
+            "---\narguments: page depth\n---\nCheck $page to $depth, all: $ARGUMENTS. {PRIVATE}"
+        ),
+    );
+    skill(root, "release", "Write the notes for $0.");
+    let script = Script::default();
+    guard(&script.waits).push_back(vec![LeadEvent::human("/release Friday")]);
+    let mut chat = Chat::new(root, 2, script);
+    let initial = prefix_bytes(&chat.session.request(0));
+    let typed = "/review:links 'the index' 2";
+    assert!(matches!(
+        chat.run(typed).await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(chat.refused().is_empty());
+    let requests = chat.fake.requests();
+    assert_eq!(requests.len(), 2);
+    let last = &requests[1].messages;
+    let at = |needle: &str| {
+        let holds = |m: &&Message| format!("{m:?}").contains(needle);
+        let found: Vec<_> = last.iter().filter(holds).collect();
+        assert_eq!(found.len(), 1, "{needle}: {last:?}");
+        found[0].role
+    };
+    assert_eq!(at(typed), Role::User);
+    let body = "Check the index to 2, all: 'the index' 2.";
+    assert_eq!(at(body), Role::System);
+    assert_eq!(at("/release Friday"), Role::User);
+    assert_eq!(at("Write the notes for Friday."), Role::System);
+    for request in &requests {
+        assert_eq!(prefix_bytes(request), initial);
+        assert!(!format!("{request:?}").contains(PRIVATE));
+    }
+    assert_eq!(invocation_ids(&chat.session), ["chat-1", "chat-2"]);
+    // The words the person typed are the only human text.
+    let log = chat.session.store.read_log(chat.session.id()).unwrap();
+    let mut human = Vec::new();
+    for record in &log {
+        if let LogEvent::HistoryMessage {
+            message,
+            typed: Some(typed),
+            ..
+        } = &record.event
+        {
+            human.extend(typed.iter().map(|&i| message.content[i].clone()));
+        }
+    }
+    assert_eq!(human, [text(typed.into()), text("/release Friday".into())]);
+    let id = *chat.session.id();
+    let rebuilt = rebuild_requests(&chat.session.store, &id).unwrap();
+    assert_eq!(rebuilt[1].messages, *last);
+}
+
+#[tokio::test]
+async fn a_refused_command_sends_nothing_and_the_session_waits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "shell", "Look: !`touch marker`");
+    skill(
+        root,
+        "lead",
+        "---\nuser-invocable: false\n---\nOnly the lead.",
+    );
+    skill(root, "off", "Not now.");
+    let settings = r#"{"skills":{"off":{"enabled":false}}}"#;
+    put(temp.path(), "home/.fusor/settings.json", settings);
+    let script = Script::default();
+    for typed in ["/shell", "/lead", "/off", "/missing", "hello"] {
+        guard(&script.waits).push_back(vec![LeadEvent::human(typed)]);
+    }
+    let mut chat = Chat::new(root, 2, script);
+    let cancel = CancellationToken::new();
+    assert!(!chat.session.accept_prompt("/shell now", &cancel).await);
+    assert!(chat.session.history.is_empty());
+    assert!(chat.session.accept_prompt("start", &cancel).await);
+    chat.run("start").await;
+    let refused = chat.refused();
+    let why: Vec<_> = refused.iter().map(|(_, why, _)| why.as_str()).collect();
+    for (why, part) in why.iter().zip([
+        "/shell: shell substitution is unavailable",
+        "/shell: shell substitution is unavailable",
+        "/lead: only the lead can use this skill",
+        "/off: it is turned off",
+        "/missing: nothing has that name",
+    ]) {
+        assert!(why.starts_with(part), "{why}");
+    }
+    assert!(why[0].contains("not supported yet"));
+    assert_eq!(refused[0].0, ["/shell now"]);
+    assert!(refused.len() == 5 && refused.iter().all(|(_, _, waiting)| *waiting));
+    let requests = chat.fake.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = format!("{:?}", requests[1].messages);
+    assert!(sent.contains("hello"));
+    for typed in ["/shell", "/lead", "/off", "/missing"] {
+        assert!(!sent.contains(typed), "{sent}");
+    }
+    assert!(!root.join("marker").exists());
+    assert!(invocation_ids(&chat.session).is_empty());
+}
+
+#[tokio::test]
+async fn a_typed_command_asks_like_the_leads_own_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship $ARGUMENTS.");
+    command(root, "shell", "!`date`");
+    for allow in [true, false] {
+        let (approver, mut asks) = ChannelApprover::new();
+        let script = Script::default();
+        guard(&script.waits).push_back(vec![LeadEvent::human("/ship it")]);
+        let mut chat = Chat::with(root, 2, script, |d| {
+            d.policy.allow.clear();
+            d.approver = Arc::new(approver);
+        });
+        // What cannot run is refused without a question.
+        assert!(
+            !chat
+                .session
+                .accept_prompt("/shell", &CancellationToken::new())
+                .await
+        );
+        let answer = async {
+            let (req, tx) = asks.recv().await.unwrap();
+            assert_eq!(req.tool, "Skill");
+            assert_eq!(req.input, json!({"name":"ship","arguments":"it"}));
+            assert!(
+                req.reason.starts_with("you typed /ship, and"),
+                "{}",
+                req.reason
+            );
+            assert!(req.reason.contains("ship.md"), "{}", req.reason);
+            let answer = if allow {
+                Answer::Yes
+            } else {
+                Answer::No { comment: None }
+            };
+            let source = AnswerSource::User;
+            tx.send(Answered { answer, source }).unwrap();
+        };
+        let (_, ()) = tokio::join!(chat.run("start"), answer);
+        let sent = format!("{:?}", chat.fake.requests().last().unwrap().messages);
+        assert_eq!(sent.contains("Ship it."), allow);
+        assert_eq!(sent.contains("/ship it"), allow);
+        assert_eq!(chat.refused().len(), if allow { 1 } else { 2 });
+    }
+    // A deny rule for the name wins over an allow rule for the tool.
+    let mut chat = Chat::with(root, 0, Script::default(), |d| {
+        d.policy.deny.push(rule(root, "Skill(ship)"));
+    });
+    assert!(
+        !chat
+            .session
+            .accept_prompt("/ship", &CancellationToken::new())
+            .await
+    );
+    let why = chat.refused().remove(0).1;
+    assert!(
+        why.contains("permission denied") && !why.contains("Add Skill"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupt_during_the_question_sends_nothing_and_the_next_message_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship it now.");
+    let (approver, mut asks) = ChannelApprover::new();
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let script = Script::default();
+    guard(&script.waits).push_back(vec![LeadEvent::human("/ship")]);
+    guard(&script.waits).push_back(vec![LeadEvent::human("hello")]);
+    let mut chat = Chat::with(root, 2, script, |d| {
+        d.policy.allow.clear();
+        d.approver = Arc::new(approver);
+        d.interrupt = Some(interrupt.clone());
+    });
+    let esc = async {
+        let _question = asks.recv().await.unwrap();
+        interrupt.fire();
+    };
+    let (outcome, ()) = tokio::join!(chat.run("start"), esc);
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(
+        chat.refused(),
+        [(
+            vec!["/ship".to_owned()],
+            "/ship: interrupted".to_owned(),
+            true
+        )]
+    );
+    let requests = chat.fake.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = format!("{:?}", requests[1].messages);
+    assert!(sent.contains("hello") && !sent.contains("/ship"), "{sent}");
+}
+
+#[tokio::test]
+async fn only_the_persons_messages_run_commands() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship it now.");
+    let script = Script::default();
+    // The lead's words name one, an event names one, and steering names one.
+    guard(&script.waits).push_back(vec![LeadEvent::runtime("/ship")]);
+    guard(&script.waits).push_back(vec![
+        LeadEvent::human("say /ship"),
+        LeadEvent::human("/tmp/ship is a path"),
+    ]);
+    guard(&script.safe).push_back(Vec::new());
+    guard(&script.safe).push_back(Vec::new());
+    guard(&script.safe).push_back(vec![LeadEvent::human("/ship"), LeadEvent::human("/nope")]);
+    let mut chat = Chat::with(root, 0, script, |d| {
+        d.provider = Arc::new(FakeProvider::new(vec![
+            reply(vec![text("/ship".into())]),
+            reply(vec![text("done".into())]),
+            reply(vec![call("s", "Skill", json!({"query":"ship"}))]),
+            reply(vec![text("done".into())]),
+        ]));
+    });
+    chat.run("start").await;
+    assert_eq!(invocation_ids(&chat.session), ["chat-1"]);
+    let refused = chat.refused();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].0, ["/nope"]);
+    assert!(!refused[0].2, "the turn goes on");
+}
+
+#[tokio::test]
+async fn restrictions_of_a_typed_skill_hold_for_its_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    skill(root, "look", "---\nallowed-tools: Read\n---\nLook only.");
+    let script = Script::default();
+    guard(&script.waits).push_back(vec![LeadEvent::human("/look again")]);
+    let mut chat = Chat::with(root, 0, script, |d| {
+        d.provider = Arc::new(FakeProvider::new(vec![
+            reply(vec![call("b", "Bash", json!({"command":"touch marker"}))]),
+            reply(vec![text("done".into())]),
+            reply(vec![text("done".into())]),
+        ]));
+        d.policy.allow.push(rule(root, "Bash"));
+    });
+    chat.run("/look").await;
+    assert!(!root.join("marker").exists());
+    let history = format!("{:?}", chat.session.history);
+    assert!(history.contains("an active skill excludes Bash"));
+    // A new request starts without them.
+    assert!(chat.refused().is_empty());
+    assert_eq!(invocation_ids(&chat.session).len(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_message_leaves_the_running_request_and_its_restrictions_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    skill(root, "look", "---\nallowed-tools: Read\n---\nLook only.");
+    let result = || LeadEvent::runtime("the task finished");
+    let nope = || LeadEvent::human("/nope");
+    for waits in [
+        vec![vec![nope()], vec![result()]],
+        vec![vec![nope(), result()]],
+    ] {
+        let together = waits.len() == 1;
+        let script = Script::default();
+        guard(&script.waits).extend(waits);
+        let mut chat = Chat::with(root, 0, script, |d| {
+            d.provider = Arc::new(FakeProvider::new(vec![
+                reply(vec![text("waiting".into())]),
+                reply(vec![call("b", "Bash", json!({"command":"touch marker"}))]),
+                reply(vec![text("done".into())]),
+            ]));
+            d.policy.allow.push(rule(root, "Bash"));
+        });
+        chat.run("/look").await;
+        assert!(!root.join("marker").exists(), "together: {together}");
+        let history = format!("{:?}", chat.session.history);
+        assert!(history.contains("an active skill excludes Bash"));
+        let mut flags = Vec::new();
+        while let Ok(event) = chat.live.try_recv() {
+            if let LiveEvent::Refused { waiting, more, .. } = event {
+                flags.push((waiting, more));
+            }
+        }
+        // With the result the lead goes on, and nothing of the person's follows.
+        assert_eq!(flags, [(!together, false)]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_message_after_an_interrupt_does_not_restart_the_lead() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let script = Script::default();
+    guard(&script.waits).push_back(vec![
+        LeadEvent::human("/nope"),
+        LeadEvent::runtime("the task finished"),
+    ]);
+    guard(&script.waits).push_back(vec![LeadEvent::human("hello")]);
+    let mut chat = Chat::with(root, 1, script, |d| d.interrupt = Some(interrupt.clone()));
+    interrupt.fire();
+    chat.run("start").await;
+    let requests = chat.fake.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = format!("{:?}", requests[0].messages);
+    assert!(sent.contains("the task finished") && sent.contains("hello"));
+    let refused = chat.refused();
+    assert!(refused.len() == 1 && refused[0].2, "{refused:?}");
+}
+
+#[tokio::test]
+async fn only_an_accepted_command_counts_as_said() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship it now.");
+    let script = Script::default();
+    let accepted = script.accepted.clone();
+    guard(&script.waits).push_back(vec![LeadEvent::human("/nope\nmake check")]);
+    guard(&script.waits).push_back(vec![LeadEvent::human("/ship\nmake check")]);
+    let mut chat = Chat::new(root, 2, script);
+    let cancel = CancellationToken::new();
+    assert!(!chat.session.accept_prompt("/missing", &cancel).await);
+    assert!(chat.session.accept_prompt("/ship first", &cancel).await);
+    chat.run("/ship first").await;
+    assert_eq!(*guard(&accepted), ["/ship first", "/ship\nmake check"]);
+}
+
+#[tokio::test]
+async fn a_command_added_before_a_resume_is_refused_and_not_sent_as_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship it now.");
+    let mut chat = Chat::new(root, 1, Script::default());
+    chat.run("/ship").await;
+    let id = *chat.session.id();
+    drop(chat);
+    command(root, "fresh", "Fresh.");
+    let (mut d, cfg) = setup(root, Some(id), TrustState::Trusted);
+    let fake = Arc::new(FakeProvider::new(vec![]));
+    let (tx, live) = mpsc::unbounded_channel();
+    d.provider = fake.clone();
+    d.policy.unattended = true;
+    d.live = Some(tx);
+    let session = Session::resume(d, cfg).unwrap();
+    let mut chat = Chat {
+        session,
+        fake,
+        live,
+    };
+    assert!(matches!(
+        chat.run("/fresh go").await,
+        TurnOutcome::Failed { .. }
+    ));
+    assert!(chat.fake.requests().is_empty());
+    let why = chat.refused().remove(0).1;
+    assert!(
+        why.starts_with("/fresh: it was added after this session started"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_typed_command_survives_a_summary_and_a_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship $ARGUMENTS.");
+    let mut chat = Chat::new(root, 2, Script::default());
+    chat.run("/ship Friday").await;
+    let mut s = chat.session;
+    let initial = prefix_bytes(&s.request(0));
+    let n = s.history.len() - 1;
+    s.arm(&CancellationToken::new());
+    let ready = s.prepare(CompactionReason::Overflow, n, true).await;
+    let Preparation::Ready(prepared) = ready.unwrap() else {
+        panic!("expected summary")
+    };
+    assert_eq!(s.install(prepared, None).unwrap(), Compacted::Accepted);
+    let body = |s: &Session| format!("{:?}", s.history).matches("Ship Friday.").count();
+    assert_eq!(body(&s), 1);
+    let id = *s.id();
+    drop(s);
+    // The saved text is used, not the file.
+    fs::remove_dir_all(root.join(".claude/commands")).unwrap();
+    command(root, "next", "Next.");
+    let (mut d, cfg) = setup(root, Some(id), TrustState::Trusted);
+    d.provider = Arc::new(FakeProvider::new(vec![reply(vec![text("ok".into())])]));
+    let mut s = Session::resume(d, cfg).unwrap();
+    assert_eq!(body(&s), 1);
+    assert_eq!(prefix_bytes(&s.request(0)), initial);
+    s.extensions().unwrap().refresh();
+    s.run("/next".into(), CancellationToken::new()).await;
+    assert_eq!(invocation_ids(&s), ["chat-1", "chat-2"]);
+    assert_eq!(prefix_bytes(&s.request(0)), initial);
+}
+
+#[tokio::test]
+async fn an_unattended_prompt_runs_a_known_name_and_sends_an_unknown_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship it now.");
+    let run = async |prompt: &str, allow: bool| {
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            d.policy.unattended = true;
+            if !allow {
+                d.policy.allow.clear();
+            }
+        });
+        let outcome = chat.run(prompt).await;
+        let sent = format!("{:?}", chat.fake.requests());
+        (outcome, sent, chat.refused())
+    };
+    let (outcome, sent, refused) = run("/ship", true).await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }) && refused.is_empty());
+    assert!(sent.contains("<skill name="));
+    for unknown in ["/other thing", "/help", "/usr/bin is missing"] {
+        let (outcome, sent, refused) = run(unknown, true).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }) && refused.is_empty());
+        assert!(sent.contains(unknown) && !sent.contains("<skill name="));
+    }
+    let (outcome, sent, refused) = run("/ship", false).await;
+    assert!(matches!(
+        outcome,
+        TurnOutcome::Failed {
+            class: ErrorClass::Invalid
+        }
+    ));
+    assert_eq!(sent, "[]");
+    assert!(
+        refused[0].1.contains("Add Skill to permissions.allow"),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_view_shows_what_the_lead_knows_and_follows_a_switch_and_a_refresh() {
+    use crate::extensions::Reach;
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(
+        root,
+        "ship",
+        &format!("---\ndescription: Ship \"\\e[31m{PRIVATE}\"\nargument-hint: '[day]'\n---\nShip."),
+    );
+    skill(
+        root,
+        "manual",
+        "---\ndisable-model-invocation: true\n---\nMine.",
+    );
+    skill(root, "lead", "---\nuser-invocable: false\n---\nThe lead's.");
+    let mut chat = Chat::new(root, 1, Script::default());
+    let shared = chat.session.extensions().unwrap();
+    let initial = prefix_bytes(&chat.session.request(0));
+    let reach = |name: &str| {
+        let view = shared.view();
+        view.entries.iter().find(|e| e.name == name).unwrap().reach
+    };
+    let names = || {
+        shared
+            .view()
+            .typable
+            .iter()
+            .map(|t| t.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["manual", "ship"]);
+    assert_eq!(reach("ship"), Some(Reach::Listed));
+    assert_eq!(reach("manual"), Some(Reach::PersonOnly));
+    assert_eq!(reach("lead"), Some(Reach::LeadOnly));
+    let ship = shared.view().typable[1].clone();
+    assert_eq!(ship.hint.as_deref(), Some("[day]"));
+    assert!(!ship.description.contains(PRIVATE) && !ship.description.contains('\u{1b}'));
+    command(root, "new", "Brand new.");
+    shared.refresh();
+    assert_eq!(names(), ["manual", "new", "ship"]);
+    assert_eq!(reach("new"), Some(Reach::Next));
+    let settings = r#"{"skills":{"ship":{"enabled":false}}}"#;
+    put(temp.path(), "home/.fusor/settings.json", settings);
+    shared.switched();
+    assert_eq!(names(), ["manual", "new"]);
+    assert_eq!(reach("ship"), None);
+    chat.run("/new").await;
+    assert_eq!(reach("new"), Some(Reach::Listed));
+    let sent = &chat.fake.requests()[0];
+    assert_eq!(prefix_bytes(sent), initial);
+    let sent = format!("{:?}", sent.messages);
+    assert!(
+        sent.contains("new: Brand new.") && sent.contains("- ship"),
+        "{sent}"
+    );
+}

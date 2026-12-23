@@ -198,6 +198,9 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let popup = app.popup();
     let names: Vec<_> = popup.iter().map(|(name, _)| name.to_string()).collect();
     let packed = crate::status::pack(&names, usize::from(area.width));
+    let (more, count) = app.popup_extensions(usize::from(area.height));
+    // The built-in commands keep their rows, and the others share what is left.
+    let compact = packed.len() + usize::from(count > 0);
     let landing = app
         .landings
         .row()
@@ -229,8 +232,8 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         rows.len()
     } else if app.files.open() {
         app.files.paths.len().clamp(1, FILE_ROWS)
-    } else if !popup.is_empty() {
-        packed.len()
+    } else if compact > 0 {
+        compact
     } else {
         landing.len()
     };
@@ -240,9 +243,9 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     };
     // Optional rows must leave room for the unpacked list and its landing hint.
     let mut chat_rows = chat.len();
-    let menu = !popup.is_empty() || app.files.open();
+    let menu = compact > 0 || app.files.open();
     if menu {
-        chat_rows += landing.len() + popup.len().saturating_sub(packed.len());
+        chat_rows += landing.len() + (popup.len() + count).saturating_sub(compact);
     }
     // Keep the prompt and every control below it ahead of the task list.
     let (reserved, controls) = if lines.is_empty() && confirm.is_empty() {
@@ -326,7 +329,10 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     }
     // The commands that complete what is typed, nearest the editor.
     let cyan = Style::new().fg(Color::Cyan);
-    if popup.len() > popup_room {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let whole = popup.len() + count.min(2) <= popup_room;
+    let used = if whole { popup.len() } else { packed.len() };
+    if !whole {
         for row in packed {
             lines.push(Line::styled(row, cyan));
         }
@@ -334,9 +340,28 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         for (name, what) in popup {
             lines.push(Line::from(vec![
                 Span::styled(format!("{name:<13}"), cyan),
-                Span::styled(format!(" {what}"), Style::new().add_modifier(Modifier::DIM)),
+                Span::styled(format!(" {what}"), dim),
             ]));
         }
+    }
+    let room = popup_room.saturating_sub(used);
+    let shown = if count > room {
+        room.saturating_sub(1)
+    } else {
+        count
+    };
+    for t in more.iter().take(shown) {
+        let hint = t.hint.iter().map(|h| format!(" {h}")).collect::<String>();
+        let line = Line::from(vec![
+            Span::styled(format!("{:<13}", format!("/{}", t.name)), cyan),
+            Span::raw(hint),
+            Span::styled(format!(" {}", t.description), dim),
+        ]);
+        lines.push(crate::models::fit(line, usize::from(area.width)));
+    }
+    if count > shown && room > 0 {
+        let left = count - shown;
+        lines.push(Line::styled(format!("+{left} more, type to narrow"), dim));
     }
     if app.quit_dialog.is_none() && app.files.open() {
         let files = &app.files;

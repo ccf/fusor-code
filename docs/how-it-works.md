@@ -188,6 +188,10 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
   has no editing tools and every part of a command must pass the read-only checks.
   Those checks examine the command text. This build has no operating-system sandbox
   to enforce what an executable actually does.
+- **Your own skills and commands.** Type `/name` in a chat to run
+  [one of yours](setup.md#lead-skills), or let the lead use it. Both ask first unless a
+  rule allows it. The lead gets its text only when it is used. `/extensions` shows which
+  are on and turns them off or on for you.
 - **Where your code is sent.** A trusted repository can choose a different provider
   or OpenRouter vendor without asking. Check both models and who pays in the
   opening chat or on stderr in `-p`. `/status` shows where code goes, and `/model`

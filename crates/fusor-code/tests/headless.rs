@@ -46,6 +46,46 @@ fn p_without_land_flag_answers_a_question() {
 }
 
 #[test]
+fn p_runs_a_command_by_name_only_with_a_rule_and_sends_an_unknown_name() {
+    let run = |env: &Env, prompt: &str| {
+        let args = ["-p", prompt, "--trust", "--no-delegate"];
+        env.fusor().args(args).output().unwrap()
+    };
+    let env = Env::new();
+    let dir = env.repo_path().join(".claude/commands");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("ship.md"), "Ship notes.\nShip $0 today.").unwrap();
+    fs::write(dir.join("shell.md"), "Now: !`date`").unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+
+    let out = run(&env, "/ship it");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("fusor: not sent: /ship: permission denied"),
+        "{err}"
+    );
+    assert!(err.contains("Add Skill to permissions.allow"), "{err}");
+    assert!(env.requests().is_empty());
+
+    env.permissions(&["Skill"], &[]);
+    let out = run(&env, "/shell");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("not supported yet"), "{err}");
+    assert!(env.requests().is_empty());
+
+    for (prompt, expanded) in [("/ship it", true), ("/etc/hosts is wrong", false)] {
+        let out = run(&env, prompt);
+        assert!(out.status.success(), "{out:?}");
+        let sent = body(env.requests().last().unwrap()).to_string();
+        assert!(sent.contains(prompt), "{sent}");
+        assert_eq!(sent.contains("Ship it today."), expanded, "{sent}");
+    }
+    assert_eq!(env.requests().len(), 2);
+}
+
+#[test]
 fn p_no_delegate_warns_only_if_land_was_given_and_still_runs() {
     let warning = "fusor: --land has no effect with --no-delegate";
     for flags in [&[][..], &["--land", "in-place"], &["--land", "hold"]] {

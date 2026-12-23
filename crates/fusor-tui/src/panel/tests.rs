@@ -957,6 +957,7 @@ fn a_resume_marks_the_chat_busy_and_a_refusal_hands_the_text_back() {
         texts: vec!["use it".into()],
         reason: "it holds MY_TOKEN".into(),
         waiting: true,
+        more: false,
     });
     assert_eq!(a.editor.text(), "use it\na draft");
     assert!(a.notice.as_deref().is_some_and(|n| n.contains("MY_TOKEN")));
@@ -1382,6 +1383,7 @@ pub(crate) async fn delegating_with(
         banner: None,
         fresh_screen: false,
         first_run: Default::default(),
+        switch_extension: Arc::new(|_, _| Ok(())),
     };
     (l, sup)
 }

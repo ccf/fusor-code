@@ -5,19 +5,19 @@ use fusor_policy::{PermissionMode, parse_rule};
 use serde_json::json;
 use std::fs;
 
-const PRIVATE: &str = "fixture-very-private-1234";
+pub(super) const PRIVATE: &str = "fixture-very-private-1234";
 
-fn put(root: &Path, path: &str, text: &str) {
+pub(super) fn put(root: &Path, path: &str, text: &str) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
 
-fn skill(root: &Path, name: &str, text: &str) {
+pub(super) fn skill(root: &Path, name: &str, text: &str) {
     put(root, &format!(".claude/skills/{name}/SKILL.md"), text);
 }
 
-fn rule(root: &Path, text: &str) -> fusor_policy::Rule {
+pub(super) fn rule(root: &Path, text: &str) -> fusor_policy::Rule {
     parse_rule(
         text,
         RuleOrigin {
@@ -28,7 +28,11 @@ fn rule(root: &Path, text: &str) -> fusor_policy::Rule {
     .unwrap()
 }
 
-fn setup(root: &Path, resume: Option<SessionId>, trust: TrustState) -> (SessionDeps, LeadConfig) {
+pub(super) fn setup(
+    root: &Path,
+    resume: Option<SessionId>,
+    trust: TrustState,
+) -> (SessionDeps, LeadConfig) {
     setup_at(root, root, resume, trust)
 }
 
@@ -73,7 +77,7 @@ fn setup_at(
     (d, cfg)
 }
 
-fn call(id: &str, name: &str, input: Value) -> ContentBlock {
+pub(super) fn call(id: &str, name: &str, input: Value) -> ContentBlock {
     ContentBlock::ToolUse {
         id: id.into(),
         name: name.into(),
@@ -82,7 +86,7 @@ fn call(id: &str, name: &str, input: Value) -> ContentBlock {
     }
 }
 
-fn reply(content: Vec<ContentBlock>) -> Result<ScriptedTurn, ProviderError> {
+pub(super) fn reply(content: Vec<ContentBlock>) -> Result<ScriptedTurn, ProviderError> {
     let stop = if content
         .iter()
         .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
@@ -105,7 +109,7 @@ fn reply(content: Vec<ContentBlock>) -> Result<ScriptedTurn, ProviderError> {
     })
 }
 
-async fn invoke(s: &mut Session, id: &str, input: Value) -> ToolOutput {
+pub(super) async fn invoke(s: &mut Session, id: &str, input: Value) -> ToolOutput {
     s.call_tool(id, "Skill", &input, &CancellationToken::new())
         .await
         .unwrap()
@@ -156,7 +160,7 @@ async fn on_demand_only_and_every_request_keeps_the_launch_prefix() {
             .content
             .contains("Newly installed")
     );
-    s.refresh_skills();
+    s.extensions().unwrap().refresh();
     assert!(matches!(
         s.run("start".into(), CancellationToken::new()).await,
         TurnOutcome::Completed { .. }
@@ -658,7 +662,7 @@ async fn a_refresh_requested_during_a_turn_appends_only_changed_rows() {
     ]));
     d.provider = provider.clone();
     let mut s = Session::new(d, cfg).unwrap();
-    let refresh = s.skill_refresh().unwrap();
+    let extensions = s.extensions().unwrap();
     let drive = async {
         let before = provider.wait_for(0).await;
         skill(
@@ -666,7 +670,7 @@ async fn a_refresh_requested_during_a_turn_appends_only_changed_rows() {
             "extra",
             "---\ndescription: Just installed.\n---\nWait for use.",
         );
-        refresh();
+        extensions.refresh();
         provider.release();
         let after = provider.wait_for(1).await;
         assert_eq!(prefix_bytes(&before), prefix_bytes(&after));
@@ -860,7 +864,7 @@ async fn resume_refuses_support_from_a_retargeted_skill_with_the_same_header() {
         out.is_error && !out.content.contains("replacement"),
         "{out:?}"
     );
-    s.refresh_skills();
+    s.extensions().unwrap().refresh();
     assert!(invoke(&mut s, "refreshed", page.clone()).await.is_error);
     assert!(
         !invoke(&mut s, "next", json!({"name":"demo"}))
@@ -934,7 +938,7 @@ async fn supporting_files_follow_the_invoked_definition_through_discovery_and_re
             .contains("different asset")
     );
     fs::remove_file(root.join("pkg/.claude/skills/demo/SKILL.md")).unwrap();
-    s.refresh_skills();
+    s.extensions().unwrap().refresh();
     assert!(invoke(&mut s, "gone", page).await.is_error);
 }
 
@@ -976,7 +980,7 @@ async fn repeated_provider_call_ids_have_distinct_recallable_invocations_across_
     }
 }
 
-fn invocation_ids(s: &Session) -> Vec<String> {
+pub(super) fn invocation_ids(s: &Session) -> Vec<String> {
     s.store
         .read_log(s.id())
         .unwrap()

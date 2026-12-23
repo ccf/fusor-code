@@ -14,6 +14,7 @@ mod cursor;
 mod diff;
 mod editor;
 mod effort;
+mod extensions;
 mod highlight;
 mod landings;
 mod markdown;
@@ -39,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use fusor_agent::extensions::typed_command;
 use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnInterrupt, TurnOutcome,
@@ -75,6 +77,7 @@ use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, row_lines};
 pub use crate::resume::Resumed;
 pub use crate::scout::QueryProgress;
 use crate::status::Status;
+pub use extensions::SwitchExtension;
 
 /// The approval requests the session sends, each with its answer's sender.
 pub type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>;
@@ -329,6 +332,8 @@ pub struct TuiLaunch {
     /// Start on a clear screen, at the top: set for the first chat of this process.
     pub fresh_screen: bool,
     pub first_run: FirstRun,
+    /// Saves the person's switch of a skill or command.
+    pub switch_extension: SwitchExtension,
 }
 
 /// What launch's settings give a sidekick beside a lead.
@@ -852,9 +857,11 @@ impl<B: Backend + Clone> Chat<B> {
             banner,
             fresh_screen: _,
             first_run,
+            switch_extension,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
+        let said = tx.clone();
         let delegating = sup.is_some();
         let lead_id = deps.session.as_ref().map(|s| *s.id());
         let mut watcher = sup
@@ -1043,10 +1050,21 @@ impl<B: Backend + Clone> Chat<B> {
             compact_at,
             auto_compact,
             trust: first_run.trust,
+            extensions: session.extensions(),
+            switch_extension,
         });
         let c = cancel.clone();
         let session = tokio::spawn(async move {
-            let first = inbox.first_message(&c).await?;
+            let mut first = inbox.first_message(&c).await?;
+            let mut refused = false;
+            while !session.accept_prompt(&first, &c).await {
+                refused = true;
+                first = inbox.next_first(&c).await?;
+            }
+            // The chat has shown any other first message.
+            if refused || typed_command(&first).is_some() {
+                let _ = said.send(LiveEvent::HumanSent(vec![first.clone()]));
+            }
             Some(session.run(first, c).await)
         });
         let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
@@ -1386,7 +1404,7 @@ impl<B: Backend + Clone> Chat<B> {
         {
             // The picker is not left open over an area that was never made for it. The
             // area is as it was, so this draw goes on in it and shows why the picker closed.
-            if self.app.picker.is_none() && self.app.menu.is_none() {
+            if !self.app.list_open() {
                 return Err(io(e));
             }
             self.app.close_overlay();

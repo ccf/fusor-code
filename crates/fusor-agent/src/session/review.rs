@@ -131,6 +131,7 @@ impl Session {
                     }
                 } => events,
             };
+            let events = self.run_typed_events(events, None).await?;
             progress = !events.is_empty();
             self.queue_events(events);
         }
@@ -156,6 +157,7 @@ impl Session {
             && let Some(inbox) = &self.inbox
         {
             let events = inbox.finish_answer().await;
+            let events = self.run_typed_events(events, None).await?;
             check = !events.is_empty();
             self.queue_events(events);
         }

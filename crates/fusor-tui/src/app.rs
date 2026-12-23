@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fusor_agent::extensions::{Typable, typed_command};
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
@@ -93,6 +94,8 @@ pub struct App {
     pub warning: Option<models::Warning>,
     /// The places `/model save` can write to.
     pub menu: Option<models::Menu>,
+    /// The `/extensions` screen.
+    pub(crate) extensions: Option<crate::extensions::Screen>,
     /// The key that opened or closed the picker or warning: its repeat within [`PAUSE`]
     /// does nothing. A held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
     /// the quit, and a doubled Enter neither chooses the row the picker opens on nor sends
@@ -180,6 +183,7 @@ impl App {
             picker: None,
             warning: None,
             menu: None,
+            extensions: None,
             closed_by: None,
             rows: u16::MAX,
             cleared: false,
@@ -210,7 +214,12 @@ impl App {
     }
 
     fn has_overlay(&self) -> bool {
-        self.picker.is_some() || self.warning.is_some() || self.menu.is_some()
+        self.list_open() || self.warning.is_some()
+    }
+
+    /// A screen with a list, which needs its own rows.
+    pub fn list_open(&self) -> bool {
+        self.picker.is_some() || self.menu.is_some() || self.extensions.is_some()
     }
 
     pub fn overlay_rows(&self) -> Option<u16> {
@@ -219,6 +228,8 @@ impl App {
             None
         } else if let Some(menu) = &self.menu {
             Some(menu.rows_wanted())
+        } else if let Some(screen) = &self.extensions {
+            Some(screen.rows_wanted())
         } else if self.picker.is_some() {
             Some(models::PICKER_CAP)
         } else {
@@ -230,6 +241,7 @@ impl App {
         self.warning = None;
         self.picker = None;
         self.menu = None;
+        self.extensions = None;
     }
 
     /// Whether the warning's answer keys still wait: Enter or `c` answers it only when no
@@ -280,6 +292,9 @@ impl App {
         } else if self.menu.is_some() {
             self.close_overlay();
             self.note_menu_floor(commands::SAVE_ELSEWHERE);
+        } else if self.extensions.is_some() {
+            self.close_overlay();
+            self.note_menu_floor(crate::extensions::ELSEWHERE);
         }
     }
 
@@ -502,7 +517,9 @@ impl App {
             self.notice = Some("the session has ended".into());
             return false;
         }
-        if !std::mem::replace(&mut self.started, true) {
+        // One that names a skill or command can still be refused. The session says when it
+        // is sent.
+        if !std::mem::replace(&mut self.started, true) && typed_command(&text).is_none() {
             self.transcript.user(&text);
         }
         self.busy = true;
@@ -984,13 +1001,27 @@ impl App {
                 texts,
                 reason,
                 waiting,
+                more,
             } => {
                 self.files.close();
                 self.editor.prepend_messages(&texts);
-                self.notice = Some(format!("not sent: {reason}"));
-                if waiting {
+                let why = format!("not sent: {reason}");
+                if self.plan_prompt.lead_paused().is_some() {
+                    // The plan stop takes the notice back.
+                    self.transcript.aside_note(&why);
+                }
+                self.notice = Some(why);
+                if !more {
+                    // No message follows to end the resume they were taken for.
                     self.steer.resumed();
+                }
+                if waiting {
+                    self.interrupting = false;
+                    self.interrupt.clear();
                     self.busy = self.steer.will_resume();
+                    if let Some(text) = self.send_after.take() {
+                        self.send(text);
+                    }
                 }
             }
             LiveEvent::ModelSwitched { from, to, undone } => {
@@ -1143,15 +1174,24 @@ impl App {
         if text.starts_with('/') {
             // A command, never a message: it goes into the history, so Up recalls it.
             let text = text.to_owned();
-            self.history.push(&text, &mut self.editor);
-            commands::run(self, &text);
-            return None;
+            if !commands::runs_extension(self, &text) {
+                self.history.push(&text, &mut self.editor);
+                commands::run(self, &text);
+                return None;
+            }
+            // The session runs it. Without the spaces before it, as with any command.
+            let typed = self.editor.message().trim_start().to_owned();
+            return self.sendable(typed);
         }
+        let text = self.editor.message().to_owned();
+        self.sendable(text)
+    }
+
+    fn sendable(&mut self, text: String) -> Option<String> {
         if self.quitting || self.ending {
             self.notice = Some("not sent: the session is ending".into());
             return None;
         }
-        let text = self.editor.message().to_owned();
         if let Some(scanner) = &self.scanner
             && let Err(e) = check_input(scanner, &text)
         {
@@ -1192,6 +1232,12 @@ impl App {
         }
     }
 
+    /// A message queued for the lead, as one sent while it works is.
+    #[cfg(test)]
+    pub(crate) fn steer_for_test(&self, text: &str) {
+        self.steer.push(text.to_owned());
+    }
+
     /// As if the person had not pressed a key for [`PAUSE`].
     #[cfg(test)]
     pub(crate) fn pause(&mut self) {
@@ -1222,6 +1268,15 @@ impl App {
             return Vec::new();
         }
         commands::popup(self)
+    }
+
+    /// The skills and commands the popup offers after those: the first `most` and the count
+    /// of all.
+    pub(crate) fn popup_extensions(&self, most: usize) -> (Vec<Typable>, usize) {
+        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.overlay_open() {
+            return (Vec::new(), 0);
+        }
+        commands::popup_extensions(self, most)
     }
 
     /// Whether y and Esc answer a task on the current prompt.

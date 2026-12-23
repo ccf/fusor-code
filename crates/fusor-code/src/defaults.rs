@@ -60,15 +60,40 @@ pub(crate) fn write_unset(fusor_dir: &Path, choices: &Personal<'_>) -> Result<()
     write(fusor_dir, choices, true)
 }
 
-/// The one writer of the file.
-fn write(fusor_dir: &Path, choices: &Personal<'_>, unset: bool) -> Result<(), NotSaved> {
-    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+fn claude_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
-        });
-    SettingsLock::acquire(fusor_dir)?.update_settings(&claude_dir, |doc, file| {
+        })
+}
+
+/// Turn a skill or command on or off for this person, by name, in the file as it stands.
+pub(crate) fn switch_extension(fusor_dir: &Path, name: &str, on: bool) -> Result<(), String> {
+    let saved = SettingsLock::acquire(fusor_dir).and_then(|lock| {
+        lock.update_settings(&claude_dir(), |doc, file| {
+            let bad = || NotSaved::KeyNotAnObject(file.to_owned(), "skills");
+            let skills = doc.entry("skills").or_insert_with(|| json!({}));
+            let skills = skills.as_object_mut().ok_or_else(bad)?;
+            let entry = skills.entry(name).or_insert_with(|| json!({}));
+            let entry = entry.as_object_mut().ok_or_else(bad)?;
+            entry.insert("enabled".into(), json!(on));
+            Ok(())
+        })
+    });
+    saved.map_err(|e| match e {
+        NotSaved::NotAnObject(file) => format!("{} is not a JSON object", file.display()),
+        NotSaved::KeyNotAnObject(file, key) | NotSaved::Taken(file, key) => {
+            format!("{key} in {} is not as Fusor writes it", file.display())
+        }
+        NotSaved::Io(file, e) => format!("{}: {e}", file.display()),
+    })
+}
+
+/// The one writer of the file.
+fn write(fusor_dir: &Path, choices: &Personal<'_>, unset: bool) -> Result<(), NotSaved> {
+    SettingsLock::acquire(fusor_dir)?.update_settings(&claude_dir(), |doc, file| {
         // None of these names a model, so the screen has shown a role that holds one as not
         // chosen.
         let open = |old: &Value| {
@@ -632,7 +657,7 @@ fn save_picks(dir: &Path, path: &str, picks: &FirstPicks) -> Result<String, Stri
 pub(crate) mod tests {
     use fusor_protocol::{Effort, ModelRef, ProviderId};
     use fusor_provider::pairing::default_pairing;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -646,6 +671,30 @@ pub(crate) mod tests {
             ..Personal::default()
         };
         write_personal(dir, &pair)
+    }
+
+    #[test]
+    fn a_switch_changes_only_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let read = || -> Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+        super::switch_extension(dir.path(), "review:links", false).unwrap();
+        assert_eq!(read(), json!({"skills":{"review:links":{"enabled":false}}}));
+        fs::write(
+            &file,
+            r#"{"lead":{"model":"x"},"skills":{"a":{"note":1,"enabled":false}}}"#,
+        )
+        .unwrap();
+        super::switch_extension(dir.path(), "a", true).unwrap();
+        assert_eq!(
+            read(),
+            json!({"lead":{"model":"x"},"skills":{"a":{"note":1,"enabled":true}}})
+        );
+        for text in [r#"{"skills":[]}"#, r#"{"skills":{"a":false}}"#, "[]"] {
+            fs::write(&file, text).unwrap();
+            assert!(super::switch_extension(dir.path(), "a", false).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
     }
 
     #[test]
@@ -1006,7 +1055,6 @@ pub(crate) mod tests {
     use fusor_provider::pricing::PriceTable;
     use fusor_tui::ask::{Answer, Ask, Question, Step};
     use fusor_tui::{FirstAnswer, FirstModels, FirstScreen};
-    use serde_json::json;
 
     use crate::headless::{CriticArgs, key_var};
     use crate::held::Held;

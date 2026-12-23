@@ -2,6 +2,7 @@
 //! Both the operation and the selected file must pass the live policy before use.
 
 use super::*;
+use crate::extensions::{Extensions, safe, typed_command};
 use crate::skill_index::{SkillIndex, SkillRows, insert_listing};
 use crate::{skill_template, tag_escaped};
 use fusor_config::skills::{Skill, SkillCatalog, SkillPin};
@@ -47,7 +48,18 @@ pub(super) struct Resolved {
     name: Option<String>,
     path: Option<PathBuf>,
     target: Option<PathBuf>,
-    support: Option<Skill>,
+    /// The definition to run, or whose file to read.
+    skill: Option<Skill>,
+}
+
+/// What became of a message the person typed.
+pub(super) enum Typed {
+    /// An ordinary message.
+    Message,
+    /// It named a skill or command, whose expansion goes after the message.
+    Ran(SkillPlacement, String),
+    /// Nothing is sent, with the reason for the person.
+    Refused(String),
 }
 
 /// A call enters assistant history before dispatch. Redact literal arguments there
@@ -133,7 +145,7 @@ pub(super) fn restore(
 }
 
 #[derive(Default)]
-struct Limits {
+pub(super) struct Limits {
     allow: Option<BTreeSet<String>>,
     deny: BTreeSet<String>,
 }
@@ -156,26 +168,12 @@ impl Limits {
 }
 
 pub(super) struct LeadSkills {
-    catalog: SkillCatalog,
+    pub(super) shared: Extensions,
     pub(super) index: SkillIndex,
     rows: SkillRows,
     dirty: bool,
-    refresh: Arc<AtomicBool>,
     limits: Limits,
     nonces: Arc<Nonces>,
-}
-
-/// A name must remain addressable exactly as listed. Withhold names and security
-/// metadata that cannot be recorded unchanged.
-fn safe(skill: &Skill, scanner: &Scanner) -> bool {
-    scanner.scan(&skill.name).is_empty()
-        && scanner.scan(&skill.source.to_string_lossy()).is_empty()
-        && skill
-            .allowed_tools
-            .iter()
-            .flatten()
-            .chain(&skill.disallowed_tools)
-            .all(|s| scanner.scan(s).is_empty())
 }
 
 fn rows(catalog: &SkillCatalog, scanner: &Scanner) -> SkillRows {
@@ -189,7 +187,8 @@ fn rows(catalog: &SkillCatalog, scanner: &Scanner) -> SkillRows {
 impl LeadSkills {
     pub(super) fn new(
         catalog: SkillCatalog,
-        scanner: &Scanner,
+        fs: Arc<dyn ReadFs + Send + Sync>,
+        scanner: &Arc<Scanner>,
         window: Option<u64>,
         store: &SessionStore,
         nonces: Arc<Nonces>,
@@ -205,11 +204,10 @@ impl LeadSkills {
             }
         });
         Self {
-            catalog,
+            shared: Extensions::new(catalog, fs, scanner.clone()),
             index: SkillIndex::new(window, uses),
             rows,
             dirty: true,
-            refresh: Arc::default(),
             limits: Limits::default(),
             nonces,
         }
@@ -222,8 +220,20 @@ impl LeadSkills {
         }
     }
 
-    pub(super) fn clear_limits(&mut self) {
-        self.limits = Limits::default();
+    /// Say what the lead knows, from the listing it was sent and the changes since.
+    pub(super) fn publish<'a>(&self, blocks: impl Iterator<Item = &'a str>) {
+        self.shared.tell(|told| {
+            told.known = self.rows.keys().cloned().collect();
+            blocks.for_each(|block| told.read(block));
+        });
+    }
+
+    pub(super) fn take_limits(&mut self) -> Limits {
+        std::mem::take(&mut self.limits)
+    }
+
+    pub(super) fn put_limits(&mut self, limits: Limits) {
+        self.limits = limits;
     }
 }
 
@@ -260,12 +270,13 @@ impl Session {
         let Some(skills) = self.skills.as_mut().filter(|s| s.dirty) else {
             return Ok(None);
         };
+        let catalog = skills.shared.catalog();
         let keep = |path: &Path| {
             path.to_str()
                 .is_some_and(|s| self.scanner.scan(s).is_empty())
         };
         let snapshot = Snapshot {
-            trusted: skills.catalog.trusted(),
+            trusted: catalog.trusted(),
             uses: skills
                 .index
                 .uses()
@@ -273,8 +284,7 @@ impl Session {
                 .filter(|(name, _)| self.scanner.scan(name).is_empty())
                 .map(|(name, count)| (name.clone(), *count))
                 .collect(),
-            pins: skills
-                .catalog
+            pins: catalog
                 .pins()
                 .into_iter()
                 .filter(|(p, _)| keep(p))
@@ -283,21 +293,20 @@ impl Session {
                     (p, pin)
                 })
                 .collect(),
-            visited: skills
-                .catalog
+            visited: catalog
                 .visited()
                 .iter()
-                .filter(|p| p.as_path() != skills.catalog.paths().project_root && keep(p))
+                .filter(|p| p.as_path() != catalog.paths().project_root && keep(p))
                 .cloned()
                 .collect(),
-            touched: skills
-                .catalog
+            touched: catalog
                 .touched()
                 .iter()
                 .filter(|p| keep(p))
                 .cloned()
                 .collect(),
         };
+        drop(catalog);
         let bytes = serde_json::to_vec(&snapshot)
             .map_err(|_| StoreError::Corrupt("cannot serialize skill catalog".into()))?;
         let blob = self.store.put_blob(&self.lock, &bytes)?;
@@ -305,34 +314,25 @@ impl Session {
         Ok(Some(blob))
     }
 
-    /// A control for the person who owns a running lead. Repeated refresh
-    /// requests coalesce at the next boundary, after any pending results.
-    pub fn skill_refresh(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        let pending = self.skills.as_ref()?.refresh.clone();
-        Some(Arc::new(move || pending.store(true, Ordering::Release)))
+    /// The person's view of the skills and commands, `None` for a session without them.
+    pub fn extensions(&self) -> Option<Extensions> {
+        Some(self.skills.as_ref()?.shared.clone())
     }
 
-    pub(super) fn refresh_if_requested(&mut self) {
+    /// Tell the lead what a refresh or a switch changed, after any pending results.
+    pub(super) fn tell_changes(&mut self) {
         if self
             .skills
             .as_ref()
-            .is_some_and(|s| s.refresh.swap(false, Ordering::Acquire))
+            .is_some_and(|s| s.shared.take_changed())
         {
-            self.refresh_skills();
-        }
-    }
-
-    /// Explicit refresh belongs to the person. No model operation can request one.
-    pub fn refresh_skills(&mut self) {
-        if let Some(skills) = &mut self.skills {
-            skills.catalog.refresh(self.fs.as_ref());
             self.update_skill_rows();
         }
     }
 
     pub(super) fn discover_skills(&mut self, path: &Path) {
         if let Some(skills) = &mut self.skills {
-            skills.catalog.touch(self.fs.as_ref(), path);
+            skills.shared.catalog().touch(self.fs.as_ref(), path);
             self.update_skill_rows();
         }
     }
@@ -342,9 +342,10 @@ impl Session {
             return;
         };
         skills.dirty = true;
-        let next = rows(&skills.catalog, &self.scanner);
+        let next = rows(&skills.shared.catalog(), &self.scanner);
         let changes = skills.index.changes(&skills.rows, &next);
         skills.rows = next;
+        skills.publish(changes.as_deref().into_iter());
         if let Some(body) = changes {
             self.queue_skill(SkillPlacement::Changes, body);
         }
@@ -387,23 +388,25 @@ impl Session {
         catalog.get(name)
     }
 
-    pub(super) fn resolve_skill(&self, input: &Value) -> Result<Resolved, String> {
+    /// `typed` is the person's own use of a name, which reaches entries the lead cannot.
+    pub(super) fn resolve_skill(&self, input: &Value, typed: bool) -> Result<Resolved, String> {
         let skills = self.skills.as_ref().ok_or("skills unavailable")?;
         let operation = Operation::parse(input)?;
         let fs = self.fs.as_ref();
-        let catalog = &skills.catalog;
-        let mut support = None;
+        let catalog = &*skills.shared.catalog();
+        let mut found = None;
         let (name, path) = match &operation {
             Operation::Search { .. } => (None, None),
             Operation::Invoke { name, .. } | Operation::Support { name, .. } => {
                 let skill = match &operation {
                     Operation::Support { .. } => self.supporting_skill(catalog, name),
+                    _ if typed => catalog.typed(name).transpose()?,
                     _ => catalog.get(name),
                 }
                 .filter(|s| safe(s, &self.scanner) && !catalog.disabled(fs, name))
                 .ok_or("unknown or unavailable skill")?;
+                found = Some(skill.clone());
                 let path = if let Operation::Support { file, .. } = &operation {
-                    support = Some(skill.clone());
                     skill.support_path(fs, Path::new(file))?
                 } else {
                     skill.source.clone()
@@ -432,7 +435,7 @@ impl Session {
             _ => None,
         };
         Ok(Resolved {
-            support,
+            skill: found,
             target,
             operation,
             name,
@@ -440,14 +443,25 @@ impl Session {
         })
     }
 
+    /// The same for the lead's call and the person's own use of a name.
     pub(super) fn skill_decision(
         &self,
         call: &Resolved,
         policy: &Policy,
         cwd: &Path,
         input: &Value,
-        decision: Decision,
     ) -> Decision {
+        let decision = self.restrict_skill(
+            "Skill",
+            evaluate(
+                policy,
+                &ToolCall {
+                    tool: "Skill",
+                    input,
+                    cwd,
+                },
+            ),
+        );
         let (Some(name), Some(path)) = (&call.name, &call.path) else {
             return decision;
         };
@@ -507,8 +521,9 @@ impl Session {
         let Some(skills) = &mut self.skills else {
             return Ok(ToolOutput::error("skills unavailable"));
         };
-        let catalog = &skills.catalog;
         let fs = self.fs.as_ref();
+        let shared = skills.shared.clone();
+        let catalog = shared.catalog();
         // The person may have disabled the entry while an approval was pending.
         if call
             .name
@@ -549,7 +564,7 @@ impl Session {
                 Ok(ToolOutput::ok(body))
             }
             Operation::Support { file, .. } => {
-                let Some(skill) = call.support else {
+                let Some(skill) = call.skill else {
                     return Ok(ToolOutput::error("skill unavailable"));
                 };
                 let Ok(path) = skill.support_path(fs, Path::new(&file)) else {
@@ -583,50 +598,254 @@ impl Session {
                 })
             }
             Operation::Invoke { name, arguments } => {
-                let Some(skill) = catalog.get(&name) else {
+                let Some(skill) = call.skill else {
                     return Ok(ToolOutput::error("skill unavailable"));
                 };
-                let source = skill.source.to_string_lossy().into_owned();
-                let Some(dir) = skill.source.parent() else {
-                    return Ok(ToolOutput::error("missing skill directory"));
-                };
-                let expanded = skill.body(fs).and_then(|body| {
-                    skill_template::expand(
-                        &body,
-                        &arguments,
-                        &skill.arguments,
-                        dir,
-                        &self.lock.id().to_string(),
-                        &catalog.paths().project_root,
-                    )
-                });
-                let expanded = match expanded {
-                    Ok(text) => text,
-                    Err(why) => return Ok(ToolOutput::error(why)),
-                };
+                drop(catalog);
                 // Provider call ids can repeat. Log sequence numbers are unique
                 // across all turns of the session, including after a restart.
-                let id = format!("skill-{call_seq}");
-                let placement = SkillPlacement::Invocation {
-                    id: id.clone(),
-                    name: name.clone(),
-                    source,
-                    version: skill.version.clone(),
-                    allowed_tools: skill.allowed_tools.clone(),
-                    disallowed_tools: skill.disallowed_tools.clone(),
+                match self.expand_skill(&skill, &arguments, format!("skill-{call_seq}"))? {
+                    Ok((placement, body)) => {
+                        self.queue_skill(placement, body);
+                        Ok(ToolOutput::ok(name))
+                    }
+                    Err(why) => Ok(ToolOutput::error(why)),
+                }
+            }
+        }
+    }
+
+    fn expansion(&self, skill: &Skill, arguments: &str) -> Result<String, String> {
+        let skills = self.skills.as_ref().ok_or("skills unavailable")?;
+        let dir = skill.source.parent().ok_or("missing skill directory")?;
+        let body = skill.body(self.fs.as_ref())?;
+        let project = skills.shared.catalog().paths().project_root.clone();
+        let session = self.lock.id().to_string();
+        skill_template::expand(&body, arguments, &skill.arguments, dir, &session, &project)
+    }
+
+    /// Read and expand a body that passed the policy, and put its restrictions in force.
+    fn expand_skill(
+        &mut self,
+        skill: &Skill,
+        arguments: &str,
+        id: String,
+    ) -> Result<Result<(SkillPlacement, String), String>, StoreError> {
+        let expanded = self.expansion(skill, arguments);
+        let Some(skills) = &mut self.skills else {
+            return Ok(Err("skills unavailable".into()));
+        };
+        let expanded = match expanded {
+            Ok(text) => text,
+            Err(why) => return Ok(Err(why)),
+        };
+        let placement = SkillPlacement::Invocation {
+            id: id.clone(),
+            name: skill.name.clone(),
+            source: skill.source.to_string_lossy().into_owned(),
+            version: skill.version.clone(),
+            allowed_tools: skill.allowed_tools.clone(),
+            disallowed_tools: skill.disallowed_tools.clone(),
+        };
+        skills
+            .limits
+            .add(skill.allowed_tools.as_deref(), &skill.disallowed_tools);
+        let body = self.redact(expanded, false)?;
+        let body = body.lines().map(tag_escaped).collect::<Vec<_>>().join("\n");
+        let instructions = format!(
+            "<skill name=\"{}\" invocation=\"{}\">\n{body}\n</skill>",
+            tag_escaped(&skill.name),
+            tag_escaped(&id)
+        );
+        Ok(Ok((placement, instructions)))
+    }
+
+    /// Run the skill or command that `text` names, when the person typed it. It passes the
+    /// same checks as the lead's own call and asks the same questions. Nothing of it enters
+    /// the history until the message itself does.
+    pub(super) async fn run_typed(&mut self, text: &str) -> Result<Typed, StoreError> {
+        let (Some((name, arguments)), Some(skills)) = (typed_command(text), &self.skills) else {
+            return Ok(Typed::Message);
+        };
+        let refused = |why: &str| Ok(Typed::Refused(format!("/{name}: {why}")));
+        // An unattended prompt can start with a slash and mean something else.
+        if skills.shared.catalog().typed(name).is_none() {
+            return if self.policy.unattended {
+                Ok(Typed::Message)
+            } else {
+                refused("nothing has that name")
+            };
+        }
+        let cancel = self.turn.clone();
+        if let Some(inbox) = self.inbox.clone() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return refused("interrupted"),
+                _ = inbox.before_call() => {}
+            }
+        }
+        let cwd = guard(&self.ctx.cwd).clone();
+        let policy = self.overlay.apply(&self.policy, self.task);
+        let input = json!({"name":name,"arguments":self.scanner.redact(arguments).text});
+        let call = match self.resolve_skill(&input, true) {
+            Ok(call) => call,
+            Err(why) => return refused(&self.scanner.redact(&why).text),
+        };
+        let mut decision = self.skill_decision(&call, &policy, &cwd, &input);
+        if let Decision::Ask { reason, .. } | Decision::Deny { reason } = &mut decision {
+            *reason = tag_escaped(&self.scanner.redact(reason).text);
+        }
+        match decision {
+            Decision::Allow => {}
+            Decision::Deny { reason } => {
+                let hint = if policy.unattended && reason.contains("no allow rule covers Skill") {
+                    ". Add Skill to permissions.allow in your settings to permit it"
+                } else {
+                    ""
                 };
-                skills
-                    .limits
-                    .add(skill.allowed_tools.as_deref(), &skill.disallowed_tools);
-                let body = self.redact(expanded, false)?;
-                let body = body.lines().map(tag_escaped).collect::<Vec<_>>().join("\n");
-                let instructions = format!(
-                    "<skill name=\"{}\" invocation=\"{}\">\n{body}\n</skill>",
-                    tag_escaped(&name),
-                    tag_escaped(&id)
-                );
-                self.queue_skill(placement, instructions);
-                Ok(ToolOutput::ok(name))
+                return refused(&format!("permission denied: {reason}{hint}"));
+            }
+            Decision::Ask { reason, class } => {
+                // Nobody should have to allow what cannot run anyway.
+                if let Some(Err(why)) = call.skill.as_ref().map(|s| self.expansion(s, arguments)) {
+                    return refused(&self.scanner.redact(&why).text);
+                }
+                let req = ApprovalRequest {
+                    tool: "Skill".into(),
+                    input,
+                    cwd,
+                    reason: format!("you typed /{name}, and {reason}"),
+                    asker: self.asker(),
+                    class,
+                };
+                let approver = self.approver.clone();
+                let answered = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return refused("interrupted"),
+                    a = approver.ask(req) => a,
+                };
+                if let Answer::No { .. } = answered.answer {
+                    return refused("you did not allow it");
+                }
+            }
+        }
+        let fs = self.fs.as_ref();
+        let (Some(skill), Some(target)) = (call.skill, call.target) else {
+            return refused("unavailable");
+        };
+        // The file or the switch can change while the question is open.
+        if fs.canonicalize(&skill.source).ok() != Some(target)
+            || (self.skills.as_ref()).is_none_or(|s| s.shared.catalog().disabled(fs, name))
+        {
+            return refused("it changed or was turned off meanwhile");
+        }
+        // Counted over the whole session, compacted and resumed parts included.
+        let id = format!("chat-{}", 1 + self.invocations());
+        let arguments = arguments.to_owned();
+        Ok(match self.expand_skill(&skill, &arguments, id)? {
+            Ok((placement, body)) => Typed::Ran(placement, body),
+            Err(why) => return refused(&self.scanner.redact(&why).text),
+        })
+    }
+
+    fn invocations(&self) -> usize {
+        let queued = self
+            .outbox_instructions
+            .iter()
+            .chain(self.pending_system.iter().map(|(_, p)| p))
+            .filter_map(|p| p.skill.as_ref())
+            .chain(self.typed.iter().map(|(p, _)| p));
+        self.skill_history
+            .placements()
+            .chain(queued)
+            .filter(|p| matches!(p, SkillPlacement::Invocation { .. }))
+            .count()
+    }
+
+    /// Run what the person's messages among `events` name, and take out those that cannot
+    /// run: they go back to the person with the reason. `pause`: what the session waits for,
+    /// and goes on waiting for with nothing left. After an interrupt only the person ends it.
+    pub(super) async fn run_typed_events(
+        &mut self,
+        events: Vec<LeadEvent>,
+        pause: Option<&Pause>,
+    ) -> Result<Vec<LeadEvent>, StoreError> {
+        let mut kept = Vec::new();
+        let mut refused = Vec::new();
+        for event in events {
+            let typed = if event.human {
+                self.run_typed(&event.text).await?
+            } else {
+                Typed::Message
+            };
+            if event.human
+                && !matches!(typed, Typed::Refused(_))
+                && typed_command(&event.text).is_some()
+                && let Some(inbox) = &self.inbox
+            {
+                inbox.accepted(&event.text);
+            }
+            match typed {
+                Typed::Message => kept.push(event),
+                Typed::Ran(placement, body) => {
+                    self.typed.push((placement, body));
+                    kept.push(event);
+                }
+                Typed::Refused(reason) => refused.push((event.text, reason)),
+            }
+        }
+        let more = kept.iter().any(|event| event.human);
+        let waiting = pause.is_some_and(|why| match why {
+            Pause::Interrupted => !more,
+            _ => kept.is_empty(),
+        });
+        let last = refused.len().saturating_sub(1);
+        for (i, (text, reason)) in refused.into_iter().enumerate() {
+            self.show(LiveEvent::Refused {
+                texts: vec![text],
+                reason,
+                waiting: waiting && i == last,
+                more,
+            });
+        }
+        Ok(kept)
+    }
+
+    /// The expansions follow the messages that asked for them, outside the person's words.
+    pub(super) fn queue_typed(&mut self) {
+        for (placement, body) in std::mem::take(&mut self.typed) {
+            self.queue_skill(placement, body);
+        }
+    }
+
+    /// Check the first prompt before [`Session::run`] sends it. `false` when it named
+    /// something that cannot run: the person is told why, and another prompt can follow.
+    pub async fn accept_prompt(&mut self, prompt: &str, cancel: &CancellationToken) -> bool {
+        self.arm(cancel);
+        self.accepted = self.check_prompt(prompt).await;
+        if let Some(i) = &self.interrupt {
+            i.disarm();
+            // An Esc that came after the prompt is for the run, which starts its own turn.
+            if self.accepted && self.turn.is_cancelled() && !cancel.is_cancelled() {
+                i.fire();
+            }
+        }
+        self.accepted
+    }
+
+    pub(super) async fn check_prompt(&mut self, prompt: &str) -> bool {
+        let events = vec![LeadEvent::human(prompt)];
+        match self.run_typed_events(events, Some(&Pause::EndTurn)).await {
+            Ok(kept) => !kept.is_empty(),
+            Err(e) => {
+                tracing::error!(error = %e, "writing the session log failed");
+                self.show(LiveEvent::Refused {
+                    texts: vec![prompt.to_owned()],
+                    reason: "the session log could not be written".into(),
+                    waiting: true,
+                    more: false,
+                });
+                false
             }
         }
     }

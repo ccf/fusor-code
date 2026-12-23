@@ -1356,6 +1356,16 @@ fn help_says_a_change_is_at_once_only_inside_its_destination() {
     assert!(!help.contains("inside its provider"), "{help}");
 }
 
+/// A skill cannot take a built-in command's name, so the built-in one always wins.
+#[test]
+fn every_built_in_name_is_reserved() {
+    for (name, _) in super::COMMANDS {
+        let name = &name[1..];
+        assert!(fusor_agent::extensions::RESERVED.contains(&name), "{name}");
+    }
+    assert!(fusor_agent::extensions::RESERVED.contains(&"exit"));
+}
+
 #[test]
 fn slash_popup_completes_a_prefix() {
     let (mut a, _rx) = app(Status::default());
@@ -1412,6 +1422,10 @@ async fn key_help_and_completion_are_unchanged() {
             "models, context, spend, mode and where code goes",
         ),
         ("/land", "list the landings, and why any is held"),
+        (
+            "/extensions",
+            "see your skills and commands, turn them on or off, or look for new ones",
+        ),
         ("/clear", "end this session and start a new one"),
         ("/resume", "end this session and pick one to continue"),
         ("/compact", "not available in this build"),

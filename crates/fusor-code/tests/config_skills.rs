@@ -97,6 +97,26 @@ fn config_shows_selected_headers_and_redacted_metadata_without_running_or_loadin
 }
 
 #[test]
+fn config_lists_commands_beside_skills() {
+    let env = Env::new();
+    let folder = env.home.path().join(".claude/commands/review");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("links.md"), "Check links.\nprivate body").unwrap();
+    fs::write(folder.join("../help.md"), "Mine.").unwrap();
+    let doc: Value = serde_json::from_str(&report(&env, true)).unwrap();
+    assert_eq!(doc["skills"].as_array().unwrap().len(), 1, "{doc:#}");
+    assert_eq!(doc["skills"][0]["kind"], "command");
+    assert_eq!(doc["skills"][0]["name"], "review:links");
+    let text = report(&env, false);
+    assert!(
+        text.contains("Command review:links  Check links."),
+        "{text}"
+    );
+    assert!(text.contains("/help is a built-in command"), "{text}");
+    assert!(!text.contains("private body"));
+}
+
+#[test]
 fn config_reads_personal_headers_but_no_project_extensions_before_trust() {
     let env = Env::new();
     let folder = env.home.path().join(".claude/skills/review");

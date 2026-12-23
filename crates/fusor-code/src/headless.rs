@@ -1461,6 +1461,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
                         eprintln!("fusor: {}", output::wait_line(provider, until))
                     }
                     LiveEvent::CriticNotice(notice) => eprintln!("fusor: {notice}"),
+                    LiveEvent::Refused { reason, .. } => eprintln!("fusor: not sent: {reason}"),
                     LiveEvent::SnapshotUnavailable => {
                         eprintln!("fusor: {}", fusor_agent::changes::FALLBACK)
                     }

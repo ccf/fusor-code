@@ -3171,6 +3171,7 @@ async fn a_notice_from_the_session_stays_under_the_picker_and_out_of_it() {
         texts: vec!["a secret".into()],
         reason: "it holds a known secret".into(),
         waiting: false,
+        more: false,
     });
     let notice = Some("not sent: it holds a known secret");
     for code in [KeyCode::Down, KeyCode::Up, KeyCode::Right, KeyCode::Left] {

@@ -28,6 +28,13 @@ impl SkillHistory {
         self.entries.iter().map(|entry| &entry.placement)
     }
 
+    /// The listing changes the lead was sent, oldest first.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = &str> {
+        let changes = self.entries.iter();
+        let changes = changes.filter(|e| e.placement == SkillPlacement::Changes);
+        changes.map(|e| e.body.as_str())
+    }
+
     pub(crate) fn record(&mut self, at: usize, placement: SkillPlacement, body: String) {
         self.entries.push(Entry {
             at,

@@ -1,4 +1,4 @@
-//! Local skill discovery. Only headers and applicable descriptions are read here.
+//! Local skill and command discovery. Only headers and applicable descriptions are read here.
 //! Callers check the current read policy again before loading an individual file,
 //! and scan all metadata and text before use, storage or display.
 
@@ -20,10 +20,11 @@ use crate::{
 };
 use header::Header;
 
-// These names belong to the chat, even when a particular command is unavailable.
-const RESERVED: &[&str] = &[
+/// These names belong to the chat, even when a particular command is unavailable.
+pub const RESERVED: &[&str] = &[
     "help",
     "model",
+    "effort",
     "permissions",
     "cost",
     "stats",
@@ -39,11 +40,33 @@ const RESERVED: &[&str] = &[
     "extensions",
 ];
 
+/// How many folders deep a command file can be.
+const COMMAND_DEPTH: usize = 8;
+const MAX_NAME: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A `skills/<name>/SKILL.md`, with its supporting files.
+    Skill,
+    /// A single file in `commands/`.
+    Command,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Command => "command",
+        }
+    }
+}
+
 /// The selected header. Source and version together identify the resolved
 /// directory, declaration and fallback description. An executable would need
 /// a separate hash covering its contents.
 #[derive(Clone)]
 pub struct Skill {
+    pub kind: Kind,
     pub name: String,
     pub source: PathBuf,
     pub scope: Scope,
@@ -58,7 +81,11 @@ pub struct Skill {
     pub license: Option<String>,
     pub compatibility: Option<String>,
     pub metadata: Option<String>,
+    /// The skill's own folder, or the `commands` folder, as written and resolved.
+    root: PathBuf,
     directory: PathBuf,
+    /// The declaration, relative to `root`.
+    file: PathBuf,
     project: Option<PathBuf>,
 }
 
@@ -66,14 +93,18 @@ impl Skill {
     /// Resolve again after the policy check. Neither a changed directory nor a
     /// changed declaration can supply a body under a previous set of restrictions.
     pub fn body(&self, fs: &dyn ReadFs) -> Result<String, String> {
-        let path = self.resolve(fs, Path::new("SKILL.md"))?;
+        let path = self.resolve(fs, &self.file)?;
         let bytes = fs
             .read_bounded(&path, MAX_INSTRUCTION_BYTES as u64)
             .map_err(|e| e.to_string())?;
         let text = std::str::from_utf8(&bytes).map_err(|_| "skill is not UTF-8")?;
-        let dir = self.source.parent().ok_or("missing skill directory")?;
-        if Header::read(bytes.as_slice(), dir, &self.directory)?.version != self.version {
-            return Err("skill header changed, refresh before using it".into());
+        if Header::read(bytes.as_slice(), self.kind, &self.root, &self.directory)?.version
+            != self.version
+        {
+            return Err(format!(
+                "{} header changed, refresh before using it",
+                self.kind.name()
+            ));
         }
         Ok(split_frontmatter(text.trim_start_matches('\u{feff}'))
             .1
@@ -83,6 +114,9 @@ impl Skill {
     /// Resolve a reference without reading it. Return its spelling so that the
     /// ordinary read policy sees both the original path and any resolved links.
     pub fn support_path(&self, fs: &dyn ReadFs, relative: &Path) -> Result<PathBuf, String> {
+        if self.kind == Kind::Command {
+            return Err("a command has no supporting files".into());
+        }
         if relative.file_name().is_none()
             || relative
                 .components()
@@ -91,22 +125,17 @@ impl Skill {
             return Err("expected a file relative to the skill directory".into());
         }
         let path = self.resolve(fs, relative)?;
-        let declaration = self.resolve(fs, Path::new("SKILL.md"))?;
+        let declaration = self.resolve(fs, &self.file)?;
         if path == declaration {
             return Err("the skill declaration is not a supporting file".into());
         }
-        Ok(self
-            .source
-            .parent()
-            .ok_or("missing skill directory")?
-            .join(relative))
+        Ok(self.root.join(relative))
     }
 
     fn resolve(&self, fs: &dyn ReadFs, relative: &Path) -> Result<PathBuf, String> {
-        let dir = self.source.parent().ok_or("missing skill directory")?;
         let real = within(fs, &self.directory, relative)
             .ok_or("missing file or path outside the skill directory")?;
-        if fs.canonicalize(dir).ok().as_ref() != Some(&self.directory)
+        if fs.canonicalize(&self.root).ok().as_ref() != Some(&self.directory)
             || self
                 .project
                 .as_ref()
@@ -224,6 +253,9 @@ pub enum SkillPin {
         version: String,
         scope: Scope,
         paths: Option<Vec<String>>,
+        /// The name of a command, which its path alone cannot tell from a skill's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
     },
     Version(String),
 }
@@ -242,8 +274,11 @@ impl SkillPin {
 
 #[derive(Clone)]
 struct Candidate {
+    kind: Kind,
     name: String,
     source: PathBuf,
+    /// The `skills` or `commands` folder it was found in.
+    root: PathBuf,
     scope: Scope,
     base: PathBuf,
     filter: Option<(Vec<String>, RuleGlobs)>,
@@ -262,7 +297,7 @@ impl Candidate {
         Ok(())
     }
 
-    fn rank(&self) -> (u8, Reverse<usize>, bool) {
+    fn rank(&self) -> (u8, Reverse<usize>, bool, bool) {
         let group = if self.scope == Scope::Managed {
             0
         } else if self.scope.is_repo() {
@@ -274,16 +309,45 @@ impl Candidate {
             group,
             Reverse(self.base.components().count()),
             !self.scope.is_fusor_layer(),
+            self.kind == Kind::Command,
         )
     }
 
+    fn covers(&self, path: Option<&Path>) -> bool {
+        !self.scope.is_repo() || path.is_some_and(|p| p.starts_with(&self.base))
+    }
+
     fn applies(&self, path: Option<&Path>) -> bool {
-        (!self.scope.is_repo() || path.is_some_and(|p| p.starts_with(&self.base)))
+        self.covers(path)
             && self
                 .filter
                 .as_ref()
                 .is_none_or(|(_, g)| path.is_some_and(|p| g.matches(p)))
     }
+}
+
+/// What became of one definition, for the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    On,
+    /// Turned off by name in the personal settings.
+    Off,
+    /// The definition of the same name that is used instead.
+    Overridden(PathBuf),
+    /// It belongs to another folder of the project.
+    Elsewhere,
+    Skipped(String),
+}
+
+/// A definition with its place among the others.
+pub struct Listed<'a> {
+    pub kind: Kind,
+    pub name: String,
+    pub source: PathBuf,
+    pub scope: Option<Scope>,
+    pub state: State,
+    /// Its header, if that could be read.
+    pub skill: Option<&'a Skill>,
 }
 
 type HeaderCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
@@ -305,6 +369,8 @@ pub struct SkillCatalog {
     conflicts: usize,
     disabled: BTreeSet<String>,
     unavailable: bool,
+    /// Names that a restored session does not list, until a refresh.
+    added: BTreeSet<String>,
 }
 
 impl SkillCatalog {
@@ -329,6 +395,7 @@ impl SkillCatalog {
             conflicts: 0,
             disabled: BTreeSet::new(),
             unavailable: false,
+            added: BTreeSet::new(),
         };
         catalog.load(fs, Some(&settings.value));
         catalog
@@ -384,7 +451,143 @@ impl SkillCatalog {
         self.candidates
             .iter()
             .filter_map(|c| c.skill.as_ref())
-            .find(|s| s.source == source && s.version == version && s.model_invocable)
+            .find(|s| s.source == source && s.version == version)
+    }
+
+    /// The definition a name typed by the person means, or why it cannot run. `None` for a
+    /// name that nothing here has.
+    pub fn typed(&self, name: &str) -> Option<Result<&Skill, String>> {
+        let named = |c: &&Candidate| c.name == name;
+        let Some(i) = self.typed_winner(name) else {
+            return self
+                .candidates
+                .iter()
+                .find(named)
+                .map(|c| self.why_not(c))
+                .or_else(|| self.added.contains(name).then(|| self.added_since(name)))
+                .map(Err);
+        };
+        let c = &self.candidates[i];
+        Some(match &c.skill {
+            None => Err(self.why_not(c)),
+            Some(s) if !s.user_invocable => Err(format!(
+                "only the lead can use this {}, its file says user-invocable: false",
+                s.kind.name()
+            )),
+            Some(s) => Ok(s),
+        })
+    }
+
+    /// The names a person can type, in order.
+    pub fn typable(&self) -> impl Iterator<Item = &Skill> {
+        let names: BTreeSet<_> = self.candidates.iter().map(|c| c.name.as_str()).collect();
+        names.into_iter().filter_map(|n| self.typed(n)?.ok())
+    }
+
+    /// The lead's choice comes first, so that both mean the same definition. A person can
+    /// also name one whose `paths` match nothing yet, and the lead's last file can be
+    /// outside the project, which hides the project's own from the lead alone.
+    fn typed_winner(&self, name: &str) -> Option<usize> {
+        if let Some(&i) = self.winners.get(name) {
+            return Some(i);
+        }
+        let current = self.current.as_deref();
+        let cwd = Some(self.paths.cwd.as_path());
+        let best = |fits: &dyn Fn(&Candidate) -> bool| {
+            let found = self.candidates.iter().enumerate();
+            let mut best: Option<(usize, bool)> = None;
+            for (i, c) in found.filter(|(_, c)| c.name == name && fits(c)) {
+                best = match best {
+                    Some((b, _)) if self.candidates[b].rank() < c.rank() => best,
+                    Some((b, _)) if self.candidates[b].rank() == c.rank() => Some((b, true)),
+                    _ => Some((i, false)),
+                };
+            }
+            best.filter(|(_, tied)| !tied).map(|(i, _)| i)
+        };
+        best(&|c| c.applies(cwd))
+            .or_else(|| best(&|c| c.covers(current)))
+            .or_else(|| best(&|c| c.covers(cwd)))
+    }
+
+    fn added_since(&self, name: &str) -> String {
+        if self.disabled.contains(name) {
+            return "it is turned off".into();
+        }
+        "it was added after this session started. Press r in /extensions in a chat to use it, \
+         or start a new session"
+            .into()
+    }
+
+    fn why_not(&self, c: &Candidate) -> String {
+        if self.disabled.contains(&c.name) {
+            return "it is turned off".into();
+        }
+        self.reason(&c.source)
+            .unwrap_or_else(|| "it belongs to another folder of the project".into())
+    }
+
+    fn reason(&self, source: &Path) -> Option<String> {
+        let found = self.diagnostics.iter().find(|(p, _)| p == source);
+        found.map(|(_, why)| why.clone())
+    }
+
+    /// Every definition found, with what became of it, and every skipped file or folder.
+    pub fn listing(&self) -> Vec<Listed<'_>> {
+        let mut out: Vec<_> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let winner = self.typed_winner(&c.name);
+                let state = if self.disabled.contains(&c.name) {
+                    State::Off
+                } else if c.skill.is_none() {
+                    let why = self.reason(&c.source);
+                    State::Skipped(why.unwrap_or_else(|| "changed or missing".into()))
+                } else if winner == Some(i) {
+                    State::On
+                } else if let Some(w) = winner.filter(|_| {
+                    c.covers(self.current.as_deref()) || c.covers(Some(&self.paths.cwd))
+                }) {
+                    State::Overridden(self.candidates[w].source.clone())
+                } else {
+                    match self.reason(&c.source) {
+                        Some(why) if why.starts_with("ambiguous") => State::Skipped(why),
+                        _ => State::Elsewhere,
+                    }
+                };
+                Listed {
+                    kind: c.kind,
+                    name: c.name.clone(),
+                    source: c.source.clone(),
+                    scope: Some(c.scope),
+                    state,
+                    skill: c.skill.as_ref(),
+                }
+            })
+            .collect();
+        for (source, why) in &self.diagnostics {
+            if self.candidates.iter().any(|c| c.source == *source) {
+                continue;
+            }
+            let skill = source.file_name() == Some("SKILL.md".as_ref());
+            let named = if skill { source.parent() } else { None }.unwrap_or(source);
+            out.push(Listed {
+                kind: if skill { Kind::Skill } else { Kind::Command },
+                name: named
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                source: source.clone(),
+                scope: None,
+                state: State::Skipped(why.clone()),
+                skill: None,
+            });
+        }
+        out.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
+        out
     }
 
     /// Recheck personal disables before search or dispatch without admitting new entries.
@@ -405,6 +608,38 @@ impl SkillCatalog {
     pub fn refresh(&mut self, fs: &dyn ReadFs) {
         let settings = personal_settings(fs, &self.paths);
         self.load(fs, settings.as_ref());
+    }
+
+    /// Take up personal switches that changed, reading only the entries they name. New
+    /// and changed files still wait for a refresh.
+    pub fn apply_switches(&mut self, fs: &dyn ReadFs) {
+        let names = personal_settings(fs, &self.paths).and_then(|s| disabled_names(&s));
+        let Some(names) = names.filter(|_| !self.unavailable) else {
+            return self.refresh(fs);
+        };
+        let before = std::mem::replace(&mut self.disabled, names);
+        let changed: BTreeSet<_> = before.symmetric_difference(&self.disabled).collect();
+        let at: Vec<_> = (0..self.candidates.len())
+            .filter(|&i| changed.contains(&self.candidates[i].name))
+            .collect();
+        self.clear_conflicts();
+        for i in at {
+            let mut c = self.candidates[i].clone();
+            c.skill = None;
+            c.filter = None;
+            self.diagnostics.retain(|(p, _)| *p != c.source);
+            self.examine(fs, &mut c);
+            self.candidates[i] = c;
+        }
+        self.choose_at(fs);
+    }
+
+    /// Read a candidate's header, or say why it stays unavailable.
+    fn examine(&mut self, fs: &dyn ReadFs, c: &mut Candidate) {
+        match self.read(fs, c) {
+            Ok(skill) => c.skill = Some(skill),
+            Err(why) => self.diagnostics.push((c.source.clone(), why)),
+        }
     }
 
     pub fn touch(&mut self, fs: &dyn ReadFs, path: &Path) {
@@ -441,6 +676,7 @@ impl SkillCatalog {
                             .unwrap_or_default(),
                         scope: c.scope,
                         paths: c.filter.as_ref().map(|(patterns, _)| patterns.clone()),
+                        command: (c.kind == Kind::Command).then(|| c.name.clone()),
                     },
                 )
             })
@@ -485,14 +721,18 @@ impl SkillCatalog {
             .map(|c| ((c.scope, c.source.clone()), c))
             .collect();
         for (source, pin) in pins {
-            let Some(name) = source
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|s| s.to_str())
-            else {
+            let command = match pin {
+                SkillPin::Declaration { command, .. } => command.as_deref(),
+                SkillPin::Version(_) => None,
+            };
+            let folder = source.parent().and_then(Path::file_name);
+            let Some(name) = command.or_else(|| folder.and_then(|s| s.to_str())) else {
                 continue;
             };
-            let Some(config) = source.ancestors().nth(3) else {
+            // Each part of a command's name is a folder or the file itself.
+            let depth = command.map_or(2, |name| name.split(':').count());
+            let mut above = source.ancestors().skip(depth);
+            let (Some(root), Some(config)) = (above.next(), above.next()) else {
                 continue;
             };
             let (version, scope, paths) = match pin {
@@ -500,6 +740,7 @@ impl SkillCatalog {
                     version,
                     scope,
                     paths,
+                    ..
                 } => (version, *scope, paths.as_ref()),
                 SkillPin::Version(version) => (version, self.legacy_scope(config), None),
             };
@@ -512,8 +753,13 @@ impl SkillCatalog {
             // A missing or changed candidate competes at its original rank
             // and only where the original declaration would have applied.
             let mut absent = Candidate {
+                kind: match command {
+                    Some(_) => Kind::Command,
+                    None => Kind::Skill,
+                },
                 name: name.to_owned(),
                 source: source.clone(),
+                root: root.to_owned(),
                 scope,
                 base: if scope.is_repo() {
                     config.parent().unwrap_or(config).to_owned()
@@ -529,6 +775,7 @@ impl SkillCatalog {
             }
             self.candidates.push(absent);
         }
+        self.added = found.into_values().map(|c| c.name).collect();
         self.choose();
     }
 
@@ -549,6 +796,7 @@ impl SkillCatalog {
     fn load(&mut self, fs: &dyn ReadFs, settings: Option<&Value>) {
         let visited = std::mem::take(&mut self.visited);
         self.candidates.clear();
+        self.added.clear();
         self.diagnostics.clear();
         self.conflicts = 0;
         let names = settings.and_then(disabled_names);
@@ -596,36 +844,64 @@ impl SkillCatalog {
                 }
             }
             if self.visited.insert(at.clone()) {
+                // Skills can sit beside the code they are for. Commands are the project's.
                 self.scan(fs, &at.join(".fusor"), &at, Scope::FusorProject);
                 self.scan(fs, &at.join(".claude"), &at, Scope::Project);
             }
         }
     }
 
-    fn scan(&mut self, fs: &dyn ReadFs, config: &Path, base: &Path, scope: Scope) {
-        let dir = config.join("skills");
+    /// The `skills` or `commands` folder of a configuration folder, as written and resolved.
+    fn open(
+        &mut self,
+        fs: &dyn ReadFs,
+        config: &Path,
+        folder: &str,
+        scope: Scope,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let dir = config.join(folder);
         let real = match locate(fs, &dir, Some(config)) {
-            Located::Missing => return,
+            Located::Missing => return None,
             Located::Skipped(reason) => {
                 self.diagnostics.push((dir, reason));
-                return;
+                return None;
             }
             Located::Found(real) => real,
         };
         if !self.in_scope(fs, scope, &dir, &real) {
             self.diagnostics
-                .push((dir, "skill directory outside its scope".into()));
-            return;
+                .push((dir, format!("{folder} directory outside its scope")));
+            return None;
         }
-        let mut entries = match fs.read_dir(&real) {
-            Ok(entries) => entries,
-            Err(e) => {
-                self.diagnostics.push((dir, e.to_string()));
-                return;
+        Some((dir, real))
+    }
+
+    /// The sorted entries of a folder. `dir` names it in a report.
+    fn entries(&mut self, fs: &dyn ReadFs, dir: &Path, real: &Path) -> Vec<PathBuf> {
+        match fs.read_dir(real) {
+            Ok(mut entries) => {
+                entries.sort();
+                entries
             }
+            Err(e) => {
+                self.diagnostics.push((dir.to_owned(), e.to_string()));
+                Vec::new()
+            }
+        }
+    }
+
+    fn scan(&mut self, fs: &dyn ReadFs, config: &Path, base: &Path, scope: Scope) {
+        self.scan_skills(fs, config, base, scope);
+        if !scope.is_repo() || base == self.paths.project_root {
+            self.scan_commands(fs, config, base, scope);
+        }
+    }
+
+    fn scan_skills(&mut self, fs: &dyn ReadFs, config: &Path, base: &Path, scope: Scope) {
+        let Some((dir, real)) = self.open(fs, config, "skills", scope) else {
+            return;
         };
-        entries.sort();
-        for entry in entries {
+        for entry in self.entries(fs, &dir, &real) {
             let Some(name) = entry.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -639,30 +915,101 @@ impl SkillCatalog {
                 continue;
             }
             let source = folder.join("SKILL.md");
-            if RESERVED.contains(&name)
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
-                self.diagnostics
-                    .push((source, "invalid or reserved skill name".into()));
-                continue;
-            }
-            let mut candidate = Candidate {
-                name: name.to_string(),
-                source,
-                scope,
-                base: base.to_path_buf(),
-                filter: None,
-                skill: None,
-            };
-            match self.read(fs, &dir, &mut candidate) {
-                Ok(skill) => candidate.skill = Some(skill),
-                Err(why) => self.diagnostics.push((candidate.source.clone(), why)),
-            }
-            self.candidates.push(candidate);
+            self.admit(fs, Kind::Skill, name, source, &dir, base, scope);
         }
+    }
+
+    /// Folders become parts of the name, so `review/links.md` is `review:links`.
+    fn scan_commands(&mut self, fs: &dyn ReadFs, config: &Path, base: &Path, scope: Scope) {
+        let Some((dir, real)) = self.open(fs, config, "commands", scope) else {
+            return;
+        };
+        let mut folders = vec![PathBuf::new()];
+        while let Some(at) = folders.pop() {
+            for entry in self.entries(fs, &dir.join(&at), &real.join(&at)) {
+                let Some(name) = entry.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let relative = at.join(name);
+                let source = dir.join(&relative);
+                let link = matches!(fs.read_link(&entry), Ok(Some(_)));
+                if !name.ends_with(".md") {
+                    if link {
+                        let why = "linked folders are not read, only linked .md files";
+                        self.diagnostics.push((source, why.into()));
+                    } else if fs.is_dir(&entry) {
+                        if relative.components().count() < COMMAND_DEPTH {
+                            folders.push(relative);
+                        } else {
+                            self.diagnostics
+                                .push((source, "too many folders deep".into()));
+                        }
+                    }
+                    continue;
+                }
+                if !link && fs.is_dir(&entry) {
+                    continue;
+                }
+                let Some(name) = relative.to_str().and_then(|s| s.strip_suffix(".md")) else {
+                    continue;
+                };
+                // The separator cannot also be part of a file's own name.
+                if name.contains(':') {
+                    let why = "invalid command name";
+                    self.diagnostics.push((source, why.into()));
+                    continue;
+                }
+                let name = name.replace('/', ":");
+                self.admit(fs, Kind::Command, &name, source, &dir, base, scope);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit(
+        &mut self,
+        fs: &dyn ReadFs,
+        kind: Kind,
+        name: &str,
+        source: PathBuf,
+        root: &Path,
+        base: &Path,
+        scope: Scope,
+    ) {
+        if RESERVED.contains(&name) {
+            let why = format!("/{name} is a built-in command, which always wins; rename this one");
+            self.diagnostics.push((source, why));
+            return;
+        }
+        let valid = |part: &str| {
+            !part.is_empty()
+                && part.bytes().enumerate().all(|(i, b)| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_')
+                        // Some tools write names such as plan.review for their commands.
+                        || (b == b'.' && i > 0 && kind == Kind::Command)
+                })
+        };
+        if name.len() > MAX_NAME || !name.split(':').all(valid) {
+            let why = format!("invalid {} name", kind.name());
+            self.diagnostics.push((source, why));
+            return;
+        }
+        let mut candidate = Candidate {
+            kind,
+            name: name.to_owned(),
+            source,
+            root: root.to_owned(),
+            scope,
+            base: base.to_owned(),
+            filter: None,
+            skill: None,
+        };
+        self.examine(fs, &mut candidate);
+        self.candidates.push(candidate);
     }
 
     fn in_scope(&self, fs: &dyn ReadFs, scope: Scope, path: &Path, real: &Path) -> bool {
@@ -679,25 +1026,38 @@ impl SkillCatalog {
         }
     }
 
-    fn read(&mut self, fs: &dyn ReadFs, root: &Path, c: &mut Candidate) -> Result<Skill, String> {
+    fn read(&mut self, fs: &dyn ReadFs, c: &mut Candidate) -> Result<Skill, String> {
         if self.unavailable || self.disabled.contains(&c.name) {
-            return Err("disabled in personal settings".into());
+            return Err("turned off in settings".into());
         }
         let source = &c.source;
-        let dir = source.parent().ok_or("missing skill directory")?;
-        let Located::Found(directory) = locate(fs, dir, Some(root)) else {
-            return Err("skill directory escapes its scope".into());
+        // A skill's files stay in its own folder, a command's in the commands folder.
+        let root = match c.kind {
+            Kind::Skill => source.parent().ok_or("missing skill directory")?,
+            Kind::Command => c.root.as_path(),
         };
-        let Some(real) = within(fs, &directory, Path::new("SKILL.md")) else {
-            return Err("missing SKILL.md or path outside the skill directory".into());
+        let file = source
+            .strip_prefix(root)
+            .map_err(|_| "missing declaration")?
+            .to_owned();
+        let Located::Found(directory) = locate(fs, root, Some(&c.root)) else {
+            return Err(format!("{} directory escapes its scope", c.kind.name()));
+        };
+        let Some(real) = within(fs, &directory, &file) else {
+            return Err(match c.kind {
+                Kind::Skill => "missing SKILL.md or path outside the skill directory",
+                Kind::Command => "missing file or path outside the commands directory",
+            }
+            .into());
         };
         if !self.in_scope(fs, c.scope, source, &real) || !(self.can_read)(source) {
-            return Err("skill header read refused".into());
+            return Err(format!("{} header read refused", c.kind.name()));
         }
-        let file = fs
+        let open = fs
             .open_bounded(&real, MAX_INSTRUCTION_BYTES as u64)
             .map_err(|e| e.to_string())?;
-        let h = Header::read(BufReader::new(file), dir, &directory)?;
+        let h = Header::read(BufReader::new(open), c.kind, root, &directory)?;
+        let root = root.to_owned();
         if let Some(patterns) = h.paths {
             c.set_filter(patterns)?;
         }
@@ -708,10 +1068,13 @@ impl SkillCatalog {
                 .map(|msg| (source.clone(), msg.to_string())),
         );
         Ok(Skill {
+            kind: c.kind,
             name: c.name.clone(),
             scope: c.scope,
             source: source.clone(),
+            root,
             directory,
+            file,
             project: if c.scope.is_repo() {
                 Some(
                     fs.canonicalize(&self.paths.project_root)

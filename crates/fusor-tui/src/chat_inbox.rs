@@ -84,6 +84,11 @@ impl Steering {
         }
     }
 
+    /// Puts back messages that wait behind the one taken with them.
+    fn put_back(&self, texts: Vec<String>) {
+        self.lock().pending.splice(0..0, texts);
+    }
+
     /// Takes the pending messages for the lead.
     fn take(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().pending)
@@ -244,6 +249,7 @@ impl ChatInbox {
                 texts: refused,
                 reason,
                 waiting: waiting && taken == 0,
+                more: taken > 0,
             });
         }
         taken
@@ -290,10 +296,23 @@ impl ChatInbox {
     /// they quit, or `cancel` fired, first.
     pub async fn first_message(&self, cancel: &CancellationToken) -> Option<String> {
         let text = self.next(cancel).await?;
+        Some(self.first(text))
+    }
+
+    /// The message after a first one that was refused. More can have been queued while that
+    /// one was checked, and they wait for the lead as at any other time.
+    pub async fn next_first(&self, cancel: &CancellationToken) -> Option<String> {
+        let (mut texts, _) = self.next_or_queued(cancel).await?;
+        let text = texts.remove(0);
+        self.steer.put_back(texts);
+        Some(self.first(text))
+    }
+
+    fn first(&self, text: String) -> String {
         if let Some(sup) = &self.sup {
             sup.record_human_message(&text);
         }
-        Some(text)
+        text
     }
 
     /// The next message, or `None` on a quit, a closed channel or `cancel`.
@@ -393,6 +412,12 @@ impl Inbox for ChatInbox {
             .as_ref()
             .map(|i| i.reviewed_landings(after))
             .unwrap_or_default()
+    }
+
+    fn accepted(&self, text: &str) {
+        if let Some(sup) = &self.sup {
+            sup.message_accepted(text);
+        }
     }
 
     async fn before_review(&self, cancel: &CancellationToken) -> Vec<LeadEvent> {
@@ -975,6 +1000,39 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn chat_after_a_closed_round_does_not_wait_for_the_sidekick_to_show_the_answer() {
         chat_while_a_sidekick_runs(ReviewState::Closed).await;
+    }
+
+    #[test]
+    fn a_command_refused_beside_a_task_result_leaves_the_chat_idle_after_the_turn() {
+        let e = crate::tests::env();
+        let steer = Arc::new(Steering::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut a = crate::app::App::new(
+            crate::status::Status::default(),
+            None,
+            tx,
+            e.root.clone(),
+            steer.clone(),
+            Arc::new(fusor_agent::TurnInterrupt::new()),
+            crate::editor::History::load(None),
+        );
+        for more in [false, true] {
+            a.busy = true;
+            steer.push("/shell".into());
+            steer.take_to_resume(false).unwrap();
+            a.on_live(LiveEvent::Refused {
+                texts: vec!["/shell".into()],
+                reason: "not supported yet".into(),
+                waiting: false,
+                more,
+            });
+            // Another message of the batch is still on its way.
+            assert_eq!(steer.will_resume(), more);
+            a.on_live(LiveEvent::Resumed);
+            assert!(a.busy);
+            a.on_live(LiveEvent::Paused(Pause::EndTurn));
+            assert_eq!(a.busy, more);
+        }
     }
 
     #[tokio::test]

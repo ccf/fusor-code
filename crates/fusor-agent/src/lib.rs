@@ -5,6 +5,7 @@ pub mod changes;
 mod compact;
 mod compactions;
 pub mod critic;
+pub mod extensions;
 mod fake;
 pub mod inbox;
 pub mod live;

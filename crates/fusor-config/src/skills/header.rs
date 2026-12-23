@@ -8,6 +8,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
+use super::Kind;
 use crate::rules::{MAX_FRONTMATTER_BYTES, check_events, paths_in};
 
 pub(super) struct Header {
@@ -109,8 +110,11 @@ fn mapping(raw: &str) -> Result<Yaml, String> {
 }
 
 impl Header {
+    /// `directory` holds the file, or is the whole `commands` folder, and `resolved` is
+    /// where it leads.
     pub(super) fn read(
         reader: impl BufRead,
+        kind: Kind,
         directory: &Path,
         resolved: &Path,
     ) -> Result<Self, String> {
@@ -149,7 +153,9 @@ impl Header {
             }
         }
         let doc = mapping(&raw)?;
-        if text(&doc, "name")?.is_some_and(|n| directory.file_name() != Some(n.as_ref())) {
+        if kind == Kind::Skill
+            && text(&doc, "name")?.is_some_and(|n| directory.file_name() != Some(n.as_ref()))
+        {
             return Err("skill name differs from its directory".into());
         }
         let mut description = text(&doc, "description")?.unwrap_or_default();
@@ -184,6 +190,14 @@ impl Header {
             return Err("forked and background skills are not supported yet".into());
         }
         let mut notices = Vec::new();
+        if kind == Kind::Command {
+            if doc["name"] != Yaml::BadValue {
+                notices.push("ignored name, a command is named after its file");
+            }
+            if doc["paths"] != Yaml::BadValue {
+                notices.push("ignored paths, a command applies everywhere");
+            }
+        }
         if doc["agent"] != Yaml::BadValue {
             notices.push("unused agent choice for an inline skill");
         }
@@ -201,10 +215,11 @@ impl Header {
             }
             _ => return Err("expected a mapping for metadata".into()),
         };
-        if doc["paths"] == Yaml::Null {
-            return Err("paths must be a glob or a list".into());
-        }
-        let paths = paths_in(&doc).map_err(|_| "invalid skill paths")?;
+        let paths = match (kind, &doc["paths"]) {
+            (Kind::Command, _) => None,
+            (_, Yaml::Null) => return Err("paths must be a glob or a list".into()),
+            _ => paths_in(&doc).map_err(|_| "invalid skill paths")?,
+        };
         // The saved source already identifies an unlinked directory. Bind
         // aliases to their target too, without logging the resolved path.
         let mut digest = Sha256::new();

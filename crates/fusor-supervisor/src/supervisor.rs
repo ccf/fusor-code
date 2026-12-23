@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use fusor_agent::extensions::typed_command;
 use fusor_agent::{
     Approver, CreatedSession, Inbox, InputRefused, LeadConfig, LeadEvent, Pause, SafePoint,
     Session, SessionDeps, SpendMeter, TurnOutcome, check_input, sidekick_system_with_attribution,
@@ -1301,8 +1302,17 @@ impl Supervisor {
     }
 
     /// Journals a human message without queueing it: `-p`'s prompt, which the lead already
-    /// gets as its first user message.
+    /// gets as its first user message. One that starts with a slash can name something that
+    /// the session refuses, so it waits for [`Supervisor::message_accepted`].
     pub fn record_human_message(&self, text: &str) {
+        if typed_command(text).is_none() {
+            self.message_accepted(text);
+        }
+    }
+
+    /// Journals a human message that the session accepted. From here on it admits an
+    /// acceptance command it holds.
+    pub fn message_accepted(&self, text: &str) {
         let mut st = lock(&self.state);
         let e = JournalEntry::HumanMessage {
             text: text.to_owned(),
@@ -1313,10 +1323,17 @@ impl Supervisor {
     }
 
     /// Journals a human message typed mid-session and queues it for the lead. One holding a
-    /// known secret value is refused first, unjournalled and unqueued (Ruling S10).
+    /// known secret value is refused first, unjournalled and unqueued (Ruling S10). One
+    /// that starts with a slash is only queued, as in [`Supervisor::record_human_message`].
     pub fn human_message(&self, text: &str) -> Result<(), InputRefused> {
         check_input(&self.scanner, text)?;
         let mut st = lock(&self.state);
+        if typed_command(text).is_some() {
+            if st.stopped.is_none() {
+                self.queue(&mut st, LeadEvent::human(text));
+            }
+            return Ok(());
+        }
         let e = JournalEntry::HumanMessage {
             text: text.to_owned(),
         };
@@ -4565,6 +4582,10 @@ struct LeadInbox(Arc<Supervisor>);
 
 #[async_trait]
 impl Inbox for LeadInbox {
+    fn accepted(&self, text: &str) {
+        self.0.message_accepted(text);
+    }
+
     fn landed_through(&self) -> Option<fusor_agent::changes::LandingMark> {
         self.0.landed_through()
     }
