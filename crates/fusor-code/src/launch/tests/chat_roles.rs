@@ -293,6 +293,7 @@ fn in_use(critic: Option<&str>) -> InUse {
         lead: model("opus"),
         sidekick: None,
         critic: critic.map(str::to_owned),
+        effort: None,
     }
 }
 
@@ -426,4 +427,145 @@ async fn saving_for_a_trusted_repository_uses_the_shared_file() {
     );
     assert!(fs::read_to_string(&file).unwrap().contains("astra"));
     assert_eq!(save("none").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_managed_policy_fixes_an_effort() {
+    let f = Fixture::new();
+    let managed = f.repo_path().join("managed");
+    let policy = managed.join("managed-settings.json");
+    let fixed = Some("managed policy".to_owned());
+    for (settings, lead, sidekick) in [
+        (r#"{"pairEffort":"high"}"#, fixed.clone(), fixed.clone()),
+        (r#"{"effortLevel":"high"}"#, fixed.clone(), None),
+        (r#"{"profile":{"level":"max"}}"#, None, None),
+    ] {
+        write(&policy, settings);
+        let mut process = f.process();
+        process.paths.managed_dir = Some(managed.clone());
+        let run = chat(process, &["--trust"]).await;
+        assert_eq!(
+            (run.fixed.lead_effort, run.fixed.sidekick_effort),
+            (lead, sidekick),
+            "{settings}"
+        );
+    }
+    // A flag and a `--settings` file set only where a chat starts.
+    let file = f.repo_path().join("team.json");
+    write(&file, r#"{"pairEffort":"low"}"#);
+    let flags = [
+        "--trust",
+        "--effort",
+        "max",
+        "--settings",
+        file.to_str().unwrap(),
+    ];
+    let run = chat(f.process(), &flags).await;
+    assert_eq!(run.cfg.effort, fusor_protocol::Effort::Max);
+    assert_eq!(
+        (run.fixed.lead_effort, run.fixed.sidekick_effort),
+        (None, None)
+    );
+}
+
+#[tokio::test]
+async fn saving_writes_the_effort_a_person_set_and_no_other() {
+    use fusor_protocol::Effort;
+
+    let f = Fixture::new();
+    let process = with_openai(&f);
+    let root = f.repo_path();
+    let mut store = first_run::load_store(&process.paths).unwrap();
+    store.remember(&root, &Default::default()).unwrap();
+    let mine = process.paths.fusor_dir.join("settings.json");
+    let shared = root.join(".fusor/settings.json");
+    write(&mine, r#"{"pairEffort":"medium"}"#);
+    write(&shared, r#"{"effortLevel":"max"}"#);
+    write(
+        &root.join(".fusor/settings.local.json"),
+        r#"{"pairEffort":"low"}"#,
+    );
+    let run = chat(process, &["--trust", "--no-delegate", "--effort", "high"]).await;
+    let read =
+        |file| -> serde_json::Value { serde_json::from_slice(&fs::read(file).unwrap()).unwrap() };
+    // The launch had an effort, and the person set none.
+    let offers = run.roles.save(&in_use(None));
+    for offer in &offers {
+        let lines = offer.lines.as_ref().unwrap().join("\n");
+        assert!(!lines.contains("ffort"), "{lines}");
+        (offer.save)().unwrap();
+    }
+    assert_eq!(read(&mine)["pairEffort"], "medium");
+    assert_eq!(read(&shared).get("pairEffort"), None);
+
+    let set = InUse {
+        effort: Some(Effort::High),
+        ..in_use(None)
+    };
+    let offers = run.roles.save(&set);
+    let still = ".fusor/settings.local.json still sets pairEffort to low here.";
+    for (offer, line) in offers
+        .iter()
+        .zip([r#"pairEffort: "medium" -> "high""#, r#"pairEffort: "high""#])
+    {
+        let lines = offer.lines.as_ref().unwrap();
+        assert!(lines.iter().any(|l| l.contains(line)), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| *l == still).count(), 1, "{lines:?}");
+        (offer.save)().unwrap();
+    }
+    assert_eq!(offers.len(), 2);
+    assert_eq!(read(&mine)["pairEffort"], "high");
+    let saved = read(&shared);
+    assert_eq!(
+        (&saved["pairEffort"], &saved["effortLevel"]),
+        (&json!("high"), &json!("max"))
+    );
+}
+
+#[tokio::test]
+async fn a_save_names_what_an_import_or_a_file_under_a_flag_still_sets() {
+    use fusor_protocol::Effort;
+
+    let f = Fixture::new();
+    let process = with_openai(&f);
+    let root = f.repo_path();
+    let mine = process.paths.fusor_dir.join("settings.json");
+    let imported = json!({"effortLevel":"max","lead":{"model":"fable"}});
+    let settings = json!({
+        "pairEffort":"medium",
+        "lead":{"model":"opus"},
+        "importedFolders":{(root.to_str().unwrap()):imported}
+    });
+    write(&mine, &settings.to_string());
+    let lines = |run: &Launch, effort| {
+        let set = InUse {
+            effort: Some(effort),
+            ..in_use(None)
+        };
+        run.roles.save(&set)[0].lines.clone().unwrap()
+    };
+    let run = chat(process, SOLO).await;
+    let effort =
+        "~/.fusor/settings.json still sets effortLevel to max here, under importedFolders.";
+    let lead = "~/.fusor/settings.json still sets lead.model to fable here, under importedFolders.";
+    let shown = lines(&run, Effort::Low);
+    assert_eq!(shown[shown.len() - 2..], [lead, effort], "{shown:?}");
+    assert!(!lines(&run, Effort::Max).contains(&effort.to_owned()));
+
+    // The flag's file is this run's alone. The next chat reads the one under it.
+    write(
+        &root.join(".fusor/settings.local.json"),
+        r#"{"pairEffort":"high","lead":{"model":"astra"}}"#,
+    );
+    let team = root.join("team.json");
+    write(&team, r#"{"pairEffort":"low","lead":{"model":"opus"}}"#);
+    let flags = [SOLO, &["--settings", team.to_str().unwrap()]].concat();
+    let run = chat(with_openai(&f), &flags).await;
+    let shown = lines(&run, Effort::Low);
+    let local = ".fusor/settings.local.json still sets";
+    let expected = [
+        format!("{local} lead.model to astra here."),
+        format!("{local} pairEffort to high here."),
+    ];
+    assert_eq!(shown[shown.len() - 2..], expected, "{shown:?}");
 }

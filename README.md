@@ -196,8 +196,8 @@ GPT-6.1 Terra (`terra`) or GPT-6 Luna (`luna`). Run `fusor --model astra --no-de
 to start Astra alone, or `fusor --model astra --sidekick-model terra` to give it a sidekick.
 
 Both flags take a [short name or full `provider:model` reference](docs/setup.md#model-names).
-In chat, `/model` shows all three roles on one screen. Switch the lead or critic there, or
-type a name, as in `/model astra`.
+In chat, `/model` shows all three roles on one screen, with one effort scale for the lead
+and sidekick. Change any of them there, or type a name, as in `/model astra`.
 
 ## Repository settings
 
@@ -222,7 +222,8 @@ Set `pairEffort` for both models or `effortLevel` for the lead alone.
 | `/model A+B` | set the lead and sidekick together, as in `/model astra+terra` |
 | `/model critic` | open that screen on the critic, or type `/model critic NAME`, `auto` or `none`. It starts with the next review |
 | `/model sidekick` | open it on the sidekick, or type `/model sidekick NAME`. It starts with the next attempt at a task |
-| `/model save` | keep the models in use for new sessions, for you or for this repository |
+| `/model save` | keep the models in use, and an effort you set in chat, for new sessions, for you or for this repository |
+| `/effort` | choose one effort for the lead and sidekick on the same screen, or type `/effort low`, `medium` or `high` |
 | `/sidekick` | bring back a dismissed ChatGPT plan prompt in a chat with plan access |
 | `/permissions` | show or switch the permission mode: `default`, `acceptEdits` or `plan` |
 | `/status` | models, context, spend, mode and where your code is sent |

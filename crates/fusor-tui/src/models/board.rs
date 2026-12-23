@@ -1,8 +1,9 @@
-//! The model screen: a column each for the lead, the sidekick and the critic. It knows
-//! only the rows it is given and what the person has picked, and nothing of the chat.
+//! The model screen: a column each for the lead, the sidekick and the critic, and one effort
+//! scale under them. It knows only the rows and efforts it is given and what the person has
+//! picked, and nothing of the chat.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use fusor_protocol::ModelRef;
+use fusor_protocol::{Effort, ModelRef};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -36,6 +37,10 @@ const LEAD_SUBTITLES: [&str; 2] = [
     "Enter uses your picks in this chat. /model save keeps them. Type /model NAME for others.",
     "Enter: this chat. /model save: new chats. Type /model NAME for others.",
 ];
+/// The scale's stops. A higher effort comes only from a flag or settings.
+pub(crate) const STOPS: [Effort; 3] = [Effort::Low, Effort::Medium, Effort::High];
+/// What stands between the label and the stops, and between two stops, widest first.
+const SCALES: [(&str, &str); 3] = [("Effort   ", " ───── "), ("Effort ", " "), ("", " ")];
 /// The reason beside the lead in use while another waits. Its price goes to the detail.
 pub(super) const IN_USE: &str = "in use";
 
@@ -55,6 +60,35 @@ impl Role {
             Self::Sidekick => "Sidekick",
             Self::Critic => "Critic",
         }
+    }
+}
+
+/// Where the keys go: one of the columns, or the scale under them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Column(Role),
+    Effort,
+}
+
+impl Focus {
+    /// In Tab's order.
+    const ALL: [Self; 4] = [
+        Self::Column(Role::Lead),
+        Self::Column(Role::Sidekick),
+        Self::Column(Role::Critic),
+        Self::Effort,
+    ];
+
+    /// The stop `by` places on, around the end.
+    fn turn(self, by: usize) -> Self {
+        let at = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(at + by) % Self::ALL.len()]
+    }
+}
+
+impl From<Role> for Focus {
+    fn from(role: Role) -> Self {
+        Self::Column(role)
     }
 }
 
@@ -131,6 +165,32 @@ impl Column {
 
 pub(super) type Columns = [Column; 3];
 
+/// The efforts in force, and what the scale may do to them.
+pub(crate) struct Scale {
+    pub lead: Effort,
+    pub sidekick: Option<Effort>,
+    /// The person chose this one in the chat, so picking it again does nothing.
+    pub chosen: Option<Effort>,
+    pub usable: bool,
+    pub detail: String,
+}
+
+impl Scale {
+    /// The stop that says what both roles ask for, when one does.
+    fn in_force(&self) -> Option<Effort> {
+        let same = self.sidekick.is_none_or(|e| e == self.lead);
+        Some(self.lead).filter(|e| same && STOPS.contains(e))
+    }
+
+    fn values(&self) -> String {
+        let lead = format!("Lead {}", self.lead.as_str());
+        match self.sidekick {
+            Some(sidekick) => format!("{lead} · Sidekick {}", sidekick.as_str()),
+            None => lead,
+        }
+    }
+}
+
 /// What a key asks of the screen's owner.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Act {
@@ -140,26 +200,63 @@ pub(super) enum Act {
 }
 
 pub(crate) struct Board {
-    focus: Role,
+    focus: Focus,
+    /// The column last visited, which stays the one with prices while the scale has the keys.
+    column: Role,
     /// The row last visited in each column.
     cursors: [Option<Choice>; 3],
     picks: [Option<Choice>; 3],
+    /// The stop picked, `None` while the scale is untouched or back at the one in force.
+    effort: Option<Effort>,
     /// Why the last choice made here was refused, until the next key.
     pub(crate) refusal: Option<String>,
 }
 
 impl Board {
-    pub(crate) fn open(focus: Role) -> Self {
+    pub(crate) fn open(focus: impl Into<Focus>) -> Self {
+        let focus = focus.into();
         Self {
             focus,
+            column: match focus {
+                Focus::Column(role) => role,
+                Focus::Effort => Role::Lead,
+            },
             cursors: [const { None }; 3],
             picks: [const { None }; 3],
+            effort: None,
             refusal: None,
         }
     }
 
-    pub(crate) fn focus(&self) -> Role {
+    pub(crate) fn focus(&self) -> Focus {
         self.focus
+    }
+
+    fn go(&mut self, focus: Focus) {
+        self.focus = focus;
+        if let Focus::Column(role) = focus {
+            self.column = role;
+        }
+    }
+
+    pub(super) fn effort(&self) -> Option<Effort> {
+        self.effort
+    }
+
+    /// The stop in brackets.
+    fn stop(&self, scale: &Scale) -> Option<Effort> {
+        self.effort.or(scale.in_force())
+    }
+
+    /// Whether Space picks the stop in brackets, though it may be in force already: picked,
+    /// it also holds for a sidekick chosen later, and `/model save` keeps it.
+    fn can_pick(&self, scale: &Scale) -> bool {
+        let stop = self.stop(scale);
+        scale.usable && stop.is_some() && stop != scale.chosen && self.effort.is_none()
+    }
+
+    fn changed(&self, columns: &Columns) -> bool {
+        self.effort.is_some() || columns.iter().any(|c| c.change().is_some())
     }
 
     pub(super) fn pick(&self, role: Role) -> Option<&Choice> {
@@ -177,7 +274,7 @@ impl Board {
             .unwrap_or(0)
     }
 
-    pub(super) fn on_key(&mut self, key: KeyEvent, columns: &Columns) -> Act {
+    pub(super) fn on_key(&mut self, key: KeyEvent, columns: &Columns, scale: &Scale) -> Act {
         self.refusal = None;
         if key.code == KeyCode::Esc {
             return Act::Close;
@@ -187,24 +284,61 @@ impl Board {
         if !(key.modifiers.is_empty() || back && key.modifiers == KeyModifiers::SHIFT) {
             return Act::Stay;
         }
-        let column = &columns[self.focus as usize];
-        let i = self.position(self.focus, column);
+        match key.code {
+            KeyCode::Tab => self.go(self.focus.turn(1)),
+            KeyCode::BackTab => self.go(self.focus.turn(Focus::ALL.len() - 1)),
+            // It uses every pick, wherever the cursor is.
+            KeyCode::Enter if self.changed(columns) => return Act::Apply,
+            code => match self.focus {
+                Focus::Column(role) => return self.on_column(code, role, &columns[role as usize]),
+                Focus::Effort => return self.on_scale(code, scale),
+            },
+        }
+        Act::Stay
+    }
+
+    fn on_scale(&mut self, code: KeyCode, scale: &Scale) -> Act {
+        let now = self.stop(scale);
+        let at = now.and_then(|now| STOPS.iter().position(|s| *s == now));
+        let next = match (code, at) {
+            (KeyCode::Up, _) => {
+                self.go(self.column.into());
+                None
+            }
+            (KeyCode::Enter, _) => return Act::Close,
+            (KeyCode::Char(' '), _) if self.can_pick(scale) => {
+                self.effort = now;
+                None
+            }
+            (KeyCode::Left, Some(at)) => at.checked_sub(1),
+            (KeyCode::Right, Some(at)) => Some(at + 1),
+            // From no stop, the first press takes the one nearest the lead's effort.
+            (KeyCode::Left | KeyCode::Right, None) => {
+                let lead = STOPS.iter().position(|s| *s == scale.lead);
+                Some(lead.unwrap_or(STOPS.len() - 1))
+            }
+            _ => None,
+        };
+        if let Some(stop) = next.and_then(|i| STOPS.get(i)).filter(|_| scale.usable) {
+            self.effort = Some(*stop).filter(|stop| Some(*stop) != scale.in_force());
+        }
+        Act::Stay
+    }
+
+    fn on_column(&mut self, code: KeyCode, role: Role, column: &Column) -> Act {
+        let i = self.position(role, column);
         let row = &column.rows[i];
         let to = |i: usize| column.rows.get(i).map(|r| r.choice.clone());
-        let at = self.focus as usize;
-        match key.code {
+        let at = role as usize;
+        match code {
             KeyCode::Up if i > 0 => self.cursors[at] = to(i - 1),
             KeyCode::Down if i + 1 < column.rows.len() => self.cursors[at] = to(i + 1),
-            KeyCode::Left => self.focus = Role::ALL[at.saturating_sub(1)],
-            KeyCode::Right => self.focus = Role::ALL[(at + 1).min(2)],
-            KeyCode::Tab => self.focus = Role::ALL[(at + 1) % 3],
-            KeyCode::BackTab => self.focus = Role::ALL[(at + 2) % 3],
+            KeyCode::Left => self.go(Role::ALL[at.saturating_sub(1)].into()),
+            KeyCode::Right => self.go(Role::ALL[(at + 1).min(2)].into()),
             KeyCode::Char(' ') if row.usable => {
                 self.cursors[at] = Some(row.choice.clone());
                 self.picks[at] = Some(row.choice.clone());
             }
-            // It uses the picks of every column, whatever row the cursor is on.
-            KeyCode::Enter if changed(columns) => return Act::Apply,
             KeyCode::Enter if row.usable => {
                 if row.choice == column.mark {
                     return Act::Close;
@@ -226,11 +360,11 @@ impl Board {
             [one, one, width - 2 * one]
         } else if width >= SIDE_BY_SIDE {
             let mut widths = [(width - PRICED) / 2; 3];
-            widths[self.focus as usize] = PRICED;
+            widths[self.column as usize] = PRICED;
             widths
         } else {
             let mut widths = [0; 3];
-            widths[self.focus as usize] = width;
+            widths[self.column as usize] = width;
             widths
         }
     }
@@ -238,17 +372,19 @@ impl Board {
     pub(super) fn lines(
         &self,
         columns: &Columns,
+        scale: &Scale,
         width: usize,
         height: usize,
         style: Style,
     ) -> Vec<Line<'static>> {
         let widths = self.widths(width);
-        let focus = self.focus as usize;
+        let on_scale = self.focus == Focus::Effort;
+        let focus = self.column as usize;
         let priced = |i: usize| width >= EVERY_PRICE || i == focus;
         let grids: Vec<_> = (0..3)
             .map(|i| Grid::new(&columns[i], widths[i], priced(i)))
             .collect();
-        let at = self.position(self.focus, &columns[focus]);
+        let at = self.position(self.column, &columns[focus]);
         let row = &columns[focus].rows[at];
 
         // Measure every detail, so the list stays where it is as the cursor moves.
@@ -256,14 +392,19 @@ impl Board {
             let rows = column.rows.iter();
             rows.map(|row| words(&grid.detail(row), width).len())
         });
+        let details = details.chain([words(&scale.detail, width).len()]);
         let longest = details.max().unwrap_or(1);
         let detail = match &self.refusal {
             Some(why) => words(why, width),
+            None if on_scale => words(&scale.detail, width),
             None => words(&grids[focus].detail(row), width),
         };
         let others = usize::from(width < SIDE_BY_SIDE);
         // The title, the headings, the other picks and the keys.
         let frame = 3 + others;
+        // The scale gives way last, and only to a reason that would be cut to keep it.
+        let scaled = on_scale || frame + 2 + detail.len() <= height;
+        let frame = frame + usize::from(scaled);
         let most = height.saturating_sub(frame + LEAST_ROWS).max(1);
         let detail = cut(detail, height.saturating_sub(frame + 1).max(1), width);
         let reserved = longest.min(most).max(detail.len());
@@ -291,7 +432,8 @@ impl Board {
         let mut lines = vec![title];
         if subtitle {
             // A lead that policy fixes cannot be typed either.
-            let open = self.focus == Role::Lead && columns[focus].rows.iter().any(|r| r.usable);
+            let open = self.focus == Focus::Column(Role::Lead)
+                && columns[focus].rows.iter().any(|r| r.usable);
             let lead = LEAD_SUBTITLES.iter().filter(|_| open);
             let lead = lead.copied().find(|form| form.width() <= width);
             let text = lead.unwrap_or_else(|| first_fit(&SUBTITLES, width));
@@ -305,14 +447,15 @@ impl Board {
             let i = role as usize;
             if widths[i] > 0 {
                 let text = Span::raw(format!("{:<1$}", role.title(), widths[i]));
-                heading.push_span(if i == focus { text.bold() } else { text.dim() });
+                let bold = i == focus && !on_scale;
+                heading.push_span(if bold { text.bold() } else { text.dim() });
             }
         }
         lines.push(heading);
         for y in 0..shown {
             let mut line = Line::default();
             for (i, column) in columns.iter().enumerate().filter(|(i, _)| widths[*i] > 0) {
-                let cursor = (i == focus).then_some(at);
+                let cursor = (i == focus && !on_scale).then_some(at);
                 let anchor = cursor.unwrap_or_else(|| {
                     let mark = |r: &Row| r.choice == column.mark;
                     column.rows.iter().position(mark).unwrap_or(0)
@@ -331,7 +474,7 @@ impl Board {
         if others > 0 {
             let picks = Role::ALL
                 .iter()
-                .filter(|r| **r != self.focus)
+                .filter(|r| **r != self.column)
                 .map(|r| format!("{} {}", r.title(), columns[*r as usize].marked()));
             let picks = picks.collect::<Vec<_>>().join(" · ");
             lines.push(Line::from(shorten(&picks, width)).dim());
@@ -339,15 +482,76 @@ impl Board {
         if blanks > 1 {
             lines.push(Line::default());
         }
+        if scaled {
+            lines.push(self.scale_line(scale, width, style));
+        }
         lines.extend(detail.into_iter().map(Line::from));
-        lines.push(Line::from(footer(row.usable, changed(columns), width)).dim());
+        let changed = self.changed(columns);
+        lines.push(if on_scale {
+            Line::from(scale_footer(
+                scale.usable,
+                self.can_pick(scale),
+                changed,
+                width,
+            ))
+            .dim()
+        } else {
+            Line::from(footer(row.usable, changed, width)).dim()
+        });
         // Never cut silently: a line that does not fit ends in `…`.
         lines.into_iter().map(|line| fit(line, width)).collect()
     }
-}
 
-fn changed(columns: &Columns) -> bool {
-    columns.iter().any(|c| c.change().is_some())
+    /// The scale in the widest form that fits. Without a stop for the efforts in force it
+    /// marks none and prints them.
+    fn scale_line(&self, scale: &Scale, width: usize, style: Style) -> Line<'static> {
+        let on_scale = self.focus == Focus::Effort;
+        let stop = self.stop(scale);
+        let values = stop.is_none().then(|| scale.values());
+        let label = |text: &'static str| {
+            let text = Span::raw(text);
+            let text = if on_scale { text.bold() } else { text.dim() };
+            let cursor = if on_scale {
+                Span::styled("❯", style)
+            } else {
+                Span::raw(" ")
+            };
+            vec![text, cursor, Span::raw(" ")]
+        };
+        let plain = |text: String| {
+            let text = Span::raw(text);
+            if scale.usable { text } else { text.dim() }
+        };
+        let stops = SCALES.map(|(name, gap)| {
+            let mut spans = label(name);
+            for (i, at) in STOPS.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(gap).dim());
+                }
+                spans.push(if Some(*at) == stop {
+                    plain(format!("[{}]", at.as_str())).bold()
+                } else {
+                    plain(at.as_str().to_owned())
+                });
+            }
+            if let Some(values) = &values {
+                spans.push(Span::raw(format!("   {values}")));
+            }
+            Line::from(spans)
+        });
+        // Too narrow for both, the efforts in force matter more than the stops.
+        let bare = values.into_iter().flat_map(|values| {
+            let short = values.replace("Lead ", "").replace("Sidekick ", "");
+            [values, short].map(|text| {
+                let mut spans = label("Effort ");
+                spans.push(Span::raw(text));
+                Line::from(spans)
+            })
+        });
+        let mut forms: Vec<_> = stops.into_iter().chain(bare).collect();
+        let fits = forms.iter().position(|line| line.width() <= width);
+        forms.swap_remove(fits.unwrap_or(forms.len() - 1))
+    }
 }
 
 /// The first row shown so that row `at` is on screen.
@@ -379,28 +583,51 @@ fn footer(usable: bool, changed: bool, width: usize) -> &'static str {
     let forms: &[&str] = if usable {
         &[
             "↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel",
-            "↑↓ move · ←→ column · Space pick · Enter use · Esc cancel",
-            "←→ column · Space pick · Enter use · Esc cancel",
+            // Tab reaches every column and the scale too.
+            "↑↓ move · Tab next · Space pick · Enter use · Esc cancel",
+            "Tab next · Space pick · Enter use · Esc cancel",
             "Space pick · Enter use · Esc cancel",
             "Space · Enter · Esc",
         ]
     } else if changed {
         &[
             "↑↓ move · ←→ column · Tab next · Enter use · Esc cancel",
-            "↑↓ move · ←→ column · Enter use · Esc cancel",
-            "←→ column · Enter use · Esc cancel",
+            "↑↓ move · Tab next · Enter use · Esc cancel",
+            "Tab next · Enter use · Esc cancel",
             "Enter use · Esc cancel",
         ]
     } else {
         &[
             "↑↓ move · ←→ column · Tab next · Esc cancel",
-            "↑↓ move · ←→ column · Esc cancel",
-            "←→ column · Esc cancel",
+            "↑↓ move · Tab next · Esc cancel",
+            "Tab next · Esc cancel",
             "Esc cancel",
         ]
     };
     let form = forms.iter().find(|form| form.width() <= width);
     form.copied().unwrap_or("Esc")
+}
+
+/// The scale's keys, by the same rule.
+fn scale_footer(usable: bool, pick: bool, changed: bool, width: usize) -> String {
+    let hint = |shown: bool, text: &str| {
+        if shown {
+            text.to_owned()
+        } else {
+            String::new()
+        }
+    };
+    let arrows = hint(usable, "←→ effort · ");
+    let pick = hint(pick, "Space pick · ");
+    let enter = hint(changed, "Enter use · ");
+    let forms = [
+        format!("{arrows}Tab next · {pick}{enter}Esc cancel"),
+        format!("{arrows}{pick}{enter}Esc cancel"),
+        format!("{arrows}{enter}Esc cancel"),
+        format!("{enter}Esc cancel"),
+    ];
+    let form = forms.into_iter().find(|form| form.width() <= width);
+    form.unwrap_or_else(|| "Esc".to_owned())
 }
 
 /// How one column fits its width.

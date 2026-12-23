@@ -17,6 +17,13 @@ Entries are written for people who use Fusor or script against it.
   takes its sidekick from flags and settings again.
 - `/model A+B`, as in `/model astra+terra`, sets the lead and sidekick with one
   question. If either model cannot run, neither changes.
+- Change the effort of the lead and sidekick together in a running chat, with
+  `/effort low`, `medium` or `high`, or on the new scale under the columns of
+  `/model`. `/effort` alone opens that scale. The change starts with the lead's next
+  request and the sidekick's next attempt, and restarts nothing. Fusor says when
+  the lead's next request may re-read the whole conversation. A sidekick you
+  choose later keeps the effort you set, and `/model save` saves it as
+  `pairEffort`. An effort set by managed policy stays.
 - `/status` and `/cost` name the sidekick in use and its effort, and the status line
   names the sidekick where it fits. Their profile line follows the models in use. `/status` also
   lists any other destination that unfinished tasks still send code to.

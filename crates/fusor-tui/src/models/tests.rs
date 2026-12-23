@@ -107,7 +107,7 @@ async fn the_model_command_opens_the_picker_and_esc_closes_it() {
     let live = c.live_region();
     assert_eq!(live.lines().next(), Some(TITLE));
     assert!(live.contains("❯✓ Opus 5.5"));
-    assert!(!live.contains('─') && !live.contains("Ready · "));
+    assert!(!live.contains("────────") && !live.contains("Ready · "));
     c.on_event(key(KeyCode::Esc));
     c.draw().unwrap();
     let live = c.live_region();

@@ -670,6 +670,12 @@ fn pair_profiles(settings: &MergedSettings, level: LevelName) -> fusor_tui::Pair
     })
 }
 
+/// The managed policy that sets an effort, as [`critic::chat::fixed`] names one for a model.
+fn fixed_effort(effort: Option<fusor_config::Setting<'_, Effort>>) -> Option<String> {
+    let managed = effort.is_some_and(|e| e.scope == Scope::Managed);
+    managed.then(|| "managed policy".to_owned())
+}
+
 /// Validate the final answers before building any provider or restarting a task.
 fn checked_providers(
     selection: &Selection,
@@ -2103,6 +2109,8 @@ async fn assemble(
     let fixed = fusor_tui::FixedRoles {
         lead: critic::chat::fixed(&models.lead_source, &launch),
         sidekick: critic::chat::fixed(&models.sidekick_source, &launch),
+        lead_effort: fixed_effort(settings.lead_effort()),
+        sidekick_effort: fixed_effort(settings.sidekick_effort()),
     };
     let roles = critic::chat::ChatRoles {
         process: Process {

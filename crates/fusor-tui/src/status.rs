@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use fusor_agent::{ContextReading, SpendMeter};
+use fusor_agent::{ContextReading, EffortSwitch, SpendMeter};
 use fusor_policy::PermissionMode;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -36,7 +36,8 @@ fn hint(width: usize, choices: &[Hint]) -> Hint {
 pub struct Status {
     /// The lead's model, as the request names it.
     pub model: String,
-    pub effort: String,
+    /// What the lead's next request asks for.
+    pub effort: Option<EffortSwitch>,
     /// The model's context window in tokens, when the price table knows it.
     pub window: Option<u64>,
     /// The lead's latest measured prompt or estimate of the current history.
@@ -51,7 +52,7 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             model: String::new(),
-            effort: String::new(),
+            effort: None,
             window: None,
             context: None,
             meter: None,
@@ -241,6 +242,8 @@ impl App {
             .zip(threshold)
             .is_some_and(|(used, at)| used.tokens >= at);
 
+        let effort = s.effort.as_ref().map_or("", |e| e.get().as_str());
+        let effort = capitalized(effort);
         // Keep a prefix of each row. Drop help, cost, context, effort, then lead.
         let first = fit_row(
             state,
@@ -248,7 +251,7 @@ impl App {
             &c,
             [
                 (LEAD, lead, c.value),
-                ("Effort: ", capitalized(&s.effort), c.value),
+                ("Effort: ", effort, c.value),
                 (
                     "Context: ",
                     context,

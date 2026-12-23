@@ -1230,6 +1230,61 @@ async fn a_restarted_scout_is_not_told_of_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retune_changes_the_effort_of_new_attempts_and_nothing_else() {
+    let held = Arc::new(HeldProvider::new(fails_then_writes()));
+    let h = H::new(Opts {
+        providers: vec![held.clone()],
+        ..Opts::default()
+    })
+    .await;
+    waits_never_end(&h);
+    start(&h).await;
+    held.wait_for(0).await;
+    let (journal, counts) = (h.journal(), h.sup.task_counts(&model()));
+    assert_eq!(counts.in_progress.count, 1);
+    h.sup.set_sidekick_effort(Effort::High).unwrap();
+    assert_eq!(h.sup.sidekick_effort(), Effort::High);
+    assert_eq!(h.sup.sidekick_model(), model());
+    // Nothing was written, moved or told.
+    assert_eq!(h.sup.task_counts(&model()), counts);
+    assert_eq!(h.journal(), journal);
+    assert_eq!(records(&h), []);
+    assert_eq!(events(&h).await, Vec::<String>::new());
+    for _ in 0..3 {
+        held.release();
+    }
+    h.until_state_within(1, TaskState::Review, 60).await;
+    let of = |m: &SessionMeta| (m.model.clone(), m.effort, m.cache_intent);
+    assert_eq!(
+        attempts(&h).iter().map(of).collect::<Vec<_>>(),
+        [
+            (model(), Effort::Medium, CacheIntent::Long),
+            (model(), Effort::High, CacheIntent::Long)
+        ]
+    );
+    let sent: Vec<_> = held.requests().iter().map(|r| r.effort).collect();
+    assert_eq!(sent, [Effort::Medium, Effort::High, Effort::High]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retune_restarts_no_task_that_waits() {
+    let h = H::new(Opts::default()).await;
+    waits_never_end(&h);
+    start_waiting(&h, 1, limited()).await;
+    start_paused(&h, 2, ErrorClass::CreditsExhausted, vec![]).await;
+    let (journal, ran) = (h.journal(), attempts(&h).len());
+    h.sup.set_sidekick_effort(Effort::Low).unwrap();
+    assert_eq!(h.journal(), journal);
+    assert_eq!(attempts(&h).len(), ran);
+    assert_eq!(restarted(&h), []);
+    // A supervisor that has stopped starts no attempt, so it takes no change.
+    h.sup.stop_for_tests("test");
+    let refused = h.sup.set_sidekick_effort(Effort::High).unwrap_err();
+    assert!(matches!(refused, ChangeRefused::Stopped(_)), "{refused:?}");
+    assert_eq!(h.sup.sidekick_effort(), Effort::Low);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn limits_and_routing_stay_as_launched_after_a_switch() {
     let h = H::new(Opts {
         limits: Limits {

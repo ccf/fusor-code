@@ -5,7 +5,7 @@ use std::cell::Cell;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
 use fusor_protocol::critic::Depth;
-use fusor_protocol::{Access, CacheTier, ModelRef, ProviderId};
+use fusor_protocol::{Access, CacheTier, Effort, ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_provider::catalogue::{self, MODELS, Tier};
 use fusor_provider::models::same_model;
@@ -22,13 +22,14 @@ use crate::CriticRole;
 use crate::app::App;
 use crate::banner;
 use crate::commands::{self, Change, Controls, Picks, change_time, payer};
+use crate::effort::{effort_change, scale};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 use crate::sidekick::{NO_NONE, SidekickPick, tasks_text};
 
 mod board;
 mod menu;
 use board::{Act, Choice, Column, Columns, IN_USE, Row};
-pub(crate) use board::{Board, Role};
+pub(crate) use board::{Board, Focus, Role, STOPS, Scale};
 pub(crate) use menu::Menu;
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
@@ -114,12 +115,14 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
         return;
     };
     let columns = columns(ctl, board, ctl.waiting().as_ref());
-    match board.on_key(key, &columns) {
+    let scale = scale(ctl, app.has_answered);
+    match board.on_key(key, &columns, &scale) {
         Act::Stay => {}
         Act::Close => app.close_overlay_by(key),
         Act::Apply => {
             // As the typed command does before it runs.
             app.notice = None;
+            let effort = board.effort();
             let [lead, sidekick, critic] = columns;
             let model = |column: Column| match column.change() {
                 Some(Choice::Model(model)) => Some(model.clone()),
@@ -129,6 +132,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
                 lead: model(lead),
                 sidekick: model(sidekick),
                 critic: critic.change().map(Choice::typed),
+                effort,
             };
             commands::change(app, picks);
             if app.picker.is_none() {
@@ -589,6 +593,8 @@ pub(crate) struct RoleChanges {
     pub(crate) lead: Option<ModelRef>,
     pub(crate) sidekick: Option<SidekickPick>,
     pub(crate) critic: Option<CriticChange>,
+    /// Never asked about by itself. An answer that changes a model sets it too.
+    pub(crate) effort: Option<Effort>,
 }
 
 /// A critic as the question shows it. The answer resolves `choice` again.
@@ -719,17 +725,40 @@ impl Warning {
     }
 
     /// The question's parts, the lead's first.
-    fn parts(&self, ctl: &Controls, lead: Option<&WarningFacts<'_>>, waits: bool) -> Vec<Part> {
+    fn parts(
+        &self,
+        ctl: &Controls,
+        lead: Option<&WarningFacts<'_>>,
+        waits: bool,
+        (answered, busy): (bool, bool),
+    ) -> Vec<Part> {
         let sidekick = self.changes.sidekick.as_ref();
         let critic = self.changes.critic.as_ref();
         let mut parts: Vec<_> = lead
             .map(WarningFacts::part)
             .into_iter()
-            .chain(sidekick.map(|pick| sidekick_part(pick, waits)))
+            .chain(sidekick.map(|pick| {
+                let default = pick.effort.filter(|_| self.changes.effort.is_none());
+                sidekick_part(pick, default, waits)
+            }))
             .chain(critic.map(|c| critic_part(c.role.as_ref(), ctl.critic_role().as_ref(), waits)))
             .collect();
         if let (Some(part), Some(row)) = (parts.first_mut(), self.cancels(ctl)) {
             part.rows.push((RowName::Lead, row));
+        }
+        if let (Some(part), Some(effort)) = (parts.first_mut(), self.changes.effort) {
+            // The lead's part says what the new lead re-reads. One that waits for the next turn
+            // leaves this turn's requests to the lead in use.
+            let rereads = match lead {
+                _ if !answered => None,
+                None => Some("the lead".to_owned()),
+                Some(lead) => (busy && lead.crosses()).then(|| name(lead.lead)),
+            };
+            let row = format!("  Effort     {}", effort_change(ctl, effort, rereads));
+            // The lead's rows end with a blank one.
+            let blank = part.rows.last().is_some_and(|(n, _)| *n == RowName::Blank);
+            let at = part.rows.len() - usize::from(blank);
+            part.rows.insert(at, (RowName::Effort, row));
         }
         parts
     }
@@ -750,8 +779,14 @@ impl Warning {
             lead,
             sidekick,
             critic,
+            effort,
         } = &self.changes;
-        let roles = [lead.is_some(), sidekick.is_some(), critic.is_some()];
+        let roles = [
+            lead.is_some(),
+            sidekick.is_some(),
+            critic.is_some(),
+            effort.is_some(),
+        ];
         match roles.into_iter().filter(|r| *r).count() {
             0 | 1 => LIVE_HEIGHT,
             _ => PICKER_CAP,
@@ -776,6 +811,8 @@ enum RowName {
     Sees,
     Kept,
     Critic,
+    /// The effort an answer sets with the models, or the one a new sidekick brings.
+    Effort,
 }
 
 /// One role's share of the question.
@@ -806,7 +843,7 @@ impl Part {
 fn row_lines(name: RowName, text: &str, width: u16) -> Vec<Line<'static>> {
     let rows = match name {
         RowName::Blank => return vec![Line::default()],
-        RowName::Briefs | RowName::Tasks | RowName::Lead | RowName::Sees => {
+        RowName::Briefs | RowName::Tasks | RowName::Lead | RowName::Sees | RowName::Effort => {
             hang(text, usize::from(width))
         }
         _ => wrap(text, width),
@@ -832,8 +869,8 @@ fn hang(text: &str, width: usize) -> Vec<String> {
 }
 
 /// What the person reads before the sidekick changes: where new briefs go, and what happens
-/// to the tasks it has.
-fn sidekick_part(pick: &SidekickPick, waits: bool) -> Part {
+/// to the tasks it has. `effort` is its pair's, when that is news.
+fn sidekick_part(pick: &SidekickPick, effort: Option<Effort>, waits: bool) -> Part {
     let model = name(&pick.model);
     let sent = sent_to(&Destination::of(&pick.model));
     let now = if pick.crosses() { "" } else { " as now," };
@@ -854,6 +891,10 @@ fn sidekick_part(pick: &SidekickPick, waits: bool) -> Part {
         ),
         (RowName::When, format!("  When       {when}")),
     ];
+    if let Some(effort) = effort {
+        let text = format!("  Effort     {}, its default here", effort.as_str());
+        rows.push((RowName::Effort, text));
+    }
     if let Some(tasks) = tasks_text(&pick.tasks, &pick.model) {
         rows.push((RowName::Tasks, format!("  Tasks      {tasks}")));
     }
@@ -1181,7 +1222,7 @@ pub(crate) fn announce(app: &mut App, area: Rect) {
         return;
     };
     let lead = warning.lead_facts(ctl, ctl.waiting());
-    let parts = warning.parts(ctl, lead.as_ref(), false);
+    let parts = warning.parts(ctl, lead.as_ref(), false, (app.has_answered, app.busy));
     let layout = layout(&parts, area.width, height);
     if layout.fits {
         return;
@@ -1266,7 +1307,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         if let Some(lead) = &mut lead {
             lead.waits = waits;
         }
-        let parts = warning.parts(ctl, lead.as_ref(), waits);
+        let parts = warning.parts(ctl, lead.as_ref(), waits, (app.has_answered, app.busy));
         let layout = layout(&parts, rect.width, height);
         warning.named.set(layout.answerable);
         if let Some(lead) = lead.filter(|_| layout.live) {
@@ -1292,7 +1333,8 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     let Some(board) = &app.picker else { return };
     let columns = columns(ctl, board, waiting.as_ref());
     let (width, height) = (usize::from(rect.width), usize::from(rect.height));
-    let lines = board.lines(&columns, width, height, style);
+    let scale = scale(ctl, app.has_answered);
+    let lines = board.lines(&columns, &scale, width, height, style);
     Paragraph::new(lines).render(rect, frame.buffer_mut());
 }
 

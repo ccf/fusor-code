@@ -30,7 +30,7 @@ pub use report::{FolderSkip, KeyRef, ParseReport};
 pub use settings::{
     DEFAULT_CAP_CHARS, DEFAULT_MAX_WAIT_MINUTES, FOLDER_SETTINGS_CAP, FUSOR_KEYS, ImportCandidates,
     LaunchBanner, MODEL_ALIASES, MergedSettings, OpenAiAuthChoice, OpenAiSettings,
-    PROJECT_SETTINGS_FILES, PermissionSettings, RuleOrigin, SandboxSettings, Scope, Setting,
+    PROJECT_SETTINGS_FILES, PermissionSettings, RuleOrigin, SandboxSettings, Saved, Scope, Setting,
     TrustState, is_secret_name, load_settings, load_settings_with_personal,
     personal_import_defaults, read_imports, read_imports_reporting, read_imports_with_rejections,
 };

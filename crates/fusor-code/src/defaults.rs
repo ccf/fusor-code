@@ -90,6 +90,7 @@ pub(crate) fn write_personal(fusor_dir: &Path, choices: &Personal<'_>) -> Result
 pub(crate) fn preview_models(
     fusor_dir: &Path,
     models: [(&'static str, Option<String>); 3],
+    pair_effort: Option<Effort>,
 ) -> Result<Vec<String>, NotSaved> {
     let file = fusor_dir.join("settings.json");
     let doc = match fs::read(&file) {
@@ -100,19 +101,22 @@ pub(crate) fn preview_models(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(NotSaved::Io(file, e)),
     };
+    let line = |key: &str, old: Option<&Value>, new: Value| match old {
+        Some(old) if *old == new => format!("{key}: {new} (unchanged)"),
+        Some(old) => format!("{key}: {old} -> {new}"),
+        None => format!("{key}: {new}"),
+    };
     let mut lines = Vec::new();
     for (key, model) in models {
         let Some(model) = model else { continue };
         if doc.get(key).is_some_and(|v| !v.is_object()) {
             return Err(NotSaved::KeyNotAnObject(file, key));
         }
-        let new = json!(model);
         let old = doc.get(key).and_then(|v| v.get("model"));
-        lines.push(match old {
-            Some(old) if *old == new => format!("{key}.model: {new} (unchanged)"),
-            Some(old) => format!("{key}.model: {old} -> {new}"),
-            None => format!("{key}.model: {new}"),
-        });
+        lines.push(line(&format!("{key}.model"), old, json!(model)));
+    }
+    if let Some(effort) = pair_effort {
+        lines.push(line("pairEffort", doc.get("pairEffort"), json!(effort)));
     }
     Ok(lines)
 }

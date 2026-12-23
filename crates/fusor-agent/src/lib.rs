@@ -36,6 +36,6 @@ pub use rebuild::{
 };
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{
-    AccessSwitch, CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError,
-    SwitchRequest, TurnOutcome, refused,
+    AccessSwitch, CreatedSession, EffortSwitch, LeadConfig, ModelSwitch, Session, SessionDeps,
+    SessionError, SwitchRequest, TurnOutcome, refused,
 };

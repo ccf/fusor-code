@@ -53,6 +53,13 @@ When you switch the lead with `/model`, Fusor tells you the new model may have n
 cached. Before a switch that would send your code somewhere new, or once the conversation
 is 20,000 tokens or more, it asks you first.
 
+A change of the lead's effort can have the same cost on the same model. Anthropic and OpenAI
+both document that another effort can invalidate the cached conversation. When you change it with
+`/effort` after the lead has answered, Fusor says that the next request may re-read the whole
+conversation. A sidekick attempt starts its own conversation, so it has none to re-read, but the
+instructions its attempts share may have to be cached again. A higher effort also tends to use
+more output tokens, for both models.
+
 ## Who does what
 
 **The lead** is the only model you talk to. It owns the plan, the judgement calls and the
@@ -296,7 +303,7 @@ delegation limits and the routing rules for two levels:
 Every pair gets the same instructions today. The profiles differ only in the sidekick's
 effort at the max level. You can [set effort](setup.md#effort-and-level) for both
 models with `pairEffort` or just the lead with `effortLevel` or `--effort` without
-changing the level.
+changing the level. In a chat, `/effort` sets both.
 
 Only the Anthropic path has run against a live key so far. A ChatGPT sign-in and one plan
 request have run against the live service, but no whole session on a plan has. The OpenAI

@@ -44,9 +44,9 @@ tool definitions on demand.
 
 - **[Model picker][picker].** `/model` shows the lead, sidekick and
   [critic](setup.md#model-names) side by side and changes any of them. New attempts
-  use the sidekick you pick and running ones keep their model. Next, set effort for
-  the lead and sidekick with one scale, choose None in a running chat and restore the
-  last sidekick on resume.
+  use the sidekick you pick and running ones keep their model. One scale, also at
+  `/effort`, sets the effort of the lead and sidekick. Next, choose None in a running
+  chat and restore the last sidekick on resume.
 - **[Named pairs][pairs].** `/model opus+luna` or [`/model astra+terra`][models] sets
   both models in chat. Next, give each pair a name to choose by.
 

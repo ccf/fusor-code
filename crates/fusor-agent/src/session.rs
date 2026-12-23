@@ -74,6 +74,7 @@ const PROVIDER_MESSAGE_CHARS: usize = 2_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeadConfig {
     pub model: ModelRef,
+    /// What the session starts with. [`EffortSwitch`] changes it while it runs.
     pub effort: Effort,
     pub max_tokens: u32,
     pub cache_intent: CacheIntent,
@@ -604,6 +605,26 @@ impl ModelSwitch {
     }
 }
 
+/// The effort of a session's next request, for a UI that does not own the running session.
+/// A request takes it when it is built and keeps it through its retries. It is apart from
+/// [`ModelSwitch`], so it neither replaces nor starts a change of the model that waits.
+#[derive(Clone, Debug)]
+pub struct EffortSwitch(Arc<Mutex<Effort>>);
+
+impl EffortSwitch {
+    pub fn new(effort: Effort) -> Self {
+        Self(Arc::new(Mutex::new(effort)))
+    }
+
+    pub fn get(&self) -> Effort {
+        *guard(&self.0)
+    }
+
+    pub fn set(&self, effort: Effort) {
+        *guard(&self.0) = effort;
+    }
+}
+
 /// Moves a running lead's requests at one provider to the key client for the
 /// rest of this session. Only the person's answer at the plan limit does this.
 #[derive(Clone, Default)]
@@ -662,6 +683,8 @@ pub struct Session {
     /// A model switch waiting for the next request or, to another destination, for the
     /// start of the next turn.
     switch: ModelSwitch,
+    /// What the next request asks for. `cfg.effort` is only what the session started with.
+    effort: EffortSwitch,
     trial: Option<Undo>,
     on_demand: Option<OnDemand>,
     fs: Arc<dyn ReadFs + Send + Sync>,
@@ -992,6 +1015,7 @@ impl Session {
                 next: Arc::default(),
                 size: Arc::default(),
             },
+            effort: EffortSwitch::new(cfg.effort),
             trial: None,
             on_demand: deps.on_demand,
             fs,
@@ -1161,6 +1185,11 @@ impl Session {
     /// A handle for changing this session's model while it runs.
     pub fn model_switch(&self) -> ModelSwitch {
         self.switch.clone()
+    }
+
+    /// A handle for changing this session's effort while it runs.
+    pub fn effort_switch(&self) -> EffortSwitch {
+        self.effort.clone()
     }
 
     /// A handle for moving this session to the key while it runs.
@@ -2354,7 +2383,7 @@ impl Session {
             origins: self.origins[..n].to_vec(),
             tools: self.specs.clone(),
             max_tokens: self.cfg.max_tokens,
-            effort: self.cfg.effort,
+            effort: self.effort.get(),
             cache_intent: self.cfg.cache_intent,
             session_key: Some(self.id().to_string()),
         }

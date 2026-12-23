@@ -333,7 +333,8 @@ Run `fusor --model openai:gpt-6.3-astra --no-delegate` to start Astra alone.
 In chat, choose it from `/model` or type `/model astra`. This changes only
 the lead for this session.
 
-`/model` opens one screen with Lead, Sidekick and Critic side by side. Each row
+`/model` opens one screen with Lead, Sidekick and Critic side by side, and one effort
+scale for the lead and sidekick below them. Each row
 shows the list price in USD per million input and output tokens. A dim row
 cannot be picked. The line under the columns gives the reason, or says where
 the model runs and who pays.
@@ -341,8 +342,9 @@ the model runs and who pays.
 | Key | What it does |
 |---|---|
 | Up, Down | move within the column |
-| Left, Right, Tab, Shift+Tab | move between columns |
-| Space | pick the row, marked `✓` |
+| Left, Right | move between columns, or change the effort on the scale |
+| Tab, Shift+Tab | move between the columns and the scale |
+| Space | pick the row, marked `✓`, or the effort in brackets |
 | Enter | use your picks in this chat |
 | Esc | close the screen and change nothing |
 
@@ -351,7 +353,28 @@ changes only the roles you picked anew, and one question covers them all if Fuso
 to ask. While a new lead waits, the one still working is marked `in use`. In a window under 90 columns wide only
 the column you are in shows prices. Under 66, only that column is shown, with your
 other two picks below it. A model priced only in your own
-`~/.fusor/prices.json` is not listed, but you can type its name.
+`~/.fusor/prices.json` is not listed, but you can type its name. If the window is too
+short for everything, the scale goes last. `/effort` always shows it.
+
+`/effort` opens the screen on the scale, and `/effort low`, `/effort medium` or
+`/effort high` sets the effort of both the lead and the sidekick at once. The lead's next
+request and the sidekick's next attempt use it. A request already sent and a running
+attempt keep theirs, and no task restarts. The critic keeps its own effort.
+
+- **Cost.** Changing the lead's effort can make its next request re-read the whole
+  conversation instead of using the provider's cache. Fusor says so when it applies.
+- **Other values.** The scale never rounds. If the lead or sidekick runs at `xhigh` or
+  `max`, or the two differ, it marks no stop and shows both. For `xhigh` or `max`, start
+  with `--effort` for the lead or set `pairEffort` for both.
+- **Later sidekicks.** An effort you set in chat also applies to a sidekick you choose
+  later. If you leave the scale alone, a new sidekick gets its own default, and Fusor
+  says so when that is another effort. To hold the effort already in brackets, press
+  Space on it.
+- **What can change.** Chat can change an effort that a flag or a file set. One set by
+  managed policy stays. If policy sets only the lead's or only the sidekick's, `/effort`
+  changes the other.
+- **How long it lasts.** The change lasts for this chat. A resumed session resolves effort
+  from your flags and settings again, so use `/model save` to keep it.
 
 `/model sidekick` opens the screen on the sidekick. You can also type a name, as in
 `/model sidekick haiku`. The change starts with the next attempt at a task. Fusor asks
@@ -369,7 +392,7 @@ files they name go, who pays, and what happens to each group of tasks:
 Press Esc to keep the sidekick and leave its tasks alone. An OpenAI sidekick uses the
 access your chat already uses. Choosing one never moves you from your ChatGPT plan to an
 API key, and a model your plan does not list is refused. An effort you set with
-`pairEffort` applies to the new sidekick too.
+`pairEffort` or `/effort` applies to the new sidekick too.
 
 Type both models to set the lead and sidekick with one question, as in
 `/model astra+terra`. If either cannot run, neither changes.
@@ -421,7 +444,10 @@ tasks still send code to.
 Type `/model save` to start new sessions with the models in use. Fusor lists
 the changes, then offers **Save for me** in `~/.fusor/settings.json` and, in
 a repository you have trusted, **Save for this repository** in
-[`.fusor/settings.json`](#sharing-settings-with-a-repository). It leaves out
+[`.fusor/settings.json`](#sharing-settings-with-a-repository). An effort you set in
+this chat is saved as `pairEffort`. If you set none, effort is left as it is. The list also
+names any other setting that will still win in this folder, such as one you imported
+from Claude Code. It leaves out
 a lead change that has not happened yet, and keeps a saved sidekick if the
 lead is working alone.
 

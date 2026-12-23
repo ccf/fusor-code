@@ -189,15 +189,21 @@ fn kept_choice<'a>(
 }
 
 impl Choices {
-    /// The models a chat is using, which the person chose to share as they are.
-    pub fn in_use(lead: String, sidekick: Option<String>, critic: Option<String>) -> Self {
+    /// The models a chat is using, which the person chose to share as they are, and the effort
+    /// they set there.
+    pub fn in_use(
+        lead: String,
+        sidekick: Option<String>,
+        critic: Option<String>,
+        pair_effort: Option<Effort>,
+    ) -> Self {
         Self {
             lead: Some(lead),
             sidekick,
             critic,
             local: BTreeSet::new(),
             kept: Vec::new(),
-            pair_effort: None,
+            pair_effort,
             level: None,
         }
     }

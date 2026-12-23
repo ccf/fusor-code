@@ -342,8 +342,9 @@ fn the_picker_changes_the_lead_and_critic_with_one_answer() {
     rig.see("❯✓ Opus 5.5");
     rig.send("\x1b[A ");
     rig.see("❯✓ GPT-6.3 Astra");
-    // Shift+Tab goes from the lead to the critic. Its cursor starts on None.
-    rig.send("\x1b[Z");
+    // Shift+Tab goes from the lead to the critic, over the effort scale. The critic's
+    // cursor starts on None.
+    rig.send("\x1b[Z\x1b[Z");
     rig.see("❯✓ None");
     rig.send("\x1b[B\x1b[B ");
     rig.see("❯✓ Fable 5.2");
@@ -367,6 +368,43 @@ fn the_picker_changes_the_lead_and_critic_with_one_answer() {
     }
     rig.send("/status\r");
     rig.see("Critic: Fable 5.2 · Anthropic API key");
+    rig.quit();
+}
+
+/// The scale and `/effort` change this chat, and only `/model save` keeps the effort.
+#[test]
+fn an_effort_chosen_in_chat_is_shown_and_saved_on_request() {
+    let home = Rig::home(false, vec![reply("From opus.")]);
+    trust::commit(&home);
+    let settings = home.path().join(".fusor/settings.json");
+    let mut rig = repository_chat(&home, &["--model", "opus", "--effort", "max"], &[KEY]);
+    rig.see("Effort: Max");
+    rig.send("First.\r");
+    rig.see("From opus.");
+    rig.see(READY);
+    rig.send("/effort max\r");
+    rig.see("effort not changed: choose low, medium or high.");
+    // A flag's effort has no stop here, and the first press goes to the nearest one.
+    rig.send("/effort\r");
+    rig.see("low ───── medium ───── high   Lead max · Sidekick medium");
+    rig.send("\x1b[D");
+    rig.see("medium ───── [high]");
+    rig.see("←→ effort · Tab next · Enter use · Esc cancel");
+    rig.send("\r");
+    rig.see("effort: high from the lead's next request and the sidekick's next attempt.");
+    rig.see("Effort: High");
+    rig.send("/effort low\r");
+    rig.see("Effort: Low");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("Choose models"), "{history}");
+    let before = fs::read_to_string(&settings).unwrap_or_default();
+    assert!(!before.contains("pairEffort"), "{before}");
+    rig.send("/model save\r");
+    rig.see(r#"pairEffort: "low""#);
+    rig.send(" \r");
+    rig.see("Saved ~/.fusor/settings.json.");
+    let saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(saved["pairEffort"], "low");
     rig.quit();
 }
 
