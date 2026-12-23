@@ -518,8 +518,9 @@ async fn resume_shows_the_changed_working_directory() {
     launch.deps.cwd = e.root.join("server");
     let mut c = chat(launch);
     c.draw().unwrap();
-    let lines = c.committed().join("");
-    assert!(lines.contains("Working directory is now"), "{lines}");
+    // A path longer than the row is cut, so read the rows without their breaks.
+    let lines: String = c.committed().concat().split_whitespace().collect();
+    assert!(lines.contains("Workingdirectoryisnow"), "{lines}");
     assert!(lines.contains("/server"), "{lines}");
     c.quit().await;
 }
