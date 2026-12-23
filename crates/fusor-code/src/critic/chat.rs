@@ -22,6 +22,9 @@ use crate::launch_plan::{check_candidate, check_plan, shown_path};
 use crate::repo_settings::{self, LOCAL};
 use crate::{Launch as Process, carry, defaults, first_run};
 
+/// The settings that a repository shares.
+const SHARED: &str = ".fusor/settings.json";
+
 type RefusedAlias = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type NewClient = Box<dyn Fn(&ModelRef, Arc<dyn Provider>) -> Arc<Client> + Send + Sync>;
 
@@ -42,7 +45,7 @@ pub(crate) struct ChatRoles {
     pub chosen: Option<String>,
     /// This folder's files are loaded, so its settings may be shared.
     pub loaded: bool,
-    /// The picks that a save in either place replaces.
+    /// What the run holds for its new chats, which a save in either place sets.
     pub held: Held,
 }
 
@@ -146,7 +149,15 @@ impl ChatRoles {
             } else {
                 ""
             };
-            let line = format!("{file} still sets {key} to {} here{under}.", first.value);
+            // Policy comes before a save in this run as well.
+            let when = match first.scope {
+                Scope::Managed => "",
+                _ => "After this run, ",
+            };
+            let line = format!(
+                "{when}{file} still sets {key} to {} here{under}.",
+                first.value
+            );
             // One `pairEffort` sets both roles.
             if !lines.contains(&line) {
                 lines.push(line);
@@ -189,7 +200,6 @@ impl ChatRoles {
     }
 
     fn for_repository(&self, in_use: &InUse, models: &Models) -> Option<SaveOffer> {
-        const FILE: &str = ".fusor/settings.json";
         let trust = trusted(&self.process);
         if !self.loaded || trust == Ok(false) {
             return None;
@@ -222,7 +232,7 @@ impl ChatRoles {
         let scanner = self.scanner.clone();
         Some(SaveOffer {
             label: "Save for this repository",
-            file: FILE.into(),
+            file: SHARED.into(),
             lines: lines.map(|l| l.iter().map(|l| self.safe(l)).collect()),
             save: Box::new(move || {
                 let Some(preview) = &preview else {
@@ -365,14 +375,20 @@ impl ModelRoles for ChatRoles {
             ),
             ("critic", in_use.critic.clone()),
         ];
-        std::iter::once(self.for_me(in_use, &models))
-            .chain(self.for_repository(in_use, &models))
-            .map(|offer| {
-                let (save, held) = (offer.save, self.held.clone());
-                let save = Box::new(move || save().inspect(|_| held.saved()));
-                SaveOffer { save, ..offer }
-            })
-            .collect()
+        let paths = &self.process.paths;
+        let shared = self.for_repository(in_use, &models);
+        let shared = shared.map(|offer| (offer, paths.project_root.join(SHARED)));
+        std::iter::once((
+            self.for_me(in_use, &models),
+            paths.fusor_dir.join("settings.json"),
+        ))
+        .chain(shared)
+        .map(|(offer, file)| {
+            let (save, held, in_use) = (offer.save, self.held.clone(), in_use.clone());
+            let save = Box::new(move || save().inspect(|_| held.saved(&in_use, &file)));
+            SaveOffer { save, ..offer }
+        })
+        .collect()
     }
 }
 

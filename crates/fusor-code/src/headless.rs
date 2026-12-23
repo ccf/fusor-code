@@ -143,9 +143,17 @@ pub(crate) struct ModelChoices<'a> {
     pub env: &'a BTreeMap<String, String>,
     pub available: &'a BTreeSet<ProviderId>,
     pub flags: (Option<&'a str>, Option<&'a str>),
-    /// The sidekick, or `none`, that a resumed session last chose in chat. Managed policy,
-    /// `--sidekick-model` and a `--settings` file come first.
-    pub session_sidekick: Option<&'a str>,
+    /// The sidekick, or `none`, that a resumed session last chose in chat.
+    pub session_sidekick: Option<OwnChoice<'a>>,
+}
+
+/// What a session chose for itself. Managed policy comes before it. A flag and a `--settings`
+/// file do too, unless it is `first`: the person has since answered about that role, or saved
+/// it, in this run (`held.rs`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnChoice<'a> {
+    pub name: &'a str,
+    pub first: bool,
 }
 
 /// No model can be chosen.
@@ -677,7 +685,7 @@ impl<const GLOBAL: bool> CriticArgs<GLOBAL> {
     pub fn choices<'a>(
         &'a self,
         settings: &'a MergedSettings,
-        session: Option<&'a str>,
+        session: Option<OwnChoice<'a>>,
     ) -> impl Iterator<Item = (&'a str, ModelSource)> {
         model_sources(
             settings.critic_choices(),
@@ -694,15 +702,17 @@ pub(crate) fn model_sources<'a>(
     files: impl Iterator<Item = Setting<'a, &'a str>>,
     flag: Option<&'a str>,
     key: &'static str,
-    session: Option<&'a str>,
+    session: Option<OwnChoice<'a>>,
 ) -> impl Iterator<Item = (&'a str, ModelSource)> {
     let mut files = files.peekable();
     let first = files.peek().map(|s| s.scope);
+    let own = session.map(|own| (own.name, ModelSource::Session));
     let override_choice = match (first, flag) {
         (Some(Scope::Managed), _) => None,
+        _ if session.is_some_and(|own| own.first) => own,
         (_, Some(name)) => Some((name, ModelSource::Flag(key))),
         (Some(Scope::Flag), _) => None,
-        _ => session.map(|name| (name, ModelSource::Session)),
+        _ => own,
     };
     override_choice
         .into_iter()
@@ -1911,6 +1921,10 @@ mod tests {
 
     use super::*;
 
+    fn own(name: &str) -> Option<OwnChoice<'_>> {
+        Some(OwnChoice { name, first: false })
+    }
+
     #[test]
     fn critic_defaults_and_depth_flag() {
         use clap::Parser;
@@ -1919,7 +1933,7 @@ mod tests {
         let args: CriticArgs = CriticArgs::default();
         assert!(args.choices(&settings, None).next().is_none());
         assert_eq!(
-            args.choices(&settings, Some("auto")).next(),
+            args.choices(&settings, own("auto")).next(),
             Some(("auto", ModelSource::Session))
         );
         let controls = args.controls(&settings);
@@ -1992,7 +2006,7 @@ mod tests {
         .critic;
         let (s, _) = load_settings(&paths, &fs, TrustState::Trusted, Some(&file));
         assert!(matches!(
-            args.choices(&s, Some("opus")).next(),
+            args.choices(&s, own("opus")).next(),
             Some(("none", ModelSource::File(Scope::Managed, _)))
         ));
         let controls = args.controls(&s);
@@ -2004,12 +2018,12 @@ mod tests {
         assert_eq!(controls.reply.max_problem_chars, 42);
         fs::remove_file(managed).unwrap();
         let (s, _) = load_settings(&paths, &fs, TrustState::Trusted, Some(&file));
-        assert_eq!(args.choices(&s, Some("opus")).next().unwrap().0, "auto");
+        assert_eq!(args.choices(&s, own("opus")).next().unwrap().0, "auto");
         let args: CriticArgs = CriticArgs::default();
-        assert_eq!(args.choices(&s, Some("opus")).next().unwrap().0, "sol");
+        assert_eq!(args.choices(&s, own("opus")).next().unwrap().0, "sol");
         let (s, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
         assert!(matches!(
-            args.choices(&s, Some("opus")).next(),
+            args.choices(&s, own("opus")).next(),
             Some(("opus", ModelSource::Session))
         ));
         assert_eq!(args.choices(&s, None).next().unwrap().0, "none");

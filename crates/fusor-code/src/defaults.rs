@@ -382,12 +382,7 @@ pub(crate) async fn ask_models(
         let refused = choose_critic(&m.lead.model, &mut vec![]).err()?;
         (!refused.replaceable()).then(|| refused.reason(paths, scanner))
     });
-    let no_sidekick = match &set_sidekick {
-        Some(Ok(_)) => named_sidekick
-            .and_then(|m| Some(format!("{} {}", fusor_tui::model_name(m), check(m).err()?))),
-        Some(Err(e)) => Some(e.clone()),
-        None => None,
-    };
+    let no_sidekick = ctx.no_sidekick(available);
     // The person's own sidekick that cannot run stays in the file, and leaves the role to
     // pick for this run.
     let repick = no_sidekick.is_some()
@@ -509,19 +504,11 @@ pub(crate) async fn ask_models(
     };
     let critic = picks.critic.as_ref().and_then(ModelChoice::typed);
     let effort = picks.effort;
-    // A later chat reads what was saved from the file, where it can change.
-    let held = if saved {
-        Answered {
-            sidekick: sidekick.filter(|_| repick),
-            ..Answered::default()
-        }
-    } else {
-        Answered {
-            lead: picks.lead.clone(),
-            sidekick,
-            critic: critic.clone(),
-            effort,
-        }
+    let answered = Answered {
+        lead: picks.lead.clone(),
+        sidekick,
+        critic: critic.clone(),
+        effort,
     };
     let Some(lead) = picks
         .lead
@@ -558,8 +545,11 @@ pub(crate) async fn ask_models(
         models.without_scout(why);
         note = None;
     }
-    let picked_sidekick = held.sidekick.clone();
-    io.models().hold(ctx, held);
+    // The session follows the file that Enter saved to, unless another one comes before it.
+    let mut files = ctx.settings.model_choices(AgentRole::Sidekick);
+    let follows = saved && !repick && !files.any(|s| s.scope != Scope::Flag);
+    let picked_sidekick = answered.sidekick.clone().filter(|_| !follows);
+    io.models().answer(ctx, answered);
     Ok(Some(Settled {
         models,
         note,
@@ -1172,7 +1162,9 @@ pub(crate) mod tests {
                 sidekick_refusal: None,
                 scout_only: false,
                 recorded: self.recorded.as_ref(),
-                recorded_sidekick: self.recorded_sidekick,
+                recorded_sidekick: self
+                    .recorded_sidekick
+                    .map(|name| self.io.models.own_sidekick(name)),
                 draws: self.draws,
             };
             self.io.keys = keys.into_iter().collect();

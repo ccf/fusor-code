@@ -47,9 +47,10 @@ use crate::access::{self, Selection};
 use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
-    DelegationIn, Land, LoadOptions, ModelChoices, ModelSource, ProviderKeys, RunArgs, Skipped,
-    built, cache_intent, cancel_on_signals, destinations, key_var, model_sources, policy_loader,
-    provider_keys, run_limits, run_profile, start_delegation, stored_keys, with_flag,
+    DelegationIn, Land, LoadOptions, ModelChoices, ModelSource, OwnChoice, ProviderKeys, RunArgs,
+    Skipped, built, cache_intent, cancel_on_signals, destinations, key_var, model_sources,
+    policy_loader, provider_keys, run_limits, run_profile, start_delegation, stored_keys,
+    with_flag,
 };
 use crate::prechat::Asker;
 use crate::{Launch as Process, critic, exit, first_run, login, stats};
@@ -688,6 +689,37 @@ fn pair_profiles(
     })
 }
 
+/// Whether a resume that follows the files keeps to this sidekick, or None: it has to be what the
+/// first file that sets the role names, even if that one cannot run now. A `--settings` file is for
+/// one run.
+fn in_a_file(
+    settings: &MergedSettings,
+    env: &std::collections::BTreeMap<String, String>,
+    available: &std::collections::BTreeSet<ProviderId>,
+    sidekick: &Option<ModelRef>,
+) -> bool {
+    let choices = ModelChoices {
+        session_sidekick: None,
+        resuming: false,
+        flags: (None, None),
+        settings,
+        env,
+        available,
+    };
+    let names = |s: fusor_config::Setting<'_, &str>| {
+        let source = ModelSource::File(s.scope, s.file.into());
+        match sidekick {
+            None => s.value == "none",
+            Some(pick) => choices
+                .named(s.value, &source)
+                .is_ok_and(|named| named.model == *pick),
+        }
+    };
+    let files = settings.model_choices(AgentRole::Sidekick);
+    let mut files = files.filter(|s| s.scope != Scope::Flag);
+    files.next().is_some_and(names)
+}
+
 /// The managed policy that sets an effort, as [`critic::chat::fixed`] names one for a model.
 fn fixed_effort(effort: Option<fusor_config::Setting<'_, Effort>>) -> Option<String> {
     let managed = effort.is_some_and(|e| e.scope == Scope::Managed);
@@ -1049,14 +1081,20 @@ async fn assemble(
             )
         });
     let may_delegate = candidate && settings_off.is_none();
-    let lead_flag = args.model.as_deref().or(last_lead.as_deref());
-    let sidekick_flag = args.sidekick_model.as_deref();
     // Use one price table throughout planning and launch.
     let prices = stats::prices(&paths.fusor_dir);
     let mut asker = asker;
     let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
     let held = asker.as_ref().map(|a| a.models().clone());
     let held = held.unwrap_or_default();
+    let mut model_flag = args.model.as_deref();
+    if resume.is_some() {
+        model_flag = held.resume_flag(model_flag);
+    }
+    let lead_flag = model_flag.or(last_lead.as_deref());
+    let sidekick_flag = args.sidekick_model.as_deref();
+    let recorded_critic = recorded_critic.map(|name| held.own_critic(name));
+    let recorded_sidekick = recorded_sidekick.map(|name| held.own_sidekick(name));
     // Interactive launches already require terminal stdin and stdout.
     // The hidden prompts also need the person to be able to see stderr.
     let can_ask = !print && asker.as_ref().is_some_and(LaunchPrompts::stderr_terminal);
@@ -1241,7 +1279,7 @@ async fn assemble(
                 })
         });
     let recorded_sidekick = if went_without.is_some() {
-        Some("none")
+        Some(held.own_sidekick("none"))
     } else {
         recorded_sidekick
     };
@@ -1267,9 +1305,12 @@ async fn assemble(
         recorded_sidekick,
         draws,
     };
-    let picked = matches!(held.picks(&ctx).sidekick, Some(Some(_)));
-    let wants_sidekick =
-        may_delegate && (picked || first_sidekick.is_none_or(|(name, _)| name != "none"));
+    let picks = held.picks(&ctx);
+    let wants_sidekick = may_delegate
+        && match &picks.sidekick {
+            Some(pick) => pick.is_some(),
+            None => first_sidekick.is_none_or(|(name, _)| name != "none"),
+        };
     let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
     let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
     // Keep the existing solo fallback for a missing sidekick before the first commit.
@@ -1286,7 +1327,13 @@ async fn assemble(
     // A refused alias must never silently turn into the built-in model. A
     // sidekick-only refusal leaves the lead's own alias checks in force.
     let mut alias_failure = None;
-    if let Err(refusal) = proposal.check_aliases(ctx, &available) {
+    let (lead, sidekick) = picks.flags();
+    let flags = (
+        lead.as_deref().or(lead_flag),
+        sidekick.as_deref().or(sidekick_flag),
+    );
+    let chosen = crate::launch_plan::Interactive { flags, ..ctx };
+    if let Err(refusal) = proposal.check_aliases(chosen, &available) {
         if refusal.role == AgentRole::Lead || (!ctx.optional_sidekick() && !draws) {
             return Err(fail(refusal.message));
         }
@@ -1406,7 +1453,7 @@ async fn assemble(
                     .model
                     .as_ref()
                     .and_then(|m| match c.which {
-                        Which::Lead if args.model.is_none() && ctx.recorded == Some(m) => {
+                        Which::Lead if model_flag.is_none() && ctx.recorded == Some(m) => {
                             Some(("lead", m))
                         }
                         Which::Sidekick if ctx.session_sidekick().flatten().as_ref() == Some(m) => {
@@ -1430,7 +1477,7 @@ async fn assemble(
     let refused_alias = proposal.refusals();
     proposal.credit_unsaved_lead(&mut models.lead_source, saved);
     report_skipped(&skipped, Some(&models));
-    if resume.is_some() && args.model.is_none() && !settings.managed_lead() {
+    if resume.is_some() && model_flag.is_none() && !settings.managed_lead() {
         models.lead_source = ModelSource::Session;
     }
     if args.no_delegate || args.no_trust {
@@ -1491,8 +1538,10 @@ async fn assemble(
     let answered_sidekick = session_sidekick
         .filter(|last| *last != models.sidekick)
         .map(|last| sidekick_event(last, models.sidekick.clone(), false));
-    // No file holds this pick, so the new session does.
-    let start_sidekick = picked_sidekick.map(|picked| sidekick_event(None, picked, true));
+    // The new session holds a pick that the files do not. Any other follows them.
+    let start_sidekick = picked_sidekick
+        .filter(|picked| !in_a_file(&settings, &launch.env, &selection.available(&keys), picked))
+        .map(|picked| sidekick_event(None, picked, true));
     // Whether --sidekick-model would give this session a sidekick again.
     let flag_delegates = may_delegate
         && models.sidekick.is_none()
@@ -1531,10 +1580,14 @@ async fn assemble(
         return Err(exit::USAGE);
     }
     let mut critic_notes = Vec::new();
+    // Held for a new chat, so it comes before the flag as well.
+    let picked_critic = picked_critic
+        .as_deref()
+        .map(|name| OwnChoice { name, first: true });
     let critic = ctx
         .critic(
             &model,
-            (&args.critic, recorded_critic.or(picked_critic.as_deref())),
+            (&args.critic, recorded_critic.or(picked_critic)),
             (&keys, &scanner),
             |name| proposal.refused_alias(name),
             asker.as_mut(),
@@ -1563,7 +1616,7 @@ async fn assemble(
         &selection.available(&keys),
     );
     let level = profile.level(level_name);
-    let asked = args.effort.map(Effort::from).or(picked_effort);
+    let asked = picked_effort.or(args.effort.map(Effort::from));
     let effort = with_flag(settings.lead_effort(), asked).unwrap_or(level.lead_effort);
     let pair = pair_profiles(&settings, level_name, picked_effort);
     let solo: fusor_tui::SoloOf = {
@@ -1578,9 +1631,9 @@ async fn assemble(
     // screen clears what was printed before it.
     let cost_lines = folder_cost_lines(
         &settings,
-        args.effort.is_some(),
+        asked.is_some(),
         args.level.is_some(),
-        models.sidekick.is_some(),
+        models.sidekick.is_some() && picked_effort.is_none(),
     );
     for line in &cost_lines {
         eprintln!("fusor: {line}");
@@ -2788,6 +2841,7 @@ fn print_prompt(given: Option<String>) -> Result<String, u8> {
 pub(crate) mod tests {
     mod chat_roles;
     mod critic_clients;
+    mod held;
     mod last_sidekick;
     mod skills;
     use std::collections::BTreeMap;
@@ -3296,13 +3350,13 @@ pub(crate) mod tests {
     where
         L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
     {
-        asked_as(p, &mut args(flags), resume, io).await
+        asked_as(p, &args(flags), resume, io).await
     }
 
     /// The same with one set of flags for all the chats of a run, as `tui_cmd` keeps it.
     async fn asked_as<L>(
         mut p: Process,
-        args: &mut RunArgs,
+        args: &RunArgs,
         resume: Option<SessionId>,
         io: &mut Screen<L>,
     ) -> Result<Launch, u8>
@@ -3314,9 +3368,7 @@ pub(crate) mod tests {
         let kind = LaunchMode::Interactive;
         let key = p.env.contains_key("OPENAI_API_KEY");
         let select = |_: &_, _: &_, _: &_, _: &_| Ok(scripted(Snapshot::missing(), key, &[]));
-        let run = prepare_access(p, args, kind, resume, Some(&mut *io), select, None).await?;
-        io.models.spend_flags(args);
-        Ok(run)
+        prepare_access(p, args, kind, resume, Some(&mut *io), select, None).await
     }
 
     /// Picks made with `s` hold for the run's new sessions. One it resumes keeps its own

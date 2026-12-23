@@ -15,7 +15,7 @@ use fusor_store::LogRecord;
 use fusor_tui::{FirstCritic, FirstRole, ModelChoice, Refusal, model_name};
 
 use crate::headless::{
-    CriticArgs, CriticControls, CriticDepth, ModelChoices, ModelSource, ProviderKeys,
+    CriticArgs, CriticControls, CriticDepth, ModelChoices, ModelSource, OwnChoice, ProviderKeys,
     ResolvedModel, RoleChoice, choose_from,
 };
 use crate::launch::{model_label, safe_line};
@@ -299,7 +299,7 @@ impl Interactive<'_> {
     pub(crate) async fn critic(
         &self,
         lead: &ModelRef,
-        (args, session): (&CriticArgs, Option<&str>),
+        (args, session): (&CriticArgs, Option<OwnChoice<'_>>),
         (keys, scanner): (&ProviderKeys, &Scanner),
         refused_alias: impl Fn(&str) -> Option<String>,
         io: Option<&mut impl Prompts>,
@@ -331,10 +331,17 @@ impl Interactive<'_> {
                 let Some(io) = io.filter(|_| self.draws && refused.replaceable()) else {
                     return Err(reason);
                 };
-                let replacements = alternatives(lead, &check).collect();
-                let model = self.replace_critic(io, reason, replacements).await?;
-                io.models().hold_critic(self, model.as_ref());
-                (model.map(resolved), ModelSource::Session, false)
+                if self.recorded.is_some() && io.models().answered_critic(&reason) {
+                    // Nothing here is the session's choice, so its log gets none.
+                    notes.push(format!("{reason} This session has no critic."));
+                    (None, ModelSource::Default, false)
+                } else {
+                    let replacements = alternatives(lead, &check).collect();
+                    let question = reason.clone();
+                    let model = self.replace_critic(io, question, replacements).await?;
+                    io.models().answer_critic(self, &reason, model.as_ref());
+                    (model.map(resolved), ModelSource::Session, false)
+                }
             }
         };
         if automatic {

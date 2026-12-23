@@ -1107,14 +1107,17 @@ impl<B: Backend + Clone> Chat<B> {
         if let Some(d) = &self.landings {
             self.app.on_landings(list(d));
         }
+        // A plan stop closes delegation. Read first, its prompt never shows beside a status
+        // that still has delegation open.
+        let stops = self.sup.as_ref().map(|sup| sup.plan_stops());
         if let Some(w) = &mut self.watcher {
             let (rows, notes, accepting) = w.poll();
             self.app.panel.scouts = w.cursor.queries.active();
             self.app.status.delegating = accepting;
             self.app.on_tasks(rows, notes);
         }
-        if let Some(sup) = &self.sup {
-            self.app.on_plan_stops(sup.plan_stops());
+        if let Some(stops) = stops {
+            self.app.on_plan_stops(stops);
         }
     }
 

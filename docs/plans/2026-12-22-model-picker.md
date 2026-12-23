@@ -421,19 +421,26 @@ An answer that goes on without a sidekick that cannot run is a `role_disabled` w
 set. Resumes then start alone without asking, until that sidekick can run again. It is no choice of
 None, so `/model save` leaves the sidekick out.
 
-A sidekick or None from the first-run screen that no file holds is recorded right after the new
-session starts, so a resume keeps it. That None has `at_start` set, and `/model save` leaves it out
+A sidekick or None that was answered or saved before a new chat is recorded right after the session
+starts, so a resume keeps it. It is not recorded if the first file that sets the sidekick,
+`--settings` aside, has the same one. That None has `at_start` set, and `/model save` leaves it out
 as well.
 
-A run holds at most one set of picks that no file has saved (`code/held.rs`). It is for new chats:
-the first and those `/clear` starts. Only the first-run screen and a question asked for a new chat
-write it. An answer given during a resume is for that session only. A successful `/model save`
-empties it, and the next new chat reads the files. A failed or declined save, and a change made in a
-chat, leave it. A resumed session uses its own lead, sidekick and critic. If it has no sidekick or
-None of its own it uses the held one, and its log does not get it. The held critic and effort are
-never used there. A held lead or sidekick has replaced its flag for the rest of the run, so
-neither a save nor a resume brings the flag back. The answer to the question about a critic is held
-in the same way. Policy and `--settings` come before a held lead or sidekick.
+For each role and the effort, what the person last answered before a chat or saved in this run
+comes first in new chats: the first and those `/clear` starts (`code/held.rs`). Only managed policy
+comes before it. Flags, a `--settings` file and all settings files come after it. An answer on the
+first-run screen, or to a question asked for a new chat, sets the roles it was about and no other. An
+answer given during a resume is for that session only. A successful `/model save` sets each role it
+wrote, and the None in use where the file has that already. A failed or declined save, and a change
+made in a chat, set nothing.
+
+A resumed session reads its own record first, also before the flag and the `--settings` file of a
+role that is held. If it has no sidekick or None of its own it uses the held one, and its log does
+not get it. The held lead, critic and effort are never used there. Where the person has answered about
+a saved critic that cannot run, a resumed session without its own has no critic and is not asked.
+A question about a sidekick from managed policy that cannot run, or a managed lead that names no
+model where no pair can run, is also asked once. The later chats use that answer as it was given: a
+saved sidekick that the screen left out because it cannot run is not turned into None.
 
 A launch without a supervisor names every unfinished task. It suggests `--sidekick-model` only for
 those a supervisor could still finish or cancel, not for one that only recovery can settle.
