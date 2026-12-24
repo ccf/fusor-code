@@ -3,13 +3,13 @@
 
 use fusor_protocol::journal::LandingId;
 use fusor_protocol::task::{StepId, TaskId};
+use fusor_secrets::Scanner;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::Running;
-use crate::delegation::{planned, row};
+use crate::delegation::Notice;
 use crate::palette::Palette;
-use crate::transcript::Row;
 
 pub(super) struct Request<'a> {
     name: &'a str,
@@ -47,7 +47,7 @@ impl<'a> Request<'a> {
             ("TaskReview", "finish_takeover") => "Finishing the takeover",
             ("TaskReview", "give_up") => "Giving up the task",
             ("TaskReview", "keep_superseded") => "Keeping the earlier result",
-            ("TaskReview", "override_gate") => "Overriding failed checks",
+            ("TaskReview", "override_gate") => "Overriding the gate",
             ("TaskReview", "fixed") => "Recording fixes",
             ("TaskReview", "skip_critic") => "Skipping critic review",
             ("TaskReview", _) => "Reviewing the task",
@@ -83,36 +83,43 @@ impl<'a> Request<'a> {
 }
 
 impl Request<'_> {
-    pub(super) fn permission(&self, note: &str, c: &Palette) -> Row {
+    pub(super) fn plan_add(&self) -> bool {
+        self.name == "Plan" && self.action == "add"
+    }
+
+    pub(super) fn permission(&self, note: &str) -> Notice {
         let (mark, decision) = match note.split_once(':') {
             Some(("denied", why)) => ('✗', format!("denied it:{why}")),
             _ if note == "denied" => ('✗', "denied it".into()),
             _ if note == "allowed" => ('→', "allowed it".into()),
             _ => ('→', note.to_string()),
         };
-        row(mark, self.id, format!("{} · you {decision}", self.label), c)
+        Notice::new(mark, self.id, format!("{} · you {decision}", self.label))
     }
 
-    pub(super) fn running(&self, spark: char, style: Style, c: &Palette) -> Line<'static> {
+    pub(super) fn running(
+        &self,
+        spark: char,
+        style: Style,
+        c: &Palette,
+        scanner: Option<&Scanner>,
+    ) -> Line<'static> {
         let mut line = Line::from(Span::styled(format!("{spark} "), style));
         if !self.id.is_empty() {
-            line.push_span(Span::styled(format!("{}  ", self.id), c.muted()));
+            line.push_span(Span::styled(
+                crate::delegation::id_label(self.id, scanner),
+                c.muted(),
+            ));
         }
         line.push_span(self.label);
         line
     }
 
-    pub(super) fn unfinished(&self, c: &Palette) -> Row {
-        row('✗', self.id, format!("{} did not finish", self.label), c)
+    pub(super) fn unfinished(&self) -> Notice {
+        Notice::new('✗', self.id, format!("{} did not finish", self.label))
     }
 
-    pub(super) fn result(
-        &self,
-        failed: bool,
-        content: &str,
-        replay: bool,
-        c: &Palette,
-    ) -> Vec<Row> {
+    pub(super) fn result(&self, failed: bool, content: &str, replay: bool) -> Vec<Notice> {
         let input = self.input;
         if failed {
             let mut text = format!("{} failed", self.label);
@@ -121,12 +128,11 @@ impl Request<'_> {
                 text.push_str(" · ");
                 text.push_str(&reason);
             }
-            return vec![row('✗', self.id, text, c)];
+            return vec![Notice::new('✗', self.id, text)];
         }
         let id = self.id;
         vec![match (self.name, self.action) {
-            ("Plan", "add") => planned(1, c),
-            ("Plan", "show") => row(' ', "", "The lead checked the plan", c),
+            ("Plan", "show") => Notice::new(' ', "", "The lead checked the plan"),
             ("Plan", "supersede" | "retract") => {
                 let verb = if self.action == "retract" {
                     "withdrew"
@@ -140,33 +146,34 @@ impl Request<'_> {
                     text.push_str(" · ");
                     text.push_str(reason);
                 }
-                row(' ', "", text, c)
+                Notice::new(' ', "", text)
             }
-            ("Delegate", "status") => row('✓', id, "The lead checked the task status", c),
-            ("TaskReview", "split" | "rebrief") => return self.failed_claims(content, c),
-            ("TaskReview", "fixed") => row('✓', id, "The lead marked findings as fixed", c),
+            ("Delegate", "status") => Notice::new('✓', id, "The lead checked the task status"),
+            ("TaskReview", "split" | "rebrief") => return self.failed_claims(content),
+            ("TaskReview", "fixed") => Notice::new('✓', id, "The lead marked findings as fixed"),
             // The live session emits this notice just before its result.
-            ("TaskReview", "skip_critic") if replay => row(
-                ' ',
-                "",
-                "The lead skipped critic review for this request.",
-                c,
-            ),
+            ("TaskReview", "skip_critic") if replay => {
+                Notice::new(' ', "", "The lead skipped critic review for this request.")
+            }
             ("ReadDiff", _) => {
                 let mut text = "The lead requested the diff".to_owned();
                 if let Some(path) = input["path"].as_str() {
                     text.push_str(" for ");
-                    text.push_str(path);
+                    text.push_str(&crate::shown_safely(path));
                 }
-                if content.starts_with("[fusor: ")
-                    && content.contains("diff of that path is withheld")
+                // Only the runtime's one-line refusal can supply a flag.
+                // A diff can quote the same words inside its envelope.
+                if let Some(flag) = content
+                    .strip_prefix(&format!("[fusor: {id}'s diff of that path is withheld: the capture flagged it "))
+                    .and_then(|s| s.strip_suffix(", so no part of it is shown (Ruling S11); the landing waits for a person]"))
+                    .filter(|s| matches!(*s, "secret_content" | "excluded"))
                 {
-                    text.push_str(" · withheld");
+                    text.push_str(&format!(" · withheld: the capture flagged it {flag}, so the landing waits for a person"));
                 }
-                row('✓', id, text, c)
+                Notice::literal('✓', id, text)
             }
-            ("Landing", "show") => row(' ', "", "The lead checked folder changes", c),
-            ("Landing", "retry") => row('→', id, "The lead retried the folder update", c),
+            ("Landing", "show") => Notice::new(' ', "", "The lead checked folder changes"),
+            ("Landing", "retry") => Notice::new('→', id, "The lead retried the folder update"),
             _ => return vec![],
         }]
     }
@@ -174,7 +181,7 @@ impl Request<'_> {
     /// A successful split or replacement can still fail to start a child.
     /// The journal has its cancellation, but only the result says why. Read
     /// the notices before any envelope of paths, and only for these children.
-    fn failed_claims(&self, content: &str, c: &Palette) -> Vec<Row> {
+    fn failed_claims(&self, content: &str) -> Vec<Notice> {
         let Some((head, notes)) = content.split_once('\n') else {
             return vec![];
         };
@@ -199,11 +206,10 @@ impl Request<'_> {
                 if !children.iter().any(|child| child == id) {
                     return None;
                 }
-                Some(row(
+                Some(Notice::new(
                     '✗',
                     task,
                     format!("Cancelled, could not create the task folder · {why}"),
-                    c,
                 ))
             })
             .collect()
@@ -256,6 +262,50 @@ mod tests {
         let mut tools = ToolRows::default();
         tools.call("a", name, input, (None, false), false, Path::new("."));
         tools
+    }
+
+    #[test]
+    fn withheld_diffs_keep_the_flag_and_the_decision_on_the_request_row() {
+        for flag in ["secret_content", "excluded"] {
+            let result = format!(
+                "[fusor: t3's diff of that path is withheld: the capture flagged it {flag}, so no part of it is shown (Ruling S11); the landing waits for a person]"
+            );
+            for logged in [None, Some(Duration::ZERO)] {
+                for expanded in [true, false] {
+                    let mut tools = start("ReadDiff", json!({"task":"t3","path":"file.rs"}));
+                    if expanded {
+                        tools.toggle();
+                    }
+                    let rows = tools.result_took("a", false, &result, logged);
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(
+                        rows[0].text,
+                        format!(
+                            "✓ t3  The lead requested the diff for file.rs · withheld: the capture flagged it {flag}, so the landing waits for a person"
+                        )
+                    );
+                    let mut other = start("ReadDiff", json!({"task":"t2","path":"file.rs"}));
+                    let rows = other.result_took("a", false, &result, logged);
+                    assert_eq!(
+                        rows[0].text,
+                        "✓ t2  The lead requested the diff for file.rs"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_paths_are_literal_even_when_they_look_like_diagnostics() {
+        let mut tools = start(
+            "ReadDiff",
+            json!({"task":"t3","path":"[1].rs  24 bytes\nx"}),
+        );
+        let rows = tools.result("a", false, "");
+        assert_eq!(
+            rows[0].text,
+            "✓ t3  The lead requested the diff for [1].rs  24 bytes?x"
+        );
     }
 
     #[test]

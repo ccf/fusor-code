@@ -266,24 +266,41 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
     rig.quit();
 }
 
-#[test]
-fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
+fn delegating_chat(cols: u16, rows: u16, script: Vec<Value>) -> Rig {
     // Rig::launch disables delegation. Start with the default pair in a committed repo.
-    let home = Rig::home(false, vec![]);
+    let home = Rig::home(false, script);
     Rig::seed(&home);
     trust::commit(&home);
     let project = home.path().join("project");
     let mut cmd = CommandBuilder::new(fusor());
     cmd.arg("--trust");
-    let mut rig = Rig::start_command(
-        open_size(80, 24),
+    Rig::start_command(
+        open_size(cols, rows),
         None,
         home,
         project,
         cmd,
         &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
         READY,
-    );
+    )
+}
+
+#[test]
+fn a_short_answer_stays_visible_above_the_delegating_chat() {
+    for (cols, rows) in [(60, 18), (100, 19)] {
+        let mut rig = delegating_chat(cols, rows, vec![reply("Short answer")]);
+        rig.send("start\r");
+        rig.see("Short answer");
+        rig.see(READY);
+        let screen = rig.screen();
+        assert!(screen.contains("● Short answer"), "{cols}×{rows}: {screen}");
+        rig.quit();
+    }
+}
+
+#[test]
+fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
+    let mut rig = delegating_chat(80, 24, vec![]);
     let first = rig.parser.callbacks().first_frame.as_deref().unwrap();
     let rows: Vec<_> = first.trim_end().lines().map(str::trim_end).collect();
     let editor = rows.iter().position(|&row| row == "›").unwrap();

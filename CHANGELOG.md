@@ -40,10 +40,20 @@ Entries are written for people who use Fusor or script against it.
   status rows. A bold question mark shows which task needs your answer.
   Titles, states, times and costs line up. At 60 columns the list leaves
   out costs. Each task names its model only if it differs from the current
-  sidekick.
+  sidekick. At 80×24, three running tasks leave eight rows for the answer.
+  In terminals 18 or 19 rows high, a short answer stays visible when it finishes.
+  Task titles in the list and chat keep their spacing and lose direction
+  marks. Chat hides secrets in titles, messages and task IDs.
 - Chat and resumed sessions show short lines for handovers, reviews, retries
-  and failures. A merge in Fusor's private copy and a change applied to your
-  folder have separate lines. Use `/land` for the details of a held change.
+  and failures. Plans and handovers stay in order even when chat falls behind.
+  Each restart appears once, with a reminder if it fell outside the replay.
+  Chat says a change was checked only when checks passed on that patch.
+  It leaves out withdrawn scout reports, including their sources and quotes.
+- A merge in Fusor's private copy and a change applied to your folder have
+  separate lines. Chat preserves file names in write and restore errors,
+  explains why a diff was withheld and when a person must decide, and names
+  any changes to revert first.
+  Use `/land` for the details of a held change.
 - Slash commands that write a report or note in chat now appear above it,
   like `› /status`. Arguments appear on one line with secrets redacted.
   For `/cost`, the command appears right away and the report follows when

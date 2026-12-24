@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{JournalEntry, LandingId, LandingKind};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::events::hold_reason;
 use fusor_supervisor::landing::{
@@ -26,12 +26,21 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::approvals::{PAUSE, typing};
+use crate::delegation::{file_error, hold_text, paths, plain};
 
 /// A resolve that finished: the landing, what was asked and how it ended.
 pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>);
 
 /// How much of a held landing's reason its row shows, so that the row fits a normal window.
 const REASON_CHARS: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reported {
+    Held,
+    Landed,
+    Reverted,
+    Abandoned,
+}
 
 /// The session's landings as the chat shows them.
 #[derive(Default)]
@@ -50,7 +59,7 @@ pub struct LandingView {
     /// The resolve running now.
     running: Option<(LandingId, Resolution)>,
     /// The journal can publish the result before the worker returns it.
-    reported: bool,
+    reported: Option<Reported>,
     /// A resolve asked for, which the chat starts.
     request: Option<(LandingId, Resolution)>,
     /// The landing whose row was last shown, so a new one is noticed once.
@@ -338,17 +347,39 @@ impl LandingView {
     /// The resolve the person asked for, which the chat starts; marked as running.
     pub fn take_request(&mut self) -> Option<(LandingId, Resolution)> {
         let r = self.request.take()?;
-        self.reported = false;
+        self.reported = None;
         self.running = Some(r);
         Some(r)
     }
 
-    pub(crate) fn reported(&mut self, id: LandingId) {
-        self.reported |= self.running.is_some_and(|(running, _)| running == id);
+    /// The revert worker knows which later landings must be reverted
+    /// first. Its journal entry can only say there was a conflict.
+    pub(crate) fn show_report(&mut self, id: LandingId, what: Reported) -> bool {
+        if let Some((running, action)) = self.running
+            && id == running
+        {
+            if action == Resolution::Revert && what == Reported::Abandoned {
+                return false;
+            }
+            self.reported = Some(what);
+        }
+        true
     }
 
-    pub(crate) fn already_reported(&self) -> bool {
-        self.reported
+    pub(crate) fn already_reported(&self, done: &Resolved) -> bool {
+        matches!(
+            (self.reported, &done.2),
+            (Some(Reported::Held), Ok(LandingOutcome::Held { .. }))
+                | (Some(Reported::Landed), Ok(LandingOutcome::Landed { .. }))
+                | (
+                    Some(Reported::Reverted),
+                    Ok(LandingOutcome::Reverted(
+                        RevertOutcome::Reverted { .. }
+                            | RevertOutcome::TreeMoved { .. }
+                            | RevertOutcome::RestoreFailed { .. }
+                    ))
+                )
+        )
     }
 
     /// A resolve finished: the line that says how.
@@ -575,11 +606,6 @@ fn view_lines(l: &LandingInfo) -> Vec<String> {
     out
 }
 
-fn paths(p: &[std::path::PathBuf]) -> String {
-    let v: Vec<String> = p.iter().map(|p| p.display().to_string()).collect();
-    v.join(", ")
-}
-
 /// How a resolve ended, in one line.
 pub fn outcome_text(
     id: LandingId,
@@ -591,7 +617,7 @@ pub fn outcome_text(
         Resolution::Revert => "reverted",
     };
     match out {
-        Err(e) => format!("↳ {id} not {verb}: {e}"),
+        Err(e) => format!("↳ {id} not {verb}: {}", plain(&e.to_string())),
         Ok(LandingOutcome::Landed {
             paths: p,
             not_landed,
@@ -607,7 +633,11 @@ pub fn outcome_text(
             s
         }
         Ok(LandingOutcome::Held { reason, .. }) => {
-            format!("↳ {id} is still held: {}", hold_reason(reason))
+            let why = match reason {
+                HoldReason::WriteFailed { .. } => hold_text(reason),
+                _ => hold_reason(reason),
+            };
+            format!("↳ {id} is still held: {why}")
         }
         Ok(LandingOutcome::Reverted(rv)) => match rv {
             RevertOutcome::Reverted { restored, .. } if restored.is_empty() => {
@@ -624,8 +654,9 @@ pub fn outcome_text(
             RevertOutcome::RestoreFailed {
                 error, unrestored, ..
             } => format!(
-                "↳ {id} reverted on the integration branch, but restoring failed ({error}); \
+                "↳ {id} reverted on the integration branch, but restoring failed ({}); \
                  still as landed: {}",
+                file_error(error, unrestored),
                 paths(unrestored)
             ),
             RevertOutcome::RevertFirst { later, .. } => {

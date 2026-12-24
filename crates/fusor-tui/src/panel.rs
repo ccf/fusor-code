@@ -5,10 +5,11 @@
 //! session's journal, which reads only the entries written since the last poll: the journal
 //! carries no per-task model or spend, and the supervisor has no event bus.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use fusor_agent::LiveEvent;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, Role, StopReason, Timestamp};
@@ -19,7 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::app::App;
-use crate::delegation::{Notice, Progress};
+use crate::delegation::{Notice, Progress, Timeline};
 use crate::models;
 use crate::palette::Palette;
 use crate::status::usd;
@@ -373,7 +374,7 @@ impl Fields {
         Self {
             mark,
             id: task.id.to_string(),
-            title: words::drawn(&task.title).collect(),
+            title: crate::delegation::task_title(&task.title, app.scanner.as_deref()),
             model,
             state,
             details,
@@ -496,10 +497,17 @@ fn clock(d: Duration) -> String {
     }
 }
 
-/// The supervisor's task rows, and its journal read through a cursor.
+/// The supervisor's task rows and the two streams of delegation events.
 pub struct Watcher {
     sup: Arc<Supervisor>,
     pub cursor: JournalCursor,
+    pub log_offset: u64,
+    // Times of logged prompts, turns and results awaiting their live
+    // events. Both streams keep their order even if call ids repeat.
+    lead: VecDeque<Timestamp>,
+    logged: usize,
+    shown: usize,
+    timeline: Timeline,
 }
 
 impl Watcher {
@@ -507,14 +515,89 @@ impl Watcher {
         Self {
             sup,
             cursor: JournalCursor::new(store, id),
+            log_offset: 0,
+            lead: VecDeque::new(),
+            logged: 0,
+            shown: 0,
+            timeline: Timeline::default(),
         }
     }
 
-    /// The task rows now, and the labelled rows for the journal entries written since the
-    /// last poll, and whether the supervisor is accepting new tasks.
-    pub fn poll(&mut self) -> (Vec<TaskRow>, Vec<Notice>, bool) {
+    pub fn poll(
+        &mut self,
+        landings: &mut crate::landings::LandingView,
+    ) -> (Vec<TaskRow>, Vec<Notice>, bool) {
         let notes = self.cursor.poll();
-        (self.sup.task_rows(), notes, self.sup.accepting_tasks())
+        if !notes.is_empty() {
+            self.follow_lead();
+            // Account for outcomes on receipt, even if an earlier lead
+            // result still has to appear above them in the transcript.
+            for (ts, mut note) in notes {
+                if note.register(landings) {
+                    self.timeline.push(ts, note);
+                }
+            }
+        }
+        (
+            self.sup.task_rows(),
+            self.ready(),
+            self.sup.accepting_tasks(),
+        )
+    }
+
+    /// Read the log after the journal. Events preceding a new notice
+    /// are already recorded, even if their live copies are in flight.
+    fn follow_lead(&mut self) {
+        let Ok((log, end)) = self
+            .cursor
+            .store
+            .read_log_from(&self.cursor.id, self.log_offset)
+        else {
+            return;
+        };
+        self.log_offset = end;
+        for record in log {
+            let count = match record.event {
+                LogEvent::ToolResult { .. }
+                | LogEvent::ModelTurn {
+                    compaction: None, ..
+                } => 1,
+                // Chat itself shows the initial prompt. Thereafter the
+                // lead acknowledges typed messages in batches.
+                LogEvent::HistoryMessage {
+                    typed: Some(typed), ..
+                } if self.logged > 0 => typed.len(),
+                _ => continue,
+            };
+            for _ in 0..count {
+                self.logged += 1;
+                if self.logged > self.shown {
+                    self.lead.push_back(record.ts);
+                }
+            }
+        }
+    }
+
+    fn ready(&mut self) -> Vec<Notice> {
+        // Withdraw queued evidence before it can separate neighbouring
+        // additions or start a new block in the transcript.
+        self.timeline
+            .through(self.lead.front().copied())
+            .filter(|n| !n.withdrawn(&self.cursor.progress.queries.withdrawn))
+            .collect()
+    }
+
+    /// The same boundaries as follow_lead. A quiet journal can leave
+    /// display ahead of our next log read.
+    pub fn after(&mut self, event: &LiveEvent) -> Vec<Notice> {
+        let count = match event {
+            LiveEvent::ToolResult { .. } | LiveEvent::TurnDone { .. } => 1,
+            LiveEvent::HumanSent(texts) if self.shown > 0 => texts.len(),
+            _ => return Vec::new(),
+        };
+        self.shown += count;
+        self.lead.drain(..count.min(self.lead.len()));
+        self.ready()
     }
 }
 
@@ -545,14 +628,10 @@ impl JournalCursor {
         records
     }
 
-    /// The labelled rows for the entries written since the last poll.
-    pub fn poll(&mut self) -> Vec<Notice> {
+    /// Interpret the whole read before ordering its notices for display.
+    pub fn poll(&mut self) -> Vec<(Timestamp, Notice)> {
         let records = self.read();
-        self.progress
-            .notes(&records, false)
-            .into_iter()
-            .map(|(_, n)| n)
-            .collect()
+        self.progress.notes(&records, false)
     }
 
     pub fn replay(&mut self) -> Vec<(Timestamp, Notice)> {

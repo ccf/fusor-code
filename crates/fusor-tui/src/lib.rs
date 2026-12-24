@@ -839,7 +839,12 @@ impl Ended {
 fn live_height(rows: u16, delegating: bool) -> u16 {
     let mut height = LIVE_HEIGHT;
     if delegating {
-        height += panel::MAX_ROWS as u16;
+        height += panel::MAX_ROWS as u16 + 2;
+        // Fit the task list gaps inside the usual space if the extra two
+        // rows would cost us the scroll region for finished answers.
+        if (height..height + 2).contains(&rows) {
+            height -= 2;
+        }
     }
     height + u16::from(rows == height + 1)
 }
@@ -1018,9 +1023,9 @@ impl<B: Backend + Clone> Chat<B> {
         let recoverable = resume.as_ref().and_then(|r| r.recoverable.clone());
         if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
-            let mut log = deps
+            let (mut log, end) = deps
                 .store
-                .read_log(&id)
+                .read_log_with_end(&id)
                 .map_err(|e| (1, format!("session {id}: {e}")))?;
             last_sidekick = resume::last_sidekick(&log);
             if let Some((records, _)) = created.preloaded_log_start() {
@@ -1038,6 +1043,8 @@ impl<B: Backend + Clone> Chat<B> {
             // current-state reminders when their events fell outside the tail.
             let mut reminders = Vec::new();
             let notes = if let (Some(sup), Some(w)) = (&sup, &mut watcher) {
+                // Replayed turns and results have no live events in this run.
+                w.log_offset = end;
                 let rows = sup.task_rows();
                 if let Some(reason) = sup.last_stop_reason() {
                     reminders.push(delegation::Notice::stopped(&reason));
@@ -1051,7 +1058,7 @@ impl<B: Backend + Clone> Chat<B> {
             let reminders: Vec<_> = reminders
                 .iter()
                 .map(|n| n.draw(&colours, Some(&scanner)))
-                .filter(|row| !tail.contains(row))
+                .filter(|row| resume::needs_reminder(row, &tail))
                 .collect();
             app.transcript.block(tail);
             launch_notes(&mut app);
@@ -1228,7 +1235,7 @@ impl<B: Backend + Clone> Chat<B> {
         // that still has delegation open.
         let stops = self.sup.as_ref().map(|sup| sup.plan_stops());
         if let Some(w) = &mut self.watcher {
-            let (rows, notes, accepting) = w.poll();
+            let (rows, notes, accepting) = w.poll(&mut self.app.landings);
             self.app.panel.scouts = w.cursor.progress.queries.active();
             self.app.status.delegating = accepting;
             self.app.on_tasks(rows, notes);
@@ -1241,18 +1248,24 @@ impl<B: Backend + Clone> Chat<B> {
     /// A resolve of a held landing finished: its outcome, then the landings as they are now.
     fn on_resolved(&mut self, done: landings::Resolved) {
         self.poll_tasks();
+        // The journal has accounted for the outcome. Show any earlier
+        // queued replies so its line is visible on the very next draw.
+        self.drain_before_prompt(Self::on_live);
         self.app.on_resolved(&done);
     }
 
     fn on_live(&mut self, ev: LiveEvent) {
         // Show a journalled merge or landing above the lead's response to it.
-        if ev == LiveEvent::Resumed
-            || matches!(&ev, LiveEvent::ToolResult {id,..}
-            if self.app.tools.delegation(id))
+        if matches!(&ev, LiveEvent::Resumed)
+            || matches!(&ev, LiveEvent::ToolResult { id, .. } if self.app.tools.delegation(id))
         {
             self.poll_tasks();
         }
+        let after = self.watcher.as_mut().map(|w| w.after(&ev));
         self.app.on_live(ev);
+        if let Some(notes) = after {
+            self.app.task_notes(notes);
+        }
     }
 
     fn on_request(&mut self, req: ApprovalRequest, tx: oneshot::Sender<Answered>) {
@@ -1325,6 +1338,13 @@ impl<B: Backend + Clone> Chat<B> {
     /// Writes the finished rows above the live region, then draws it, after the bell when a
     /// prompt asks for it.
     fn draw(&mut self) -> std::io::Result<()> {
+        // A redraw can beat the next timer poll. Check for withdrawals
+        // before sending evidence to irreversible terminal scrollback.
+        if self.app.transcript.has_evidence()
+            || self.replay_at.is_some() && self.recent.iter().any(transcript::Row::is_evidence)
+        {
+            self.poll_tasks();
+        }
         let visible = std::mem::take(&mut self.app.plan_prompt.confirm_drawn);
         if let Some(warning) = &self.app.warning {
             warning.before_draw();
@@ -1441,7 +1461,9 @@ impl<B: Backend + Clone> Chat<B> {
             return live_height(rows, self.app.delegating);
         };
         if self.app.delegating {
-            height += panel::MAX_ROWS as u16;
+            // The picker has no gaps around its list. A short warning can
+            // reuse the chat's window without shrinking and growing it again.
+            height = (height + panel::MAX_ROWS as u16).max(live_height(rows, true));
         }
         let height = height.min(rows);
         height + u16::from(rows == height + 1)
@@ -1580,7 +1602,20 @@ impl<B: Backend + Clone> Chat<B> {
                 self.app.transcript.after_banner();
             }
         }
-        let pending = self.app.transcript.take_pending();
+        let mut pending = self.app.transcript.take_pending();
+        // A withdrawal can arrive after a report was queued for display.
+        // Drop its rows from both the next frame and future resize replays.
+        if let Some(w) = &self.watcher {
+            let withdrawn = &w.cursor.progress.queries.withdrawn;
+            if !withdrawn.is_empty() {
+                let keep = |row: &transcript::Row| {
+                    !matches!(row.kind, Kind::Delegation(delegation::NoticeKind::Evidence(id))
+                        if withdrawn.contains(&id))
+                };
+                pending.retain(keep);
+                self.recent.retain(keep);
+            }
+        }
         // A sent skill with no question is a user row. Include it and
         // the rest of its batch in the replay at this width, just once.
         let immediate = pending.iter().any(|row| {
@@ -1793,7 +1828,7 @@ impl<B: Backend + Clone> Chat<B> {
         #[cfg(all(feature = "test-rig", debug_assertions))]
         rig_wait("finish").await;
         while let Ok(ev) = self.live.try_recv() {
-            self.app.on_live(ev);
+            self.on_live(ev);
         }
         if let Some(told) = &mut self.told {
             while let Ok(line) = told.try_recv() {
@@ -1808,7 +1843,8 @@ impl<B: Backend + Clone> Chat<B> {
         let mut landing_outcomes = Vec::new();
         if let Some(driver) = &mut self.landings {
             while let Some(done) = driver.next().await {
-                landing_outcomes.push(self.app.landings.resolved(&done));
+                let line = self.app.landings.resolved(&done);
+                landing_outcomes.push(delegation::redacted(&line, self.app.scanner.as_deref()));
             }
         }
         // A quit with only a resolve in flight skipped end_run. The landing may still

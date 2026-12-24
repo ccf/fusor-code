@@ -8,6 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
+use crate::delegation::NoticeKind;
 use crate::markdown::{Markdown, trim_end};
 use crate::palette::Palette;
 use crate::tool_rows::{ToolRows, output_rows};
@@ -21,7 +22,7 @@ pub enum Kind {
     Assistant,
     /// A successful addition, folded into its neighbours before commitment.
     Planned,
-    Delegation,
+    Delegation(NoticeKind),
     ToolOk,
     ToolErr,
     /// A tool call's output or diff, under its row.
@@ -58,6 +59,10 @@ impl Row {
             line: None,
             diff: None,
         }
+    }
+
+    pub fn is_evidence(&self) -> bool {
+        matches!(self.kind, Kind::Delegation(NoticeKind::Evidence(_)))
     }
 
     pub fn note(text: impl std::fmt::Display) -> Self {
@@ -343,7 +348,7 @@ impl Transcript {
         let steps = std::mem::take(&mut self.steps);
         if steps > 0 {
             let mut summary = crate::delegation::planned(steps, &self.colours);
-            summary.kind = Kind::Delegation;
+            summary.kind = Kind::Delegation(NoticeKind::Message);
             self.block([summary]);
         }
     }
@@ -436,6 +441,10 @@ impl Transcript {
         self.started = true;
     }
 
+    pub fn has_evidence(&self) -> bool {
+        self.pending.iter().any(Row::is_evidence)
+    }
+
     pub fn take_pending(&mut self) -> Vec<Row> {
         std::mem::take(&mut self.pending)
     }
@@ -452,7 +461,7 @@ impl Transcript {
         let at = start
             + self.pending[start..]
                 .iter()
-                .take_while(|r| matches!(r.kind, Kind::Blank | Kind::Delegation))
+                .take_while(|r| matches!(r.kind, Kind::Blank | Kind::Delegation(_)))
                 .count();
         self.pending
             .splice(at..at, [command, Row::new(Kind::Blank, "")]);
@@ -505,10 +514,12 @@ impl Transcript {
                 return;
             }
             self.close_plan();
-            if !self.delegation || rows[0].kind != Kind::Delegation {
+            if !self.delegation || !matches!(rows[0].kind, Kind::Delegation(_)) {
                 self.separate();
             }
-            self.delegation = rows.last().is_some_and(|r| r.kind == Kind::Delegation);
+            self.delegation = rows
+                .last()
+                .is_some_and(|r| matches!(r.kind, Kind::Delegation(_)));
             self.pending.extend(rows);
             // If this was an aside, resume the same answer after a separator.
             self.answer.blanks = usize::from(self.answer.marked);

@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use fusor_secrets::Scanner;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -111,12 +112,14 @@ pub struct ToolRows {
     /// Ctrl+O was pressed: output is shown in full until it is pressed again.
     expanded: bool,
     colours: Palette,
+    scanner: Option<Scanner>,
 }
 
 impl ToolRows {
-    pub(crate) fn new(colours: Palette) -> Self {
+    pub(crate) fn new(colours: Palette, scanner: Option<&Scanner>) -> Self {
         Self {
             colours,
+            scanner: scanner.cloned(),
             ..Self::default()
         }
     }
@@ -152,11 +155,20 @@ impl ToolRows {
     pub fn delegation(&self, id: &str) -> bool {
         self.running
             .iter()
-            .any(|call| call.id == id && call.request().is_some())
+            .find(|call| call.id == id)
+            .is_some_and(|call| call.request().is_some())
+    }
+
+    pub(crate) fn is_delegation(name: &str, input: &Value) -> bool {
+        delegation::Request::new(name, input).is_some()
+    }
+
+    fn draw(&self, notice: crate::delegation::Notice) -> Row {
+        notice.draw(&self.colours, self.scanner.as_ref())
     }
 
     pub fn permission(&self, req: &fusor_agent::ApprovalRequest, note: &str) -> Option<Row> {
-        delegation::Request::new(&req.tool, &req.input).map(|r| r.permission(note, &self.colours))
+        delegation::Request::new(&req.tool, &req.input).map(|r| self.draw(r.permission(note)))
     }
 
     pub fn unasked_name(&self, id: &str) -> Option<&str> {
@@ -193,7 +205,14 @@ impl ToolRows {
         };
         let call = self.running.remove(n);
         if let Some(request) = call.request() {
-            return request.result(is_error, content, logged_duration.is_some(), &self.colours);
+            if !is_error && request.plan_add() {
+                return vec![crate::delegation::planned(1, &self.colours)];
+            }
+            return request
+                .result(is_error, content, logged_duration.is_some())
+                .into_iter()
+                .map(|notice| self.draw(notice))
+                .collect();
         }
         let took = elapsed(logged_duration.unwrap_or_else(|| call.started.elapsed()));
         let (mark, colour, kind) = if is_error {
@@ -285,7 +304,10 @@ impl ToolRows {
     ) -> impl Iterator<Item = (Line<'static>, bool)> + '_ {
         self.running.iter().map(move |c| {
             if let Some(request) = c.request() {
-                return (request.running(spark, style, &self.colours), true);
+                return (
+                    request.running(spark, style, &self.colours, self.scanner.as_ref()),
+                    true,
+                );
             }
             let took = elapsed(c.started.elapsed());
             (
@@ -310,7 +332,7 @@ impl ToolRows {
             .into_iter()
             .map(|c| {
                 if let Some(request) = c.request() {
-                    return request.unfinished(&self.colours);
+                    return self.draw(request.unfinished());
                 }
                 Row::styled(
                     Kind::ToolErr,

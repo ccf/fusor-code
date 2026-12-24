@@ -1,5 +1,14 @@
 use fusor_protocol::task::TaskState;
 
+/// The replayed move and the reminder after a truncated replay share a row.
+pub(crate) fn restart(to: TaskState) -> &'static str {
+    match to {
+        TaskState::MergeQueue => "Resumed, queued to merge",
+        TaskState::LeadDecision => "Resumed, waiting for the lead",
+        _ => "Task resumed",
+    }
+}
+
 /// A decision or setback recorded by the task machine. A retry can exhaust
 /// its allowance and go to the lead or stop instead. Read the destination
 /// as well as the event, including when replaying an earlier session.
@@ -10,7 +19,7 @@ pub(super) fn describe(
 ) -> Option<(char, &'static str)> {
     use TaskState::*;
     Some(match (event, from, to) {
-        ("Accept", Review, MergeQueue) => ('✓', "Done, checked and accepted by the lead"),
+        ("Accept", Review, MergeQueue) => ('✓', "Accepted by the lead"),
         ("Reject", Review, Running) => ('✗', "The lead rejected the result, retrying"),
         ("Reject", Review, Takeover) => ('✗', "The lead rejected the result and took over"),
         ("Reject", Review, Abandoned) => (
@@ -106,9 +115,7 @@ pub(super) fn describe(
         ("ProviderPause", _, _) if from == to => ('→', "Paused by the provider"),
         ("LimitLifted", Waiting, _) => ('→', "Retrying after the rate limit"),
         ("SidekickChanged", _, Running) => ('→', "Retrying with a different sidekick"),
-        ("Restart", _, MergeQueue) => ('→', "Resumed, queued to merge"),
-        ("Restart", _, LeadDecision) => ('→', "Resumed, waiting for the lead"),
-        ("Restart", _, _) => ('→', "Task resumed"),
+        ("Restart", _, _) => ('→', restart(to)),
         ("UserAnswered", Parked, _) => ('→', "You answered"),
         ("UserCancelled", Parked, Cancelled) => ('✗', "You cancelled the task"),
         ("UserAbandoned", Parked, Abandoned) => ('✗', "You gave up the task"),
@@ -127,7 +134,7 @@ mod tests {
     fn acceptance_is_a_decision_not_a_queue_position() {
         assert_eq!(
             describe(Review, MergeQueue, "Accept"),
-            Some(('✓', "Done, checked and accepted by the lead"))
+            Some(('✓', "Accepted by the lead"))
         );
         for (from, event) in [
             (LeadDecision, "KeepSuperseded"),

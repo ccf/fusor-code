@@ -471,6 +471,26 @@ pub(crate) fn has(lines: &[String], s: &str) -> bool {
 }
 
 #[tokio::test]
+async fn a_finished_answer_stays_on_screen_with_delegation_at_18_and_19_rows() {
+    use crate::panel::tests::{delegating, fixture};
+
+    for (width, height) in [(60, 18), (100, 19)] {
+        let fx = fixture();
+        let provider = Arc::new(FakeProvider::new(vec![end("Short answer")]));
+        let (launch, _) = delegating(&fx, provider.clone(), provider, None).await;
+        let mut chat = chat_sized(launch, width, height);
+        chat.send("start");
+        chat.idle().await;
+        let visible = rows(chat.term.backend().buffer());
+        assert!(
+            has(&visible, "● Short answer"),
+            "{width}×{height}: {visible:?}"
+        );
+        chat.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
     use crate::panel::tests::{delegating, fixture};
 
@@ -479,10 +499,7 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
     let provider = Arc::new(FakeProvider::default());
     let plain = launch(&e, provider.clone(), None);
     let (with_panel, _) = delegating(&fx, provider.clone(), provider, None).await;
-    for (launch, live) in [
-        (plain, LIVE_HEIGHT),
-        (with_panel, LIVE_HEIGHT + panel::MAX_ROWS as u16),
-    ] {
+    for (launch, live) in [(plain, LIVE_HEIGHT), (with_panel, 16)] {
         let mut chat = Chat::start(
             launch,
             TestBackend::new(80, live + 1),
@@ -492,7 +509,11 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
         .unwrap();
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live + 1);
-        for (rows, expected) in [(live + 2, live), (live + 1, live + 1), (live, live)] {
+        let mut sizes = vec![(live + 2, live), (live + 1, live + 1), (live, live)];
+        if chat.app.delegating {
+            sizes.extend([(20, 18), (19, 16), (18, 16)]);
+        }
+        for (rows, expected) in sizes {
             chat.term.backend_mut().resize(80, rows);
             chat.draw().unwrap();
             assert_eq!(chat.term.get_frame().area().height, expected, "{rows} rows");
@@ -683,7 +704,7 @@ async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
     use crate::panel::tests::{delegating, fixture};
 
     let fx = fixture();
-    let live = LIVE_HEIGHT + panel::MAX_ROWS as u16;
+    let live = 18;
     for (rows, mode) in [
         (21, Banner::Animated),
         (22, Banner::Static),
@@ -692,6 +713,8 @@ async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
         (25, Banner::Animated),
         (26, Banner::Animated),
         (27, Banner::Animated),
+        (28, Banner::Animated),
+        (29, Banner::Animated),
     ] {
         let provider = Arc::new(FakeProvider::new(vec![]));
         let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
@@ -705,7 +728,7 @@ async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
         .unwrap();
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live, "{rows} rows");
-        if rows < 27 {
+        if rows < 29 {
             assert!(chat.banner.is_none(), "{rows} rows");
             let committed = chat.committed();
             assert_eq!(committed.len(), 11);

@@ -944,3 +944,33 @@ fn gc_keeps_exact_age_and_saturates_excessive_limits() {
     }
     assert_eq!(store.gc(Duration::ZERO, now).unwrap().removed, [id]);
 }
+
+#[test]
+fn following_the_log_reads_only_new_complete_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Truncated))
+        .unwrap();
+    let start = store.log_end(&id).unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    let (records, end) = store.read_log_from(&id, start).unwrap();
+    assert_eq!(records, store.read_log(&id).unwrap()[1..]);
+    OpenOptions::new()
+        .append(true)
+        .open(store.log_path(&id))
+        .unwrap()
+        .write_all(b"{")
+        .unwrap();
+    assert_eq!(store.read_log_from(&id, end).unwrap(), (vec![], end));
+    store
+        .append(&lock, &ended(SessionOutcome::Interrupted))
+        .unwrap();
+    assert_eq!(
+        store.read_log_from(&id, end).unwrap().0,
+        store.read_log(&id).unwrap()[2..]
+    );
+}

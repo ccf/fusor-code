@@ -21,7 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use rust_decimal::Decimal;
 
-use crate::delegation::Notice;
+use crate::delegation::{Notice, Timeline};
 use crate::palette::Palette;
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
@@ -150,9 +150,9 @@ pub(crate) fn replay(
 ) -> Vec<Row> {
     // Use each stream's own order. Timestamps place journal rows among the
     // conversation, never decide who approved or accepted a change.
-    let mut notes = notes.into_iter().peekable();
+    let mut notes = Timeline::new(notes);
     let mut t = Transcript::new(*colours);
-    let mut tools = ToolRows::new(*colours);
+    let mut tools = ToolRows::new(*colours, Some(scanner));
     let mut draft = None;
     let legacy_first = legacy_first_user(records);
     for row in fusor_agent::classify_compactions(records) {
@@ -163,13 +163,12 @@ pub(crate) fn replay(
         if info.summary.is_some() {
             continue;
         }
-        while let Some((_, note)) = notes.next_if(|(at, _)| *at <= record.ts) {
+        for note in notes.through(Some(record.ts)) {
             t.block([note.draw(colours, Some(scanner))]);
         }
         let mut review = |text: &str| {
-            if let Some(row) = crate::delegation::review_notice(&scanner.redact(text).text, colours)
-            {
-                t.block([row]);
+            if let Some(note) = crate::delegation::review_notice(text) {
+                t.block([note.draw(colours, Some(scanner))]);
             }
         };
         match &record.event {
@@ -234,18 +233,22 @@ pub(crate) fn replay(
             } => {
                 let asked = matches!(decision, fusor_protocol::Decision::Ask { .. });
                 t.tool_started(name, asked);
-                // Scan the display copy before labels and diffs split lines,
-                // shorten paths or highlight code.
+                // Delegation scans its final message after decoding diagnostics.
+                // Other tools split or shorten their input as they build rows.
                 let mut input = input.clone();
-                fusor_agent::scanning::redact_json(scanner, &mut input);
-                tools.call(
-                    id,
-                    &scanner.redact(name).text,
-                    input,
-                    (None, false),
-                    asked,
-                    cwd,
-                );
+                if ToolRows::is_delegation(name, &input) {
+                    tools.call(id, name, input, (None, false), asked, cwd);
+                } else {
+                    fusor_agent::scanning::redact_json(scanner, &mut input);
+                    tools.call(
+                        id,
+                        &scanner.redact(name).text,
+                        input,
+                        (None, false),
+                        asked,
+                        cwd,
+                    );
+                }
             }
             LogEvent::ToolResult {
                 id,
@@ -255,19 +258,18 @@ pub(crate) fn replay(
                 ..
             } => {
                 let took = Some(Duration::from_millis(*duration_ms));
-                t.tool_result(
-                    &mut tools,
-                    id,
-                    *is_error,
-                    scanner.redact(content).text,
-                    took,
-                );
+                let content = if tools.delegation(id) {
+                    content.clone()
+                } else {
+                    scanner.redact(content).text
+                };
+                t.tool_result(&mut tools, id, *is_error, content, took);
             }
             LogEvent::SessionResumed { .. } => t.note("resumed"),
             _ => {}
         }
     }
-    for (_, note) in notes {
+    for note in notes.through(None) {
         t.block([note.draw(colours, Some(scanner))]);
     }
     t.unfinished(&mut tools);
@@ -349,8 +351,8 @@ pub(crate) fn task_note(sup: &Supervisor, row: &TaskRow) -> Option<Notice> {
     if row.state.is_terminal() {
         return None;
     }
-    let state = crate::panel::state_text(row.state, row.paused.as_ref());
     if sup.unreconciled(id) {
+        let state = crate::panel::state_text(row.state, row.paused.as_ref());
         return Some(Notice::new(
             '→',
             id,
@@ -363,7 +365,18 @@ pub(crate) fn task_note(sup: &Supervisor, row: &TaskRow) -> Option<Notice> {
             None => Notice::new('→', id, "Remains parked"),
         });
     }
-    Some(Notice::new('→', id, format!("Resumed ({state})")))
+    Some(Notice::restart(id, row.state))
+}
+
+/// The task can have advanced since its restart. Match the actual move
+/// that survived the cut, even when the reminder describes a newer state.
+pub(crate) fn needs_reminder(row: &Row, tail: &[Row]) -> bool {
+    match row.kind {
+        Kind::Delegation(crate::delegation::NoticeKind::Restart(_)) => {
+            !tail.iter().any(|r| r.kind == row.kind)
+        }
+        _ => !tail.contains(row),
+    }
 }
 
 /// A session the picker offers.

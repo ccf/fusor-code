@@ -153,7 +153,7 @@ pub struct App {
     /// The session's landings, a held one as a prompt row.
     pub landings: crate::landings::LandingView,
     pub plan_prompt: crate::plan_prompt::PlanPrompt,
-    scanner: Option<Arc<Scanner>>,
+    pub(crate) scanner: Option<Arc<Scanner>>,
     user: mpsc::UnboundedSender<UserInput>,
     cwd: PathBuf,
 }
@@ -178,7 +178,7 @@ impl App {
         let colours = Palette::new(enabled, true_colour, light, background, spark.1);
         Self {
             transcript: Transcript::new(colours),
-            tools: ToolRows::new(colours),
+            tools: ToolRows::new(colours, scanner.as_deref()),
             editor: Editor::default(),
             files: Files::default(),
             costs: Default::default(),
@@ -584,17 +584,21 @@ impl App {
         rows: Vec<fusor_supervisor::TaskRow>,
         notes: Vec<crate::delegation::Notice>,
     ) {
-        for note in notes {
-            if let Some(id) = note.resolution {
-                self.landings.reported(id);
-            }
-            self.transcript
-                .block([note.draw(&self.palette(), self.scanner.as_deref())]);
-        }
+        self.task_notes(notes);
         if self.panel.update(rows, std::time::SystemTime::now())
             && quiet_long_enough(self.last_key, Instant::now())
         {
             self.bell = true;
+        }
+    }
+
+    pub fn task_notes(&mut self, notes: Vec<crate::delegation::Notice>) {
+        for mut note in notes {
+            if !note.register(&mut self.landings) {
+                continue;
+            }
+            self.transcript
+                .block([note.draw(&self.palette(), self.scanner.as_deref())]);
         }
     }
 
@@ -662,7 +666,7 @@ impl App {
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
         // A refused or failed action need not leave a journal entry.
-        if !self.landings.already_reported() {
+        if !self.landings.already_reported(done) {
             let text = line
                 .strip_prefix(&format!("↳ {} ", done.0))
                 .unwrap_or(&line);
@@ -673,7 +677,8 @@ impl App {
                 Ok(LandingOutcome::Held { .. }) => '?',
                 _ => '✗',
             };
-            let note = crate::delegation::row(mark, done.0, text, &self.palette());
+            let note = crate::delegation::Notice::literal(mark, done.0, text)
+                .draw(&self.palette(), self.scanner.as_deref());
             self.transcript.block([note]);
         }
     }
@@ -1036,18 +1041,11 @@ impl App {
             LiveEvent::ToolCall {
                 id,
                 name,
-                mut input,
+                input,
                 decision,
                 before,
                 existing,
             } => {
-                // Plan reasons and diff paths can come from a model. As on
-                // replay, scan the display copy before composing a sentence.
-                if matches!(name.as_str(), "Plan" | "ReadDiff")
-                    && let Some(scanner) = self.scanner.as_deref()
-                {
-                    fusor_agent::scanning::redact_json(scanner, &mut input);
-                }
                 // An asked file change's prompt showed its diff.
                 let asked = matches!(decision, Decision::Ask { .. });
                 self.transcript.tool_started(&name, asked);
@@ -1068,8 +1066,9 @@ impl App {
             }
             LiveEvent::SpendChanged => {}
             LiveEvent::CriticNotice(notice) => {
-                if let Some(note) = crate::delegation::critic(&notice, &self.palette()) {
-                    self.transcript.block([note]);
+                if let Some(note) = crate::delegation::critic(&notice) {
+                    self.transcript
+                        .block([note.draw(&self.palette(), self.scanner.as_deref())]);
                 } else {
                     self.transcript.aside_note(&notice);
                 }
@@ -1444,7 +1443,7 @@ impl App {
         self.light_background = light;
         let colours = self.palette();
         self.transcript = Transcript::new(colours);
-        self.tools = ToolRows::new(colours);
+        self.tools = ToolRows::new(colours, self.scanner.as_deref());
     }
 
     /// As if the person had been away from the keys long enough for the bell.

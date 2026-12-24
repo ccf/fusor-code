@@ -571,7 +571,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         }
         let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
-            if row.kind == Kind::Delegation {
+            if matches!(row.kind, Kind::Delegation(_)) {
                 let prefix = line.spans.iter().take(2).map(Span::width).sum();
                 out.extend(words::wrap_indented(line, width, prefix));
                 continue;

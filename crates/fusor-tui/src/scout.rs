@@ -13,6 +13,7 @@ use crate::shown_safely;
 #[derive(Default)]
 pub struct QueryProgress {
     live: BTreeMap<TaskId, Scout>,
+    pub(crate) withdrawn: BTreeSet<TaskId>,
 }
 
 enum Scout {
@@ -47,19 +48,21 @@ impl QueryProgress {
         replay: bool,
         mut emit: impl FnMut(&JournalRecord, Vec<String>),
     ) {
-        // A withdrawal may follow the result in a saved journal. In particular, never
-        // replay withdrawn quotes when resuming a session.
-        let withdrawn: BTreeSet<_> = records
-            .iter()
-            .filter_map(|r| match &r.entry {
-                JournalEntry::ScoutChecked {
-                    task,
-                    withdrawn: true,
-                    ..
-                } => Some(*task),
-                _ => None,
-            })
-            .collect();
+        // Chat must also remember earlier withdrawals if a report arrives
+        // late. The print view continues to consider just its current read.
+        let mut withdrawn = if print {
+            BTreeSet::new()
+        } else {
+            std::mem::take(&mut self.withdrawn)
+        };
+        withdrawn.extend(records.iter().filter_map(|r| match &r.entry {
+            JournalEntry::ScoutChecked {
+                task,
+                withdrawn: true,
+                ..
+            } => Some(*task),
+            _ => None,
+        }));
         for r in records {
             let mut out = Vec::new();
             let before = self.active();
@@ -152,9 +155,12 @@ impl QueryProgress {
                         }
                     }
                 }
-                JournalEntry::TaskResult { task, result }
-                    if result.base_sha.is_none() && !withdrawn.contains(task) =>
-                {
+                JournalEntry::TaskResult { task, result } if result.base_sha.is_none() => {
+                    // The chat visitor can also show notes from a blocked
+                    // report. Withdraw the entire packet, including those notes.
+                    if withdrawn.contains(task) {
+                        continue;
+                    }
                     // Older journals moved to Delivered before TaskResult.
                     // A blocked scout can report without ending its task.
                     let out = match self.live.get_mut(task) {
@@ -183,6 +189,9 @@ impl QueryProgress {
                 out.push(format!("Scouts: {}", self.active()));
             }
             emit(r, out);
+        }
+        if !print {
+            self.withdrawn = withdrawn;
         }
         // Interrupted scouts do not run again on resume.
         if replay {

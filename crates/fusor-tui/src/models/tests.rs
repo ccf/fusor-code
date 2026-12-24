@@ -462,7 +462,7 @@ fn close_picker(c: &mut Chat<TestBackend>) {
 
 #[tokio::test]
 async fn the_picker_takes_its_rows_and_gives_them_back() {
-    for (delegating, usual) in [(false, 10), (true, 16)] {
+    for (delegating, usual, picker) in [(false, 10, 14), (true, 18, 20)] {
         let e = env();
         let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
         let mut c = chat(launch(&e, fake, None));
@@ -473,7 +473,7 @@ async fn the_picker_takes_its_rows_and_gives_them_back() {
         assert!(has(&before, "hello"));
         let original = area(&mut c, usual);
         c.send("/model");
-        assert_eq!(area(&mut c, usual + 4).y, original.y);
+        assert_eq!(area(&mut c, picker).y, original.y);
         assert_eq!(c.live_region().lines().next(), Some(TITLE));
         assert_eq!(c.committed(), before);
         close_picker(&mut c);
@@ -493,7 +493,7 @@ async fn the_area_is_capped_at_the_terminals_height_before_it_is_made() {
     let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
     let mut c = chat_sized(launch(&e, fake, None), 80, 12);
     c.app.delegating = true;
-    assert_eq!(c.wanted_height(12), 16);
+    assert_eq!(c.wanted_height(12), 18);
     c.send("first");
     area(&mut c, 12);
     c.idle().await;
@@ -554,7 +554,7 @@ async fn a_short_terminal_that_grows_gets_the_usual_height_back() {
     close_picker(&mut c);
     area(&mut c, 12);
     resize(&mut c, 40);
-    area(&mut c, 16);
+    area(&mut c, 18);
     c.quit().await;
 }
 
@@ -2177,7 +2177,7 @@ async fn esc_on_a_typed_warning_closes_it_and_changes_nothing() {
 
 #[tokio::test]
 async fn a_typed_warning_re_creates_no_area() {
-    for (delegating, height) in [(false, 10), (true, 16)] {
+    for (delegating, height) in [(false, 10), (true, 18)] {
         let e = env();
         let mut c = chat(picker_launch(
             &e,

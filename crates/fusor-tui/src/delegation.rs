@@ -2,7 +2,7 @@
 //! the current task snapshot. In particular a merge may already be in the
 //! folder by the time its approval and merge are first drawn.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Display;
 
 use fusor_protocol::Timestamp;
@@ -15,6 +15,7 @@ use fusor_store::JournalRecord;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use crate::landings::Reported;
 use crate::palette::Palette;
 use crate::transcript::{Kind, Row};
 
@@ -30,29 +31,8 @@ pub(crate) fn planned(steps: usize, c: &Palette) -> Row {
     summary
 }
 
-pub(crate) fn row(mark: char, id: impl Display, text: impl Display, c: &Palette) -> Row {
-    let style = match mark {
-        '✓' if c.err.fg.is_some() => Style::new().fg(Color::Green),
-        '✓' => c.plain,
-        '✗' => c.err,
-        '?' => c.plain.bold(),
-        _ => c.muted(),
-    };
-    let id = id.to_string();
-    let label = if id.is_empty() {
-        String::new()
-    } else {
-        format!("{id}  ")
-    };
-    let body = if mark == ' ' { c.muted() } else { c.plain };
-    Row::styled(
-        Kind::Delegation,
-        Line::from(vec![
-            Span::styled(format!("{mark} "), style),
-            Span::styled(label, c.muted()),
-            Span::styled(plain(&text.to_string()), body),
-        ]),
-    )
+pub(crate) fn row(mark: char, id: impl Display, text: impl AsRef<str>, c: &Palette) -> Row {
+    Notice::new(mark, id, text).draw(c, None)
 }
 
 /// Keep a reason on one logical row, even when it quotes multiline diagnostics.
@@ -86,23 +66,86 @@ pub(crate) fn plain(text: &str) -> String {
     kept.join(" ")
 }
 
+/// Decoding a diagnostic can reveal a secret absent from the raw event.
+/// Scan the final text once, including outcomes printed as the chat closes.
+pub(crate) fn redacted(text: &str, scanner: Option<&Scanner>) -> String {
+    scanner.map_or_else(|| text.to_owned(), |s| s.redact(text).text)
+}
+
+/// A valid id can still contain a known secret. Keep the original for
+/// matching the request to its result, and scan only the displayed label.
+pub(crate) fn id_label(id: &str, scanner: Option<&Scanner>) -> String {
+    if id.is_empty() {
+        return String::new();
+    }
+    format!("{}  ", redacted(id, scanner))
+}
+
+/// The supervisor uses the first line of the goal as the title. Preserve
+/// its literal spaces and punctuation. Removing a control can join the
+/// halves of a secret, so check the displayed text too when it changes.
+pub(crate) fn task_title(title: &str, scanner: Option<&Scanner>) -> String {
+    let raw = redacted(title, scanner);
+    let drawn: String = crate::words::drawn(raw.trim())
+        .filter(|&ch| !fusor_config::direction_mark(ch))
+        .collect();
+    if drawn != raw {
+        redacted(&drawn, scanner)
+    } else {
+        drawn
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Message,
+    Title,
+    Evidence(TaskId),
+    Restart(TaskId),
+}
+
 /// Keep the task id separate from free text until after redaction.
 #[derive(Debug)]
 pub(crate) struct Notice {
+    kind: NoticeKind,
     mark: char,
     id: String,
     text: String,
-    pub resolution: Option<LandingId>,
+    resolution: Option<(LandingId, Reported)>,
 }
 
 impl Notice {
-    pub(crate) fn new(mark: char, id: impl Display, text: impl Into<String>) -> Self {
+    pub(crate) fn new(mark: char, id: impl Display, text: impl AsRef<str>) -> Self {
+        Self::literal(mark, id, plain(text.as_ref()))
+    }
+
+    /// Quotes and file names have already been escaped. Their spaces, brackets
+    /// and punctuation are part of the value, even if it looks like JSON.
+    pub(crate) fn literal(mark: char, id: impl Display, text: impl Into<String>) -> Self {
         Self {
+            kind: NoticeKind::Message,
             mark,
             id: id.to_string(),
             text: text.into(),
             resolution: None,
         }
+    }
+
+    pub fn withdrawn(&self, tasks: &BTreeSet<TaskId>) -> bool {
+        matches!(self.kind, NoticeKind::Evidence(id) if tasks.contains(&id))
+    }
+
+    /// Apply a landing outcome once, even when its row must wait.
+    pub fn register(&mut self, landings: &mut crate::landings::LandingView) -> bool {
+        self.resolution
+            .take()
+            .is_none_or(|(id, what)| landings.show_report(id, what))
+    }
+
+    pub(crate) fn restart(task: TaskId, state: TaskState) -> Self {
+        let mut note = Self::new('→', task, moves::restart(state));
+        note.kind = NoticeKind::Restart(task);
+        note
     }
 
     pub(crate) fn parked(task: TaskId, reason: &str) -> Self {
@@ -113,34 +156,72 @@ impl Notice {
         Self::new('✗', "", format!("Delegation stopped: {reason}"))
     }
 
-    fn resolved(mut self, landing: LandingId) -> Self {
-        self.resolution = Some(landing);
-        self
-    }
-
     pub(crate) fn draw(&self, c: &Palette, scanner: Option<&Scanner>) -> Row {
-        let clean = scanner.map(|s| s.redact(&self.text).text);
-        let text = clean.as_ref().unwrap_or(&self.text);
-        if self.mark == ' ' {
-            // Public scout evidence is already escaped. A quote must keep
-            // its literal whitespace, brackets and punctuation.
-            return Row::styled(
-                Kind::Delegation,
-                Line::from(vec![
-                    Span::styled("  ", c.muted()),
-                    Span::raw(""),
-                    Span::styled(text.clone(), c.muted()),
-                ]),
-            );
-        }
-        row(self.mark, &self.id, text, c)
+        let text = if matches!(self.kind, NoticeKind::Title) {
+            let title = task_title(&self.text, scanner);
+            if title.is_empty() {
+                "Task queued".into()
+            } else {
+                title
+            }
+        } else {
+            redacted(&self.text, scanner)
+        };
+        let mark = self.mark;
+        let style = match mark {
+            '✓' if c.err.fg.is_some() => Style::new().fg(Color::Green),
+            '✓' => c.plain,
+            '✗' => c.err,
+            '?' => c.plain.bold(),
+            _ => c.muted(),
+        };
+        let label = id_label(&self.id, scanner);
+        let body = if mark == ' ' { c.muted() } else { c.plain };
+        Row::styled(
+            Kind::Delegation(self.kind),
+            Line::from(vec![
+                Span::styled(format!("{mark} "), style),
+                Span::styled(label, c.muted()),
+                Span::styled(text, body),
+            ]),
+        )
     }
 }
 
 impl From<&str> for Notice {
     fn from(text: &str) -> Self {
-        Self::new(' ', "", text)
+        Self::literal(' ', "", text)
     }
+}
+
+/// Interleave the journal with the lead's log, preserving each stream's
+/// own order. At equal times show the journal first. A missing boundary
+/// means the lead has no more recorded rows waiting for display.
+#[derive(Default)]
+pub(crate) struct Timeline(VecDeque<(Timestamp, Notice)>);
+
+impl Timeline {
+    pub fn new(notes: Vec<(Timestamp, Notice)>) -> Self {
+        Self(notes.into())
+    }
+
+    pub fn push(&mut self, at: Timestamp, note: Notice) {
+        self.0.push_back((at, note));
+    }
+
+    pub fn through(&mut self, until: Option<Timestamp>) -> impl Iterator<Item = Notice> {
+        std::iter::from_fn(move || {
+            self.0
+                .pop_front_if(|(at, _)| until.is_none_or(|t| *at <= t))
+                .map(|(_, n)| n)
+        })
+    }
+}
+
+enum Checks {
+    Passed(u8),
+    // PatchChanged copies the old outcomes into the new review packet.
+    Inherited,
 }
 
 #[derive(Default)]
@@ -151,8 +232,7 @@ pub(crate) struct Progress {
     refused: BTreeSet<TaskId>,
     /// Only keyed merge answers count. A command in the same task has no key.
     approved: BTreeMap<TaskId, AnswerSource>,
-    overridden: BTreeSet<TaskId>,
-    rebased: BTreeSet<TaskId>,
+    checks: BTreeMap<TaskId, Checks>,
     landings: BTreeMap<LandingId, String>,
     files: BTreeMap<LandingId, Vec<std::path::PathBuf>>,
     held: BTreeSet<LandingId>,
@@ -199,14 +279,29 @@ impl Progress {
                         format!("Could not rebuild the sidekick policy {reason}"),
                     ),
                 ));
-            } else if let Some(note) = self.note(&r.entry) {
+            } else if let Some(mut note) = self.note(&r.entry) {
+                if let JournalEntry::TaskResult { task, result } = &r.entry
+                    && result.base_sha.is_none()
+                {
+                    note.kind = NoticeKind::Evidence(*task);
+                }
                 notes.push((r.seq, r.ts, note));
             }
-            notes.extend(
-                evidence
-                    .into_iter()
-                    .map(|line| (r.seq, r.ts, Notice::new(' ', "", line))),
-            );
+            for line in evidence {
+                let mut note = Notice::literal(' ', "", line);
+                // Checked rows can be released by Delivered on a later poll.
+                if let JournalEntry::ScoutChecked {
+                    task,
+                    withdrawn: false,
+                    ..
+                }
+                | JournalEntry::TaskMoved { task, .. }
+                | JournalEntry::TaskResult { task, .. } = &r.entry
+                {
+                    note.kind = NoticeKind::Evidence(*task);
+                }
+                notes.push((r.seq, r.ts, note));
+            }
         });
         self.queries = queries;
         if replay {
@@ -225,29 +320,23 @@ impl Progress {
 
     fn landing(&self, mark: char, landing: LandingId, text: impl Into<String>) -> Notice {
         let id = self.landings.get(&landing).map_or("", String::as_str);
-        Notice::new(mark, id, text)
+        Notice::literal(mark, id, text)
     }
 
     pub(crate) fn note(&mut self, e: &JournalEntry) -> Option<Notice> {
         use JournalEntry::*;
-        let note = match e {
+        let mut note = match e {
             TaskClaimed { task, brief, .. } => {
-                let title = brief.goal.lines().next().unwrap_or("").trim();
-                Notice::new(
-                    '→',
-                    task,
-                    if title.is_empty() {
-                        "Task queued"
-                    } else {
-                        title
-                    },
-                )
+                let mut note = Notice::literal('→', task, brief.goal.lines().next().unwrap_or(""));
+                note.kind = NoticeKind::Title;
+                note
             }
             TaskMoved {
                 task,
                 from,
                 to,
                 event,
+                attempt,
                 ..
             } => {
                 if self.refused.remove(task) && event == "ExecutableConfigRefused" {
@@ -258,15 +347,18 @@ impl Progress {
                 } else {
                     None
                 };
-                if *to == TaskState::Running {
-                    self.overridden.remove(task);
-                    self.rebased.remove(task);
-                } else if event == "PatchChanged"
-                    && *from == TaskState::MergeQueue
-                    && *to == TaskState::Review
-                {
-                    // The rebased packet can carry checks from the old patch.
-                    self.rebased.insert(*task);
+                match (event.as_str(), *from, *to) {
+                    ("GatesPassed", TaskState::Gates, TaskState::Review) => {
+                        self.checks.insert(*task, Checks::Passed(*attempt));
+                    }
+                    ("PatchChanged", TaskState::MergeQueue, TaskState::Review) => {
+                        self.checks.insert(*task, Checks::Inherited);
+                    }
+                    ("GatesOverridden", _, _)
+                    | (_, _, TaskState::Running | TaskState::Takeover) => {
+                        self.checks.remove(task);
+                    }
+                    _ => {}
                 }
                 let (mark, mut text) = moves::describe(*from, *to, event)?;
                 if answer == Some(AnswerSource::User) && *from == TaskState::MergeQueue {
@@ -282,15 +374,23 @@ impl Progress {
                         _ => text,
                     };
                 }
-                if event == "Accept" && self.rebased.contains(task) {
-                    text = "The lead accepted the rebased change";
-                } else if event == "Accept" && self.overridden.contains(task) {
-                    text = "Accepted by the lead after overriding checks";
+                if event == "Accept"
+                    && let Some(Checks::Passed(n)) = self.checks.remove(task)
+                    && n == *attempt
+                {
+                    text = "Done, checked and accepted by the lead";
                 }
-                Notice::new(mark, task, text)
+                let mut note = Notice::new(mark, task, text);
+                if event == "Restart" {
+                    note.kind = NoticeKind::Restart(*task);
+                }
+                note
             }
             TaskResult { task, result } => {
                 use fusor_protocol::task::{CheckOutcome, Status};
+                if matches!(self.checks.get(task), Some(Checks::Inherited)) {
+                    return None;
+                }
                 let failures = result
                     .checks
                     .iter()
@@ -352,13 +452,22 @@ impl Progress {
                 };
                 Notice::new('✓', task, format!("{what} in Fusor's private copy"))
             }
-            GateOverride { task, reason, .. } => {
-                self.overridden.insert(*task);
-                Notice::new(
-                    '→',
-                    task,
-                    format!("The lead overrode failing checks: {reason}"),
-                )
+            GateOverride {
+                task,
+                reason,
+                checks,
+            } => {
+                self.checks.remove(task);
+                use fusor_protocol::task::CheckOutcome::{Fail, Flaky, Timeout};
+                let what = if checks
+                    .values()
+                    .any(|outcome| matches!(outcome, Fail | Flaky | Timeout))
+                {
+                    "failing checks"
+                } else {
+                    "the gate"
+                };
+                Notice::new('→', task, format!("The lead overrode {what}: {reason}"))
             }
             RouterOverride {
                 step,
@@ -370,7 +479,7 @@ impl Progress {
                 format!("The lead chose to delegate: {reason} (the router said: {advice})"),
             ),
             Parked { task, reason } => Notice::parked(*task, reason),
-            SyncSkipped { paths: changed } => Notice::new(
+            SyncSkipped { paths: changed } => Notice::literal(
                 '✗',
                 "",
                 format!(
@@ -460,7 +569,7 @@ impl Progress {
             } => {
                 let mut text = format!("{landing} reverted in Fusor's private copy");
                 if let Some(e) = error {
-                    text.push_str(&format!(", restore failed: {e}"));
+                    text.push_str(&format!(", restore failed: {}", file_error(e, unrestored)));
                 }
                 let restored = self.files.remove(landing);
                 if !unrestored.is_empty() {
@@ -489,7 +598,7 @@ impl Progress {
                 self.landing(
                     '✗',
                     *landing,
-                    format!("Could not revert {landing}: {reason}"),
+                    format!("Could not revert {landing}: {}", plain(reason)),
                 )
             }
             FinalRefused { reason, .. } => {
@@ -497,21 +606,56 @@ impl Progress {
             }
             _ => return None,
         };
-        Some(match e {
-            LandingHeld { landing, .. }
-            | Landed { landing, .. }
-            | LandingReverted { landing, .. }
-            | RevertAbandoned { landing, .. } => note.resolved(*landing),
-            _ => note,
-        })
+        note.resolution = match e {
+            LandingHeld { landing, .. } => Some((*landing, Reported::Held)),
+            Landed { landing, .. } => Some((*landing, Reported::Landed)),
+            LandingReverted { landing, .. } => Some((*landing, Reported::Reverted)),
+            RevertAbandoned { landing, .. } => Some((*landing, Reported::Abandoned)),
+            _ => None,
+        };
+        Some(note)
     }
 }
 
-fn paths(list: &[std::path::PathBuf]) -> String {
+pub(crate) fn paths(list: &[std::path::PathBuf]) -> String {
     list.iter()
-        .map(|p| p.to_string_lossy())
+        .map(|p| crate::shown_safely(&p.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A write error can name one of the affected files in its explanation.
+/// Keep that name outside diagnostic cleanup, including when another path
+/// is a prefix of it. The full line is still scanned before display.
+pub(crate) fn file_error(error: &str, files: &[std::path::PathBuf]) -> String {
+    let Some((before, name, after)) = files
+        .iter()
+        .filter_map(|path| path.to_str())
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| {
+            let (before, after) = error.split_once(name)?;
+            // The writer names the file before the underlying diagnostic.
+            // Never split a payload just because it mentions a file.
+            (!before.contains(['[', '{'])
+                && (before.is_empty() || before.ends_with(char::is_whitespace)))
+            .then_some((before, name, after))
+        })
+        // A different file can be named like part of the error message.
+        // Prefer the full filename immediately before the cause.
+        .max_by_key(|(_, name, after)| (after.starts_with(": "), name.len()))
+    else {
+        return plain(error);
+    };
+    let mut out = plain(before);
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(&crate::shown_safely(name));
+    if after.starts_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    out.push_str(&plain(after));
+    out
 }
 
 fn pause_reason(reason: &str) -> &str {
@@ -538,7 +682,7 @@ fn pause_reason(reason: &str) -> &str {
     }
 }
 
-fn hold_text(r: &HoldReason) -> String {
+pub(crate) fn hold_text(r: &HoldReason) -> String {
     match r {
         HoldReason::Flagged(f) => format!(
             "{} {} to review",
@@ -549,8 +693,10 @@ fn hold_text(r: &HoldReason) -> String {
         HoldReason::TreeMoved { paths: changed, .. } => {
             format!("files changed in your folder: {}", paths(changed))
         }
-        HoldReason::WriteFailed { error, .. } => format!("a write failed: {error}"),
-        HoldReason::SnapshotFailed { reason } => format!("the snapshot failed: {reason}"),
+        HoldReason::WriteFailed { error, paths, .. } => {
+            format!("a write failed: {}", file_error(error, paths))
+        }
+        HoldReason::SnapshotFailed { reason } => format!("the snapshot failed: {}", plain(reason)),
         HoldReason::BranchChanged { .. } => "your branch changed".into(),
         HoldReason::Requested => "held as requested".into(),
         HoldReason::Reconciled { not_landed, .. } => format!(
@@ -560,9 +706,9 @@ fn hold_text(r: &HoldReason) -> String {
     }
 }
 
-pub(crate) fn critic(line: &str, c: &Palette) -> Option<Row> {
+pub(crate) fn critic(line: &str) -> Option<Notice> {
     if line == "The lead skipped critic review for this request." {
-        return Some(row(' ', "", line, c));
+        return Some(Notice::new(' ', "", line));
     }
     let (id, text) = line.split_once(" · ")?;
     let task: TaskId = id.parse().ok()?;
@@ -575,15 +721,15 @@ pub(crate) fn critic(line: &str, c: &Palette) -> Option<Row> {
     } else {
         '→'
     };
-    Some(row(mark, task, text, c))
+    Some(Notice::new(mark, task, text))
 }
 
 /// The supervisor appends the public critic notice after the task packet.
 /// Skip entire nonce-delimited fields, including any lookalike lines in a
 /// quote, diff or report. A takeover can instead have a standalone notice.
-pub(crate) fn review_notice(text: &str, c: &Palette) -> Option<Row> {
+pub(crate) fn review_notice(text: &str) -> Option<Notice> {
     let Some(header) = text.strip_prefix(r#"<fusor_event kind="task" task=""#) else {
-        return (!text.contains('\n') && text.contains(" · Critic ")).then(|| critic(text, c))?;
+        return (!text.contains('\n') && text.contains(" · Critic ")).then(|| critic(text))?;
     };
     let (id, _) = header.split_once('"')?;
     let mut rest = text.split_once("</fusor_event>")?.1;
@@ -596,7 +742,7 @@ pub(crate) fn review_notice(text: &str, c: &Palette) -> Option<Row> {
         } else {
             let (line, tail) = next.split_once('\n').unwrap_or((next, ""));
             if line.starts_with(&format!("{id} · Critic ")) {
-                return critic(line, c);
+                return critic(line);
             }
             if !line.starts_with("[fusor: ") {
                 break;

@@ -107,7 +107,17 @@ impl SessionStore {
     /// Capture the exact stream boundary in the same read as the records
     /// used for recovery, before any recovery writes repair a torn tail.
     pub fn read_log_with_end(&self, id: &SessionId) -> Result<(Vec<LogRecord>, u64), StoreError> {
-        jsonl::read_from(&self.log_path(id), &self.session_dir(id), 0)
+        self.read_log_from(id, 0)
+    }
+
+    /// Follow the committed log from a previous read's end, as for
+    /// [`Self::read_journal_from`]. Leave a torn tail for the next read.
+    pub fn read_log_from(
+        &self,
+        id: &SessionId,
+        offset: u64,
+    ) -> Result<(Vec<LogRecord>, u64), StoreError> {
+        jsonl::read_from(&self.log_path(id), &self.session_dir(id), offset)
     }
 
     /// Reads the session's log. A torn final line is dropped; any other bad line is an error.
