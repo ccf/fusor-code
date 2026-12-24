@@ -442,12 +442,11 @@ impl Events<'_> {
             }
             match events.rx.poll_recv(cx) {
                 std::task::Poll::Ready(Some((turn, read, next))) => {
-                    // An old turn can still finish a confirmed reply. Discard
-                    // its typing even when it was queued behind `/clear`.
+                    // A reply can start behind the old turn's `/clear`.
                     let old = turn != events.turn && next.is_ok();
                     events.reports.push(events.cursor, read, next);
                     if old {
-                        events.reports.end_turn();
+                        events.reports.discard_typing();
                     }
                 }
                 std::task::Poll::Ready(None) => {
@@ -477,7 +476,7 @@ const STILL: Duration = Duration::from_millis(300);
 
 impl Drop for Events<'_> {
     fn drop(&mut self) {
-        self.reports.end_turn();
+        self.reports.discard_typing();
         self.cursor.active.store(0, Ordering::Release);
         // Wait out a read that passed the pause check. A malformed sequence
         // can block crossterm indefinitely, so quit must be able to give up. The

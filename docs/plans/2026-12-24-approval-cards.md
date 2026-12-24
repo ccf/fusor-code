@@ -53,8 +53,10 @@ dependency only if needed.
    consume a possible colour body. Return the first impossible key,
    including Ctrl+C, Enter or an Escape that does not begin ST. End an
    unfinished body after 500 ms without another byte. During cursor
-   fallback carry a confirmed colour body and its deadline across a
-   change of screen so the next reader consumes the tail. A resize
+   fallback keep the parser and its deadline across a change of screen,
+   even for a prefix queued behind the last key of the old screen.
+   Discard old typing, including held keys that might otherwise be
+   replayed if the prefix turns out to be ordinary input. A resize
    passes through immediately. Keep the person's Escape, Alt+], pastes and
    cursor reports working even when both reports are due.
 
@@ -128,7 +130,9 @@ dependency only if needed.
    and make its short name (`git push`, `make`) bold and underlined in Why.
    Give the same command name in Why and in coverage. Keep subcommands
    such as `git lfs push` and skip global options so `git -C . push`
-   reads as `git push`. Underline only a part located with certainty.
+   reads as `git push`. If the policy identifies a Git push but a wrapper
+   or executable path hides the Git command in the short name, use
+   `git push`. Underline only a part located with certainty.
    Build the explanation and the range of its name together. Keep
    newlines as separate rows.
 4. **Keys.** Keep the guard against answering before drawing or while
@@ -188,11 +192,15 @@ dependency only if needed.
    From gives the file. As gives the command as written only if it differs
    from what runs. Use `y Yes, and don't ask again until that file changes, whatever $0 is`.
    Include the whatever clause only for placeholders in the written
-   command and name them. Check that policy also allows an expansion
-   with a different value in every placeholder and that no ask or deny
-   rule applies to Bash. Never run or save that expansion. If either
-   check fails or cannot be made, use
+   command and name them. Require that no ask or deny rule covers Bash
+   and that an expansion with a different value in every placeholder
+   passes the read-only check. Evaluate that expansion on a copy of the
+   lasting policy with Bash allows removed and permission bypass off.
+   Never run or save it. If either check fails or cannot be made, use
    `Yes, and approve this project's command until that file changes. Other values may still ask.`
+   For a command without placeholders check the actual command against
+   the lasting policy. If it needs a temporary permission, end the
+   choice with `It may still ask next time.`
    No `a` for project approval alone. If policy also asks for any reason,
    Why gives both causes and `y` says `Yes, once` since the question can
    recur. Offer `a` where a lasting grant can help. When no
@@ -208,7 +216,8 @@ dependency only if needed.
    with the session scanner at the handoff to the approver. Cover the rule,
    command name, both lists of parts, skill name, file, written command,
    placeholders and policy reason for ordinary calls and skills alike.
-   Keep the supervisor's live scout label on the redacted explanation.
+   Redact the full explanation after the supervisor adds the live
+   scout label, even if the label holds the only value to redact.
    Leave `home` intact. It is the path prefix used to shorten Folder.
 
    Derive it in `fusor-agent` with public policy functions and the exact
@@ -226,16 +235,22 @@ dependency only if needed.
 
    Count the parts first. Above 256, hide `a` and build no overlay.
    Through 256, try `add_exact` on a throwaway `PolicyOverlay` before
-   deciding coverage. Hide `a` if the trial fails or if a single
-   command still asks after the grant. Name parts only through 32.
-   Use unnamed coverage for a useful grant on a longer line.
+   deciding coverage. Hide `a` if the trial fails. Evaluate the parts
+   separately before and after the grant, including on lines longer
+   than 32 parts. A matching rule alone cannot show that a question
+   stops. Hide `a` if no question stops or the parts cannot be checked.
+   Name parts only through 32. Use unnamed coverage for a useful grant
+   on a longer line.
 
    Compare against `overlay.apply(&policy, None)`, without temporary
    skill permissions or task-only grants. A task's approval can widen
    to the session and can outlive the skill. Never change the real overlay.
 
-   Test each part alone before promising what it does separately, even
-   when the trial allows the whole line. Name a covered part only if
+   For a line of several commands compare each exact rule with that
+   part's words. If a wrapper is stripped and the written part still
+   asks, hide `a` for the whole line. The grant could silently allow
+   the command inside the wrapper. Check this even after finding a
+   reason to use unnamed coverage. Name a covered part only if
    the grant changes it from not allowed to allowed. Say “still asks”
    only for a Denied class or a person's ask rule that also holds for the
    lead. When the grant can help but a part cannot be located or another
@@ -327,7 +342,8 @@ smallest change that passes them and rerun the surrounding suite.
   log and headless reasons byte for byte.
 - Check widened task grants, expired skill permissions, a semicolon
   list, both sides of the 32 and 256 part limits, a failed trial on a
-  long line, alternate placeholder values, Bash exceptions and redaction
+  long line, stripped wrappers, repeated fetches, alternate placeholder
+  values, temporary permissions, Bash exceptions and redaction
   of every display field. Exercise joins and withdrawals in both
   subviews, a delayed cursor reply, queued Enter, stale previews, long
   commands and diffs, a clipped notice and a resize with pending history.

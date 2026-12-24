@@ -232,29 +232,34 @@ fn unnamed_grants_keep_the_key_and_the_caveat_in_both_scopes() {
 
 #[test]
 fn project_only_trust_without_a_general_allow_explains_the_limit() {
-    let (mut a, _rx) = app(&env());
-    let mut req = command("touch 'one'");
-    req.details.cause = ApprovalCause::Project;
-    req.details.coverage = ApprovalCoverage::None;
-    req.details.skill = Some(SkillCommand {
-        name: "notes".into(),
-        kind: "command",
-        file: "notes.md".into(),
-        written: "touch $0".into(),
-        placeholders: vec!["$0".into()],
-        project: true,
-        lasts: false,
-    });
-    let (tx, _rx) = oneshot::channel();
-    a.on_request(req, tx);
-    let card = a.card().unwrap();
-    assert_eq!(
-        card.answers[0].text,
-        "Yes, and approve this project's command until that file changes. Other values may still ask."
-    );
-    assert!(card.answers[0].packed.contains("may still ask"));
-    assert!(!card.facts[0].1.to_string().contains("whatever"));
-    assert!(!card.answers.iter().any(|a| a.key == "a"));
+    for (written, placeholders, caveat) in [
+        ("touch $0", vec!["$0".into()], "Other values may still ask."),
+        ("touch 'one'", vec![], "It may still ask next time."),
+    ] {
+        let (mut a, _rx) = app(&env());
+        let mut req = command("touch 'one'");
+        req.details.cause = ApprovalCause::Project;
+        req.details.coverage = ApprovalCoverage::None;
+        req.details.skill = Some(SkillCommand {
+            name: "notes".into(),
+            kind: "command",
+            file: "notes.md".into(),
+            written: written.into(),
+            placeholders,
+            project: true,
+            lasts: false,
+        });
+        let (tx, _rx) = oneshot::channel();
+        a.on_request(req, tx);
+        let card = a.card().unwrap();
+        assert_eq!(
+            card.answers[0].text,
+            format!("Yes, and approve this project's command until that file changes. {caveat}")
+        );
+        assert!(card.answers[0].packed.ends_with(caveat));
+        assert!(!card.facts[0].1.to_string().contains("whatever"));
+        assert!(!card.answers.iter().any(|a| a.key == "a"));
+    }
 }
 
 #[test]

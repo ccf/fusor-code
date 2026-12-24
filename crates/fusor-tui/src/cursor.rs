@@ -121,13 +121,12 @@ impl Reports {
         self.replay.pop_front()
     }
 
-    pub(super) fn end_turn(&mut self) {
+    /// A report can span screens. Keep parsing its prefix, but on a
+    /// mismatch replay only keys read for the new screen.
+    pub(super) fn discard_typing(&mut self) {
         self.replay.clear();
-        // Keep a confirmed body, including a split ST, but never replay
-        // the previous screen's Escape if the next byte isn't a backslash.
-        match &mut self.partial {
-            Some(p) if matches!(p.state, State::Body { .. }) => p.keys.clear(),
-            _ => self.partial = None,
+        if let Some(p) = &mut self.partial {
+            p.keys.clear();
         }
     }
 

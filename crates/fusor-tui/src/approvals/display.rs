@@ -334,10 +334,21 @@ impl App {
             );
             choice("y", text.clone(), text)
         } else if details.cause == ApprovalCause::Project {
+            let caveat = if details
+                .skill
+                .as_ref()
+                .is_some_and(|s| s.placeholders.is_empty())
+            {
+                "It may still ask next time."
+            } else {
+                "Other values may still ask."
+            };
             choice(
                 "y",
-                "Yes, and approve this project's command until that file changes. Other values may still ask.",
-                "yes, approve until the file changes. Other values may still ask.",
+                format!(
+                    "Yes, and approve this project's command until that file changes. {caveat}"
+                ),
+                format!("yes, approve until the file changes. {caveat}"),
             )
         } else if let Some(file) = preview {
             let action = match file.verb {

@@ -183,11 +183,9 @@ impl Supervisor {
                 return nobody_can_answer();
             };
             if t.scout() {
-                let prefix = format!("Live scout {id} in {}. ", req.cwd.display());
-                req.reason.insert_str(0, &prefix);
-                if let Some(why) = &mut req.details.policy_reason {
-                    why.insert_str(0, &self.scanner.redact(&prefix).text);
-                }
+                req.reason = format!("Live scout {id} in {}. {}", req.cwd.display(), req.reason);
+                // The prefix can contain the only known value in the card's reason.
+                req.details.policy_reason = Some(self.scanner.redact(&req.reason).text);
             }
             t.asks_pending += 1;
             let (step, to_user) = (t.step, t.user_channel);

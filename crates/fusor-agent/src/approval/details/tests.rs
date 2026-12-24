@@ -416,3 +416,118 @@ fn git_names_agree_between_why_and_coverage() {
         );
     }
 }
+
+#[test]
+fn a_grant_cannot_silently_allow_the_command_inside_a_wrapper_that_still_asks() {
+    // The strict lexer refuses time as a command name. It can still
+    // occur inside another wrapper.
+    for wrapper in [
+        "timeout 10",
+        "command time",
+        "nice -n 5",
+        "nohup",
+        "stdbuf -o L",
+        "command",
+        "builtin",
+        "noglob",
+        "xargs",
+    ] {
+        let (_dir, mut p) = policy();
+        let tool = wrapper.split_whitespace().next().unwrap();
+        let origin = RuleOrigin {
+            scope: Scope::User,
+            base_dir: p.project_root.clone(),
+        };
+        p.ask
+            .push(parse_rule(&format!("Bash({tool} *)"), origin).unwrap());
+        let wrapped = format!("{wrapper} make lint");
+        let line = format!("{wrapped} && touch marker");
+        let trial = PolicyOverlay::new();
+        let rules = trial.add_exact(&line, GrantScope::Session).unwrap();
+        assert_eq!(rules[0].spec.as_deref(), Some("make lint"), "{wrapper}");
+        let after = trial.apply(&p, None);
+        let run = |text: &str| {
+            evaluate(
+                &after,
+                &ToolCall {
+                    tool: "Bash",
+                    input: &json!({"command":text}),
+                    cwd: &p.project_root,
+                },
+            )
+        };
+        assert_eq!(run("make lint"), Decision::Allow);
+        assert!(matches!(run(&wrapped), Decision::Ask { .. }));
+        assert_eq!(
+            command(&p, &line).coverage,
+            ApprovalCoverage::None,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn an_unnamed_grant_also_checks_later_wrappers_that_still_ask() {
+    let (_dir, mut p) = policy();
+    assert_eq!(
+        command(&p, "timeout 10 make lint && touch marker").coverage,
+        ApprovalCoverage::All
+    );
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.ask.push(parse_rule("Bash(timeout *)", origin).unwrap());
+    for line in [
+        "git fetch https://example.invalid/repo && touch marker && timeout 10 make lint".into(),
+        "touch marker; timeout 10 make lint".into(),
+        format!(
+            "{} && timeout 10 make lint",
+            ["touch marker"; 32].join(" && ")
+        ),
+    ] {
+        assert_eq!(
+            command(&p, &line).coverage,
+            ApprovalCoverage::None,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_trial_must_stop_at_least_one_parts_question() {
+    let (_dir, p) = policy();
+    let fetch = "git fetch https://example.invalid/repo";
+    for count in [2, 33, 256] {
+        let line = vec![fetch; count].join(" && ");
+        assert_eq!(
+            command(&p, &line).coverage,
+            ApprovalCoverage::None,
+            "{count}"
+        );
+        let useful = format!("{line} && touch marker");
+        if count < 256 {
+            assert_eq!(command(&p, &useful).coverage, ApprovalCoverage::Unnamed);
+        }
+    }
+}
+
+#[test]
+fn a_push_behind_a_wrapper_or_an_absolute_path_keeps_the_git_name() {
+    let (_dir, p) = policy();
+    for git in ["env git", "/usr/bin/git"] {
+        let q = command(&p, &format!("{git} push origin main && make lint"));
+        assert_eq!(q.name, "git push");
+        assert_eq!(
+            q.explanation(""),
+            "git push always asks first. It can change a remote."
+        );
+        assert_eq!(
+            q.coverage,
+            ApprovalCoverage::Partial {
+                covered: vec!["make".into()],
+                still_ask: vec!["git push".into()],
+            }
+        );
+    }
+}

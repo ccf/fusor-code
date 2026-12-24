@@ -101,6 +101,45 @@ fn lists(rules: &[Rule], command: &str) -> bool {
     })
 }
 
+/// Only for describing a project approval. A literal command needs the
+/// lasting policy to allow it. Other values must pass on read-only grounds.
+fn would_last(mut policy: Policy, command: &Command, call: ToolCall<'_>) -> bool {
+    if command.placeholders.is_empty() {
+        return evaluate(&policy, &call) == Decision::Allow;
+    }
+    let Some(other) = command.alternate.as_ref().filter(|s| *s != &command.run) else {
+        return false;
+    };
+    // An unjudged command matches every Bash ask or deny rule, even a
+    // wildcard tool name or a rule for a different value.
+    let any = fusor_policy::SimpleCommand {
+        unjudged: true,
+        ..Default::default()
+    };
+    if policy
+        .ask
+        .iter()
+        .any(|r| r.matches_command(&any, RuleKind::Ask))
+        || policy
+            .deny
+            .iter()
+            .any(|r| r.matches_command(&any, RuleKind::Deny))
+    {
+        return false;
+    }
+    policy.allow.retain(|r| r.tool != "Bash");
+    if policy.mode == PermissionMode::BypassPermissions {
+        policy.mode = PermissionMode::Default;
+    }
+    evaluate(
+        &policy,
+        &ToolCall {
+            input: &json!({"command":other}),
+            ..call
+        },
+    ) == Decision::Allow
+}
+
 /// The command as a refusal names it.
 fn shown(command: &str) -> String {
     let mut line = command.lines().next().unwrap_or_default().trim_end();
@@ -261,35 +300,6 @@ impl Session {
                     ..Default::default()
                 }
             };
-            let other_values_allowed = || {
-                // An unjudged command matches every Bash ask or deny rule,
-                // even a wildcard tool name or a rule for a different value.
-                let any = fusor_policy::SimpleCommand {
-                    unjudged: true,
-                    ..Default::default()
-                };
-                if lasting
-                    .ask
-                    .iter()
-                    .any(|r| r.matches_command(&any, RuleKind::Ask))
-                    || lasting
-                        .deny
-                        .iter()
-                        .any(|r| r.matches_command(&any, RuleKind::Deny))
-                {
-                    return false;
-                }
-                command.alternate.as_ref().is_some_and(|other| {
-                    other != &command.run
-                        && evaluate(
-                            &lasting,
-                            &ToolCall {
-                                input: &json!({"command":other}),
-                                ..call
-                            },
-                        ) == Decision::Allow
-                })
-            };
             details.skill = Some(SkillCommand {
                 name: skill.name.clone(),
                 kind,
@@ -299,7 +309,7 @@ impl Session {
                 project: approve.is_some(),
                 lasts: approve.is_some()
                     && policy_reason.is_none()
-                    && (command.placeholders.is_empty() || other_values_allowed()),
+                    && would_last(lasting, command, call),
             });
         }
         let class = match decision {

@@ -518,6 +518,48 @@ async fn a_screen_handoff_cannot_consume_the_next_screens_typing() {
 }
 
 #[tokio::test]
+async fn a_reply_queued_behind_the_previous_screens_enter_can_finish_on_the_next_screen() {
+    let mut report = keys("\x1b]11;rgb:0/0/0");
+    report.push(bell());
+    for cut in 1..report.len() {
+        let (mut input, tx) = input();
+        let now = Instant::now();
+        probe(&mut input, now, vec![]);
+        input.cursor.retry(now, now);
+        input.cursor.drain(false, || Ok(None)).unwrap();
+        let enter = key(KeyCode::Enter);
+        send(&tx, now, vec![enter.clone()]);
+        send(&tx, now, keys("old"));
+        send(&tx, now, report[..cut].to_vec());
+        assert_eq!(reader(&mut input).next().await.unwrap().unwrap(), enter);
+        for event in &report[cut..] {
+            tx.try_send((2, now, Ok(event.clone()))).unwrap();
+        }
+        drop(tx);
+        let got: Vec<_> = reader(&mut input).map(Result::unwrap).collect().await;
+        assert!(got.is_empty(), "split at {cut}: {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unmatched_reply_prefix_only_replays_the_new_screens_keys() {
+    for prefix in ["\x1b", "\x1b]1", "\x1b[1;"] {
+        let (mut input, tx) = input();
+        let now = Instant::now();
+        probe(&mut input, now, vec![]);
+        input.cursor.retry(now, now);
+        send(&tx, now, keys(prefix));
+        assert!(reader(&mut input).next().now_or_never().is_none());
+        for event in keys("1x") {
+            tx.try_send((2, now, Ok(event))).unwrap();
+        }
+        drop(tx);
+        let got: Vec<_> = reader(&mut input).map(Result::unwrap).collect().await;
+        assert_eq!(got, keys("1x"), "{prefix:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_confirmed_colour_body_survives_a_screen_handoff_after_cursor_timeout() {
     for split in ["\x1b]11;", "\x1b]11;rgb:0/", "\x1b]11;rgb:0/0/0\x1b"] {
         let (mut input, tx) = input();

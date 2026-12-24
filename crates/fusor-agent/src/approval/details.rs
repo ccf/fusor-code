@@ -308,6 +308,8 @@ fn short_name(c: &SimpleCommand) -> String {
             }
             tool.clone()
         }
+        // Only policy can see through wrappers and executable paths.
+        [_, ..] if denied_class(c) == Some("git push") => "git push".into(),
         [tool, ..] => tool.clone(),
         [] => c
             .assignments
@@ -408,25 +410,6 @@ fn coverage(
     let Ok(grants) = trial.add_exact(line, GrantScope::Session) else {
         return Coverage::None;
     };
-    // Even an exact allow can be ineligible to match (git reflog, for
-    // instance). Only a new, matching permission could help on a repeat.
-    if !parts.iter().zip(grants).any(|(part, grant)| {
-        let allowed = |r: &fusor_policy::Rule| r.matches_command(part, RuleKind::Allow);
-        allowed(&grant)
-            && !is_read_only(part)
-            && denied_class(part).is_none()
-            && !policy
-                .ask
-                .iter()
-                .any(|r| r.matches_command(part, RuleKind::Ask))
-            && !policy.allow.iter().any(allowed)
-    }) {
-        return Coverage::None;
-    }
-
-    if parts.len() > 32 {
-        return Coverage::Unnamed;
-    }
     let after = trial.apply(policy, None);
     if parts.len() == 1 {
         return if evaluate(&after, call) == Decision::Allow {
@@ -436,47 +419,53 @@ fn coverage(
         };
     }
 
-    // The full choice explicitly promises each command separately.
-    // Check those calls even if the whole line would be allowed.
-    let source = super::command_parts(line);
+    // add_exact accepted the narrow grammar. Its only separators are
+    // &&, ||, | and ;. A cut inside a quoted word gives extra pieces.
+    let written: Vec<_> = line
+        .split("&&")
+        .flat_map(|s| s.split([';', '|']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if written.len() != parts.len() || grants.len() != parts.len() {
+        return Coverage::None;
+    }
+    let mut named =
+        parts.len() <= 32 && super::command_parts(line).iter().all(|s| s.index.is_some());
     let mut covered = Vec::new();
     let mut still_ask = Vec::new();
-    let names = parts.iter().map(short_name).collect::<Vec<_>>();
-    for (index, part) in parts.iter().enumerate() {
-        let Some(slice) = source.iter().find(|p| p.index == Some(index)) else {
-            // Do not reconstruct a command from argv.
-            return Coverage::Unnamed;
-        };
-        let text = slice.text.trim().to_owned();
+    for (index, &text) in written.iter().enumerate() {
         let input = json!({"command":text});
         let single = ToolCall {
             input: &input,
             ..*call
         };
-        let name = if names.iter().filter(|s| **s == names[index]).count() == 1 {
-            &names[index]
-        } else {
-            &text
-        };
         match (evaluate(policy, &single), evaluate(&after, &single)) {
-            (Decision::Ask { .. }, Decision::Allow) => covered.push(name.clone()),
+            (Decision::Ask { .. }, Decision::Allow) => covered.push(index),
             (_, Decision::Ask { reason, .. }) => {
+                // The wrapper can still ask while the grant silently
+                // permits the command inside it on its own.
+                let part = &parts[index];
+                if grants[index].spec != Some(part.argv.join(" ")) {
+                    return Coverage::None;
+                }
                 // A task's limits may be absent for the lead and other tasks.
                 // Only these two reasons also survive widening to the session.
-                if !matches!(
-                    command_cause(&after, part, &reason),
-                    Some(ApprovalCause::DeniedClass(_) | ApprovalCause::Rule(_))
-                ) {
-                    return Coverage::Unnamed;
-                }
-                still_ask.push(name.clone());
+                named = named
+                    && matches!(
+                        command_cause(&after, part, &reason),
+                        Some(ApprovalCause::DeniedClass(_) | ApprovalCause::Rule(_))
+                    );
+                still_ask.push(index);
             }
             (Decision::Allow, Decision::Allow) => {}
-            _ => return Coverage::Unnamed,
+            _ => return Coverage::None,
         }
     }
     if covered.is_empty() {
         Coverage::None
+    } else if !named {
+        Coverage::Unnamed
     } else if still_ask.is_empty() {
         if evaluate(&after, call) == Decision::Allow {
             Coverage::All
@@ -484,7 +473,18 @@ fn coverage(
             Coverage::Unnamed
         }
     } else {
-        Coverage::Partial { covered, still_ask }
+        let names = parts.iter().map(short_name).collect::<Vec<_>>();
+        let label = |i: usize| {
+            if names.iter().filter(|s| **s == names[i]).count() == 1 {
+                names[i].clone()
+            } else {
+                written[i].to_owned()
+            }
+        };
+        Coverage::Partial {
+            covered: covered.into_iter().map(label).collect(),
+            still_ask: still_ask.into_iter().map(label).collect(),
+        }
     }
 }
 
