@@ -45,7 +45,7 @@ fn in_session(p: &Policy, overlay: &PolicyOverlay, text: &str) -> ApprovalCovera
         panic!("expected question about {text}")
     };
     let grants = Some((overlay, GrantScope::Session));
-    ApprovalDetails::describe(&policy, Some(&policy), None, &call, &reason, grants).coverage
+    ApprovalDetails::describe(&policy, Some(&policy), None, &call, &reason, grants, None).coverage
 }
 
 fn repeat(policy: &Policy, text: &str) -> Decision {
@@ -57,6 +57,56 @@ fn repeat(policy: &Policy, text: &str) -> Decision {
             cwd: &policy.project_root,
         },
     )
+}
+
+#[test]
+fn a_new_rule_for_a_part_allowed_only_by_settings_needs_unnamed_coverage() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::Flag,
+        base_dir: "/".into(),
+    };
+    p.allow
+        .push(parse_rule("Bash(make lint)", origin.clone()).unwrap());
+    p.ask
+        .push(parse_rule("Bash(mkdir output)", origin).unwrap());
+    let line = "make lint && touch marker && mkdir output";
+    let overlay = PolicyOverlay::new();
+    let card = in_session(&p, &overlay, line);
+    overlay.add_exact(line, GrantScope::Session).unwrap();
+    p.allow.clear();
+    assert!(matches!(repeat(&p, "make lint"), Decision::Ask { .. }));
+    assert_eq!(
+        repeat(&overlay.apply(&p, None), "make lint"),
+        Decision::Allow
+    );
+    assert_eq!(card, ApprovalCoverage::Unnamed);
+}
+
+#[test]
+fn a_read_only_part_or_a_grant_already_held_keeps_the_names() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.allow
+        .push(parse_rule("Bash(pwd)", origin.clone()).unwrap());
+    p.ask
+        .push(parse_rule("Bash(mkdir output)", origin).unwrap());
+    let overlay = PolicyOverlay::new();
+    overlay.add_exact("make lint", GrantScope::Session).unwrap();
+    assert_eq!(
+        in_session(
+            &p,
+            &overlay,
+            "pwd && make lint && touch marker && mkdir output"
+        ),
+        ApprovalCoverage::Partial {
+            covered: vec!["touch".into()],
+            still_ask: vec!["mkdir".into()],
+        }
+    );
 }
 
 #[test]
@@ -304,7 +354,34 @@ fn a_worker_cannot_promise_its_path_limit_applies_to_the_lead() {
         evaluate(&grant.apply(&worker, None), &call),
         Decision::Ask { .. }
     ));
+    assert_eq!(command(&worker, outside).coverage, ApprovalCoverage::None);
     assert_eq!(command(&worker, &line).coverage, ApprovalCoverage::Unnamed);
+
+    let Decision::Ask { reason, .. } = evaluate(&worker, &call) else {
+        panic!("expected the worker to ask")
+    };
+    let with_lead = |lead: &Policy| {
+        ApprovalDetails::describe(
+            &worker,
+            Some(&worker),
+            None,
+            &call,
+            &reason,
+            None,
+            Some(lead),
+        )
+        .coverage
+    };
+    assert_eq!(
+        with_lead(&lead),
+        ApprovalCoverage::LeadOnly { stripped: false }
+    );
+    assert_eq!(with_lead(&grant.apply(&lead, None)), ApprovalCoverage::None);
+    let mut takeover = lead.clone();
+    takeover
+        .extra_write_roots
+        .push(lead.home.join("tasks/t2/work"));
+    assert_eq!(with_lead(&takeover), ApprovalCoverage::Unnamed);
 }
 
 #[test]
@@ -570,7 +647,7 @@ fn an_unnamed_role_grant_must_not_silently_strip_a_wrapper() {
             panic!("expected question about {line}")
         };
         let role = Some(PermissionMode::BypassPermissions);
-        let facts = ApprovalDetails::describe(&p, Some(&p), role, &call, &reason, None);
+        let facts = ApprovalDetails::describe(&p, Some(&p), role, &call, &reason, None, None);
         assert_eq!(facts.coverage, ApprovalCoverage::Stripped, "{line}");
     }
 }
@@ -708,6 +785,49 @@ fn a_quoted_separator_keeps_a_useful_grant_and_names_stripped_wrappers() {
         check(&p, "make lint && touch marker"),
         ApprovalCoverage::None
     );
+}
+
+#[test]
+fn stripped_names_need_a_distinct_command_that_would_actually_stop_asking() {
+    let (_dir, p) = policy();
+    for line in [
+        "timeout 10 pwd",
+        "timeout 10 make 'lint;' && make lint",
+        "timeout 10 make 'x|cat' && make x",
+        "timeout 10 'LANG=C' make lint && make lint",
+        "timeout 10 make lint && make lint",
+        "LANG=C make lint && make lint",
+        "make lint 2>&1 && make lint",
+    ] {
+        let trial = PolicyOverlay::new();
+        trial.add_exact(line, GrantScope::Session).unwrap();
+        assert_eq!(
+            repeat(&trial.apply(&p, None), line),
+            Decision::Allow,
+            "{line}"
+        );
+        assert_eq!(
+            command(&p, line).coverage,
+            ApprovalCoverage::Stripped,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn the_saved_command_must_also_run_without_the_wrapper_to_name_it() {
+    let (_dir, p) = policy();
+    let line = "timeout 10 time --version";
+    let trial = PolicyOverlay::new();
+    let rules = trial.add_exact(line, GrantScope::Session).unwrap();
+    assert_eq!(rules[0].spec.as_deref(), Some("time --version"));
+    let after = trial.apply(&p, None);
+    assert_eq!(repeat(&after, line), Decision::Allow);
+    assert!(matches!(
+        repeat(&after, "time --version"),
+        Decision::Ask { .. }
+    ));
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Stripped);
 }
 
 #[test]

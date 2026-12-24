@@ -161,27 +161,44 @@ fn project_yes(skill: &SkillCommand) -> Choice {
 }
 
 fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
-    use ApprovalCoverage::{Partial, Stripped, Unnamed};
+    use ApprovalCoverage::{LeadOnly, Partial, Stripped, Unnamed};
     let lead = req.asker == Asker::Lead;
     let session = lead || req.details.session_only;
     let mut still = String::new();
     let mut title = None;
-    let (which, packed) = match super::coverage(req) {
-        coverage @ (Unnamed | Stripped) => {
+    let coverage = super::coverage(req);
+    let omitted = match coverage {
+        Stripped | LeadOnly { stripped: true } => " Rules omit wrappers, redirects or assignments.",
+        _ => "",
+    };
+    let (which, packed) = match coverage {
+        LeadOnly { .. } => {
+            let task = super::asker_task(&req.asker);
+            let which = if req.details.multiple {
+                "line"
+            } else {
+                "command"
+            };
+            let effect =
+                format!("in the project root this session. {task} will still ask.{omitted}");
+            let scope = format!("the lead about this {which} {effect}");
+            let packed = format!("yes, don't ask the lead {effect}");
+            return (
+                choice("a", format!("Yes, and stop asking {scope}"), packed),
+                Some(format!("Stop asking {scope}")),
+            );
+        }
+        Unnamed | Stripped => {
             let (scope, brief) = if session {
                 (" this session.", "allow each this session.")
             } else {
                 (". You choose where.", "choose where for all.")
             };
-            let warning = if *coverage == Stripped {
-                "Rules omit wrappers, redirects or assignments. Some may still ask."
-            } else {
-                "Some may still ask."
-            };
+            let warning = format!("{omitted} Some may still ask.");
             let text =
-                format!("Yes, and allow each command on this line from now on{scope} {warning}");
-            let packed = format!("{brief} {warning}");
-            title = (!lead).then(|| format!("Allow each command on this line. {warning}"));
+                format!("Yes, and allow each command on this line from now on{scope}{warning}");
+            let packed = format!("{brief}{warning}");
+            title = (!lead).then(|| format!("Allow each command on this line.{warning}"));
             return (choice("a", text, packed), title);
         }
         Partial { covered, still_ask } => {

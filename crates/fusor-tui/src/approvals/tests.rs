@@ -479,8 +479,11 @@ async fn a_key_for_a_withdrawn_prompt_does_not_answer_the_next_one_undrawn() {
     assert!(c.live_region().contains("echo gone"));
     c.on_event(key(KeyCode::Char('y')));
     assert!(next.try_recv().is_err());
-    assert_eq!(c.app.editor.take(), "y");
+    assert!(c.app.editor.is_empty());
     c.draw().unwrap();
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(next.try_recv().is_err());
+    assert_eq!(c.app.editor.take(), "y");
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert!(next.try_recv().is_ok());
@@ -1371,6 +1374,70 @@ fn a_grant_that_drops_a_wrapper_names_the_saved_command_through_confirmation() {
 }
 
 #[test]
+fn keys_read_on_a_withdrawn_card_do_not_reach_the_draft() {
+    for code in [KeyCode::Enter, KeyCode::Backspace, KeyCode::Char('y')] {
+        for (redraw, joined) in [(false, false), (true, false), (true, true)] {
+            let (mut a, mut user) = crate::tests::app(&env());
+            a.editor.set("abc");
+            let (tx, gone) = oneshot::channel();
+            a.on_request(sidekick("make", 1), tx);
+            let (tx, mut lead) = oneshot::channel();
+            if joined {
+                a.on_request(cmd("make"), tx);
+            }
+            a.frame_drawn();
+            press_card(&mut a, KeyCode::Char('a'));
+            a.frame_drawn();
+            press_card(&mut a, KeyCode::Tab);
+            let read = Instant::now();
+            drop(gone);
+            assert!(a.withdraw());
+            if redraw {
+                a.frame_drawn();
+            }
+            a.on_key_at(KeyEvent::new(code, KeyModifiers::NONE), read);
+            assert_eq!(a.editor.text(), "abc", "{code:?}, redraw {redraw}");
+            assert!(user.try_recv().is_err());
+            if joined {
+                assert!(lead.try_recv().is_err());
+                drop(lead);
+                assert!(a.withdraw());
+            }
+            a.frame_drawn();
+            press_card(&mut a, KeyCode::Backspace);
+            assert_eq!(a.editor.text(), "ab");
+            press_card(&mut a, KeyCode::Enter);
+            assert!(
+                matches!(user.try_recv().unwrap(), crate::UserInput::Message(text) if text == "ab")
+            );
+        }
+    }
+}
+
+#[test]
+fn withdrawal_preserves_typing_read_before_the_card_appeared() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    let mut keys = Vec::new();
+    for letter in ['a', 'b'] {
+        let (tx, gone) = oneshot::channel();
+        a.on_request(cmd("make"), tx);
+        keys.push((letter, Instant::now()));
+        a.frame_drawn();
+        keys.push(('y', Instant::now()));
+        drop(gone);
+        assert!(a.withdraw());
+        a.frame_drawn();
+    }
+    for (letter, read) in keys {
+        a.on_key_at(
+            KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE),
+            read,
+        );
+    }
+    assert_eq!(a.editor.text(), "ab");
+}
+
+#[test]
 fn keys_read_before_the_scope_redraw_never_edit_the_draft() {
     let (mut a, _rx) = crate::tests::app(&env());
     a.editor.set("abc");
@@ -1392,6 +1459,45 @@ fn keys_read_before_the_scope_redraw_never_edit_the_draft() {
         Answer::No { comment: None }
     );
     assert_eq!(a.editor.text(), "abc");
+}
+
+#[tokio::test]
+async fn the_scope_hint_only_offers_enter_when_the_selected_label_fits() {
+    for session_only in [false, true] {
+        let e = env();
+        let mut c =
+            crate::tests::chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 24, 3);
+        let (tx, mut answer) = oneshot::channel();
+        let mut req = sidekick("make", 1);
+        req.details.session_only = session_only;
+        c.on_request(req, tx);
+        c.draw().unwrap();
+        c.on_event(key(KeyCode::Char('a')));
+        c.draw().unwrap();
+        if !session_only {
+            assert!(c.live_region().contains("Enter yes"));
+            c.on_event(key(KeyCode::Tab));
+            c.draw().unwrap();
+        }
+        let live = c.live_region();
+        assert!(
+            live.contains("❯ everywhere") && !live.contains("session"),
+            "{live}"
+        );
+        assert!(
+            live.contains("Esc back") && !live.contains("Enter"),
+            "{live}"
+        );
+        assert_eq!(live.contains("Tab"), !session_only, "{live}");
+        c.on_event(key(KeyCode::Enter));
+        assert!(answer.try_recv().is_err());
+        c.term.backend_mut().resize(40, 3);
+        c.draw().unwrap();
+        assert!(c.live_region().contains("Enter"));
+        c.on_event(key(KeyCode::Enter));
+        assert_eq!(answer.try_recv().unwrap(), yes_rule(GrantScope::Session));
+        c.quit().await;
+    }
 }
 
 #[tokio::test]
@@ -1489,6 +1595,68 @@ fn switching_scope_waits_for_the_new_choice_to_be_drawn() {
         a.pause();
         press_card(&mut a, KeyCode::Enter);
         assert_eq!(answer.try_recv().unwrap(), yes_rule(scope));
+    }
+}
+
+#[test]
+fn a_session_grant_for_the_lead_says_the_task_will_still_ask() {
+    for stripped in [false, true] {
+        let (mut a, _rx) = crate::tests::app(&env());
+        let mut req = sidekick("cargo test --manifest-path /tmp/demo/Cargo.toml", 1);
+        req.details.coverage = ApprovalCoverage::LeadOnly { stripped };
+        req.details.session_only = true;
+        let (tx, mut answer) = oneshot::channel();
+        a.on_request(req, tx);
+        a.frame_drawn();
+        let card = a.card().unwrap();
+        assert_eq!(card.answers[1].key, "a");
+        assert!(card.answers[1].packed.contains("don't ask the lead"));
+        for text in [
+            &card.answers[1].text,
+            &card.answers[1].packed,
+            card.scope_title.as_ref().unwrap(),
+        ] {
+            assert!(
+                text.contains("lead")
+                    && text.contains("session")
+                    && text.contains("project root")
+                    && text.contains("t1 will still ask."),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("Rules omit wrappers, redirects or assignments."),
+                stripped,
+                "{text}"
+            );
+        }
+        press_card(&mut a, KeyCode::Char('a'));
+        let picker = card
+            .layout(&a, 100, 20)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert!(
+            picker.contains("❯ everywhere in this session")
+                && picker.contains("t1 will still ask.")
+                && !picker.contains("Tab"),
+            "{picker}"
+        );
+        a.frame_drawn();
+        press_card(&mut a, KeyCode::Tab);
+        press_card(&mut a, KeyCode::Char('a'));
+        assert!(answer.try_recv().is_err());
+        press_card(&mut a, KeyCode::Enter);
+        assert_eq!(answer.try_recv().unwrap(), yes_rule(GrantScope::Session));
+        let rows = a.transcript.take_pending();
+        let note = &rows.last().unwrap().text;
+        assert!(
+            note.contains("lead")
+                && note.contains("session")
+                && note.contains("project root")
+                && note.contains("t1 will still ask"),
+            "{note}"
+        );
     }
 }
 

@@ -103,6 +103,11 @@ impl Answered {
 /// Answers approval requests. It may take as long as a person does.
 #[async_trait]
 pub trait Approver: Send + Sync {
+    /// A sidekick's session grants also reach the lead. Only for the card.
+    fn lead_policy(&self) -> Option<fusor_policy::Policy> {
+        None
+    }
+
     async fn ask(&self, req: ApprovalRequest) -> Answered;
 }
 

@@ -236,7 +236,10 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         landing.len()
     };
     let (input, mut chat) = match &prompt {
-        Some(body) => (body.lines.len(), Vec::new()),
+        Some(body) => {
+            app.approvals.scope_clipped.set(body.scope_clipped);
+            (body.lines.len(), Vec::new())
+        }
         None => (editor_rows, chat_lines(app, area.width)),
     };
     // Optional rows must leave room for the unpacked list and its landing hint.
@@ -256,7 +259,6 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let (status, border) = render_status(app, frame, reserved, controls, chat_rows);
     let mut available = area.height - status.height - 2 * border;
     if let Some(body) = prompt {
-        app.approvals.scope_clipped.set(body.scope_clipped);
         let top = render_bottom(
             frame,
             Rect {

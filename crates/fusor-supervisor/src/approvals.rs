@@ -96,6 +96,11 @@ pub(crate) struct SidekickApprover {
 
 #[async_trait]
 impl Approver for SidekickApprover {
+    fn lead_policy(&self) -> Option<Policy> {
+        let sup = self.sup.upgrade()?;
+        Some(sup.lead_overlay.apply(&lock(&sup.base_policy), None))
+    }
+
     async fn ask(&self, req: ApprovalRequest) -> Answered {
         match self.sup.upgrade() {
             Some(sup) => sup.sidekick_ask(self.id, req).await,

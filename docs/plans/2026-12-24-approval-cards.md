@@ -152,8 +152,9 @@ dependency only if needed.
    show only `❯ everywhere in this session`. Enter or a second `a` can
    confirm a scope only after the whole selected label has appeared in
    the live card. This includes the first task selection and any resize.
-   A clipped label still permits Esc to go back. For the session alone,
-   only Enter confirms. For the lead `a` answers immediately.
+   While the label is clipped, show only Esc to go back and, if there
+   are two scopes, Tab to switch. For the session alone, only Enter
+   confirms. For the lead `a` answers immediately.
    Shorten the comment label until the field has space for a two-column
    character and the cursor. Follow the editor's
    character position even within `ｶﾞ`.
@@ -163,7 +164,10 @@ dependency only if needed.
    the cursor drain from Part A to deliver queued input in order as
    typing before the frame finished. A newly visible card with no typing
    takes an answer immediately. After the last answer, ignore Enter read
-   before the next frame so it cannot send a hidden draft.
+   before the next frame so it cannot send a hidden draft. When a card
+   is withdrawn, discard queued keys read from its first frame until
+   the frame that replaces it. Preserve typing read before the card
+   appeared.
 
    Join only equal tool, input, folder, reason and details. When a caller
    joins or leaves, keep an open comment and its editing keys. On Esc
@@ -187,7 +191,11 @@ dependency only if needed.
    `Yes, and allow each command on this line from now on this session. Some may still ask.`
    If both scopes help, let the person choose where. Keep the warning
    about omitted words and the caveat in the scope picker and packed
-   answers. Tab says `No, and say why`.
+   answers. When a session grant stops the lead's question but the task
+   still asks and cannot benefit on its own, offer only the session.
+   Use `Yes, and stop asking the lead about this command in the project root this session. t1 will still ask.`
+   Keep both effects in the packed answer, picker and transcript note.
+   Tab says `No, and say why`.
 6. **File edits.** In chat put only `src/retry.rs  +2 -1` (bold path,
    green and red counts) and the diff. Omit the question and any note
    about the change being above. In the live card use
@@ -266,7 +274,10 @@ dependency only if needed.
    A. Offer `a` if the trial stops at least one question in either scope.
    Omit a scope that adds nothing or stops no question. Compare the
    session against `overlay.apply(&policy, None)`, without task grants
-   or temporary skill rules. Check the task with its own grants too.
+   or temporary skill rules. Check the task with its own grants too,
+   even with identical allow lists. Use the more cautious wording of
+   the two scopes. A new task rule can omit words even when the same
+   rule already applies to the session.
    A rule already in this overlay with the same scope adds nothing,
    whether its part asks or runs. Compare the whole rule and scope with
    `overlay.grants()`. A settings rule can look identical, even down to
@@ -278,13 +289,17 @@ dependency only if needed.
    temporary rights. Name a covered part only for Ask → Allow. Say
    “still asks” only for a Denied class or a person's ask rule that also
    holds for the lead. Check the whole line before promising all questions
-   stop.
+   stop. Use unnamed coverage if a newly saved rule covers a part
+   allowed only by settings. A part that is read-only on its own does
+   not count.
 
    C. For one command or a line where every question stops, the card
    may name the exact saved command even when a rule drops words, such
    as `make lint` for `timeout 10 make lint`. Include every newly saved
-   rule that differs from its part. Keep the limits on distinct names,
-   mode agreement and temporary rights.
+   rule that differs from its part. Try the saved command as displayed
+   on its own. Require Ask → Allow there too. If removing quotes changes
+   the command or two names describe the same rule, use the warning in D.
+   Keep the limits on distinct names, mode agreement and temporary rights.
 
    D. Otherwise keep the useful choice unnamed with `Some may still ask.`
    When a new rule drops something, say so in full and packed answers
@@ -304,7 +319,11 @@ dependency only if needed.
    For both Bash paths try the grant under the session and role modes.
    A repeat stops asking only if both allow it. Compare both decisions
    before and after the trial, even for unnamed parts. A session grant
-   also reaches the lead without the role.
+   also reaches the lead without the role. Try it separately in the
+   project root with the lead's current policy and session grants.
+   Only promise that the lead stops asking while the task still asks
+   when the whole line changes from Ask to Allow for the lead and
+   still gives Ask in the task. Keep takeover grants unnamed.
 
    Project approval can outlast the task and apply to the lead and
    later tasks. Use the cautious wording in ruling 7 for every task.
@@ -411,6 +430,12 @@ smallest change that passes them and rerun the surrounding suite.
   Try `a`, Tab and Enter together and across redraws. Check Backspace
   leaves the draft intact, and at 5 columns and 3 rows check that a
   clipped scope ignores confirmation but accepts Esc.
+- At 24 columns and 3 rows switch to a clipped session label and check
+  the key hints. Withdraw the picker with Enter or Backspace in flight.
+  Check `timeout 10 time --version`, a duplicate stripped rule, a quoted
+  separator in the stripped command and a settings-only grant after reload.
+  Repeat a task's `cargo test` with a manifest outside both folders as
+  the lead and as the task. Change the lead's mode during a task.
 - Check the project wording after a takeover ends and when a task's
   mode differs from the lead's. Repeat a granted write after losing
   the takeover folder. Check the lifetime with a missing placeholder.

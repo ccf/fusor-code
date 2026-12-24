@@ -28,6 +28,8 @@ struct Pending {
     /// Earliest read time for an answer, once these choices reached
     /// the terminal and any typing pause elapsed.
     accept_from: Option<Instant>,
+    /// First frame of the choices still on screen.
+    shown: Option<Instant>,
 }
 
 impl Pending {
@@ -54,6 +56,8 @@ pub enum QueueChange {
 #[derive(Default)]
 pub struct ApprovalQueue {
     items: VecDeque<Pending>,
+    /// Time on screen of withdrawn cards and choices, until the reader catches up.
+    withdrawn: VecDeque<(Instant, Option<Instant>)>,
     /// The last rendering cut off part of the selected scope.
     pub scope_clipped: std::cell::Cell<bool>,
     /// Prompts answered since the queue was last empty, for "2 of 5".
@@ -84,6 +88,7 @@ impl ApprovalQueue {
             waiters: vec![Waiter { req, tx: waiter }],
             announced: None,
             accept_from: None,
+            shown: None,
         });
         if self.items.len() == 1 {
             QueueChange::Front
@@ -114,6 +119,9 @@ impl ApprovalQueue {
             if let Some(first) = p.waiters.first() {
                 p.folder = display::folder(&first.req);
             }
+        }
+        if change == QueueChange::Front {
+            self.hidden();
         }
         self.items.retain(|p| !p.waiters.is_empty());
         self.settle();
@@ -190,14 +198,34 @@ impl ApprovalQueue {
 
     /// The frame just drawn showed the prompt on screen.
     pub fn drawn(&mut self) {
-        if let Some(p) = self.items.front_mut() {
-            p.accept_from.get_or_insert_with(Instant::now);
+        let now = Instant::now();
+        if let Some((_, replaced)) = self.withdrawn.back_mut() {
+            replaced.get_or_insert(now);
         }
+        if let Some(p) = self.items.front_mut() {
+            p.shown.get_or_insert(now);
+            p.accept_from.get_or_insert(now);
+        }
+    }
+
+    /// Keys arrive in read order, possibly after another card has come and gone.
+    pub fn withdrawn_key(&mut self, read: Instant) -> bool {
+        while self
+            .withdrawn
+            .pop_front_if(|(_, replaced)| replaced.is_some_and(|at| read >= at))
+            .is_some()
+        {}
+        self.withdrawn
+            .front()
+            .is_some_and(|(shown, _)| read >= *shown)
     }
 
     pub fn hidden(&mut self) {
         if let Some(p) = self.items.front_mut() {
             p.accept_from = None;
+            if let Some(shown) = p.shown.take() {
+                self.withdrawn.push_back((shown, None));
+            }
         }
     }
 

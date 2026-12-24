@@ -251,13 +251,19 @@ it or <kbd>Esc</kbd> to go back.
 Fusor offers `a` when a lasting approval can stop at least one question.
 The card warns if some commands may still ask. A rule can leave out a
 wrapper, redirect or prefix assignment. For example, approving
-`timeout 10 make lint` can also allow `make lint`.
+`timeout 10 make lint` can also allow `make lint`. Fusor checks the
+shorter command on its own before promising it will stop asking.
 
 For a sidekick, `a` normally selects that task alone. Press <kbd>Tab</kbd>
 to switch between the task and the whole session. If only the session
-would benefit, Fusor shows just that choice. Press <kbd>Enter</kbd> once
-the whole selection is visible. If it is cut off, enlarge the terminal
-or press <kbd>Esc</kbd> to go back.
+would benefit, Fusor shows just that choice. The card tells you when
+the lead can repeat the command from the project root without asking
+but the task will still ask.
+
+Press <kbd>Enter</kbd> once the whole selection is visible. If it is cut
+off, enlarge the terminal or press <kbd>Esc</kbd> to go back. If a task
+withdraws its question, queued keys from that card won't edit or send
+your draft.
 
 ## Unattended runs
 

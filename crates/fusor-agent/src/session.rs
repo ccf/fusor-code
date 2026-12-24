@@ -2761,19 +2761,39 @@ impl Session {
         call: &ToolCall<'_>,
         reason: &str,
     ) -> ApprovalDetails {
+        use crate::ApprovalCoverage::{self as Coverage, LeadOnly, Partial, Stripped, Unnamed};
+
         let role = self.task_role.as_ref().and_then(|r| r.mode);
-        let describe = |p: &Policy, scope| {
+        let describe = |p: &Policy, scope, lead| {
             let grants = Some((self.overlay.as_ref(), scope));
-            ApprovalDetails::describe(allowed, Some(p), role, call, reason, grants)
+            ApprovalDetails::describe(allowed, Some(p), role, call, reason, grants, lead)
         };
         let Some(task) = self.task.filter(|_| call.tool == "Bash") else {
-            return describe(policy, GrantScope::Session);
+            return describe(policy, GrantScope::Session, None);
         };
         let session = self.overlay.apply(&self.policy, None);
-        let mut details = describe(&session, GrantScope::Session);
-        details.session_only = details.coverage != crate::ApprovalCoverage::None
-            && session.allow != policy.allow
-            && describe(policy, GrantScope::Task(task)).coverage == crate::ApprovalCoverage::None;
+        let lead = self.approver.lead_policy();
+        let mut details = describe(&session, GrantScope::Session, lead.as_ref());
+        // Even with identical allow lists, a rule held for the session
+        // can be new in the task. Both choices share the same wording.
+        if details.coverage != Coverage::None {
+            let task = describe(policy, GrantScope::Task(task), None).coverage;
+            if task == Coverage::None {
+                details.session_only = true;
+                return details;
+            }
+            details.coverage = match (&details.coverage, &task) {
+                (Stripped | LeadOnly { stripped: true }, _) | (_, Stripped) => Stripped,
+                // If every question stops, the names include stripped rules.
+                (Partial { still_ask, .. }, Unnamed) | (Unnamed, Partial { still_ask, .. })
+                    if still_ask.is_empty() =>
+                {
+                    Stripped
+                }
+                (LeadOnly { .. }, _) | (_, Unnamed) => Unnamed,
+                _ => details.coverage,
+            };
+        }
         details
     }
 
@@ -3919,30 +3939,37 @@ mod tests {
         (deps, cfg)
     }
 
-    #[test]
-    fn an_existing_wrapped_grant_leaves_both_scopes_for_the_next_command() {
-        use crate::ApprovalCoverage;
-        use fusor_policy::GrantScope;
+    fn wrapped_grant_details(scope: GrantScope, ask_timeout: bool, line: &str) -> ApprovalDetails {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (mut deps, mut cfg) = fixture(&root);
         deps.policy.unattended = false;
         deps.task = Some(TaskId(1));
         cfg.role = AgentRole::Sidekick;
-        deps.overlay
-            .add_exact("make lint", GrantScope::Task(TaskId(1)))
-            .unwrap();
+        deps.overlay.add_exact("make lint", scope).unwrap();
+        if ask_timeout {
+            deps.policy.ask.push(skills::rule(&root, "Bash(timeout *)"));
+        }
         let session = Session::new(deps, cfg).unwrap();
         let (policy, allowed) = session.call_policies();
         let call = ToolCall {
             tool: "Bash",
-            input: &serde_json::json!({"command":"timeout 10 make lint && touch marker"}),
+            input: &serde_json::json!({"command":line}),
             cwd: &root,
         };
         let Decision::Ask { reason, .. } = evaluate(&allowed, &call) else {
             panic!("touch marker should ask")
         };
         let details = session.approval_details(&policy, &allowed, &call, &reason);
+        assert_eq!(session.overlay.grants().len(), 1);
+        details
+    }
+
+    #[test]
+    fn an_existing_wrapped_grant_leaves_both_scopes_for_the_next_command() {
+        use crate::ApprovalCoverage;
+        let line = "timeout 10 make lint && touch marker";
+        let details = wrapped_grant_details(GrantScope::Task(TaskId(1)), false, line);
         assert_eq!(
             details.coverage,
             ApprovalCoverage::Partial {
@@ -3951,7 +3978,22 @@ mod tests {
             }
         );
         assert!(!details.session_only);
-        assert_eq!(session.overlay.grants().len(), 1);
+    }
+
+    #[test]
+    fn the_task_scope_warns_when_only_the_session_holds_the_stripped_rule() {
+        let line = "timeout 10 make lint && touch marker";
+        let details = wrapped_grant_details(GrantScope::Session, true, line);
+        assert!(!details.session_only);
+        assert_eq!(details.coverage, crate::ApprovalCoverage::Stripped);
+    }
+
+    #[test]
+    fn an_unnamed_task_choice_keeps_the_session_wrapper_warning() {
+        let line = "echo 'a|b' && timeout 10 make lint && touch marker";
+        let details = wrapped_grant_details(GrantScope::Task(TaskId(1)), false, line);
+        assert!(!details.session_only);
+        assert_eq!(details.coverage, crate::ApprovalCoverage::Stripped);
     }
 
     #[tokio::test]

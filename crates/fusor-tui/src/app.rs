@@ -410,6 +410,7 @@ impl App {
             self.interrupt();
             return;
         }
+        let withdrawn = self.approvals.withdrawn_key(read);
         if self.guarded(read) && self.approvals.current().is_some() {
             // Keys read while switching scopes never belong to the hidden draft.
             if matches!(self.prompt, PromptInput::Lasting { .. }) {
@@ -417,7 +418,7 @@ impl App {
             }
             // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
-            if self.overlay_open() {
+            if self.overlay_open() || withdrawn {
                 return;
             }
             self.files.close();
@@ -434,6 +435,9 @@ impl App {
         }
         if self.overlay_open() {
             models::on_key(self, key, quiet);
+            return;
+        }
+        if withdrawn {
             return;
         }
         // The command or file popup comes before a held landing.
@@ -868,8 +872,12 @@ impl App {
                 (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
-            use fusor_agent::ApprovalCoverage::{Partial, Stripped, Unnamed};
+            use fusor_agent::ApprovalCoverage::{LeadOnly, Partial, Stripped, Unnamed};
             let note = match crate::approvals::coverage(&req) {
+                LeadOnly { .. } => format!(
+                    "allowed · the lead won't be asked again in the project root this session · {} will still ask",
+                    crate::approvals::asker_task(&req.asker)
+                ),
                 Partial { covered, still_ask } => {
                     let mut note = format!(
                         "allowed, and not asked again{whom} for {}",
@@ -1398,6 +1406,13 @@ impl App {
                     ("", "Enter sends · Esc back"),
                     ("", "Esc back"),
                 ],
+                PromptInput::Lasting { .. } if self.approvals.scope_clipped.get() => {
+                    if self.approvals.session_only() {
+                        &[("", "Esc back")]
+                    } else {
+                        &[("", "Tab scope · Esc back"), ("", "Esc back")]
+                    }
+                }
                 PromptInput::Lasting { .. } if self.approvals.session_only() => &[
                     ("", "Enter allows for this session · Esc goes back"),
                     ("", "Enter yes · Esc back"),

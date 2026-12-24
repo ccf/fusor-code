@@ -42,8 +42,11 @@ Entries are written for people who use Fusor or script against it.
   questions even when others remain. The card names the commands when
   it can and warns when rules leave out wrappers, redirects or prefix
   assignments. For a sidekick, choose the task or the whole session when
-  both can benefit. <kbd>Enter</kbd> works once the whole selection is
-  visible. Keys pressed while switching scopes leave your draft alone.
+  both can benefit. If a session approval stops the lead's question
+  but the sidekick will still ask, the card says so. The hint shows
+  <kbd>Enter</kbd> only when the whole selection is visible. Keys
+  pressed while switching scopes or on a withdrawn card leave your
+  draft alone.
 - **`n` now says no at once**, like <kbd>Esc</kbd>. To give a reason, press
   <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>.
 - `allowed-tools` in a skill now lets the tools it lists run without a question while

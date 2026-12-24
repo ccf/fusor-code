@@ -56,6 +56,10 @@ pub enum ApprovalCoverage {
     Unnamed,
     /// Unnamed, and a new rule omits a wrapper, redirect or assignment.
     Stripped,
+    /// The whole line stops asking for the lead, but still asks in this task.
+    LeadOnly {
+        stripped: bool,
+    },
     Partial {
         covered: Vec<String>,
         still_ask: Vec<String>,
@@ -111,12 +115,12 @@ impl ApprovalDetails {
     /// `policy` is the snapshot that produced this ask, including the session's
     /// overlay and any permissions from skills in use.
     pub fn for_call(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::describe(policy, Some(policy), None, call, reason, None)
+        Self::describe(policy, Some(policy), None, call, reason, None, None)
     }
 
     /// The supervisor can accept this command but has no grant path for it.
     pub fn acceptance(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::describe(policy, None, None, call, reason, None)
+        Self::describe(policy, None, None, call, reason, None, None)
     }
 
     /// Only the current decision sees temporary skill rules. A lasting
@@ -128,6 +132,7 @@ impl ApprovalDetails {
         call: &ToolCall<'_>,
         reason: &str,
         scope: Option<(&PolicyOverlay, GrantScope)>,
+        lead: Option<&Policy>,
     ) -> Self {
         let mut details = Self {
             home: policy.home.clone(),
@@ -181,7 +186,7 @@ impl ApprovalDetails {
                     })
                 }))
         {
-            details.coverage = coverage(lasting, role, call, line, &parts, scope);
+            details.coverage = coverage(lasting, role, call, line, &parts, scope, lead);
         }
         details
     }
@@ -438,6 +443,7 @@ fn coverage(
     line: &str,
     parts: &[SimpleCommand],
     scope: Option<(&PolicyOverlay, GrantScope)>,
+    lead: Option<&Policy>,
 ) -> ApprovalCoverage {
     use ApprovalCoverage as Coverage;
     let trial = PolicyOverlay::new();
@@ -465,30 +471,52 @@ fn coverage(
         let after = trial.apply(&before, None);
         (before, after)
     });
-    // A repeat must pass both modes. Only name commands if both readings agree.
+    // A session grant also reaches the lead in the project folder, without
+    // the task's path limits or role. Its mode may have changed since launch.
+    let lead = lead.map(|p| (p, trial.apply(p, None)));
     let check = |call: &ToolCall<'_>| {
         let pair = |p, q| (evaluate(p, call), evaluate(q, call));
-        let (before, granted) = pair(policy, &after);
-        let Some((other, next)) = &role else {
-            return (before, granted, true);
-        };
-        let (other, next) = pair(other, next);
-        let agree = before == other && granted == next;
-        let both = |a, b| crate::session::strictest([a, b].into_iter());
-        (both(before, other), both(granted, next), agree)
+        let (mut before, mut granted) = pair(policy, &after);
+        let mut agree = true;
+        if let Some((other, next)) = &role {
+            let (other, next) = pair(other, next);
+            agree = before == other && granted == next;
+            let both = |a, b| crate::session::strictest([a, b].into_iter());
+            before = both(before, other);
+            granted = both(granted, next);
+        }
+        let mut helps_lead = false;
+        if let Some((p, q)) = &lead {
+            let call = ToolCall {
+                cwd: &p.project_root,
+                ..*call
+            };
+            let (other, next) = (evaluate(p, &call), evaluate(q, &call));
+            agree &= before == other && granted == next;
+            helps_lead = matches!((other, next), (Decision::Ask { .. }, Decision::Allow));
+        }
+        (before, granted, agree, helps_lead)
     };
-    let mut named = parts.len() <= 32 && policy.extra_write_roots.is_empty();
+    let check_part = |text: &str| {
+        check(&ToolCall {
+            input: &json!({"command":text}),
+            ..*call
+        })
+    };
+    let takeover = !policy.extra_write_roots.is_empty()
+        || lead
+            .as_ref()
+            .is_some_and(|(p, _)| !p.extra_write_roots.is_empty());
+    let mut named = parts.len() <= 32 && !takeover;
+    let mut helps_lead = false;
     let mut plain = true;
     let mut stripped = false;
     let mut names = std::collections::HashSet::new();
     let mut covered = Vec::new();
     let mut still_ask = Vec::new();
     for ((part, grant), text) in parts.iter().zip(grants).zip(written) {
-        let single = ToolCall {
-            input: &json!({"command":text}),
-            ..*call
-        };
-        let (before, granted, agree) = check(&single);
+        let (before, granted, agree, helps) = check_part(text);
+        helps_lead |= helps;
         let changed = !part.redirects.is_empty()
             || !part.assignments.is_empty()
             || grant.spec != Some(part.argv.join(" "));
@@ -502,9 +530,29 @@ fn coverage(
             .unwrap_or_else(|| short_name(part));
         names.insert(name.clone());
         match (before, granted) {
-            (Decision::Ask { .. }, Decision::Allow) => covered.push(name),
-            // A new stripped rule would be missing from the list of covered commands.
-            (Decision::Allow, Decision::Allow) => named &= !omits,
+            (Decision::Ask { .. }, Decision::Allow) => {
+                // Removing quotes can turn a word into an assignment or
+                // pipeline that runs only thanks to a different rule.
+                if named && omits {
+                    named = split_commands(&name)
+                        .is_ok_and(|cmds| matches!(&cmds[..], [c] if c.argv.join(" ") == name))
+                        && matches!(
+                            check_part(&name),
+                            (Decision::Ask { .. }, Decision::Allow, true, _)
+                        );
+                }
+                covered.push(name);
+            }
+            (Decision::Allow, Decision::Allow) => {
+                // A settings rule may disappear. Don't omit a new grant
+                // from the list just because that rule allows the part now.
+                named &= !omits
+                    && (is_read_only(part)
+                        || existing.iter().any(|(r, s)| {
+                            (*s == scope || *s == GrantScope::Session)
+                                && r.matches_command(part, RuleKind::Allow)
+                        }));
+            }
             (_, Decision::Ask { reason, .. }) => {
                 // A task's path limits need not apply to the lead.
                 named &= matches!(
@@ -516,15 +564,26 @@ fn coverage(
             _ => named = false,
         }
     }
-    if covered.is_empty() {
-        return Coverage::None;
-    }
     let unnamed = if stripped {
         Coverage::Stripped
     } else {
         Coverage::Unnamed
     };
+    if covered.is_empty() && !helps_lead {
+        return Coverage::None;
+    }
     let all = still_ask.is_empty();
+    // Even a part already held in the task can be new for the session.
+    // The separate task trial tells us whether to offer both choices.
+    if !takeover && (helps_lead || named && all && parts.len() > 1) {
+        let (_, granted, agree, stops_lead) = check(call);
+        if stops_lead && matches!(granted, Decision::Ask { .. }) {
+            return Coverage::LeadOnly { stripped };
+        }
+        if all && (!agree || granted != Decision::Allow) {
+            return unnamed;
+        }
+    }
     if !named || !plain && !all {
         return unnamed;
     }
@@ -532,13 +591,11 @@ fn coverage(
     if shown.len() != parts.len() || !stripped && shown.iter().any(|s| s.index.is_none()) {
         return unnamed;
     }
-    if all && parts.len() > 1 && !matches!(check(call), (_, Decision::Allow, true)) {
-        return unnamed;
-    }
     if all && !stripped {
         return Coverage::All;
     }
-    if names.len() == parts.len() {
+    // An exact name and a short name can refer to the same saved rule.
+    if names.len() == parts.len() && trial.grants().len() == parts.len() {
         Coverage::Partial { covered, still_ask }
     } else {
         unnamed
