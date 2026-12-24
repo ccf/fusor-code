@@ -479,6 +479,19 @@ fn assert_chat_colours(rig: &Rig, accent: vt100::Color, grey: Option<vt100::Colo
     assert_eq!(rig.output.matches(BACKGROUND_QUERY).count(), 1);
 }
 
+// The terminal replies in query order. Delaying the cursor report lets
+// us send a late background colour before the first viewport is placed.
+fn hold_first_cursor(rig: &mut Rig) {
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig.wait_for("the cursor query", |r| r.output.contains("\x1b[6n"));
+}
+
+fn answer_first_cursor(rig: &mut Rig) {
+    let (y, x) = rig.parser.screen().cursor_position();
+    rig.parser.callbacks_mut().answer_cursor = true;
+    rig.send(&format!("\x1b[{};{}R", y + 1, x + 1));
+}
+
 #[test]
 fn the_background_answer_overrides_colorfgbg_with_either_terminator() {
     for (hint, answer, accent, grey) in [
@@ -525,10 +538,15 @@ fn keys_before_during_and_after_the_background_wait_arrive_in_order() {
 
 #[test]
 fn a_silent_terminal_uses_the_hint_and_a_late_background_reply_changes_nothing() {
+    let mut silent = background_query(&CHAT, "0;15", "");
+    silent.see(READY);
+    assert_chat_colours(&silent, ON_LIGHT, None);
+    silent.quit();
+
     let mut rig = background_query(&CHAT, "0;15", "");
-    rig.see(READY);
-    assert_chat_colours(&rig, ON_LIGHT, None);
+    hold_first_cursor(&mut rig);
     rig.send(&format!("before{DARK_REPLY}after"));
+    answer_first_cursor(&mut rig);
     rig.see("› beforeafter");
     assert_chat_colours(&rig, ON_LIGHT, None);
     assert!(!rig.screen_with_history().contains("11;rgb:"));
@@ -544,8 +562,16 @@ fn a_split_background_reply_cannot_leak_across_the_end_of_the_wait() {
         let mut rig = background_query(&CHAT, "15;0", "");
         let (head, tail) = LIGHT_REPLY.split_at(split);
         rig.send(&format!("before{head}"));
-        rig.wait_for("the cursor query", |r| r.output.contains("\x1b[6n"));
+        hold_first_cursor(&mut rig);
         rig.send(&format!("{tail}after"));
+        if split == 1 {
+            // The retry proves more than HOLD elapsed before Fusor could
+            // see the tail that crossterm queued during the cursor query.
+            rig.wait_for("the cursor query retry", |r| {
+                r.output.matches("\x1b[6n").count() == 2
+            });
+        }
+        answer_first_cursor(&mut rig);
         rig.see("› beforeafter");
         assert_chat_colours(&rig, ON_DARK, None);
         assert!(!rig.screen_with_history().contains("11;rgba:"));
@@ -555,12 +581,47 @@ fn a_split_background_reply_cannot_leak_across_the_end_of_the_wait() {
 }
 
 #[test]
-fn an_unparsable_key_cannot_strand_the_background_query() {
-    let mut rig = background_query(&CHAT, "15;0", "");
-    // Crossterm discards this CSI and tries to read again in the same poll.
-    rig.send("\x1b[999z");
+fn after_cursor_fallback_the_late_background_and_cursor_replies_still_arrive_in_order() {
+    let mut rig = background_query(&CHAT, "0;15", "");
+    rig.parser.callbacks_mut().answer_cursor = false;
     rig.see(READY);
+    assert_eq!(rig.output.matches("\x1b[6n").count(), 2);
+    rig.send(&format!("before{DARK_REPLY}{SPLIT_REPORT}after"));
+    rig.see("› beforeafter");
+    assert_chat_colours(&rig, ON_LIGHT, None);
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
+fn an_unparsable_key_followed_by_typing_does_not_lose_the_typing() {
+    let mut rig = background_query(&CHAT, "15;0", "");
+    // Crossterm discards this CSI and can wait inside the same poll
+    // until the next key. Stdin keeps its original blocking mode.
+    rig.send("\x1b[999z");
+    rig.wait_for_input_consumed();
+    rig.send("typed");
+    rig.see("› typed");
     assert_chat_colours(&rig, ON_DARK, None);
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
+fn a_real_escape_before_a_late_background_reply_leaves_the_model_screen() {
+    let mut rig = background_query(&["--trust"], "15;0", "");
+    hold_first_cursor(&mut rig);
+    // CSI-u gives crossterm two separate events here. Two adjacent raw
+    // Escape bytes in one read would be reported as a single Escape.
+    rig.send(&format!("\x1b[27u{LIGHT_REPLY}"));
+    answer_first_cursor(&mut rig);
+    rig.see(READY);
+    assert!(rig.output.contains("No default saved."), "{}", rig.output);
+    assert_chat_colours(&rig, ON_DARK, None);
+    rig.send("draft");
+    rig.see("› draft");
+    assert!(!rig.screen_with_history().contains("11;rgba:"));
+    rig.send("\x15");
     rig.quit();
 }
 

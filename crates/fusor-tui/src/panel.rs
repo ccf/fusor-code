@@ -384,9 +384,11 @@ fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
         return models::fit(Line::from(right).style(style), width);
     }
     let left = width - right_width;
+    // When the task id itself is cut, the mark already covers the title.
+    let title_room = left.saturating_sub(prefix.width() + 2);
     let mut row = models::fit(Line::styled(prefix, style), left);
-    if left > row.width() + 2 {
-        row.push_span(models::shorten(&title, left - row.width() - 2));
+    if title_room > 0 {
+        row.push_span(models::shorten(&title, title_room));
     }
     row.push_span(" ".repeat(left - row.width()));
     row.spans.extend(right);

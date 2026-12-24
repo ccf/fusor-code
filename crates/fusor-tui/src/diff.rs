@@ -2,13 +2,14 @@
 //! from its old and new strings, a `Write` against the file before the call, and an
 //! `apply_patch` from its V4A diff.
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
 use crate::highlight::Highlighter;
-use crate::markdown::{trim_end, wrap_line};
+use crate::markdown::trim_end;
 use crate::palette::{Background, Palette};
 use crate::transcript::{Kind, Row};
 
@@ -164,7 +165,7 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
         };
     };
     for line in &mut lines {
-        line.text = crate::shown_safely(&line.text.replace('\t', "    "));
+        line.text = crate::ask::shown_code(&line.text);
     }
     let count = |change| lines.iter().filter(|l| l.change == change).count();
     let header = Line::from(vec![
@@ -330,39 +331,88 @@ pub fn all_rows(path: &str, lines: &[DiffLine], c: &Palette) -> Vec<Row> {
         .collect()
 }
 
-/// Wrap the code in the space after the gutter. Even when the gutter
-/// takes more than half the window, the code still lines up.
-fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
-    let [margin, number, sign, code @ ..] = line.spans.as_slice() else {
-        // Blank context may have only a number.
-        return wrap_line(line, width, 0);
+/// Break between words, but never treat the gutter or the source indentation
+/// as a word break. A continuation hangs under the first token as long as
+/// that still leaves room for its first grapheme.
+fn wrap(line: &Line<'static>, width: u16) -> Vec<(Line<'static>, usize)> {
+    let Some((margin, body)) = line.spans.split_first() else {
+        return vec![(Line::default(), 0)];
     };
-    let column = margin.width() + number.width() + sign.width();
-    if column >= usize::from(width) {
-        if usize::from(width) <= margin.width() {
-            return wrap_line(line, width, 0);
+    let width = usize::from(width.max(1));
+    // The number, separator and sign are all single-cell text.
+    let gutter: usize = body.iter().take(2).map(Span::width).sum();
+    let mut body = Line::from(body.to_vec());
+    for span in &mut body.spans {
+        if span.content.contains('\t') {
+            span.content = span.content.replace('\t', "    ").into();
         }
-        // The gutter itself wraps. Only the left margin can be kept.
-        let inner = Line::from(line.spans[1..].to_vec());
-        let mut lines = wrap_line(&inner, width - margin.width() as u16, 0);
-        for row in &mut lines {
-            row.spans.insert(0, margin.clone());
-        }
-        return lines;
     }
-    let mut lines = wrap_line(&Line::from(code.to_vec()), width - column as u16, 0);
-    for (i, row) in lines.iter_mut().enumerate() {
-        if i == 0 {
-            row.spans
-                .splice(..0, [margin.clone(), number.clone(), sign.clone()]);
+    let glyphs: Vec<_> = body.styled_graphemes(Style::new()).collect();
+    let lead = gutter
+        + glyphs
+            .iter()
+            .skip(gutter)
+            .take_while(|g| g.symbol == " ")
+            .count();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < glyphs.len() {
+        let first = usize::from(glyphs[start].symbol.cell_width());
+        let mut row = Line::default();
+        let margin = if margin.width() + first <= width {
+            row.push_span(margin.clone());
+            margin.width()
         } else {
-            row.spans.splice(
-                ..0,
-                [
-                    margin.clone(),
-                    Span::raw(" ".repeat(column - margin.width())),
-                ],
-            );
+            0
+        };
+        let indent = if start >= lead {
+            [lead, gutter]
+                .into_iter()
+                .find(|&n| margin + n + first <= width)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if indent > 0 {
+            row.push_span(" ".repeat(indent));
+        }
+
+        let mut used = margin + indent;
+        let mut drawn = used;
+        let mut next = None;
+        let mut end = glyphs.len();
+        for (i, g) in glyphs.iter().enumerate().skip(start) {
+            let cells = usize::from(g.symbol.cell_width());
+            if i > start && i > lead && g.symbol != " " && glyphs[i - 1].symbol == " " {
+                next = Some((i, drawn));
+            }
+            if i > start && used + cells > width {
+                (end, drawn) = next.unwrap_or((i, drawn));
+                break;
+            }
+            used += cells;
+            if i < lead || g.symbol != " " {
+                drawn = used;
+            }
+        }
+        // A wide glyph can borrow the margin. Keep it in a span of
+        // its own so the next glyph still gets the tint from column 2.
+        if margin == 0 {
+            let glyph = &glyphs[start];
+            row.push_span(Span::styled(glyph.symbol.to_owned(), glyph.style));
+            start += 1;
+        }
+        for run in glyphs[start..end].chunk_by(|a, b| a.style == b.style) {
+            let text: String = run.iter().map(|g| g.symbol).collect();
+            row.push_span(Span::styled(text, run[0].style));
+        }
+        if end > lead {
+            trim_end(&mut row);
+        }
+        lines.push((row, drawn));
+        start = end;
+        while start > lead && glyphs.get(start).is_some_and(|g| g.symbol == " ") {
+            start += 1;
         }
     }
     lines
@@ -372,32 +422,32 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
 /// including its context, excluding any rows the preview left out.
 pub fn drawn(rows: &[Row], width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut fills = Vec::new();
+    let mut longest = 0;
     for row in rows {
         if let (Some(line), Some(gutter)) = (&row.line, row.diff) {
-            let start = lines.len();
-            lines.extend(wrap(line, width));
-            if let Some(tint) = gutter.tint {
-                fills.push((start..lines.len(), tint));
+            for (line, cells) in wrap(line, width) {
+                longest = longest.max(cells);
+                lines.push((line, cells, gutter.tint));
             }
         }
     }
-    if !fills.is_empty() && width > 2 {
-        let longest = lines.iter().map(Line::width).max().unwrap_or(0);
-        let edge = (longest + 1).min(usize::from(width));
-        for (range, tint) in fills {
-            for line in &mut lines[range] {
-                let pad = edge.saturating_sub(line.width());
-                if pad > 0 {
-                    line.push_span(" ".repeat(pad));
+    let edge = (longest + 1).min(usize::from(width));
+    lines
+        .into_iter()
+        .map(|(mut line, cells, tint)| {
+            if let Some(tint) = tint
+                && width > 2
+            {
+                if cells < edge {
+                    line.push_span(" ".repeat(edge - cells));
                 }
                 for span in line.spans.iter_mut().skip(1) {
                     span.style.bg = Some(tint);
                 }
             }
-        }
-    }
-    lines
+            line
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -503,6 +553,92 @@ mod tests {
                     assert_eq!(buf[(x, y)].bg != Color::Reset, x >= 2);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_wrap_keeps_the_indentation_that_changed() {
+        let rows = all_rows("x", &unified("foo()\n", "    foo()\n"), &Palette::default());
+        assert_eq!(
+            drawn(&rows, 13)
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>(),
+            ["  1 -foo()", "  1 +    foo(", "         )"]
+        );
+    }
+
+    #[test]
+    fn a_grapheme_wider_than_the_code_column_gets_a_row_with_room() {
+        let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+        app.set_colours(true, true, false);
+        app.background = Background::Dark;
+        let rows = all_rows("x", &unified("", "a界b\n"), &app.palette());
+        for width in [6, 3, 2, 4, 5, 7, 8, 9] {
+            let buf = draw(&rows, width, &app);
+            let text: String = buf
+                .content()
+                .iter()
+                .map(|cell| cell.symbol().trim())
+                .collect();
+            assert_eq!(text, "1+a界b", "at {width} columns: {buf:?}");
+            if width == 3 {
+                // The two-cell character can borrow the margin. Everything
+                // from column two onwards still belongs to the tinted diff.
+                for y in 0..buf.area.height {
+                    assert_eq!(buf[(0, y)].bg, Color::Reset);
+                    assert_eq!(buf[(1, y)].bg, Color::Reset);
+                    assert_eq!(buf[(2, y)].bg, Color::Rgb(18, 40, 29));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_heart_and_its_selector_wrap_as_one_two_cell_grapheme() {
+        let (app, _rx) = crate::tests::app(&crate::tests::env());
+        let rows = all_rows("x", &unified("a❤️b\n", ""), &app.palette());
+        for width in [7, 8, 9] {
+            let buf = draw(&rows, width, &app);
+            let text: String = buf
+                .content()
+                .iter()
+                .map(|cell| cell.symbol().trim())
+                .collect();
+            assert_eq!(text, "1-a❤️b", "at {width} columns: {buf:?}");
+            assert!(buf.content().iter().any(|cell| cell.symbol() == "❤️"));
+        }
+    }
+
+    #[test]
+    fn tint_padding_starts_after_the_last_grapheme_drawn_by_ratatui() {
+        let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+        app.set_colours(true, true, false);
+        app.background = Background::Dark;
+        let rows = all_rows("x", &unified("لاX\n", "Y\n"), &app.palette());
+        let buf = draw(&rows, 12, &app);
+        for (x, glyph) in [(5, "ل"), (6, "ا"), (7, "X"), (8, " ")] {
+            assert_eq!(buf[(x, 0)].symbol(), glyph, "{buf:?}");
+        }
+        for y in 0..2 {
+            assert_ne!(buf[(8, y)].bg, Color::Reset);
+            assert_eq!(buf[(9, y)].bg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn a_halfwidth_voicing_mark_does_not_shift_the_next_span() {
+        let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+        app.set_colours(true, true, false);
+        app.background = Background::Dark;
+        let rows = all_rows("x", &unified("ﾊﾞX\n", "Y\n"), &app.palette());
+        let buf = draw(&rows, 12, &app);
+        let x = 5 + "ﾊﾞ".cell_width();
+        assert_eq!(buf[(5, 0)].symbol(), "ﾊﾞ");
+        assert_eq!(buf[(x, 0)].symbol(), "X", "{buf:?}");
+        for y in 0..2 {
+            assert_ne!(buf[(x + 1, y)].bg, Color::Reset);
+            assert_eq!(buf[(x + 2, y)].bg, Color::Reset);
         }
     }
 
@@ -652,6 +788,26 @@ mod tests {
             asker: fusor_agent::Asker::Lead,
             class: fusor_protocol::AskClass::Person,
         }
+    }
+
+    #[test]
+    fn a_preview_keeps_the_heart_grapheme_and_still_masks_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(
+            "Write",
+            json!({"file_path": "a.txt", "content": "a❤️b\n\u{fe0f}\u{202e}\x1b\n"}),
+            dir.path(),
+        );
+        let (app, _rx) = crate::tests::app(&crate::tests::env());
+        let preview = for_request(&req, &app.palette());
+        assert_eq!(preview.rows[2].text, "  2 +???");
+        let buf = draw(&preview.rows[1..2], 7, &app);
+        let glyphs: String = buf
+            .content()
+            .iter()
+            .map(|cell| cell.symbol().trim())
+            .collect();
+        assert_eq!(glyphs, "1+a❤️b");
     }
 
     /// A prompt aimed at a FIFO shows no preview, and drawing it does not block on the

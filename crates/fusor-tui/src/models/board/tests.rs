@@ -105,6 +105,17 @@ fn confirm(c: &mut Chat<TestBackend>) {
 }
 
 #[tokio::test]
+async fn one_cell_for_the_name_marks_a_model_too_narrow_to_show() {
+    let e = env();
+    let mut c = sized(&e, 80, 30);
+    c.send("/model");
+    let lines = drawn(&c, 4, 14);
+    assert!(lines.iter().any(|row| row == "❯✓ …"), "{lines:?}");
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn three_columns_fit_at_96_and_at_80() {
     let e = env();
     let mut c = sized(&e, 96, 40);

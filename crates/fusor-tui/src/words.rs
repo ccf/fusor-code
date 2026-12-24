@@ -2,7 +2,19 @@
 
 use std::ops::Range;
 
+use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
+use ratatui::text::Span;
 use unicode_width::UnicodeWidthChar;
+
+/// The cells Ratatui draws, one grapheme at a time. A whole string can
+/// measure differently, for example when neighbouring letters join.
+pub fn width(text: &str) -> usize {
+    Span::raw(text)
+        .styled_graphemes(Style::new())
+        .map(|g| usize::from(g.symbol.cell_width()))
+        .sum()
+}
 
 /// `text` as it is drawn: a tab is four spaces and other control characters are dropped.
 pub fn drawn(text: &str) -> impl Iterator<Item = char> {

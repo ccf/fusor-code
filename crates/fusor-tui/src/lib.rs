@@ -479,6 +479,9 @@ impl Drop for Events<'_> {
 
 impl Input {
     fn events(&mut self) -> Events<'_> {
+        if let Some(reports) = self.cursor.startup.lock().unwrap().take() {
+            self.reports = reports;
+        }
         let turn = self.turn.fetch_add(1, Ordering::AcqRel) + 1;
         self.paused.store(false, Ordering::Release);
         let rx = self.events.get_or_insert_with(|| {
@@ -677,7 +680,6 @@ impl Modes {
     /// this. Crossterm is not told: when it takes raw mode to be off, its cursor query turns
     /// it on for as long as the terminal takes to answer, and it knows nothing of the lock.
     pub fn restore_to_end(&mut self) {
-        background::restore();
         if let Some(found) = self.0.take() {
             let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &found);
             close_screen(true);
@@ -724,7 +726,6 @@ pub(crate) fn enter() -> std::io::Result<()> {
 
 pub(crate) fn leave(newline: bool) {
     let mut modes = modes();
-    background::restore();
     if modes.0.take().is_some() && !in_background() {
         let _ = crossterm::terminal::disable_raw_mode();
         // Free before the writes: a terminal that takes no output must not keep a second

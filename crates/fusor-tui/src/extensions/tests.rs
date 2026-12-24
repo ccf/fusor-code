@@ -91,6 +91,30 @@ fn row(screen: &str, text: &str) -> String {
 }
 
 #[tokio::test]
+async fn one_cell_for_the_name_marks_an_extension_too_narrow_to_show() {
+    let e = env();
+    put(&e.base, "home/.claude/commands/standup.md", "What changed?");
+    let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 20, 14);
+    c.send("/extensions");
+    let screen = c.live_region();
+    assert_eq!(row(&screen, "❯"), "❯ …  command      on");
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[test]
+fn path_tail_survives_the_final_fit() {
+    for (path, width, expected) in [
+        ("prefix/لاX", 5, "…/لاX"),
+        ("prefix/👩‍💻x", 4, "…👩‍💻x"),
+        ("prefix/…file", 5, "…file"),
+    ] {
+        let line = fit(Line::from(tail(path, width)), width);
+        assert_eq!(line.to_string(), expected, "{path} at {width}");
+    }
+}
+
+#[tokio::test]
 async fn skills_follow_the_built_in_commands_in_the_menu() {
     let e = env();
     files(&e);

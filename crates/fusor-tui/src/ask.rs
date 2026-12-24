@@ -67,6 +67,26 @@ pub fn shown_safely(text: &str) -> String {
     text.chars().map(safe_char).collect()
 }
 
+/// In a diff an emoji presentation selector can turn a one-cell symbol
+/// into a two-cell glyph. Keep it only when it has that visible effect.
+pub(super) fn shown_code(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => shown.push_str("    "),
+            '\u{fe0f}'
+                if shown.chars().next_back().is_some_and(|base| {
+                    base.width() == Some(1) && format!("{base}{ch}").width() == 2
+                }) =>
+            {
+                shown.push(ch)
+            }
+            _ => shown.push(safe_char(ch)),
+        }
+    }
+    shown
+}
+
 /// How many characters of a rule are shown before Fusor's own marker.
 const RULE_SHOWN: usize = 80;
 

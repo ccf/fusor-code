@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::palette::Palette;
 
 use super::menu::words;
-use super::{counted, fit, limit_rows, shorten};
+use super::{counted, fit, limit_rows, shorten, shorten_name};
 
 /// From here every column shows its prices.
 const EVERY_PRICE: usize = 90;
@@ -806,7 +806,7 @@ impl Grid {
             None => Span::raw(" "),
         });
         let mark = if marked { "✓ " } else { "  " };
-        let name = shorten(&row.name, self.width.saturating_sub(MARKS + 1));
+        let name = shorten_name(&row.name, self.width.saturating_sub(MARKS + 1));
         let mut text = format!("{mark}{name}");
         if let Some(gap) = self.gap(row) {
             text.push_str(&" ".repeat(gap));

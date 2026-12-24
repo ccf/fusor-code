@@ -3,7 +3,7 @@
 use std::io::{self, Stdout, Write};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::{MoveToColumn, MoveUp};
@@ -22,10 +22,17 @@ pub(super) type Screen<'a> = Terminal<Tty<'a>>;
 #[derive(Default)]
 pub(super) struct Cursor {
     reports: OnceLock<Range<Instant>>,
+    // Filled by the probe, drained by the first viewport and taken by
+    // the first reader. Subsequent cursor queries leave input alone.
+    pub(super) startup: Mutex<Option<crate::cursor::Reports>>,
     outstanding: AtomicU8,
 }
 
 impl Cursor {
+    pub(super) fn expired(&self, read: Instant) -> bool {
+        self.reports.get().is_some_and(|times| read >= times.end)
+    }
+
     pub(super) fn retry(&self, first: Instant, now: Instant) {
         // The reader can queue the first reply between the timeout and the
         // retry. Either request can supply the answer returned by position().
@@ -136,6 +143,8 @@ impl Backend for Tty<'_> {
                         if retry {
                             self.cursor.answered();
                         }
+                        self.cursor
+                            .drain(true, || crate::background::read_event(Duration::ZERO));
                         let pos = pos.into();
                         self.last_move = Some(pos);
                         self.still = true;
@@ -150,6 +159,8 @@ impl Backend for Tty<'_> {
                     Err(e) => return Err(e),
                 }
             }
+            self.cursor
+                .drain(false, || crate::background::read_event(Duration::ZERO));
         }
         // A remake just moved to the old area's top. At launch we may have
         // no such anchor. Move to the assumed position before ratatui appends

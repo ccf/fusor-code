@@ -1947,6 +1947,45 @@ fn stored(rig: &Rig) -> Option<Value> {
 }
 
 #[test]
+fn a_late_background_reply_cannot_become_part_of_a_hidden_key() {
+    let home = saved_defaults(Rig::home(false, vec![]));
+    let project = home.path().join("project");
+    // With a flag and no saved key, the trust answer leads straight to
+    // the hidden prompts. Their reader does not go through crossterm.
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("--no-delegate");
+    let mut rig = Rig::spawn_command(open(100), None, home, project, cmd, &[NO_PAUSE, NO_BURST]);
+    rig.wait_for("the background query", |r| {
+        r.output.contains(BACKGROUND_QUERY)
+    });
+    let (head, tail) = DARK_REPLY.split_at(1);
+    rig.send(head);
+    hold_first_cursor(&mut rig);
+    rig.send(tail);
+    rig.wait_for("the cursor query retry", |r| {
+        r.output.matches("\x1b[6n").count() == 2
+    });
+    answer_first_cursor(&mut rig);
+    rig.see(TRUST_FOOTER);
+    yes(&mut rig);
+    rig.see(FIRST_KEY);
+    wait_for_key_reader(&rig);
+    rig.send("sk-ant-test-key\r");
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see(READY);
+    assert_eq!(stored(&rig), Some(json!({"anthropic": "sk-ant-test-key"})));
+    assert!(!rig.output.contains("sk-ant-test-key"));
+    assert!(!rig.screen_with_history().contains("1212/1A1A/0000"));
+    rig.send("next draft");
+    rig.see("› next draft");
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
 fn echo_is_back_after_a_completed_key_step() {
     // Every key declined: the launch stops straight after the key step.
     let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &[]);

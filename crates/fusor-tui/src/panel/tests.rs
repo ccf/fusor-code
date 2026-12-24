@@ -471,6 +471,20 @@ fn task_tokens_and_elapsed_time_use_the_task_output_only() {
 }
 
 #[test]
+fn a_short_task_prefix_and_title_never_double_the_mark() {
+    let task = row(123, TaskState::Running);
+    let now = task.since + Duration::from_secs(42);
+    let row = Row { task, ended: None };
+    for width in 1..=40 {
+        let shown = line(&row, width, now, &colours()).to_string();
+        assert!(!shown.contains("……"), "{width}: {shown}");
+        if width >= 3 {
+            assert!(shown.ends_with("42s"), "{shown}");
+        }
+    }
+}
+
+#[test]
 fn long_titles_give_up_space_to_keep_the_whole_state() {
     let mut task = row(3, TaskState::Running);
     task.title = "a".repeat(120);

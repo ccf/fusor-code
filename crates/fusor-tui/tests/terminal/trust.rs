@@ -216,6 +216,16 @@ fn a_burst_of_keys_answers_nothing() {
 }
 
 #[test]
+fn escape_in_the_same_burst_cancels_enter_at_the_trust_question() {
+    let mut rig = question("0", "100");
+    // The terminal answered the cursor query but not OSC 11. Holding
+    // Escape for a possible reply would let Enter accept the folder.
+    assert_eq!(rig.output.matches(BACKGROUND_QUERY).count(), 1);
+    rig.send("\r\x1b");
+    still_on_first_row(rig);
+}
+
+#[test]
 fn a_paste_answers_nothing() {
     let mut rig = question("0", "50");
     rig.send("\x1b[200~1\r\x1b[201~");

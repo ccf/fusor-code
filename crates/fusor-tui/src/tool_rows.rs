@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -13,6 +12,7 @@ use crate::diff;
 use crate::models;
 use crate::palette::Palette;
 use crate::transcript::{Kind, Row, quiet, tool_argument};
+use crate::words;
 
 /// The output lines a finished call shows before "… n more lines".
 pub const PREVIEW: usize = 5;
@@ -59,11 +59,7 @@ fn header_text(text: &str) -> String {
 pub fn fit(line: &Line<'static>, width: u16) -> Line<'static> {
     let width = usize::from(width);
     let mut line = line.clone();
-    let cells = |span: &Span<'_>| {
-        span.styled_graphemes(Style::new())
-            .map(|g| usize::from(g.symbol.cell_width()))
-            .sum::<usize>()
-    };
+    let cells = |span: &Span<'_>| words::width(&span.content);
     if line.spans.iter().map(cells).sum::<usize>() <= width {
         return line;
     }
@@ -75,7 +71,7 @@ pub fn fit(line: &Line<'static>, width: u16) -> Line<'static> {
     };
     let mut room = width - 2;
     // At very narrow widths even a one-character name and the time may not fit.
-    if suffix.width() + 1 >= room {
+    if suffix.width() >= room {
         suffix.content = "".into();
     }
     room = room.saturating_sub(suffix.width());
@@ -435,13 +431,30 @@ mod tests {
     }
 
     #[test]
+    fn one_cell_for_the_name_keeps_the_time() {
+        let rows = finished("Bash", json!({"command":"cargo test"}), false, "");
+        let header = rows[0].line.as_ref().unwrap();
+        assert_eq!(fit(header, 10).to_string(), "✓ … · 1.2s");
+    }
+
+    #[test]
+    fn one_cell_for_the_name_keeps_the_unfinished_suffix() {
+        let mut tools = ToolRows::default();
+        bash(&mut tools, "call");
+        let rows = tools.finish();
+        let header = rows[0].line.as_ref().unwrap();
+        assert_eq!(fit(header, 20).to_string(), "· … (did not finish)");
+    }
+
+    #[test]
     fn a_tool_header_too_narrow_for_parentheses_marks_the_cut_only_once() {
         let rows = finished("Bash", json!({"command":"cargo test --all"}), false, "");
         let header = rows[0].line.as_ref().unwrap();
         for width in 1..=19 {
             let text = fit(header, width).to_string();
             assert_eq!(text.matches('…').count(), 1, "{width}: {text}");
-            assert!(!text.contains(" …"), "{width}: {text}");
+            // At ten columns the mark fills the name field by itself.
+            assert_eq!(text.contains(" …"), width == 10, "{width}: {text}");
         }
     }
 

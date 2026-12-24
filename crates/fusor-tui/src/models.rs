@@ -568,6 +568,15 @@ pub(crate) fn shorten(text: &str, width: usize) -> String {
     fit(Line::from(Span::raw(text)), width).to_string()
 }
 
+/// The grid normally leaves a gap beside a name. When all its cells
+/// have gone, use one cell of that gap to show the omission.
+pub(crate) fn shorten_name(text: &str, width: usize) -> String {
+    if width == 0 && !text.is_empty() {
+        return "…".into();
+    }
+    shorten(text, width)
+}
+
 /// The last span and how many of its graphemes to keep if the line needs a mark.
 /// A change of style can fall inside a word. Reserve one cell for the mark, but
 /// only use it once the line actually runs over.

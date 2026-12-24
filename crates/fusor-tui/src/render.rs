@@ -635,7 +635,14 @@ pub fn draw_lines(lines: &[Line<'_>], buf: &mut Buffer) {
             height: 1,
             ..buf.area
         };
-        line.clone().render(row, buf);
+        if line.alignment.is_some() {
+            line.render(row, buf);
+        } else {
+            // Line::render advances by each span's string width even when
+            // its graphemes occupy more cells. Keep padding off the text.
+            buf.set_style(row, line.style);
+            buf.set_line(row.x, row.y, line, row.width);
+        }
     }
 }
 

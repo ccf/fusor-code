@@ -21,8 +21,9 @@ only if needed.
 
 1. **Ask once.** In raw mode, before the first frame of whichever comes first,
    chat or the first model screen, and before both the reader thread and
-   first cursor query, write OSC 11 (`ESC ] 11 ; ? BEL`, or ST). Wait at most
-   200 ms, once per process. Skip this with colours off, either stdin or
+   first cursor query, expect a reply and write OSC 11 (`ESC ] 11 ; ? BEL`,
+   or ST). A failed write or flush can still leave the query buffered.
+   Give polling 200 ms, once per process. Skip this with colours off, either stdin or
    stdout off a terminal, a false `ask::can_ask(TERM)` or `TERM=linux`.
    Read only with crossterm's `event::poll` and `event::read` on that same
    thread. Keep every other event in order for the first reader through
@@ -31,12 +32,33 @@ only if needed.
    Check the installed crossterm 0.29 source. It has no OSC parser. Expect
    `Alt+]` or Esc then `]`, followed by `11;rgb:hhhh/hhhh/hhhh`, then Ctrl+G,
    `Alt+\` or Esc then `\`. Accept one to four hex digits per channel and
-   `rgba:` too. Extend `cursor.rs`'s `Reports` to filter split and late
-   replies for a bounded time while owed, as for cursor reports. Give back
-   an ambiguous start (Esc, `]`, `1`) after `HOLD`. Once `]11;` matches,
-   never replay it. Swallow through the terminator with a length bound.
-   Drop late answers without recolouring. Keep the person's Escape, Alt+],
-   pastes and cursor reports working even when both reports are due.
+   `rgba:` too. Drop late answers without recolouring.
+
+   The terminal answers in order. Its first successful cursor reply after
+   OSC 11 puts an end to the wait for a background reply. The Unix parser
+   preserves byte order across reads. Crossterm's cursor filter puts all
+   earlier key events back in the shared queue before returning the cursor.
+   Immediately drain that queue through `Reports` with zero-time polls and
+   reads, treating it as one batch with no `HOLD` expiry, including any
+   prefix held before the cursor query. Keep ordinary typing in order.
+   Finish before starting the reader or handing off to another screen,
+   a hidden key prompt or another program. Release Escape at once from
+   then on unless a cursor retry is still owed.
+
+   If the cursor query times out, keep filtering until a cursor reply is
+   seen or the existing cursor retry window ends. Complete cursor replies
+   outside a cursor query are private to crossterm. Give back an ambiguous
+   start after `HOLD`. Once `]11;` matches, never replay that prefix. Only
+   consume a possible colour body. Return the first impossible key,
+   including Ctrl+C, Enter or an Escape that does not begin ST. End an
+   unfinished body after 500 ms without another byte. A resize passes
+   through immediately. Keep the person's Escape, Alt+], pastes and
+   cursor reports working even when both reports are due.
+
+   Never change descriptor flags shared with the shell and stdout.
+   An incomplete key can block inside crossterm, as it can in the
+   cursor query that follows. The polling budget still limits which
+   answers may set the palette.
 
    Use relative luminance for Dark or Light. An answer overrides `COLORFGBG`.
    Without an answer the background is Unknown. Keep the existing light
@@ -49,7 +71,11 @@ only if needed.
 3. **Diffs.** Remove the `└` corner. Start the right-aligned dim number
    field at column 2. Follow it with one space, a green `+`, red `-` or
    blank context sign, then the code immediately. Removed code is all red.
-   Highlight added and context code. Wrap under the first code cell.
+   Highlight added and context code. Preserve the source indentation,
+   including on the first narrow row. Wrap under the first token where
+   possible. Give up hanging indentation and then the margin if a whole
+   grapheme needs the room. Measure wrapping, tint edges and padding by
+   the cells Ratatui draws for each grapheme, across styled spans.
    Only true colour with a known background gets tints. Use `#12281d`
    for additions and `#331a1d` for removals on dark, `#dafbe1` and
    `#ffebe9` on light. Tint from the number through one cell past the
@@ -60,6 +86,12 @@ only if needed.
    end shortened text with one `…` at a word end, no preceding space.
    Cut inside a word only when the first word cannot fit. Measure by
    grapheme, keep span styles and check callers that supply a mark too.
+   Keep the duration or unfinished suffix when a tool name has just one
+   cell left. A mark alone in a name field keeps the field separator.
+   A model or extension whose name has no room borrows a cell of the
+   gap for its mark. A cut task id already marks the omitted title.
+   Measure a path's tail and its final fit the same way so a leading
+   mark never forces a second cut.
 
 ### Part B
 
@@ -155,8 +187,7 @@ only if needed.
 
 - Part A in `crates/fusor-tui/src` uses `lib.rs`, `tty.rs`, `background.rs`,
   `cursor.rs`, `ask.rs`, `models/first.rs` and `app.rs` for startup and
-  input. Use the existing `rustix` dependency's `fs` feature in the
-  crate's `Cargo.toml` to save and restore the input descriptor flags.
+  input. Terminal setup needs only the `termios` feature of `rustix`.
 - Check `palette.rs`, `render.rs`, `status.rs`, `diff.rs`, `tool_rows.rs`,
   `panel.rs`, `markdown.rs`, `banner.rs`, `highlight.rs`, `transcript.rs`
   and every other use of DIM or `.dim()`. Follow shortening through
@@ -180,8 +211,8 @@ smallest change that passes them and rerun the surrounding suite.
 2. Test the clock, skip conditions, both first screens and handoff to
    `Input` with scripted events and a real terminal. Add the once-only
    probe and carry its result and remaining input into the first reader.
-   Test incomplete input and restoration of both blocking and nonblocking
-   descriptors. Keep a partial key from blocking inside crossterm's poll.
+   Test the cursor drain, delayed and failed cursor queries, failed writes
+   and flushes, incomplete bodies and the handoff to a hidden key prompt.
 3. Pin accent precedence, both greys and all fallbacks on stored and
    freshly drawn rows. Construct the palette before building styled rows
    and route every dim site through it.
@@ -215,10 +246,15 @@ smallest change that passes them and rerun the surrounding suite.
   after Esc, inside the prefix and inside the body, withhold the answer
   and send it late. Check the 200 ms limit, one query before cursor
   traffic, no leaked keys or late recolouring and ordered typing before
-  and during the wait. Check Escape, Alt+], paste and cursor reports.
+  and during the wait. Send the background reply before the cursor reply,
+  even when split or late. Check that Enter and Escape typed together
+  cancel the pending trust answer. Check Escape, Alt+], paste, resize,
+  interrupted replies and cursor reports.
 - Compare 100 and 60 columns, known dark and light, unknown with and
   without a hint, 16 colours and colours off. Check exact dim and diff
-  cells, hanging wraps and a single word-end ellipsis.
+  cells, hanging wraps and a single word-end ellipsis. Cover a four-space
+  indentation change at 13 columns, wide and joined characters, tool
+  suffixes at 10 and 20 columns and names with no room on either screen.
 - For Part B exercise single and queued questions at both widths and
   14 rows, then smaller. Check packed and overflow views, immediate No,
   both subviews, lead and sidekick grants, project files with and without

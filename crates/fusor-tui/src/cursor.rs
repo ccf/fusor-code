@@ -1,5 +1,5 @@
-//! A cursor report split just after Escape and all OSC 11 replies reach
-//! crossterm as ordinary keys. Only hold a possible report while one is owed.
+//! A cursor report split after Escape and all OSC 11 replies reach
+//! crossterm as ordinary keys. Only hold a possible report while owed.
 
 use std::collections::VecDeque;
 use std::io;
@@ -14,145 +14,118 @@ use crate::palette::Background;
 use crate::tty::Cursor;
 
 const HOLD: Duration = Duration::from_millis(500);
-const MAX_BODY: usize = 64;
-const WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Reports {
-    partial: Option<Partial>,
+    pub background: bool,
     replay: VecDeque<io::Result<Event>>,
-    background_until: Option<Instant>,
-    body: Option<Body>,
+    partial: Option<Partial>,
 }
 
-/// Only an ambiguous prefix is replayable. After OSC 11's semicolon
-/// even a malformed or interrupted body belongs to the terminal.
 struct Partial {
-    held: Vec<Event>,
+    // Once ]11; is certain, only a possible Escape before ST can be replayed.
+    keys: Vec<KeyEvent>,
     timer: Pin<Box<Sleep>>,
-    prefix: Prefix,
+    state: State,
 }
 
-enum Prefix {
+enum State {
     Escape { cursor: bool, background: bool },
     Cursor { column: bool, digits: u8 },
     Osc(&'static str),
+    Body(String),
 }
 
 enum Step {
     More,
     Cursor,
-    Background,
+    Colour(Background),
     Mismatch,
 }
 
-impl Prefix {
-    fn advance(&mut self, key: KeyEvent) -> Step {
+impl Partial {
+    fn advance(&mut self, key: KeyEvent, cursor_owed: bool) -> Step {
+        use KeyCode::{Char, Esc};
+        use KeyModifiers as M;
         if key.kind != KeyEventKind::Press {
             return Step::Mismatch;
         }
-        if let Self::Escape { cursor, background } = *self {
-            *self = match (key.code, key.modifiers) {
-                (KeyCode::Char('['), KeyModifiers::NONE) if cursor => Self::Cursor {
-                    column: false,
-                    digits: 0,
-                },
-                (KeyCode::Char(']'), KeyModifiers::NONE) if background => Self::Osc("11;"),
+        let k = (key.code, key.modifiers);
+        match &mut self.state {
+            State::Escape { cursor, background } => {
+                self.state = match k {
+                    (Char('['), M::NONE) if *cursor => State::Cursor {
+                        column: false,
+                        digits: 0,
+                    },
+                    (Char(']'), M::NONE) if *background => State::Osc("11;"),
+                    _ => return Step::Mismatch,
+                };
+            }
+            // CSI row ; column R. Both coordinates are u16.
+            State::Cursor { column, digits } => match k {
+                (Char('0'..='9'), M::NONE) if *digits < 5 => *digits += 1,
+                (Char(';'), M::NONE) if !*column && *digits > 0 => {
+                    *column = true;
+                    *digits = 0;
+                }
+                (Char('R'), M::NONE | M::SHIFT) if *column && *digits > 0 => return Step::Cursor,
                 _ => return Step::Mismatch,
-            };
-            return Step::More;
-        }
-        match (self, key.code, key.modifiers) {
-            (Self::Osc(rest), KeyCode::Char(c), KeyModifiers::NONE) => {
-                let Some(next) = rest.strip_prefix(c) else {
+            },
+            State::Osc(rest) => {
+                let (Char(ch), M::NONE) = k else {
+                    return Step::Mismatch;
+                };
+                let Some(next) = rest.strip_prefix(ch) else {
                     return Step::Mismatch;
                 };
                 if next.is_empty() {
-                    return Step::Background;
+                    self.keys.clear();
+                    self.state = State::Body(String::new());
+                    return Step::More;
                 }
                 *rest = next;
             }
-            // CSI row ; column R. Both coordinates are u16.
-            (Self::Cursor { digits, .. }, KeyCode::Char('0'..='9'), KeyModifiers::NONE)
-                if *digits < 5 =>
-            {
-                *digits += 1
-            }
-            (Self::Cursor { column, digits }, KeyCode::Char(';'), KeyModifiers::NONE)
-                if !*column && *digits > 0 =>
-            {
-                *column = true;
-                *digits = 0;
-            }
-            (
-                Self::Cursor {
-                    column: true,
-                    digits,
-                },
-                KeyCode::Char('R'),
-                KeyModifiers::NONE | KeyModifiers::SHIFT,
-            ) if *digits > 0 => return Step::Cursor,
-            _ => return Step::Mismatch,
+            // The only held key inside a body is a possible ST's Escape.
+            // It may instead introduce a split cursor reply after a retry.
+            State::Body(body) => match (self.keys.is_empty(), k) {
+                (true, (Char('g'), M::CONTROL) | (Char('\\'), M::ALT))
+                | (false, (Char('\\'), M::NONE)) => {
+                    return Step::Colour(crate::background::parse(body).unwrap_or_default());
+                }
+                (false, (Char('['), M::NONE)) if cursor_owed => {
+                    self.state = State::Cursor {
+                        column: false,
+                        digits: 0,
+                    };
+                }
+                (true, (Esc, M::NONE)) => {}
+                (true, (Char(ch), M::NONE | M::SHIFT)) if crate::background::accepts(body, ch) => {
+                    body.push(ch);
+                    return Step::More;
+                }
+                _ => return Step::Mismatch,
+            },
         }
+        self.keys.push(key);
         Step::More
     }
 }
 
-#[derive(Default)]
-struct Body {
-    text: String,
-    escape: bool,
-}
-
-impl Body {
-    fn push(&mut self, key: KeyEvent) -> Option<Background> {
-        // Crossterm reports BEL as Ctrl+G, and ST as Alt+\\ or two keys.
-        match (key.code, key.modifiers) {
-            (KeyCode::Char('g'), KeyModifiers::CONTROL)
-            | (KeyCode::Char('\\'), KeyModifiers::ALT) => {}
-            (KeyCode::Char('\\'), KeyModifiers::NONE) if self.escape => {}
-            (KeyCode::Esc, KeyModifiers::NONE) if !self.escape => {
-                self.escape = true;
-                return None;
-            }
-            (code, mods) => {
-                if self.escape {
-                    self.text.push('?');
-                    self.escape = false;
-                }
-                self.text.push(match (code, mods) {
-                    (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT)
-                        if c.is_ascii() =>
-                    {
-                        c
-                    }
-                    _ => '?',
-                });
-                return (self.text.len() >= MAX_BODY).then_some(Background::Unknown);
-            }
-        }
-        Some(crate::background::parse(&self.text).unwrap_or_default())
-    }
-}
-
 impl Reports {
-    pub(super) fn expect_background(&mut self, start: Instant) {
-        self.background_until = Some(start + WINDOW);
-    }
-
     pub(super) fn pop(&mut self) -> Option<io::Result<Event>> {
         self.replay.pop_front()
     }
 
     pub(super) fn end_turn(&mut self) {
-        // Never send keys queued for a previous screen into the next one.
         self.replay.clear();
         self.partial = None;
     }
 
     pub(super) fn release(&mut self) {
-        if let Some(partial) = self.partial.take() {
-            self.replay.extend(partial.held.into_iter().map(Ok));
+        if let Some(p) = self.partial.take() {
+            self.replay
+                .extend(p.keys.into_iter().map(|k| Ok(Event::Key(k))));
         }
     }
 
@@ -169,82 +142,105 @@ impl Reports {
         read: Instant,
         next: io::Result<Event>,
     ) -> Option<Background> {
-        if self.background_until.is_some_and(|until| read >= until) {
-            self.background_until = None;
-            self.body = None;
-        }
-        let background = self.background_until.is_some();
-        if let Some(body) = &mut self.body {
-            if let Ok(Event::Key(key)) = next {
-                let answer = body.push(key)?;
-                self.body = None;
-                self.background_until = None;
-                return Some(answer);
-            }
+        // SIGWINCH isn't part of the input byte stream and never waits.
+        if matches!(next, Ok(Event::Resize(..))) {
             self.replay.push_back(next);
             return None;
         }
-
-        if let Some(mut partial) = self.partial.take() {
-            let step = match &next {
-                _ if read > partial.timer.deadline().into_std() => Step::Mismatch,
-                // SIGWINCH is independent of the terminal's input bytes.
-                Ok(Event::Resize(..)) => Step::More,
-                Ok(Event::Key(key)) => partial.prefix.advance(*key),
+        let cursor_owed = cursor.awaiting(read);
+        if let Some(p) = &mut self.partial {
+            let step = match next {
+                Ok(Event::Key(k)) if read <= p.timer.deadline().into_std() => {
+                    p.advance(k, cursor_owed)
+                }
                 _ => Step::Mismatch,
             };
             match step {
                 Step::More => {
-                    if let Ok(event) = next {
-                        partial.held.push(event);
-                    }
-                    self.partial = Some(partial);
-                    return None;
-                }
-                Step::Mismatch => self.replay.extend(partial.held.into_iter().map(Ok)),
-                Step::Cursor | Step::Background => {
-                    self.replay.extend(
-                        partial
-                            .held
-                            .into_iter()
-                            .filter(|e| !matches!(e, Event::Key(_)))
-                            .map(Ok),
-                    );
-                    if matches!(step, Step::Cursor) {
-                        cursor.answered();
-                    } else {
-                        // A reply started just before the window closed must
-                        // still be consumed through its terminator.
-                        self.body = Some(Body::default());
-                        self.background_until = Some(read + WINDOW);
+                    if matches!(p.state, State::Body(_)) {
+                        self.background = false;
+                        p.timer.as_mut().reset((read + HOLD).into());
                     }
                     return None;
                 }
+                Step::Cursor => {
+                    self.partial = None;
+                    self.background = false;
+                    cursor.answered();
+                    return None;
+                }
+                Step::Colour(colour) => {
+                    self.partial = None;
+                    return Some(colour);
+                }
+                Step::Mismatch => self.release(),
             }
         }
 
-        // A mismatching key can itself start the next report.
+        // A mismatching key may itself start the next report.
         if let Ok(Event::Key(key)) = next
             && key.kind == KeyEventKind::Press
         {
-            let cursor = cursor.awaiting(read);
-            let prefix = match (key.code, key.modifiers) {
+            let background = self.background && !cursor.expired(read);
+            let cursor = cursor_owed;
+            let state = match (key.code, key.modifiers) {
                 (KeyCode::Esc, KeyModifiers::NONE) if background || cursor => {
-                    Some(Prefix::Escape { cursor, background })
+                    Some(State::Escape { cursor, background })
                 }
-                (KeyCode::Char(']'), KeyModifiers::ALT) if background => Some(Prefix::Osc("11;")),
+                (KeyCode::Char(']'), KeyModifiers::ALT) if background => Some(State::Osc("11;")),
                 _ => None,
             };
-            if let Some(prefix) = prefix {
+            if let Some(state) = state {
                 self.partial = Some(Partial {
-                    held: vec![Event::Key(key)],
+                    keys: vec![key],
                     timer: Box::pin(tokio::time::sleep_until((read + HOLD).into())),
-                    prefix,
+                    state,
                 });
                 return None;
             }
         }
         self.replay.push_back(next);
         None
+    }
+}
+
+impl Cursor {
+    /// The Unix cursor filter queues earlier keys in order, including both
+    /// halves of a split OSC. Their arrival times are unknown. Process the
+    /// entire batch at one instant, without charging the cursor wait to HOLD.
+    pub(super) fn drain(
+        &self,
+        answered: bool,
+        mut read: impl FnMut() -> io::Result<Option<Event>>,
+    ) {
+        let mut startup = self.startup.lock().unwrap();
+        let Some(reports) = startup.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        while let Some(next) = read().transpose() {
+            // Without a new byte a timeout must not extend the old hold.
+            if matches!(next, Ok(Event::Key(_)))
+                && let Some(p) = &mut reports.partial
+            {
+                p.timer.as_mut().reset((now + HOLD).into());
+            }
+            let failed = next.is_err();
+            reports.push(self, now, next);
+            if failed {
+                break;
+            }
+        }
+        if answered {
+            reports.background = false;
+            match reports.partial.as_mut().map(|p| &mut p.state) {
+                Some(State::Escape {
+                    cursor: true,
+                    background,
+                }) => *background = false,
+                Some(State::Cursor { .. }) => {}
+                _ => reports.release(),
+            }
+        }
     }
 }
