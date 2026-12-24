@@ -592,6 +592,30 @@ async fn a_landing_question_not_yet_drawn_takes_no_answer() {
     c.quit().await;
 }
 
+#[tokio::test]
+async fn a_blank_frame_disarms_a_drawn_landing_and_its_revert_question() {
+    for (answer, prompt) in [('y', "revert L1?"), ('a', "[a]pply")] {
+        let e = env();
+        let mut c = chat_with_held_row(&e);
+        c.draw().unwrap();
+        c.on_event(key(KeyCode::Tab));
+        if answer == 'y' {
+            c.on_event(key(KeyCode::Char('r')));
+        }
+        c.draw().unwrap();
+        assert!(c.live_region().contains(prompt));
+        c.term.backend_mut().resize(80, 1);
+        c.draw().unwrap();
+        c.on_event(key(KeyCode::Char(answer)));
+        assert_eq!(c.app.landings.take_request(), None, "{answer}");
+        c.term.backend_mut().resize(80, 24);
+        c.draw().unwrap();
+        c.on_event(key(KeyCode::Char(answer)));
+        assert!(c.app.landings.take_request().is_some(), "{answer}");
+        c.quit().await;
+    }
+}
+
 // An approval prompt takes the place of the question, which has to be asked for again: a
 // late or doubled answer to the prompt must not revert anything.
 #[tokio::test]
@@ -746,6 +770,7 @@ async fn an_approval_prompt_clears_landing_focus() {
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(rx.await.unwrap().answer, fusor_agent::Answer::Yes);
+    c.draw().unwrap();
     c.type_str("a");
     assert_eq!(c.app.editor.take(), "a");
     assert_eq!(c.app.landings.take_request(), None);
@@ -843,6 +868,7 @@ async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
     assert!(c.app.landings.take_request().is_none());
 
     // Neither: Tab puts the row in front, and Shift+Tab still switches the mode.
+    c.draw().unwrap();
     c.on_event(key(KeyCode::Tab));
     assert!(in_front(&c));
     let mode = c.app.status.mode;

@@ -2753,7 +2753,12 @@ fn a_wrapped_sidekick_heading_leaves_the_command_in_view() {
         (7, "shown in full above"),
     ] {
         let s = layout(30, height)(&a);
-        for part in ["The sidekick on t1", "touch marker", detail, "▌ y "] {
+        for part in [
+            "The sidekick on t1",
+            "touch marker",
+            detail,
+            "▌ y yes, once",
+        ] {
             assert!(has(&s, part), "{part} missing in {s:?}");
         }
     }

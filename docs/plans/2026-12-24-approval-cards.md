@@ -134,7 +134,11 @@ dependency only if needed.
    Use the same name in Why and named coverage, except for the exact
    saved commands in ruling 8. Keep subcommands
    such as `git lfs push` and skip global options so `git -C . push`
-   reads as `git push`. If the policy identifies a Git push but a wrapper
+   reads as `git push`. Skip known `git subtree` options and their values.
+   Use the next word only if it is `add`, `merge`, `split`, `pull` or
+   `push`. Show `git subtree push` for `git subtree -P src push` and
+   just `git subtree` for `git subtree -qP crates push`.
+   If the policy identifies a Git push but a wrapper
    or executable path hides the Git command in the short name, use
    `git push`.
    Build the explanation and the range of its name together. Keep
@@ -146,10 +150,10 @@ dependency only if needed.
    `Enter sends it · Esc goes back`. For a sidekick, `a` opens
    `Stop asking about this command`, then `❯ in t1 only` and
    `everywhere in this session`, a blank row and
-   `Tab switches · Enter says yes · Esc goes back`. After Tab, discard keys
-   read before the redraw, even if delivered later. Keep them out of the
-   draft. When only the session can benefit, say so in both answers and
-   show only `❯ everywhere in this session`. Enter or a second `a` can
+   `Tab switches · Enter says yes · Esc goes back`. When Tab switches
+   scopes, discard keys and pastes read before the redraw, even if
+   delivered later. When only the session can benefit, say so in both
+   answers and show only `❯ everywhere in this session`. Enter or a second `a` can
    confirm a scope only after the whole selected label has appeared in
    the live card. This includes the first task selection and any resize.
    While the label is clipped, show only Esc to go back and, if there
@@ -159,15 +163,29 @@ dependency only if needed.
    character and the cursor. Follow the editor's
    character position even within `ｶﾞ`.
 
-   Timestamp each key as its read returns. Events drained during a
+   Only plain or Shift-modified keys can answer a card, confirm a scope
+   or send a reason. Ctrl+C keeps its usual effect throughout.
+
+   Timestamp each key and paste as its read returns. Events drained during a
    cursor query keep the drain's timestamp. During a viewport rebuild, use
    the cursor drain from Part A to deliver queued input in order as
    typing before the frame finished. A newly visible card with no typing
-   takes an answer immediately. After the last answer, ignore Enter read
-   before the next frame so it cannot send a hidden draft. When a card
-   is withdrawn, discard queued keys read from its first frame until
-   the frame that replaces it. Preserve typing read before the card
-   appeared.
+   takes an answer immediately. Preserve typing and pastes read before
+   the first card. While the answer choices wait for a pause, letters,
+   Backspace and pastes keep editing the draft unless a picker or warning
+   covers it. Enter cannot submit it. This lets the person finish a
+   sentence even if another question takes the first one's place.
+   A paste on a settled question also goes to the draft and leaves the
+   answer keys active.
+
+   When a card is withdrawn or answered, discard keys and pastes read
+   from its first frame through the wait for the next drawable frame.
+   This includes input from its reason field and scope picker. It cannot
+   edit or send the draft or act on a dialog, menu, warning or popup
+   underneath. Keep the interval even if the next queued card disappears
+   before its first draw. Discarded input restarts the replacement
+   question's pause whether or not it has been drawn. A reason field
+   accepts typing and pastes as soon as it returns after a resize.
 
    Join only equal tool, input, folder, reason and details. When a caller
    joins or leaves, keep an open comment and its editing keys. On Esc
@@ -207,7 +225,10 @@ dependency only if needed.
    first draw, after any cursor wait. Omit counts for an unavailable
    preview. Say “in your folder” only when the changed entry is inside
    it. For deletion resolve the parent directory because deleting a
-   symlink removes the link itself. In doubt use the policy's sentence.
+   symlink removes the link itself. In the approval preview show the
+   link and its destination without the target's lines or counts. Use
+   the link's location for task deletions too. In doubt use the policy's
+   sentence.
 7. **Project commands.** Why says `This command comes from this project, and it is new or changed. Its output becomes part of the skill.`
    From gives the file. As gives the command as written only if it differs
    from what runs. Project approval covers the written command until

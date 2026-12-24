@@ -1341,6 +1341,7 @@ mod choice {
                     assert!(!c.live_region().contains(CONFIRM_ROW));
                     press(&mut c, Y);
                     assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+                    c.draw().unwrap();
                 }
                 "paste" => {
                     c.app.on_paste("text");

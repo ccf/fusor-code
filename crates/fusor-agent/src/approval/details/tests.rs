@@ -449,6 +449,44 @@ fn deletion_checks_the_directory_holding_the_entry() {
 }
 
 #[test]
+fn deleting_a_symlink_in_work_leaves_its_outside_target_alone() {
+    let (_dir, mut p) = policy();
+    p.worker = Some(fusor_policy::WorkerLimits {
+        task_dir: p.home.clone(),
+        never_write: vec![],
+        toolchain_dirs: vec![],
+    });
+    p.project_root = p.home.join("work");
+    std::fs::create_dir(&p.project_root).unwrap();
+    let target = p.home.join("real.txt");
+    std::fs::write(&target, "keep").unwrap();
+    std::os::unix::fs::symlink(&target, p.project_root.join("alias")).unwrap();
+    // The patch tool presents a deletion to policy as an Edit.
+    let call = ToolCall {
+        tool: "Edit",
+        input: &json!({"file_path":"alias"}),
+        cwd: &p.project_root,
+    };
+    let Decision::Ask { reason, .. } = evaluate(&p, &call) else {
+        panic!("expected a question about the outside target");
+    };
+    assert!(reason.ends_with("outside the task's work directory"));
+    assert_eq!(
+        ApprovalDetails::for_call(&p, &call, &reason).cause,
+        ApprovalCause::Outside
+    );
+    let deletion = ToolCall {
+        tool: "apply_patch",
+        input: &json!({"type":"delete_file","path":"alias"}),
+        ..call
+    };
+    assert_eq!(
+        ApprovalDetails::for_call(&p, &deletion, &reason).cause,
+        ApprovalCause::Edit
+    );
+}
+
+#[test]
 fn only_a_plain_push_says_it_sends_commits() {
     let (_dir, p) = policy();
     for line in [
@@ -580,6 +618,29 @@ fn git_names_agree_between_why_and_coverage() {
         ("git -C . push origin main", "git push"),
         (
             "git subtree push --prefix a origin main",
+            "git subtree push",
+        ),
+        ("git subtree -P src push origin main", "git subtree push"),
+        (
+            "git subtree -P push -qb split push origin main",
+            "git subtree",
+        ),
+        ("git subtree -qP crates push origin main", "git subtree"),
+        ("git subtree --pre crates push origin main", "git subtree"),
+        (
+            "git subtree -q --debug --no-squash -P split push origin main",
+            "git subtree push",
+        ),
+        (
+            "git subtree --prefix src --annotate tag -b b --onto base push origin main",
+            "git subtree push",
+        ),
+        (
+            "git subtree -Psrc --branch b --rejoin -m msg push origin main",
+            "git subtree push",
+        ),
+        (
+            "git subtree --prefix=src --rejoin --message msg -S push origin main",
             "git subtree push",
         ),
         ("git send-pack origin main", "git send-pack"),

@@ -1496,6 +1496,7 @@ async fn file_popup_takes_tab_after_approval_and_before_a_held_landing() {
     assert!(matches!(c.app.prompt, app::PromptInput::Comment(_)));
     c.on_event(key(KeyCode::Enter));
     assert_eq!(c.app.editor.text(), "@");
+    c.draw().unwrap();
     c.on_event(key(KeyCode::Tab));
     assert_eq!(c.app.editor.text(), "@demo.rs");
     c.on_event(key(KeyCode::Tab));

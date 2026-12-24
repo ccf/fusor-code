@@ -716,6 +716,7 @@ mod tests {
         assert!(c.live_region().contains("above"));
         c.app.pause();
         c.on_event(Event::Key(KeyCode::Tab.into()));
+        c.draw().unwrap();
         c.on_event(Event::Paste(secret.clone()));
         c.on_event(Event::Key(KeyCode::Enter.into()));
         c.draw().unwrap();
@@ -734,6 +735,7 @@ mod tests {
         assert_eq!(history.matches("MY_SECRET_TOKEN").count(), 1, "{history}");
         assert!(!history.contains(&secret));
         c.on_event(Event::Key(KeyCode::Esc.into()));
+        c.draw().unwrap();
         c.on_event(Event::Key(KeyCode::Esc.into()));
         c.quit().await;
     }

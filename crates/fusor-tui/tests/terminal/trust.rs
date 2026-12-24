@@ -464,6 +464,7 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
         ],
         FOOTER,
     );
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     rig.send("\r");
     rig.see(READY);
     rig.send("write it\r");

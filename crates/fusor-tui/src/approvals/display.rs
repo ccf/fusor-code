@@ -96,13 +96,17 @@ fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> 
         why.push_span(" Yes approves the project command until that file changes. ");
     }
     if let Some(file) = preview {
-        if details.cause == ApprovalCause::Edit {
-            policy = match file.verb {
-                "create" => "It creates a file in your folder.".into(),
-                "delete" => "It deletes a file in your folder.".into(),
-                _ => policy,
-            };
-        }
+        policy = match (&details.cause, file.verb) {
+            (ApprovalCause::Edit, "create") => "It creates a file in your folder.".into(),
+            (ApprovalCause::Edit, "delete") => "It deletes a file in your folder.".into(),
+            (ApprovalCause::Edit, "delete the symlink") => {
+                "It deletes a symlink in your folder.".into()
+            }
+            (ApprovalCause::Outside, "delete the symlink") => {
+                "It deletes a symlink outside your folder.".into()
+            }
+            _ => policy,
+        };
         if !policy.ends_with(['.', '?', '!']) {
             policy.push('.');
         }
@@ -369,6 +373,7 @@ impl App {
             let action = match file.verb {
                 "create" => "Yes, create this file",
                 "delete" => "Yes, delete this file",
+                "delete the symlink" => "Yes, delete this symlink",
                 _ => "Yes, make this change",
             };
             choice("y", action, "yes")

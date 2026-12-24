@@ -1312,8 +1312,10 @@ impl<B: Backend + Clone> Chat<B> {
         let result = self.draw_frame();
         if result.is_ok() {
             let area = self.term.get_frame().area();
-            if !self.app.approvals.is_empty() && !render::can_draw(area) {
+            if !render::can_draw(area) {
+                // A blank frame clears the landing but doesn't reveal the draft.
                 self.app.approvals.hidden();
+                self.app.landings.drawn();
             } else {
                 self.app.frame_drawn();
             }

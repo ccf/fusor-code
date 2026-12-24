@@ -366,13 +366,12 @@ impl App {
             return;
         }
         let now = Instant::now();
-        if key.code == KeyCode::Enter && self.approval_enter_blocked(read) {
-            return;
-        }
         // Read before this key counts as one.
         let quiet = !self.answers_wait(now);
         self.last_key = Some(now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let withdrawn =
+            !(ctrl && key.code == KeyCode::Char('c')) && self.withdrawn_input(read, now);
         // Any other key ends the wait: the same key after it is meant.
         if let Some((at, code, c)) = self.closed_by.take()
             && (code, c) == (key.code, ctrl)
@@ -382,6 +381,11 @@ impl App {
             self.plan_prompt.leave_front();
             return;
         }
+        let chord = std::mem::take(&mut self.chord);
+        let armed = std::mem::take(&mut self.quit_armed);
+        if withdrawn || (key.code == KeyCode::Enter && self.approval_enter_blocked(read)) {
+            return;
+        }
         if ctrl
             || self.quit_dialog.is_some()
             || self.approvals.current().is_some()
@@ -389,8 +393,6 @@ impl App {
         {
             self.plan_prompt.leave_front();
         }
-        let chord = std::mem::take(&mut self.chord);
-        let armed = std::mem::take(&mut self.quit_armed);
         // After Park, a second Ctrl+C cancels the tasks instead, and stops the lead's turn so
         // the session ends now (Ruling T13).
         if ctrl && key.code == KeyCode::Char('c') && crate::quit::cancel_instead(self) {
@@ -410,7 +412,6 @@ impl App {
             self.interrupt();
             return;
         }
-        let withdrawn = self.approvals.withdrawn_key(read);
         if self.guarded(read) && self.approvals.current().is_some() {
             // Keys read while switching scopes never belong to the hidden draft.
             if matches!(self.prompt, PromptInput::Lasting { .. }) {
@@ -418,7 +419,7 @@ impl App {
             }
             // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
-            if self.overlay_open() || withdrawn {
+            if self.overlay_open() {
                 return;
             }
             self.files.close();
@@ -435,9 +436,6 @@ impl App {
         }
         if self.overlay_open() {
             models::on_key(self, key, quiet);
-            return;
-        }
-        if withdrawn {
             return;
         }
         // The command or file popup comes before a held landing.
@@ -726,6 +724,16 @@ impl App {
         self.approvals.too_early(read) || self.pausing(read)
     }
 
+    // A late key or paste restarts the next question's pause, but must
+    // leave a restored reason field or scope ready for its own input.
+    fn withdrawn_input(&mut self, read: Instant, now: Instant) -> bool {
+        let withdrawn = self.approvals.withdrawn_key(read);
+        if withdrawn && !self.approvals.is_empty() && self.prompt == PromptInput::Choosing {
+            self.guard = Some(now);
+        }
+        withdrawn
+    }
+
     pub(crate) fn pausing(&self, now: Instant) -> bool {
         self.guard
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE)
@@ -790,9 +798,10 @@ impl App {
 
     /// The first No is final. Tab starts a refusal with an optional reason.
     fn prompt_key(&mut self, key: KeyEvent, ctrl: bool, read: Instant) {
+        let plain = KeyModifiers::SHIFT.contains(key.modifiers);
         if let PromptInput::Comment(editor) = &mut self.prompt {
             match key.code {
-                KeyCode::Enter => {
+                KeyCode::Enter if plain => {
                     let comment = editor.text().trim().to_owned();
                     if let Some(scanner) = &self.scanner
                         && let Err(e) = check_input(scanner, &comment)
@@ -817,9 +826,12 @@ impl App {
             }
             return;
         }
+        if !plain {
+            return;
+        }
         if let PromptInput::Lasting { session } = self.prompt {
             let switch = !self.approvals.session_only();
-            let confirm = !ctrl && self.scope_from.is_some_and(|from| read >= from);
+            let confirm = self.scope_from.is_some_and(|from| read >= from);
             match key.code {
                 KeyCode::Enter if confirm => self.grant(session),
                 KeyCode::Char('a' | 'A') if confirm && switch => self.grant(session),
@@ -831,9 +843,6 @@ impl App {
                 KeyCode::Esc => self.prompt = PromptInput::Choosing,
                 _ => {}
             }
-            return;
-        }
-        if ctrl {
             return;
         }
         match key.code {
@@ -936,15 +945,23 @@ impl App {
     }
 
     pub(crate) fn on_paste_at(&mut self, text: &str, read: Instant) {
-        self.plan_prompt.leave_front();
-        self.landings.clear_focus();
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
         let now = Instant::now();
         self.last_key = Some(now);
-        if self.guarded(read) {
-            self.guard = Some(now);
+        // Input arrives in read order, so an open reason still belongs to the
+        // question the paste was read on, even across a blank frame.
+        let commenting = matches!(self.prompt, PromptInput::Comment(_));
+        if !commenting {
+            if self.withdrawn_input(read, now) {
+                return;
+            }
+            if self.guarded(read) {
+                self.guard = Some(now);
+            }
         }
-        if self.overlay_open() && !matches!(self.prompt, PromptInput::Comment(_)) {
+        self.plan_prompt.leave_front();
+        self.landings.clear_focus();
+        if self.overlay_open() && !commenting {
             return;
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");

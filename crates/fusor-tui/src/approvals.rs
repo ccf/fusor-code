@@ -56,7 +56,7 @@ pub enum QueueChange {
 #[derive(Default)]
 pub struct ApprovalQueue {
     items: VecDeque<Pending>,
-    /// Time on screen of withdrawn cards and choices, until the reader catches up.
+    /// Time on screen of withdrawn or answered cards and choices, until the reader catches up.
     withdrawn: VecDeque<(Instant, Option<Instant>)>,
     /// The last rendering cut off part of the selected scope.
     pub scope_clipped: std::cell::Cell<bool>,
@@ -157,6 +157,7 @@ impl ApprovalQueue {
     /// the prompt off the queue: askers joined on one command may need different scopes.
     /// Returns the request answered.
     pub fn answer_each(&mut self, answer: impl Fn(&Asker) -> Answer) -> Option<ApprovalRequest> {
+        self.hidden();
         let p = self.items.pop_front()?;
         let mut first = None;
         for w in p.waiters {

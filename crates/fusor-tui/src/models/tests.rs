@@ -272,6 +272,33 @@ async fn another_key_after_the_picker_closes_ends_the_wait_for_a_repeat() {
 }
 
 #[tokio::test]
+async fn a_key_before_draw_or_on_a_withdrawn_card_ends_the_ctrl_c_repeat_wait() {
+    for withdrawn in [false, true] {
+        let e = env();
+        let mut c = working(&e).await;
+        c.send("/model");
+        c.on_event(ctrl('c'));
+        assert!(c.app.picker.is_none() && !c.app.interrupting);
+        let mut answer = ask(&mut c.app);
+        if withdrawn {
+            c.draw().unwrap();
+            answer.close();
+            assert!(c.app.withdraw());
+        }
+        c.type_str("x");
+        assert_eq!(c.app.editor.text(), if withdrawn { "" } else { "x" });
+        c.on_event(ctrl('c'));
+        assert!(c.app.interrupting);
+        drop(answer);
+        c.app.withdraw();
+        c.draw().unwrap();
+        c.on_event(ctrl('u'));
+        c.idle().await;
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn the_picker_closes_when_the_run_ends() {
     let e = env();
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
@@ -362,8 +389,36 @@ async fn a_paste_under_the_picker_is_dropped() {
     c.on_event(Event::Paste("a\ncomment".into()));
     assert!(matches!(&c.app.prompt, PromptInput::Comment(ed) if ed.text() == "a comment"));
     c.on_event(key(KeyCode::Enter));
+    c.draw().unwrap();
     c.on_event(key(KeyCode::Esc));
     assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_drawn_comment_over_the_picker_accepts_a_paste_and_esc_returns_to_the_question() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.send("/model");
+    let mut answer = ask(&mut c.app);
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    c.on_event(Event::Paste("a\ncomment".into()));
+    assert!(matches!(&c.app.prompt, PromptInput::Comment(ed) if ed.text() == "a comment"));
+    c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
+    assert_eq!(c.app.prompt, PromptInput::Choosing);
+    assert!(answer.try_recv().is_err());
+    c.on_event(key(KeyCode::Esc));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        Answer::No { comment: None }
+    );
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Esc));
+    assert!(c.app.picker.is_none() && c.app.editor.is_empty());
     c.quit().await;
 }
 
@@ -2365,6 +2420,40 @@ async fn an_answer_to_a_prompt_over_the_warning_does_not_answer_the_warning() {
     press(&mut c, KeyCode::Enter);
     assert!(c.app.warning.is_none() && sonnet_waits(&c));
     c.quit().await;
+}
+
+#[tokio::test]
+async fn escape_read_on_a_withdrawn_card_cannot_close_the_menu_or_warning() {
+    let e = env();
+    for warning in [false, true] {
+        let mut c = if warning {
+            let mut c = long_chat(&e).await;
+            c.send(CHANGE);
+            assert!(c.app.warning.is_some());
+            c
+        } else {
+            let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
+            launch.roles = Arc::new(crate::tests::TestRoles {
+                saves: vec!["~/.fusor/settings.json", ".fusor/settings.json"],
+                ..Default::default()
+            });
+            let mut c = chat(launch);
+            c.send("/model save");
+            assert!(c.app.menu.is_some());
+            c
+        };
+        let gone = ask(&mut c.app);
+        c.draw().unwrap();
+        let read = std::time::Instant::now();
+        drop(gone);
+        assert!(c.app.withdraw());
+        c.draw().unwrap();
+        c.on_event_at(key(KeyCode::Esc), read);
+        assert!(c.app.overlay_rows().is_some());
+        c.on_event_at(ctrl('c'), read);
+        assert!(c.app.overlay_rows().is_none());
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

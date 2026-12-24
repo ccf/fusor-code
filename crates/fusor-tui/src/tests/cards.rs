@@ -20,6 +20,496 @@ fn command(text: &str) -> ApprovalRequest {
     }
 }
 
+fn deliver(a: &mut App, input: Event, read: Instant) {
+    match input {
+        Event::Key(key) => a.on_key_at(key, read),
+        Event::Paste(text) => a.on_paste_at(&text, read),
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_letter_of_a_reason_restarts_the_next_cards_pause() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let (tx, gone) = oneshot::channel();
+    c.on_request(command("make"), tx);
+    let (tx, mut next) = oneshot::channel();
+    c.on_request(command("make lint"), tx);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    c.on_event(Event::Resize(80, 30));
+    drop(gone);
+    assert!(c.app.withdraw());
+    // The reader got the first letter of “maybe” just before the delayed draw.
+    c.app.age(Duration::from_millis(950));
+    let read = Instant::now();
+    c.draw().unwrap();
+    assert!(c.app.approvals.offers_grant());
+    c.on_event_at(key(KeyCode::Char('m')), read);
+    assert!(c.app.editor.is_empty());
+    c.app.age(Duration::from_millis(100));
+    c.type_str("a");
+    assert!(next.try_recv().is_err());
+    c.app.pause();
+    c.type_str("n");
+    assert!(next.try_recv().is_ok());
+    c.draw().unwrap();
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[test]
+fn replacing_a_card_does_not_cut_off_a_sentence() {
+    for drawn in [false, true] {
+        let (mut a, _rx) = app(&env());
+        type_into(&mut a, "add ");
+        let (tx, gone) = oneshot::channel();
+        a.on_request(command("make"), tx);
+        let (tx, mut next) = oneshot::channel();
+        a.on_request(command("make lint"), tx);
+        if drawn {
+            a.frame_drawn();
+        }
+        drop(gone);
+        assert!(a.withdraw());
+        a.frame_drawn();
+        type_into(&mut a, "a");
+        a.on_paste(" word");
+        assert_eq!(a.editor.text(), "add a word");
+        assert!(next.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_slash_command_read_before_a_card_reaches_the_draft_in_full() {
+    let (mut a, _rx) = app(&env());
+    let read = Instant::now();
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    for ch in "/help".chars() {
+        a.on_key_at(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), read);
+    }
+    assert_eq!(a.editor.text(), "/help");
+    assert!(answer.try_recv().is_err());
+}
+
+#[test]
+fn a_card_after_ctrl_j_keeps_the_second_line_in_the_draft() {
+    let (mut a, _rx) = app(&env());
+    type_into(&mut a, "first");
+    press(&mut a, ctrl('j'));
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    a.frame_drawn();
+    type_into(&mut a, "second");
+    assert_eq!(a.editor.text(), "first\nsecond");
+    assert!(answer.try_recv().is_err());
+}
+
+#[test]
+fn draft_typing_restarts_the_pause_and_survives_a_late_withdrawal() {
+    let (mut a, mut user) = app(&env());
+    type_into(&mut a, "add ");
+    let (tx, mut gone) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    a.frame_drawn();
+    for input in [
+        key(KeyCode::Char('n')),
+        key(KeyCode::Backspace),
+        Event::Paste("a".into()),
+        key(KeyCode::Char('y')),
+    ] {
+        a.age(crate::approvals::PAUSE * 2 / 3);
+        deliver(&mut a, input, Instant::now());
+        assert!(a.pausing(Instant::now()) && gone.try_recv().is_err());
+    }
+    assert_eq!(a.editor.text(), "add ay");
+    let read = Instant::now();
+    assert!(a.lift_guard(read + crate::approvals::PAUSE * 2));
+    drop(gone);
+    assert!(a.withdraw());
+    a.frame_drawn();
+    for input in [
+        key(KeyCode::Backspace),
+        key(KeyCode::Char('n')),
+        Event::Paste(" item".into()),
+        key(KeyCode::Enter),
+    ] {
+        deliver(&mut a, input, read);
+    }
+    assert_eq!(a.editor.text(), "add ay");
+    assert!(user.try_recv().is_err());
+    press(&mut a, key(KeyCode::Backspace));
+    type_into(&mut a, "n");
+    a.on_paste(" item");
+    assert_eq!(a.editor.text(), "add an item");
+}
+
+#[test]
+fn enter_before_a_card_cannot_send_the_draft_or_arm_the_card() {
+    let (mut a, mut user) = app(&env());
+    a.editor.set("draft");
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(a.editor.text(), "draft");
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Char('y')));
+    assert_eq!(a.editor.text(), "drafty");
+    assert!(answer.try_recv().is_err() && user.try_recv().is_err());
+
+    // Nor can a queued Enter extend typing on a withdrawn card.
+    let (mut a, mut user) = app(&env());
+    type_into(&mut a, "draft");
+    let (tx, gone) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    a.frame_drawn();
+    let read = Instant::now();
+    drop(gone);
+    assert!(a.withdraw());
+    let step = crate::approvals::PAUSE * 2 / 3;
+    deliver(&mut a, key(KeyCode::Enter), read + step);
+    deliver(&mut a, key(KeyCode::Char('y')), read + step * 2);
+    assert_eq!(a.editor.text(), "draft");
+    assert!(user.try_recv().is_err());
+}
+
+#[test]
+fn a_new_card_after_an_answer_discards_input_read_on_the_previous_one() {
+    let (mut a, _rx) = app(&env());
+    a.editor.set("draft");
+    let (tx, mut first) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Char('n')));
+    assert!(first.try_recv().is_ok());
+    let read = Instant::now();
+    assert_eq!(a.editor.text(), "draft");
+    a.frame_drawn();
+    let (tx, mut next) = oneshot::channel();
+    a.on_request(command("make lint"), tx);
+    a.frame_drawn();
+    deliver(&mut a, key(KeyCode::Backspace), read);
+    a.on_paste_at("late", read);
+    assert_eq!(a.editor.text(), "draft");
+    press(&mut a, key(KeyCode::Backspace));
+    a.on_paste("late");
+    assert_eq!(a.editor.text(), "draflate");
+    assert!(next.try_recv().is_err());
+}
+
+#[test]
+fn input_read_on_a_withdrawn_card_never_edits_the_draft_or_closes_a_popup() {
+    for file in [true, false] {
+        let (mut a, _rx) = app(&env());
+        let draft = if file { "@" } else { "/mod" };
+        type_into(&mut a, draft);
+        if file {
+            a.files.paths.push("main.rs".into());
+        }
+        let (tx, gone) = oneshot::channel();
+        a.on_request(command("make"), tx);
+        a.frame_drawn();
+        let read = Instant::now();
+        drop(gone);
+        assert!(a.withdraw());
+        deliver(&mut a, key(KeyCode::Backspace), read);
+        a.on_paste_at("hidden", read);
+        a.frame_drawn();
+        a.pause();
+        deliver(&mut a, key(KeyCode::Tab), read);
+        deliver(&mut a, key(KeyCode::Char('a')), read);
+        a.on_paste_at("still hidden", read);
+        assert_eq!(a.editor.text(), draft);
+        assert!(a.files.open() || !a.popup().is_empty());
+    }
+}
+
+#[test]
+fn a_withdrawn_reason_cannot_cancel_the_tasks_under_it() {
+    let (mut a, mut user) = app(&env());
+    a.delegating = true;
+    a.on_tasks(
+        (1..=2)
+            .map(|i| crate::panel::tests::row(i, fusor_protocol::task::TaskState::Running))
+            .collect(),
+        vec![],
+    );
+    crate::quit::request(&mut a, crate::quit::After::Quit);
+    a.frame_drawn();
+    let (tx, gone) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Tab));
+    a.frame_drawn();
+    let read = Instant::now();
+    drop(gone);
+    assert!(a.withdraw());
+    a.frame_drawn();
+    a.on_key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), read);
+    assert!(a.quit_dialog.is_some() && !a.quitting && user.try_recv().is_err());
+    press(&mut a, key(KeyCode::Char('c')));
+    assert_eq!(a.end_choice, Some(fusor_supervisor::RunEnd::Interrupted));
+}
+
+#[test]
+fn discarded_input_restarts_the_replacement_cards_pause_even_before_draw() {
+    for answered in [true, false] {
+        for drawn in [false, true] {
+            for input in [
+                key(KeyCode::Enter),
+                key(KeyCode::Char('y')),
+                Event::Paste("a".into()),
+            ] {
+                let (mut a, mut user) = app(&env());
+                let (tx, mut first) = oneshot::channel();
+                a.on_request(command("make"), tx);
+                a.frame_drawn();
+                if answered {
+                    press(&mut a, key(KeyCode::Char('n')));
+                    assert!(first.try_recv().is_ok());
+                } else {
+                    drop(first);
+                    assert!(a.withdraw());
+                }
+                let read = Instant::now();
+                let (tx, mut next) = oneshot::channel();
+                a.on_request(command("make lint"), tx);
+                if drawn {
+                    a.frame_drawn();
+                }
+                a.pause();
+                deliver(&mut a, input, read);
+                assert!(a.pausing(Instant::now()));
+                assert!(a.editor.is_empty() && user.try_recv().is_err());
+                a.frame_drawn();
+                press(&mut a, key(KeyCode::Char('a')));
+                assert!(next.try_recv().is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_answer_owns_input_until_the_next_frame_even_if_the_next_card_vanishes() {
+    for (queued, reply, next) in [
+        (false, 'n', KeyCode::Backspace),
+        (true, 'y', KeyCode::Enter),
+    ] {
+        let (mut a, mut user) = app(&env());
+        a.editor.set("abc");
+        let (tx, mut answer) = oneshot::channel();
+        a.on_request(command("make"), tx);
+        let (tx, gone) = oneshot::channel();
+        if queued {
+            a.on_request(command("make lint"), tx);
+        }
+        a.frame_drawn();
+        press(&mut a, key(KeyCode::Char(reply)));
+        assert!(answer.try_recv().is_ok());
+        drop(gone);
+        assert_eq!(a.withdraw(), queued);
+        let read = Instant::now();
+        deliver(&mut a, key(next), read);
+        assert_eq!(a.editor.text(), "abc");
+        a.frame_drawn();
+        a.on_key_at(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), read);
+        a.on_paste_at("late", read);
+        assert_eq!(a.editor.text(), "abc");
+        assert!(user.try_recv().is_err());
+        a.on_paste("d");
+        assert_eq!(a.editor.text(), "abcd");
+    }
+}
+
+#[test]
+fn a_paste_read_on_a_withdrawn_card_leaves_the_plan_prompt_in_front() {
+    let (mut a, _rx) = app(&env());
+    let (tx, gone) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    a.frame_drawn();
+    let read = Instant::now();
+    drop(gone);
+    assert!(a.withdraw());
+    a.on_plan_stops(fusor_supervisor::PlanStops {
+        seq: 1,
+        stops: vec![(TaskId(1), fusor_protocol::journal::PlanCause::PlanLimit)],
+        ..Default::default()
+    });
+    a.plan_prompt.come_front();
+    a.frame_drawn();
+    assert!(a.plan_prompt.in_front());
+    a.on_paste_at("late", read);
+    assert!(a.plan_prompt.in_front() && a.editor.is_empty());
+}
+
+#[test]
+fn only_a_paste_read_before_the_withdrawn_card_reaches_the_draft() {
+    for code in [None, Some(KeyCode::Tab), Some(KeyCode::Char('a'))] {
+        let (mut a, _rx) = app(&env());
+        let (tx, gone) = oneshot::channel();
+        let mut req = command("make");
+        req.asker = Asker::Runtime { task: TaskId(1) };
+        let before = Instant::now();
+        a.on_request(req, tx);
+        a.frame_drawn();
+        if let Some(code) = code {
+            press(&mut a, key(code));
+            a.frame_drawn();
+        }
+        let during = Instant::now();
+        drop(gone);
+        assert!(a.withdraw());
+        a.on_paste_at("abc", before);
+        a.on_paste_at("not yet", during);
+        a.frame_drawn();
+        a.on_paste_at("late", during);
+        assert_eq!(a.editor.text(), "abc");
+    }
+}
+
+#[tokio::test]
+async fn tab_after_answering_a_drawn_reason_waits_for_the_file_popup_to_return() {
+    let e = env();
+    fs::write(e.root.join("demo.rs"), "").unwrap();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.type_str("@");
+    c.pump_until(|c| c.live_region().contains("demo.rs")).await;
+    let (tx, mut answer) = oneshot::channel();
+    c.on_request(command("make"), tx);
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Enter));
+    assert!(answer.try_recv().is_ok());
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "@");
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "@demo.rs");
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_paste_read_in_a_reason_survives_a_blank_frame_before_delivery() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let (tx, mut answer) = oneshot::channel();
+    c.on_request(command("make"), tx);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    c.type_str("no ");
+    let read = Instant::now();
+    c.term.backend_mut().resize(80, 1);
+    c.draw().unwrap();
+    c.on_event_at(Event::Paste("thanks".into()), read);
+    c.term.backend_mut().resize(80, 24);
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No {
+            comment: Some("no thanks".into())
+        }
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_restored_reason_takes_typing_immediately_after_a_tiny_frame() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let (tx, mut answer) = oneshot::channel();
+    c.on_request(command("make"), tx);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    c.type_str("no");
+    c.term.backend_mut().resize(80, 1);
+    c.draw().unwrap();
+    let read = Instant::now();
+    c.term.backend_mut().resize(80, 24);
+    c.draw().unwrap();
+    c.on_event_at(key(KeyCode::Char('x')), read);
+    c.on_event_at(Event::Paste(" thanks".into()), read);
+    c.type_str(" because");
+    c.on_event(Event::Paste(" later".into()));
+    assert!(c.app.editor.is_empty());
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No {
+            comment: Some("no thanks because later".into())
+        }
+    );
+    // A blank frame cannot hand the keys back to the draft.
+    c.term.backend_mut().resize(80, 1);
+    c.draw().unwrap();
+    c.type_str("x");
+    assert!(c.app.editor.is_empty());
+    c.term.backend_mut().resize(80, 24);
+    c.draw().unwrap();
+    c.quit().await;
+}
+
+#[test]
+fn ctrl_c_still_interrupts_between_an_answer_and_the_redraw() {
+    let (mut a, _rx) = app(&env());
+    a.busy = true;
+    let (tx, _answer) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Char('n')));
+    press(&mut a, ctrl('c'));
+    assert!(a.interrupting);
+}
+
+#[test]
+fn only_unmodified_or_shifted_keys_answer_a_card_scope_or_reason() {
+    for (code, task) in [
+        (KeyCode::Char('y'), false),
+        (KeyCode::Char('a'), false),
+        (KeyCode::Char('n'), false),
+        (KeyCode::Char('a'), true),
+        (KeyCode::Tab, false),
+    ] {
+        let (mut a, _rx) = app(&env());
+        let (tx, mut answer) = oneshot::channel();
+        let mut req = command("make");
+        if task {
+            req.asker = Asker::Runtime { task: TaskId(1) };
+        }
+        a.on_request(req, tx);
+        a.frame_drawn();
+        let check = |a: &mut App, key| {
+            let prompt = a.prompt.clone();
+            for modifier in (KeyModifiers::all() - KeyModifiers::SHIFT).iter() {
+                a.on_key(KeyEvent::new(key, modifier));
+                a.on_key(KeyEvent::new(key, modifier | KeyModifiers::SHIFT));
+                assert_eq!(a.prompt, prompt);
+                assert!(!a.approvals.is_empty(), "{key:?} {modifier:?}");
+            }
+        };
+        check(&mut a, code);
+        a.on_key(KeyEvent::new(code, KeyModifiers::SHIFT));
+        if task || code == KeyCode::Tab {
+            a.frame_drawn();
+            if task {
+                check(&mut a, code);
+            }
+            check(&mut a, KeyCode::Enter);
+            a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        }
+        assert!(answer.try_recv().is_ok());
+    }
+}
+
 #[tokio::test]
 async fn keys_already_read_when_the_first_card_frame_finishes_cannot_answer() {
     let e = env();
@@ -339,15 +829,34 @@ async fn a_spare_cursor_reply_does_not_hide_a_key_during_a_rebuild() {
 
 #[test]
 fn a_queued_enter_still_cannot_send_the_draft_after_the_next_frame() {
+    check_queued_enter(|a| {
+        a.frame_drawn();
+        a.on_paste("unfinished draft");
+    });
+}
+
+#[test]
+fn a_queued_enter_cannot_send_a_draft_pasted_before_draw() {
+    check_queued_enter(|a| {
+        a.on_paste("unfinished draft");
+        a.frame_drawn();
+        a.pause();
+    });
+}
+
+fn check_queued_enter(setup: fn(&mut App)) {
     let (mut a, mut rx) = app(&env());
-    let (tx, _ans) = oneshot::channel();
+    let (tx, mut answer) = oneshot::channel();
     a.on_request(command("make"), tx);
-    a.frame_drawn();
-    a.on_paste("unfinished draft");
+    setup(&mut a);
     // The cursor drain timestamps the entire batch together. The frame
     // reaches the terminal between delivery of the two queued keys.
     let read = Instant::now();
     a.on_key_at(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), read);
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No { comment: None }
+    );
     a.frame_drawn();
     a.on_key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), read);
     assert_eq!(a.editor.text(), "unfinished draft");
@@ -386,4 +895,42 @@ fn a_preview_header_keeps_the_entire_wide_file_name() {
         lines.iter().all(|line| words::line_width(line) <= 10),
         "{lines:?}"
     );
+}
+
+#[test]
+fn deleting_a_symlink_previews_only_the_link_and_its_destination() {
+    let e = env();
+    for (path, cause, location) in [
+        ("alias.txt", ApprovalCause::Edit, "in"),
+        ("../alias.txt", ApprovalCause::Outside, "outside"),
+    ] {
+        let (mut a, _rx) = app(&e);
+        let target = "re\x1b\u{202e}al.txt";
+        fs::write(e.root.join(path).with_file_name(target), "first\nsecond\n").unwrap();
+        std::os::unix::fs::symlink(target, e.root.join(path)).unwrap();
+        let mut req = command("");
+        req.cwd = e.root.clone();
+        req.tool = "apply_patch".into();
+        req.input = json!({"type":"delete_file","path":path});
+        req.details.cause = cause;
+        let (tx, _answer) = oneshot::channel();
+        a.on_request(req, tx);
+        a.announce_prompt(80, false);
+        let rows = a.transcript.take_pending();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].text,
+            format!("  {path}  Delete symlink to re??al.txt")
+        );
+        let card = a.card().unwrap();
+        assert_eq!(
+            card.title,
+            format!("The lead wants to delete the symlink {path}")
+        );
+        assert_eq!(
+            card.facts[0].1.to_string(),
+            format!("It deletes a symlink {location} your folder. The change is above.")
+        );
+        assert_eq!(card.answers[0].text, "Yes, delete this symlink");
+    }
 }

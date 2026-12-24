@@ -38,17 +38,25 @@ Entries are written for people who use Fusor or script against it.
 
 - When Fusor asks permission, a card shows who is asking, why and what each
   answer covers. For an edit, the file name and line counts head the diff
-  when a preview is available. A lasting approval (`a`) can stop some
-  questions even when others remain. The card names the commands when
-  it can and warns when rules leave out wrappers, redirects or prefix
-  assignments. For a sidekick, choose the task or the whole session when
-  both can benefit. If a session approval stops the lead's question
+  when a preview is available. A request to delete a symlink shows the
+  link and where it points, without a diff of the target. A lasting
+  approval (`a`) can stop some questions even when others remain. The card
+  names the commands when it can, including `git subtree push` when
+  `-P src` comes before `push`. If the action is unclear, it says `git subtree`.
+  It warns when rules leave out wrappers, redirects or prefix assignments.
+  For a sidekick, choose the task or the whole session when both can
+  benefit. If a session approval stops the lead's question
   but the sidekick will still ask, the card says so. The hint shows
-  <kbd>Enter</kbd> only when the whole selection is visible. Keys
-  pressed while switching scopes or on a withdrawn card leave your
-  draft alone.
+  <kbd>Enter</kbd> only when the whole selection is visible.
 - **`n` now says no at once**, like <kbd>Esc</kbd>. To give a reason, press
-  <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>.
+  <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>. If a question
+  interrupts your typing, you can finish your sentence. Letters, Backspace
+  and pastes keep editing your draft until you pause. When you answer or
+  a question is withdrawn, queued keys and pastes from that card cannot
+  edit or send your draft or act on a menu or dialog behind it. Each
+  restarts the next question's one-second pause. You can keep typing your
+  reason as soon as it reappears after a resize. Only plain keys or keys
+  with Shift can answer, so Alt+A cannot grant permission.
 - `allowed-tools` in a skill now lets the tools it lists run without a question while
   the skill is in use, as in Claude Code. It used to limit the skill to those tools.
   Patterns such as `Bash(git *)` work, where Fusor used to skip the file. Tools it

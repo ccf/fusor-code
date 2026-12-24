@@ -140,16 +140,34 @@ pub struct Preview {
 pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
     let path = crate::approvals::subject(req);
     let file = req.cwd.join(&path);
-    let before = fusor_tools::file_before(&file);
     let meta = std::fs::symlink_metadata(&file);
-    let existing = meta.as_ref().is_ok_and(|m| m.is_file())
-        || meta.as_ref().is_ok_and(|m| m.is_symlink()) && file.is_file();
-    let missing = meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let link = meta.as_ref().is_ok_and(|m| m.is_symlink());
+    let missing = meta
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let mut header = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(crate::shown_safely(&path), ratatui::style::Modifier::BOLD),
+    ]);
     let verb = match (req.tool.as_str(), req.input["type"].as_str()) {
+        ("apply_patch", Some("delete_file")) if link => {
+            let target = file.read_link().map_or_else(
+                |_| "[unavailable target]".to_owned(),
+                |p| crate::shown_safely(&p.to_string_lossy()),
+            );
+            header.push_span(format!("  Delete symlink to {target}"));
+            return Preview {
+                verb: "delete the symlink",
+                available: true,
+                rows: vec![Row::styled(Kind::Prompt, header)],
+            };
+        }
         ("apply_patch", Some("delete_file")) => "delete",
         ("Write", _) | ("apply_patch", Some("create_file")) if missing => "create",
         _ => "change",
     };
+    let before = fusor_tools::file_before(&file);
+    let existing = meta.is_ok_and(|m| m.is_file()) || link && file.is_file();
     if let Some(row) = too_large(&req.tool, &req.input, before.as_deref(), existing) {
         return Preview {
             verb,
@@ -170,10 +188,6 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
     for line in &mut lines {
         line.text = crate::ask::shown_code(&line.text);
     }
-    let mut header = Line::from(vec![
-        Span::raw("  "),
-        Span::styled(crate::shown_safely(&path), ratatui::style::Modifier::BOLD),
-    ]);
     // An unreadable or oversized deletion has no original text. The empty
     // diff then tells us nothing about how many lines will be removed.
     if !lines.is_empty() {

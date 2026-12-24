@@ -262,18 +262,16 @@ fn file_cause(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> ApprovalCau
     if reason == format!("{} is a protected path", path.display()) {
         return ApprovalCause::Protected;
     }
-    if reason
-        == format!(
-            "{tool} changes {}, outside the task's work directory",
-            path.display()
-        )
-    {
+    // Match the whole message: text in a file name can look like a policy reason.
+    let changes = format!("{tool} changes {}", path.display());
+    let outside = reason == format!("{changes}, outside the task's work directory");
+    let deleting = call.tool == "apply_patch" && call.input["type"] == "delete_file";
+    if outside && !deleting {
         return ApprovalCause::Outside;
     }
-    // Match the whole message: text in a file name can look like a policy reason.
-    if reason == format!("{tool} changes {}", path.display()) {
+    if outside || reason == changes {
         // Deleting a link removes its directory entry, not its target.
-        let changed = if call.tool == "apply_patch" && call.input["type"] == "delete_file" {
+        let changed = if deleting {
             let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
                 return ApprovalCause::Fallback;
             };
@@ -295,7 +293,31 @@ fn file_cause(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> ApprovalCau
     ApprovalCause::Fallback
 }
 
+fn subtree_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-P" | "--prefix" | "--annotate" | "-b" | "--branch" | "--onto" | "-m" | "--message"
+    )
+}
+
+fn subtree_standalone_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-q" | "--quiet"
+            | "-d"
+            | "--debug"
+            | "--rejoin"
+            | "--ignore-joins"
+            | "--squash"
+            | "-S"
+            | "--gpg-sign"
+    ) || flag.starts_with("--no-")
+        || (flag.starts_with("--") && flag.contains('='))
+        || (flag.starts_with("-P") && flag.len() > 2)
+}
+
 fn short_name(c: &SimpleCommand) -> String {
+    const SUBTREE_VERBS: [&str; 5] = ["add", "merge", "split", "pull", "push"];
     match &c.argv[..] {
         [tool, args @ ..] if tool == "git" => {
             // For display only. Skip global flags and their separate values
@@ -309,8 +331,21 @@ fn short_name(c: &SimpleCommand) -> String {
                     }
                     flag if flag.starts_with('-') => {}
                     "lfs" | "subtree" | "p4" | "svn" => {
-                        if let Some(action) = words.find(|s| !s.starts_with('-')) {
-                            return format!("git {word} {action}");
+                        while let Some(action) = words.next() {
+                            if !action.starts_with('-') {
+                                if word == "subtree" && !SUBTREE_VERBS.contains(&action.as_str()) {
+                                    break;
+                                }
+                                return format!("git {word} {action}");
+                            }
+                            if word == "subtree" {
+                                if subtree_takes_value(action) {
+                                    words.next();
+                                } else if !subtree_standalone_flag(action) {
+                                    // The next word could be an option value like "split".
+                                    break;
+                                }
+                            }
                         }
                         return format!("git {word}");
                     }

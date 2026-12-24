@@ -359,8 +359,8 @@ async fn a_tall_prompt_is_written_in_full_above() {
     // Nobody had typed yet, so the new prompt rings the bell (a test terminal never rings).
     assert!(c.app.bell);
     let above = c.committed();
-    for l in &long {
-        assert!(has(&above, l), "{}", c.screen());
+    for line in &long {
+        assert!(above.contains(&format!("▌   {line}")), "{}", c.screen());
     }
     let live = c.live_region();
     assert!(
@@ -387,6 +387,7 @@ async fn no_bell_while_the_person_is_typing() {
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(a.await.unwrap().answer, Answer::Yes);
     assert_eq!(c.app.editor.text(), "draft");
+    c.draw().unwrap();
     c.on_event(Event::Key(KeyEvent::new(
         KeyCode::Char('u'),
         KeyModifiers::CONTROL,
@@ -424,6 +425,7 @@ async fn a_prompt_that_appears_mid_typing_waits_for_a_pause() {
     );
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(a.await.unwrap().answer, Answer::Yes);
+    c.draw().unwrap();
     c.on_event(Event::Key(KeyEvent::new(
         KeyCode::Char('u'),
         KeyModifiers::CONTROL,
@@ -587,6 +589,7 @@ async fn a_withdrawn_prompt_takes_its_comment_with_it() {
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(stays.await.unwrap().answer, Answer::Yes);
     assert_eq!(c.app.editor.text(), "y");
+    c.draw().unwrap();
     c.on_event(Event::Key(KeyEvent::new(
         KeyCode::Char('u'),
         KeyModifiers::CONTROL,
@@ -606,6 +609,7 @@ async fn a_paste_over_a_prompt_goes_into_the_draft() {
     assert_eq!(c.app.editor.text(), "kept for later");
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(a.await.unwrap().answer, Answer::Yes);
+    c.draw().unwrap();
     c.on_event(Event::Key(KeyEvent::new(
         KeyCode::Char('u'),
         KeyModifiers::CONTROL,
@@ -655,6 +659,7 @@ async fn a_paste_counts_as_typing_when_a_prompt_appears() {
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(a.await.unwrap().answer, Answer::Yes);
+    c.draw().unwrap();
     c.on_event(Event::Key(KeyEvent::new(
         KeyCode::Char('u'),
         KeyModifiers::CONTROL,
@@ -681,6 +686,7 @@ async fn the_next_queued_prompt_waits_for_a_pause() {
     c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(second.await.unwrap().answer, Answer::Yes);
+    c.draw().unwrap();
     c.on_event(Event::Key(KeyEvent::new(
         KeyCode::Char('u'),
         KeyModifiers::CONTROL,
@@ -1599,6 +1605,34 @@ fn switching_scope_waits_for_the_new_choice_to_be_drawn() {
 }
 
 #[test]
+fn a_drawn_scope_cannot_confirm_a_switched_or_reopened_session_scope() {
+    for session_only in [false, true] {
+        let (mut a, _rx) = crate::tests::app(&env());
+        let (tx, mut answer) = oneshot::channel();
+        let mut req = sidekick("make", 1);
+        req.details.session_only = session_only;
+        a.on_request(req, tx);
+        a.frame_drawn();
+        press_card(&mut a, KeyCode::Char('a'));
+        a.frame_drawn();
+        if session_only {
+            press_card(&mut a, KeyCode::Esc);
+            assert_eq!(a.prompt, PromptInput::Choosing);
+            a.frame_drawn();
+            press_card(&mut a, KeyCode::Char('a'));
+        } else {
+            press_card(&mut a, KeyCode::Tab);
+        }
+        assert_eq!(a.prompt, PromptInput::Lasting { session: true });
+        press_card(&mut a, KeyCode::Enter);
+        assert!(answer.try_recv().is_err());
+        a.frame_drawn();
+        press_card(&mut a, KeyCode::Enter);
+        assert_eq!(answer.try_recv().unwrap(), yes_rule(GrantScope::Session));
+    }
+}
+
+#[test]
 fn a_session_grant_for_the_lead_says_the_task_will_still_ask() {
     for stripped in [false, true] {
         let (mut a, _rx) = crate::tests::app(&env());
@@ -1838,7 +1872,50 @@ fn a_join_or_departure_keeps_typing_in_the_open_comment() {
 }
 
 #[test]
+fn a_delayed_draft_key_does_not_turn_a_withdrawn_answer_into_typing() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    press_card(&mut a, KeyCode::Char('f'));
+    let (tx, gone) = oneshot::channel();
+    a.on_request(cmd("make"), tx);
+    a.frame_drawn();
+    // The first frame was 1,300 ms ago. The reader got 'i' at 100 ms,
+    // but it reached the editor at 600 ms, only 700 ms before 'y'.
+    let elapsed = Duration::from_millis(1300);
+    a.age(elapsed);
+    let start = Instant::now() - elapsed;
+    let card = a.approvals.items.front_mut().unwrap();
+    card.shown = Some(start);
+    card.accept_from = Some(start);
+    let letter = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE);
+    a.on_key_at(letter, start + Duration::from_millis(100));
+    assert_eq!(a.editor.text(), "fi");
+    a.age(Duration::from_millis(700));
+    let read = Instant::now();
+    drop(gone);
+    assert!(a.withdraw());
+    a.frame_drawn();
+    a.on_key_at(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), read);
+    assert_eq!(a.editor.text(), "fi");
+}
+
+#[test]
 fn enter_after_the_last_answer_cannot_submit_an_unseen_draft() {
+    check_enter_after_answer(|a| {
+        a.frame_drawn();
+        a.on_paste("unfinished draft");
+    });
+}
+
+#[test]
+fn enter_after_the_last_answer_cannot_submit_a_draft_pasted_before_draw() {
+    check_enter_after_answer(|a| {
+        a.on_paste("unfinished draft");
+        a.frame_drawn();
+        a.pause();
+    });
+}
+
+fn check_enter_after_answer(setup: fn(&mut crate::app::App)) {
     for code in [
         KeyCode::Char('n'),
         KeyCode::Esc,
@@ -1849,8 +1926,7 @@ fn enter_after_the_last_answer_cannot_submit_an_unseen_draft() {
         let (mut a, mut user) = crate::tests::app(&env());
         let (tx, mut answer) = oneshot::channel();
         a.on_request(cmd("make"), tx);
-        a.frame_drawn();
-        a.on_paste("unfinished draft");
+        setup(&mut a);
         press_card(&mut a, code);
         if code == KeyCode::Tab {
             press_card(&mut a, KeyCode::Enter);
