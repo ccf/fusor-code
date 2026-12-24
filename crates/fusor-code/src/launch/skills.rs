@@ -1,7 +1,8 @@
 //! Use the same read checks for headers in a launch and in an offline report.
 
 use super::*;
-use fusor_config::skills::{Kind, SkillCatalog};
+use fusor_config::roles::RoleCatalog;
+use fusor_config::skills::{HeaderCheck, Kind, SkillCatalog};
 use fusor_policy::{Policy, ToolCall, evaluate};
 use fusor_protocol::Decision;
 
@@ -12,25 +13,36 @@ pub(crate) fn discover_skills(
     policy: &Policy,
     overlay: Arc<PolicyOverlay>,
 ) -> SkillCatalog {
+    let can_read = header_check(launch, policy, overlay);
+    SkillCatalog::new(&launch.paths, &launch.fs, trust, settings, can_read)
+}
+
+pub(crate) fn discover_roles(
+    launch: &Process,
+    settings: &MergedSettings,
+    trust: TrustState,
+    policy: &Policy,
+    overlay: Arc<PolicyOverlay>,
+) -> RoleCatalog {
+    let can_read = header_check(launch, policy, overlay);
+    RoleCatalog::new(&launch.paths, &launch.fs, trust, settings, can_read)
+}
+
+/// Whether the lead could read a file without a question.
+fn header_check(launch: &Process, policy: &Policy, overlay: Arc<PolicyOverlay>) -> HeaderCheck {
     let base = policy.clone();
     let cwd = launch.paths.cwd.clone();
-    SkillCatalog::new(
-        &launch.paths,
-        &launch.fs,
-        trust,
-        settings,
-        Arc::new(move |path| {
-            let Some(file_path) = path.to_str() else {
-                return false;
-            };
-            let call = ToolCall {
-                tool: "Read",
-                input: &serde_json::json!({"file_path":file_path}),
-                cwd: &cwd,
-            };
-            evaluate(&overlay.apply(&base, None), &call) == Decision::Allow
-        }),
-    )
+    Arc::new(move |path| {
+        let Some(file_path) = path.to_str() else {
+            return false;
+        };
+        let call = ToolCall {
+            tool: "Read",
+            input: &serde_json::json!({"file_path":file_path}),
+            cwd: &cwd,
+        };
+        evaluate(&overlay.apply(&base, None), &call) == Decision::Allow
+    })
 }
 
 pub(super) fn report(

@@ -10,6 +10,7 @@ use fusor_policy::{Policy, PolicyOverlay};
 use fusor_tools::IgnoreMatcher;
 use serde_json::{Value, json};
 
+use super::roles;
 use crate::{Launch, launch};
 
 pub(super) fn report(
@@ -20,19 +21,16 @@ pub(super) fn report(
     policy: &Policy,
 ) {
     let paths = &launch.paths;
-    doc["skill_switches"] = settings
-        .value
-        .get("skills")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|map| map.keys())
-        .map(|name| {
-            json!({
-                "name":name, "enabled":settings.skill_enabled(name),
-                "source":paths.fusor_dir.join("settings.json"),
-            })
-        })
-        .collect();
+    let switches = |kind: &str, enabled: &dyn Fn(&str) -> bool| -> Value {
+        let entries = settings.value.get(kind).and_then(Value::as_object);
+        let names = entries.into_iter().flat_map(|map| map.keys());
+        let source = paths.fusor_dir.join("settings.json");
+        names
+            .map(|name| json!({"name":name, "enabled":enabled(name), "source":source}))
+            .collect()
+    };
+    doc["skill_switches"] = switches("skills", &|name| settings.skill_enabled(name));
+    doc["role_switches"] = switches("agents", &|name| settings.role_enabled(name));
     let overlay = Arc::new(PolicyOverlay::new());
     if trust == TrustState::Trusted {
         let ignored = match SessionIgnore::load(
@@ -43,15 +41,19 @@ pub(super) fn report(
         ) {
             Ok(ignored) => ignored,
             Err(e) => {
+                let why = json!([{"source":e.path.to_string_lossy(),"reason":e.reason}]);
                 doc["skills"] = json!([]);
-                doc["skill_diagnostics"] =
-                    json!([{"source":e.path.to_string_lossy(),"reason":e.reason}]);
+                doc["skill_diagnostics"] = why.clone();
+                doc["roles"] = json!([]);
+                doc["role_diagnostics"] = why;
                 return;
             }
         };
         overlay.set_ignored(Some(Arc::new(IgnoreMatcher::new(Arc::new(ignored)))));
     }
 
+    let found = launch::discover_roles(launch, settings, trust, policy, overlay.clone());
+    roles::report(doc, &found);
     let catalog = launch::discover_skills(launch, settings, trust, policy, overlay);
     doc["skills"] = catalog.all().map(|s| json!({
         "kind":s.kind.name(), "name":s.name, "description":s.description, "source":s.source.to_string_lossy(),

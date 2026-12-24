@@ -116,6 +116,7 @@ pub const FUSOR_KEYS: &[&str] = &[
     "modelAliases.*",
     "importedFolders.*",
     "skills.*",
+    "agents.*",
     "extensions.skillShell",
     "sidekick.keepRemoteCredentials",
     "profile.level",
@@ -150,6 +151,7 @@ const UNSUPPORTED: &[&str] = &[
 /// everything below it.
 const REPO_REFUSED_KEYS: &[&str] = &[
     "skills",
+    "agents",
     "extensions",
     "updateCheck",
     "launchBanner",
@@ -313,10 +315,7 @@ const MANAGED_ONLY_KEYS: &[&str] = &[
     "sandbox.network.allowManagedDomainsOnly",
     "sshHostAllowlist",
     "strictKnownMarketplaces",
-    "strictPluginOnlyCustomization.skills",
-    "strictPluginOnlyCustomization.agents",
-    "strictPluginOnlyCustomization.hooks",
-    "strictPluginOnlyCustomization.mcp",
+    "strictPluginOnlyCustomization",
     "wslInheritsWindowsSettings",
 ];
 
@@ -2175,7 +2174,7 @@ fn check_folder_compaction(value: &mut Map<String, Value>, file: &Path, report: 
     }
 }
 
-fn effort_of(v: &Value) -> Option<Effort> {
+pub(crate) fn effort_of(v: &Value) -> Option<Effort> {
     v.as_str()?;
     serde_json::from_value(v.clone()).ok()
 }
