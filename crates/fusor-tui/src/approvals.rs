@@ -146,12 +146,11 @@ impl ApprovalQueue {
         self.items.front().map(Pending::request)
     }
 
-    /// A task can join a prompt first raised by the lead, or leave it again.
-    pub fn task_waiting(&self) -> bool {
-        self.items.front().is_some_and(|p| {
-            p.waiters
-                .iter()
-                .any(|w| w.req.asker != Asker::Lead && !w.tx.is_closed())
+    /// Include joined callers and questions behind the one on screen.
+    pub fn task_waiting(&self, id: fusor_protocol::task::TaskId) -> bool {
+        self.items.iter().flat_map(|p| &p.waiters).any(|w| {
+            !w.tx.is_closed()
+                && matches!(w.req.asker, Asker::Sidekick { task, .. } | Asker::Runtime { task } if task == id)
         })
     }
 

@@ -703,8 +703,8 @@ async fn resume_interrupted_query(private: bool) {
     c.draw().unwrap();
     let lines = c.committed().join("\n");
     if private {
-        assert!(lines.contains("t1 remains parked (run_limit)"), "{lines}");
-        assert_eq!(lines.matches("run_limit").count(), 1, "{lines}");
+        assert!(lines.contains("→ t1  Parked: run limit reached"), "{lines}");
+        assert_eq!(lines.matches("run limit reached").count(), 1, "{lines}");
     } else {
         assert!(lines.contains("Scout · t1 · result withdrawn"), "{lines}");
         assert!(lines.contains("dropped"), "{lines}");

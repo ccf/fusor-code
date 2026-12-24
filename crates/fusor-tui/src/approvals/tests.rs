@@ -2008,3 +2008,34 @@ fn names_that_read_alike_after_redaction_stay_off_the_card() {
         );
     }
 }
+
+#[test]
+fn a_delegation_permission_names_the_action_without_echoing_its_payload() {
+    for (ch, expected, answer) in [
+        (
+            'n',
+            "✗ t3  Accepting the result · you denied it",
+            Answer::No { comment: None },
+        ),
+        (
+            'y',
+            "→ t3  Accepting the result · you allowed it",
+            Answer::Yes,
+        ),
+    ] {
+        let (mut a, _rx) = crate::tests::app(&env());
+        let (tx, mut reply) = oneshot::channel();
+        a.on_request(
+            req(
+                "TaskReview",
+                json!({"task":"t3","action":"accept"}),
+                Asker::Lead,
+            ),
+            tx,
+        );
+        a.frame_drawn();
+        press_card(&mut a, KeyCode::Char(ch));
+        assert_eq!(reply.try_recv().unwrap().answer, answer);
+        assert_eq!(a.transcript.take_pending().last().unwrap().text, expected);
+    }
+}

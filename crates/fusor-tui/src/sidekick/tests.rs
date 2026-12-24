@@ -342,7 +342,7 @@ async fn busy(fx: &Fx, away: Arc<FakeProvider>) -> (TestChat, Arc<Supervisor>, A
     .await;
     c.send("look again");
     c.pump_until(|c| {
-        panel_row(c, "t2").is_some_and(|r| r.contains("Running"))
+        panel_row(c, "t2").is_some_and(|r| r.contains("running"))
             && has(&c.committed(), "t2 is looking")
             && !c.app.busy
     })
@@ -387,7 +387,7 @@ Enter change · Esc keep Haiku 5.5";
     c.pump_until(|c| {
         ["t1", "t2"]
             .iter()
-            .all(|t| panel_row(c, t).is_some_and(|r| r.contains("Delivered")))
+            .all(|t| panel_row(c, t).is_some_and(|r| r.contains("delivered")))
     })
     .await;
     assert_eq!(away.requests().len(), 1);
@@ -409,7 +409,7 @@ async fn status_names_running_models_even_at_the_new_sidekicks_provider() {
     let route = "Anthropic tasks in progress claude-haiku-5-5";
     assert_eq!(status.matches(route).count(), 1, "{status}");
     side.release_at(1);
-    c.pump_until(|c| panel_row(c, "t2").is_some_and(|r| r.contains("Delivered")))
+    c.pump_until(|c| panel_row(c, "t2").is_some_and(|r| r.contains("delivered")))
         .await;
     // The paused attempt on Haiku sends nothing.
     assert!(!c.report("/status").contains(route));
@@ -1082,7 +1082,7 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
     assert!(text.contains("ChatGPT plan limit reached"), "{text}");
     assert!(text.contains("the sidekick has left the plan"), "{text}");
     c.pump_until(|_| side.requests().len() == 1).await;
-    c.pump_until(|c| panel_row(c, "t1").is_none_or(|r| r.contains("Delivered")) && !c.app.busy)
+    c.pump_until(|c| panel_row(c, "t1").is_none_or(|r| r.contains("delivered")) && !c.app.busy)
         .await;
 
     // None closes delegation in its own right. The old stop still applies to Luna.

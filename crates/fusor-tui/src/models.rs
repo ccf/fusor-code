@@ -1388,7 +1388,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         area.width,
         area.height - height,
         std::time::SystemTime::now(),
-        &colours,
+        app,
     );
     draw_lines(&panel, frame.buffer_mut());
     let rect = Rect {

@@ -13,6 +13,7 @@ mod chat_inbox;
 mod commands;
 mod complete;
 mod cursor;
+mod delegation;
 mod diff;
 mod editor;
 mod effort;
@@ -1033,8 +1034,26 @@ impl<B: Backend + Clone> Chat<B> {
                 .cloned()
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
             let colours = app.palette();
-            app.transcript
-                .block(resume::transcript_tail(&log, &deps.cwd, &scanner, &colours));
+            // The replay and the first live poll share a cursor. Keep the
+            // current-state reminders when their events fell outside the tail.
+            let mut reminders = Vec::new();
+            let notes = if let (Some(sup), Some(w)) = (&sup, &mut watcher) {
+                let rows = sup.task_rows();
+                if let Some(reason) = sup.last_stop_reason() {
+                    reminders.push(delegation::Notice::stopped(&reason));
+                }
+                reminders.extend(rows.iter().filter_map(|row| resume::task_note(sup, row)));
+                app.panel.restore(rows, &mut w.cursor, &log)
+            } else {
+                panel::JournalCursor::new(store.clone(), id).replay()
+            };
+            let tail = resume::replay(&log, &deps.cwd, &scanner, &colours, notes);
+            let reminders: Vec<_> = reminders
+                .iter()
+                .map(|n| n.draw(&colours, Some(&scanner)))
+                .filter(|row| !tail.contains(row))
+                .collect();
+            app.transcript.block(tail);
             launch_notes(&mut app);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
                 app.transcript.note(&scanner.redact(&line).text);
@@ -1042,33 +1061,14 @@ impl<B: Backend + Clone> Chat<B> {
             if let Some(line) = &r.unfinished {
                 app.transcript.note(line);
             }
-            if let (Some(sup), Some(w)) = (&sup, &mut watcher) {
-                if let Some(reason) = sup.last_stop_reason() {
-                    app.transcript.note(&format!(
-                        "last recorded supervisor stop · {}",
-                        scanner.redact(&reason).text
-                    ));
-                }
-                // Prime the cursor's landing IDs without replaying old notices. The first
-                // frame and even an immediate /land or /quit see the restored state.
-                let rows = sup.task_rows();
+            if let Some(sup) = &sup {
                 app.status.delegating = sup.accepting_tasks();
-                for line in rows.iter().filter_map(|row| resume::task_note(sup, row)) {
-                    app.transcript.note(&scanner.redact(&line).text);
-                }
-                for line in app.panel.restore(rows, &mut w.cursor, &log) {
-                    app.transcript.note(&scanner.redact(&line).text);
-                }
+                app.transcript.block(reminders);
                 app.landings.restore(sup, &id);
                 if let Some(note) = app.landings.resume_note() {
                     app.transcript.note(&note);
                 }
             } else {
-                if let Ok(records) = store.read_journal(&id) {
-                    for line in QueryProgress::default().restore(&records) {
-                        app.transcript.note(&scanner.redact(&line).text);
-                    }
-                }
                 for line in landings::held_notes(&deps.store, &id) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
@@ -1229,7 +1229,7 @@ impl<B: Backend + Clone> Chat<B> {
         let stops = self.sup.as_ref().map(|sup| sup.plan_stops());
         if let Some(w) = &mut self.watcher {
             let (rows, notes, accepting) = w.poll();
-            self.app.panel.scouts = w.cursor.queries.active();
+            self.app.panel.scouts = w.cursor.progress.queries.active();
             self.app.status.delegating = accepting;
             self.app.on_tasks(rows, notes);
         }
@@ -1240,13 +1240,16 @@ impl<B: Backend + Clone> Chat<B> {
 
     /// A resolve of a held landing finished: its outcome, then the landings as they are now.
     fn on_resolved(&mut self, done: landings::Resolved) {
-        self.app.on_resolved(&done);
         self.poll_tasks();
+        self.app.on_resolved(&done);
     }
 
     fn on_live(&mut self, ev: LiveEvent) {
         // Show a journalled merge or landing above the lead's response to it.
-        if ev == LiveEvent::Resumed {
+        if ev == LiveEvent::Resumed
+            || matches!(&ev, LiveEvent::ToolResult {id,..}
+            if self.app.tools.delegation(id))
+        {
             self.poll_tasks();
         }
         self.app.on_live(ev);
@@ -1687,7 +1690,7 @@ impl<B: Backend + Clone> Chat<B> {
                     start.elapsed()
                 }, if pulse.is_some() => {
                     self.app.spark = banner::spark(elapsed);
-                    dirty |= self.app.shows_spark() || self.app.tools.is_running();
+                    dirty |= self.app.shows_spark() || self.app.tools.is_running() || self.app.task_pulsing();
                 }
                 Some(done) = next_resolved(&mut self.landings) => {
                     self.on_resolved(done);
@@ -1892,7 +1895,7 @@ fn sync_pulse(
     app: &mut App,
     now: tokio::time::Instant,
 ) {
-    if (app.busy || app.tools.is_running()) && !app.ending {
+    if (app.busy || app.tools.is_running() || app.task_pulsing()) && !app.ending {
         pulse.get_or_insert_with(|| {
             app.spark = banner::spark(Duration::ZERO);
             let step = banner::SPARK_STEP;

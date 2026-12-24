@@ -512,7 +512,16 @@ fn a_sidekick_can_choose_a_scope_with_two_questions_waiting() {
         }
     }
     // The sidekick must reach Report without a third question for make.
-    rig.see("Sidekick: GPT-6 Luna · Delivered");
+    rig.see("✓ t1  check make");
+    rig.see("delivered");
+    rig.see("Sidekick GPT-6 Luna");
+    assert!(
+        rig.screen()
+            .lines()
+            .any(|r| r.starts_with("✓ t1  check make") && r.contains("delivered")),
+        "{}",
+        rig.screen()
+    );
     rig.see(READY);
     assert!(!rig.project.join("lead-marker").exists());
     rig.quit();

@@ -391,7 +391,7 @@ async fn a_waiting_task_left_by_park_is_remembered_after_clear() {
     sup.set_limit_wait_for_tests(Some(Box::new(|_| Box::pin(std::future::pending()))));
     let mut c = chat(l);
     c.send("where is the readme?");
-    c.pump_until(|c| !c.app.busy && c.live_region().contains("Waiting: rate limit"))
+    c.pump_until(|c| !c.app.busy && c.live_region().contains("waiting: rate limit"))
         .await;
     c.send("/clear");
     assert!(c.app.quit_dialog.is_some());
@@ -784,7 +784,7 @@ fn a_dialog_not_yet_drawn_only_closes() {
     }
 }
 
-/// The dialog draws in the live region with the task below the status rows.
+/// The dialog draws in the live region with the task above the status rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dialog_shows_in_the_live_region() {
     let fx = fixture();

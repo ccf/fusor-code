@@ -36,6 +36,14 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- In chat, the task list now sits between the input or question and the
+  status rows. A bold question mark shows which task needs your answer.
+  Titles, states, times and costs line up. At 60 columns the list leaves
+  out costs. Each task names its model only if it differs from the current
+  sidekick.
+- Chat and resumed sessions show short lines for handovers, reviews, retries
+  and failures. A merge in Fusor's private copy and a change applied to your
+  folder have separate lines. Use `/land` for the details of a held change.
 - Slash commands that write a report or note in chat now appear above it,
   like `› /status`. Arguments appear on one line with secrets redacted.
   For `/cost`, the command appears right away and the report follows when

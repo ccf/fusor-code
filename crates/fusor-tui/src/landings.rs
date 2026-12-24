@@ -49,6 +49,8 @@ pub struct LandingView {
     focused: bool,
     /// The resolve running now.
     running: Option<(LandingId, Resolution)>,
+    /// The journal can publish the result before the worker returns it.
+    reported: bool,
     /// A resolve asked for, which the chat starts.
     request: Option<(LandingId, Resolution)>,
     /// The landing whose row was last shown, so a new one is noticed once.
@@ -96,6 +98,26 @@ impl LandingView {
         self.list
             .iter()
             .filter(|l| matches!(l.state, LandingState::Held(_)))
+    }
+
+    /// The task can still have a hold when the person has put its card off.
+    /// A partial write on a combined landing cannot be attributed to one task.
+    pub(crate) fn held_task(&self, id: fusor_protocol::task::TaskId) -> Option<&'static str> {
+        self.held().find_map(|l| {
+            if self.running.is_some_and(|(running, _)| running == l.id) {
+                return None;
+            }
+            let includes = match &l.kind {
+                LandingKind::Merge { task, .. } => *task == id,
+                LandingKind::Final { tasks, .. } => tasks.contains(&id),
+                LandingKind::Revert { .. } => false,
+            };
+            includes.then_some(if l.landed.is_empty() {
+                "not in folder"
+            } else {
+                "check folder"
+            })
+        })
     }
 
     /// Held landings left for later on exit, including those put off with `l`. A resolve
@@ -316,8 +338,17 @@ impl LandingView {
     /// The resolve the person asked for, which the chat starts; marked as running.
     pub fn take_request(&mut self) -> Option<(LandingId, Resolution)> {
         let r = self.request.take()?;
+        self.reported = false;
         self.running = Some(r);
         Some(r)
+    }
+
+    pub(crate) fn reported(&mut self, id: LandingId) {
+        self.reported |= self.running.is_some_and(|(running, _)| running == id);
+    }
+
+    pub(crate) fn already_reported(&self) -> bool {
+        self.reported
     }
 
     /// A resolve finished: the line that says how.

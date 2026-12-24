@@ -19,6 +19,9 @@ pub enum Kind {
     /// A local command, drawn like a sent message but kept on one line.
     Command,
     Assistant,
+    /// A successful addition, folded into its neighbours before commitment.
+    Planned,
+    Delegation,
     ToolOk,
     ToolErr,
     /// A tool call's output or diff, under its row.
@@ -208,6 +211,10 @@ pub struct Transcript {
     md: Markdown,
     answer: Answer,
     quiet: QuietRun,
+    colours: Palette,
+    steps: usize,
+    /// The last committed row can already be in terminal scrollback.
+    delegation: bool,
     /// Separators belong before blocks, never at the end of the transcript.
     started: bool,
     /// Rows of the answer committed since the current request was sent.
@@ -217,6 +224,7 @@ pub struct Transcript {
 impl Transcript {
     pub(crate) fn new(colours: Palette) -> Self {
         Self {
+            colours,
             md: Markdown::new(colours),
             ..Self::default()
         }
@@ -234,6 +242,7 @@ impl Transcript {
     /// A piece of the lead's answer.
     pub fn delta(&mut self, text: &str) {
         if !text.trim().is_empty() {
+            self.close_plan();
             self.close_run();
         }
         self.tail.push_str(text);
@@ -292,6 +301,9 @@ impl Transcript {
 
     pub fn tool_started(&mut self, name: &str, asked: bool) {
         self.block_done();
+        if name != "Plan" {
+            self.close_plan();
+        }
         if asked || !quiet(name) {
             self.close_run();
         }
@@ -320,8 +332,19 @@ impl Transcript {
                 self.quiet.calls.push((header, content));
             }
         } else {
-            self.finish();
+            if !matches!(rows.as_slice(), [r] if r.kind == Kind::Planned) {
+                self.finish();
+            }
             self.block(rows);
+        }
+    }
+
+    fn close_plan(&mut self) {
+        let steps = std::mem::take(&mut self.steps);
+        if steps > 0 {
+            let mut summary = crate::delegation::planned(steps, &self.colours);
+            summary.kind = Kind::Delegation;
+            self.block([summary]);
         }
     }
 
@@ -353,6 +376,7 @@ impl Transcript {
 
     /// End of a turn, replay or chat.
     pub fn finish(&mut self) {
+        self.close_plan();
         self.block_done();
         self.close_run();
     }
@@ -371,6 +395,7 @@ impl Transcript {
 
     /// A note that belongs to the message or call just above it.
     pub fn under(&mut self, text: impl std::fmt::Display) {
+        self.delegation = false;
         self.pending.push(Row::new(Kind::Under, text.to_string()));
     }
 
@@ -422,7 +447,13 @@ impl Transcript {
     /// Keep the result's leading separator before the command. Unlike a user
     /// message this must leave a streaming answer or quiet run open.
     pub(crate) fn prefix_command(&mut self, start: usize, command: Row) {
-        let at = start + usize::from(self.pending[start].kind == Kind::Blank);
+        // A report can commit pending plan steps. Keep those steps above
+        // the command, which belongs directly with its own report.
+        let at = start
+            + self.pending[start..]
+                .iter()
+                .take_while(|r| matches!(r.kind, Kind::Blank | Kind::Delegation))
+                .count();
         self.pending
             .splice(at..at, [command, Row::new(Kind::Blank, "")]);
     }
@@ -432,11 +463,14 @@ impl Transcript {
         &self.tail
     }
 
-    pub fn live_starts_block(&self) -> bool {
-        self.started && !self.answer.marked
+    pub fn live_starts_block(&self, delegation: bool) -> bool {
+        self.started && !self.answer.marked && !(delegation && self.delegation)
     }
 
     pub fn live_rows(&self) -> Vec<Row> {
+        if self.steps > 0 {
+            return vec![crate::delegation::planned(self.steps, &self.colours)];
+        }
         if let Some(row) = self.quiet.summary() {
             return vec![row];
         }
@@ -448,8 +482,11 @@ impl Transcript {
         let first = !self.answer.marked;
         let rows = self.answer.rows(lines);
         self.attempt_rows += rows.len();
-        if first && !rows.is_empty() {
-            self.separate();
+        if !rows.is_empty() {
+            if first {
+                self.separate();
+            }
+            self.delegation = false;
         }
         self.pending.extend(rows);
     }
@@ -463,7 +500,15 @@ impl Transcript {
         let lead = rows.iter().take_while(|row| row.text.is_empty()).count();
         rows.drain(..lead);
         if !rows.is_empty() {
-            self.separate();
+            if matches!(rows.as_slice(), [r] if r.kind == Kind::Planned) {
+                self.steps += 1;
+                return;
+            }
+            self.close_plan();
+            if !self.delegation || rows[0].kind != Kind::Delegation {
+                self.separate();
+            }
+            self.delegation = rows.last().is_some_and(|r| r.kind == Kind::Delegation);
             self.pending.extend(rows);
             // If this was an aside, resume the same answer after a separator.
             self.answer.blanks = usize::from(self.answer.marked);

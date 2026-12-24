@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use rust_decimal::Decimal;
 
+use crate::delegation::Notice;
 use crate::palette::Palette;
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
@@ -124,18 +125,32 @@ pub fn last_sidekick(records: &[LogRecord]) -> Option<LastSidekick> {
     })
 }
 
-/// The transcript of a session's log, as the chat showed it, cut to its last
-/// [`TAIL_LINES`] rows, with a note above them saying how many were left out.
-///
-/// The person's messages, the lead's answers and each tool call's row with its output are
-/// shown; the runtime's own messages (the environment block, instruction files, events)
-/// and a compaction's summary are not.
+#[cfg(test)]
 pub(crate) fn transcript_tail(
     records: &[LogRecord],
     cwd: &Path,
     scanner: &Scanner,
     colours: &Palette,
 ) -> Vec<Row> {
+    replay(records, cwd, scanner, colours, vec![])
+}
+
+/// The transcript of a session's log, as the chat showed it, cut to its last
+/// [`TAIL_LINES`] rows, with a note above them saying how many were left out.
+///
+/// The person's messages, the lead's answers and each tool call's row with its output are
+/// shown; the runtime's own messages (the environment block, instruction files, events)
+/// and a compaction's summary are not.
+pub(crate) fn replay(
+    records: &[LogRecord],
+    cwd: &Path,
+    scanner: &Scanner,
+    colours: &Palette,
+    notes: Vec<(Timestamp, crate::delegation::Notice)>,
+) -> Vec<Row> {
+    // Use each stream's own order. Timestamps place journal rows among the
+    // conversation, never decide who approved or accepted a change.
+    let mut notes = notes.into_iter().peekable();
     let mut t = Transcript::new(*colours);
     let mut tools = ToolRows::new(*colours);
     let mut draft = None;
@@ -148,8 +163,39 @@ pub(crate) fn transcript_tail(
         if info.summary.is_some() {
             continue;
         }
+        while let Some((_, note)) = notes.next_if(|(at, _)| *at <= record.ts) {
+            t.block([note.draw(colours, Some(scanner))]);
+        }
+        let mut review = |text: &str| {
+            if let Some(row) = crate::delegation::review_notice(&scanner.redact(text).text, colours)
+            {
+                t.block([row]);
+            }
+        };
         match &record.event {
-            LogEvent::HistoryMessage { .. } => {
+            LogEvent::UndeliveredEvents { events } => {
+                for event in events.iter().filter(|e| !e.human) {
+                    review(&event.text);
+                }
+            }
+            LogEvent::HistoryMessage {
+                message,
+                typed,
+                instructions,
+                ..
+            } => {
+                if let Some(typed) = typed
+                    && message.role == Role::User
+                {
+                    for (i, block) in message.content.iter().enumerate() {
+                        if !typed.contains(&i)
+                            && !instructions.iter().flatten().any(|p| p.block == i)
+                            && let ContentBlock::Text { text, .. } = block
+                        {
+                            review(text);
+                        }
+                    }
+                }
                 for text in user_text(record, legacy_first) {
                     t.user(&Typed::Sent.show(text, Some(scanner)));
                 }
@@ -220,6 +266,9 @@ pub(crate) fn transcript_tail(
             LogEvent::SessionResumed { .. } => t.note("resumed"),
             _ => {}
         }
+    }
+    for (_, note) in notes {
+        t.block([note.draw(colours, Some(scanner))]);
     }
     t.unfinished(&mut tools);
     let mut rows = t.take_pending();
@@ -295,23 +344,26 @@ pub fn resume_notes(
 }
 
 /// What the supervisor brought back, including tasks that need the lead or remain parked.
-pub(crate) fn task_note(sup: &Supervisor, row: &TaskRow) -> Option<String> {
+pub(crate) fn task_note(sup: &Supervisor, row: &TaskRow) -> Option<Notice> {
     let id = row.id;
     if row.state.is_terminal() {
         return None;
     }
+    let state = crate::panel::state_text(row.state, row.paused.as_ref());
     if sup.unreconciled(id) {
-        let state = crate::panel::state_text(row.state, row.paused.as_ref());
-        return Some(format!("{id} left in {state} pending reconciliation"));
+        return Some(Notice::new(
+            '→',
+            id,
+            format!("Left in {state} pending reconciliation"),
+        ));
     }
     if row.state == TaskState::Parked {
         return Some(match sup.parked_reason(id) {
-            Some(why) => format!("{id} remains parked ({why})"),
-            None => format!("{id} remains parked"),
+            Some(why) => Notice::parked(id, &why),
+            None => Notice::new('→', id, "Remains parked"),
         });
     }
-    let state = crate::panel::state_text(row.state, row.paused.as_ref());
-    Some(format!("resumed {id} ({state})"))
+    Some(Notice::new('→', id, format!("Resumed ({state})")))
 }
 
 /// A session the picker offers.

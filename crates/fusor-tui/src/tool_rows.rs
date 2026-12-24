@@ -1,5 +1,6 @@
 //! Tool calls as rows: one per call with what it acts on, a running or done mark and how long
 //! it took, then its output collapsed to a few lines, or the diff of a file it changed.
+//! Delegation has its own event rows, including the ones from the journal.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -13,6 +14,8 @@ use crate::models;
 use crate::palette::Palette;
 use crate::transcript::{Kind, Row, quiet, tool_argument};
 use crate::words;
+
+mod delegation;
 
 /// The output lines a finished call shows before "… n more lines".
 pub const PREVIEW: usize = 5;
@@ -146,6 +149,16 @@ impl ToolRows {
         });
     }
 
+    pub fn delegation(&self, id: &str) -> bool {
+        self.running
+            .iter()
+            .any(|call| call.id == id && call.request().is_some())
+    }
+
+    pub fn permission(&self, req: &fusor_agent::ApprovalRequest, note: &str) -> Option<Row> {
+        delegation::Request::new(&req.tool, &req.input).map(|r| r.permission(note, &self.colours))
+    }
+
     pub fn unasked_name(&self, id: &str) -> Option<&str> {
         self.running
             .iter()
@@ -179,6 +192,9 @@ impl ToolRows {
             return Vec::new();
         };
         let call = self.running.remove(n);
+        if let Some(request) = call.request() {
+            return request.result(is_error, content, logged_duration.is_some(), &self.colours);
+        }
         let took = elapsed(logged_duration.unwrap_or_else(|| call.started.elapsed()));
         let (mark, colour, kind) = if is_error {
             ('✗', Color::Red, Kind::ToolErr)
@@ -261,12 +277,27 @@ impl ToolRows {
         rows
     }
 
-    /// Running calls share the working spark, oldest first, each with its own elapsed time.
-    pub fn running(&self, spark: char, style: Style) -> impl Iterator<Item = Line<'static>> + '_ {
+    /// Delegation rows share a block, including while a call is running.
+    pub fn running_calls(
+        &self,
+        spark: char,
+        style: Style,
+    ) -> impl Iterator<Item = (Line<'static>, bool)> + '_ {
         self.running.iter().map(move |c| {
+            if let Some(request) = c.request() {
+                return (request.running(spark, style, &self.colours), true);
+            }
             let took = elapsed(c.started.elapsed());
-            c.header(spark, style, &format!(" · {took}"), self.colours.muted())
+            (
+                c.header(spark, style, &format!(" · {took}"), self.colours.muted()),
+                false,
+            )
         })
+    }
+
+    #[cfg(test)]
+    pub fn running(&self, spark: char, style: Style) -> impl Iterator<Item = Line<'static>> + '_ {
+        self.running_calls(spark, style).map(|(line, _)| line)
     }
 
     pub fn is_running(&self) -> bool {
@@ -278,6 +309,9 @@ impl ToolRows {
         std::mem::take(&mut self.running)
             .into_iter()
             .map(|c| {
+                if let Some(request) = c.request() {
+                    return request.unfinished(&self.colours);
+                }
                 Row::styled(
                     Kind::ToolErr,
                     c.header(

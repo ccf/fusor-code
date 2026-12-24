@@ -73,9 +73,23 @@ fn ready(screen: &str) -> bool {
         return false;
     };
     // A draft can continue below the cursor and short screens lose the rules.
-    let mut status = rows[editor + 1..]
-        .iter()
-        .skip_while(|row| row.trim().is_empty() || row.starts_with("  ") || row.starts_with('─'));
+    // A visible list still separates the input from the status after delivery.
+    let task = |row: &str| {
+        let mut words = row.split_whitespace();
+        matches!(
+            words.next(),
+            Some("✓" | "✗" | "?" | "○" | "●" | "◆" | "‖" | "◷" | "⋅" | "✦" | "✧")
+        ) && words
+            .next()
+            .is_some_and(|id| id.parse::<fusor_protocol::task::TaskId>().is_ok())
+    };
+    let mut status = rows[editor + 1..].iter().skip_while(|row| {
+        row.trim().is_empty()
+            || row.starts_with("  ")
+            || row.starts_with('─')
+            || task(row)
+            || (row.starts_with("… ") && row.ends_with(" more"))
+    });
     let Some(state) = status.next() else {
         return false;
     };
@@ -127,6 +141,12 @@ fn only_the_chat_status_signals_readiness() {
     assert!(ready("›\nReady\nDefa…"));
     assert!(!ready("›\nReady\nStill drawing"));
     assert!(ready("›\nReady"));
+    assert!(ready(
+        "›\n─────\n\n✓ t1  check make    delivered   4s  $0.00\n\nReady  $0.00\nDefault mode"
+    ));
+    assert!(!ready(
+        "›\n\n✧ t1  Ready     running   4s\n\n✧ Working\nDefault mode"
+    ));
 }
 
 const TAGLINE: &str = "a lead plans  ·  sidekicks do the legwork";
@@ -283,7 +303,7 @@ fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
 }
 
 #[test]
-fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
+fn a_sidekick_waits_above_the_status_rows_and_leaves_on_the_next_prompt() {
     // Switch only the lead so concurrent requests draw from independent scripts.
     // The sidekick waits for our answer to Bash, keeping the running row observable.
     let home = Rig::home(
@@ -328,27 +348,37 @@ fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
     rig.see(NEXT_LEAD);
     rig.send("check the environment\r");
     rig.see("Waiting for your answer");
-    rig.see("Sidekick: Haiku 5.5 · Running · ");
+    rig.see("? t1  check make");
+    rig.see("needs your yes");
     let screen = rig.screen();
     let rows: Vec<_> = screen.trim_end().lines().map(str::trim_end).collect();
-    let [.., state, mode, "", hint, task] = rows.as_slice() else {
+    let [.., "", task, "", state, mode] = rows.as_slice() else {
         panic!("{screen}");
     };
     assert!(state.starts_with("Waiting for your answer"), "{screen}");
     assert!(mode.ends_with("Sidekick Haiku 5.5"), "{screen}");
-    assert_eq!(
-        *hint, "Task approvals · y to allow · Esc to deny",
-        "{screen}"
-    );
-    assert!(task.starts_with("○ t1  check make"), "{screen}");
+    assert!(task.starts_with("? t1  check make"), "{screen}");
     assert!(
-        task.contains("Sidekick: Haiku 5.5 · Running · "),
+        task.contains("needs your yes") && task.ends_with("$0.00"),
         "{screen}"
     );
+    assert!(
+        !task.contains("Haiku") && !screen.contains("Task approvals"),
+        "{screen}"
+    );
+    assert!(screen.contains("▌ y") && screen.contains("▌ n"), "{screen}");
     rig.send("y");
     rig.see("check complete");
     rig.see(READY);
-    rig.see("Sidekick: Haiku 5.5 · Delivered");
+    rig.see("✓ t1  check make");
+    rig.see("delivered");
+    assert!(
+        rig.screen()
+            .lines()
+            .any(|r| r.starts_with("✓ t1  check make") && r.contains("delivered")),
+        "{}",
+        rig.screen()
+    );
     assert!(!rig.screen().contains("Task approvals"), "{}", rig.screen());
     rig.send("thanks\r");
     rig.see("you're welcome");

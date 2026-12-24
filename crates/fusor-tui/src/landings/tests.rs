@@ -161,7 +161,7 @@ async fn apply_lands_and_the_row_clears() {
     );
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "↳ L1 landed in your working tree"),
+        has(&c.committed(), "✓ t1  L1 applied in your folder"),
         "{}",
         c.screen()
     );
@@ -250,8 +250,9 @@ fn landing_outcomes_keep_their_marker() {
         }),
     ));
     let rows = app.transcript.take_pending();
-    assert_eq!(rows[0].text, "↳ L1 not applied: file changed");
-    assert_eq!(rows[2].text, "↳ L1 landed in your working tree: done.txt");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].text, "✗ L1  not applied: file changed");
+    assert_eq!(rows[1].text, "✓ L1  landed in your working tree: done.txt");
 }
 
 #[test]
@@ -303,7 +304,11 @@ async fn revert_asks_then_restores_the_tree() {
     resolved(&mut c).await;
     assert!(reverted(&fx, &sup));
     assert_eq!(sup.landings().list()[0].state, LandingState::Reverted);
-    assert!(has(&c.committed(), "↳ L1 reverted"), "{}", c.screen());
+    assert!(
+        has(&c.committed(), "✓ t1  L1 reverted in Fusor's private copy"),
+        "{}",
+        c.screen()
+    );
     // The tree is as it was before the task: nothing of it, the person's files untouched.
     assert_eq!(user_file(&fx, "build.rs"), None);
     assert_eq!(user_file(&fx, "done.txt"), None);
@@ -376,9 +381,9 @@ async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
     ));
     c.draw().unwrap();
     let notes = c.committed().join("\n");
-    assert!(notes.contains("↳ L1 is still held"), "{notes}");
-    assert_eq!(notes.matches("held · L1").count(), 1, "{notes}");
-    assert!(notes.contains("held · L1: held as asked"), "{notes}");
+    assert_eq!(notes.matches("L1 still held").count(), 1, "{notes}");
+    assert_eq!(notes.matches("L1 held:").count(), 1, "{notes}");
+    assert!(notes.contains("L1 held: held as requested"), "{notes}");
     c.quit().await;
 }
 
@@ -451,10 +456,10 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
                 80,
                 c.app.panel.height(),
                 std::time::SystemTime::now(),
-                &c.app.palette(),
+                &c.app,
             )
             .iter()
-            .any(|l| l.spans.iter().any(|s| s.content.contains("Running")))
+            .any(|l| l.spans.iter().any(|s| s.content.contains("running")))
     })
     .await;
     fs::write(fx.user.join("done.txt"), "mine\n").unwrap();
@@ -470,12 +475,12 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
-    assert!(has(&c.committed(), "↳ L1 is still held"), "{}", c.screen());
+    assert!(has(&c.committed(), "L1 still held"), "{}", c.screen());
     // Said once: the first hold's note, then the outcome line, not the note again.
     let notes = c
         .committed()
         .iter()
-        .filter(|l| l.contains("held · L1"))
+        .filter(|l| l.contains("L1 held:"))
         .count();
     assert_eq!(notes, 1, "{}", c.screen());
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("mine\n"));
@@ -487,7 +492,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     resolved(&mut c).await;
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "↳ L1 landed in your working tree: done.txt"),
+        has(&c.committed(), "✓ t1  L1 applied in your folder: done.txt"),
         "{}",
         c.screen()
     );
@@ -948,6 +953,28 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
     }
 }
 
+fn check_held_history(lines: &[String]) {
+    let history = lines.join("\n");
+    for line in [
+        "  Planned 1 step",
+        "→ t1  write the files",
+        "✓ t1  Done, checked and accepted by the lead",
+        "✓ t1  You said yes: merged in Fusor's private copy",
+        "→ t1  Queued L1 for your folder",
+        "? t1  L1 held:",
+    ] {
+        assert_eq!(history.matches(line).count(), 1, "{line} in {history}");
+    }
+    for missing in [
+        "allowed · Merge",
+        "TaskReview",
+        "Delegate ·",
+        r#""state":"queued""#,
+    ] {
+        assert!(!history.contains(missing), "{missing} in {history}");
+    }
+}
+
 async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
     let (mut c, first, side) = run(
         fx,
@@ -955,6 +982,9 @@ async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
     )
     .await;
     until_held(&mut c, &side).await;
+    c.poll_tasks();
+    c.draw().unwrap();
+    check_held_history(&c.committed());
     let id = c.quit().await.id;
     // The run is over: its supervisor lets go of the session.
     drop(first);
@@ -990,7 +1020,7 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     assert!(has(&lines, "L1 (t1) held: flagged"), "{}", c.screen());
     assert!(has(&lines, "Tab: [v]iew [a]pply"), "{}", c.screen());
     assert!(!has(&lines, "/quit"), "{}", c.screen());
-    assert!(!has(&lines, "merged · t1"), "old notices replayed");
+    check_held_history(&lines);
 
     c.app.pause();
     c.on_event(key(KeyCode::Tab));
@@ -998,7 +1028,11 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     resolved(&mut c).await;
     assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
-    assert!(has(&c.committed(), "landed · L1 (t1)"), "{}", c.screen());
+    assert!(
+        has(&c.committed(), "✓ t1  L1 applied in your folder"),
+        "{}",
+        c.screen()
+    );
     assert_eq!(c.quit().await.code, 0);
     assert!(!pending.needs_you(), "the earlier hold was resolved");
 }
@@ -1066,6 +1100,7 @@ async fn a_resumed_session_lists_its_held_landing() {
     assert!(!c.app.delegating);
     c.draw().unwrap();
     let tag = id.tag();
+    check_held_history(&c.committed());
     assert!(
         has(
             &c.committed(),
@@ -1178,7 +1213,7 @@ async fn each_quit_choice_waits_for_a_resolve_in_flight() {
             assert!(!c.app.quitting && c.app.quit_dialog.is_none());
             drop(gate);
             resolved(&mut c).await;
-            assert!(has(&c.committed(), "↳ L1 landed in your working tree"));
+            assert!(has(&c.committed(), "✓ t1  L1 applied in your folder"));
             assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
             c.quit().await;
             continue;
