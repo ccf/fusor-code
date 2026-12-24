@@ -12,6 +12,9 @@ Part B changes the questions.
 The approved pictures give the rows, styled runs and fills. These rulings win
 where they differ, in particular for `n`. Leave the status rows, task rows
 and start banner as they are apart from the shared styling and shortening.
+The [status and cost plan](2026-12-24-status-rows.md) covers the reports.
+Its checks for missing records and current delegation settings are for
+display only. They must leave questions, answers and journal writes alone.
 Keep `crates/fusor-policy` frozen. What it allows, asks or denies cannot
 change. Keep the grants, project trust and journal entries unchanged too.
 Never skip, ignore or weaken a test. Update an existing expectation only

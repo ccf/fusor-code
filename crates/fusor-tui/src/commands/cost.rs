@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fusor_protocol::{Access, ModelRef, ProviderId};
+use fusor_protocol::{Access, ModelRef, ProviderId, Timestamp};
 use fusor_provider::pricing::PriceTable;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -21,7 +21,7 @@ pub enum CostRole {
     Sidekick,
     Critic,
     Scout,
-    /// A step checkpoint without a unique receiving model.
+    /// Spend recorded only in step checkpoints.
     Unattributed,
 }
 
@@ -33,7 +33,7 @@ pub enum Charge {
 }
 
 /// A model can have both plan and metered records, even for one role.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ModelCost {
     pub metered: Option<Charge>,
     pub plan: bool,
@@ -83,15 +83,18 @@ impl ModelCost {
 fn name(key: &str) -> String {
     // A log key is already resolved. Parsing it as a new choice could turn
     // an old id into a different model through an alias.
-    if let Some((p, model)) = key.split_once(':')
+    let mut name = if let Some((p, model)) = key.split_once(':')
         && let Some(provider) = ProviderId::ALL.into_iter().find(|id| id.as_str() == p)
     {
-        return crate::model_name(&ModelRef {
+        crate::model_name(&ModelRef {
             provider,
             model: model.into(),
-        });
-    }
-    key.to_owned()
+        })
+    } else {
+        key.to_owned()
+    };
+    name.retain(|ch| !ch.is_control());
+    name
 }
 
 // Snapshot the roles when the person asks. They may switch while the logs are read.
@@ -119,10 +122,13 @@ impl SessionCost {
         // Only a missing or unpriced receipt makes a model unknown. A role
         // without any requests still has its own payer.
         for (&role, (model, access)) in &current {
-            self.rows.entry((role, model.clone())).or_insert(ModelCost {
-                metered: (*access == Access::Metered).then_some(Charge::Known(Decimal::ZERO)),
-                plan: *access == Access::Plan,
-            });
+            let row = self.rows.entry((role, model.clone())).or_default();
+            match access {
+                Access::Plan => row.plan = true,
+                Access::Metered => {
+                    row.metered.get_or_insert(Charge::Known(Decimal::ZERO));
+                }
+            }
         }
         let mut routes = BTreeMap::<_, BTreeSet<_>>::new();
         for (_, key) in self.rows.keys() {
@@ -149,9 +155,8 @@ impl SessionCost {
             for (key, amount) in models {
                 let mut model = name(key);
                 if routes[&model].len() > 1 {
-                    model = key.clone();
+                    model = key.replace(char::is_control, "");
                 }
-                model.retain(|ch| !ch.is_control());
                 let padding = " ".repeat(15usize.saturating_sub(width(&model)).max(2));
                 let mut line = Line::raw(format!("{model}{padding}{amount}"));
                 if role != CostRole::Scout && Some(key) != current_key {
@@ -175,10 +180,11 @@ pub(super) fn show(app: &mut App) {
     let switch = ctl.switch.clone();
     let read = ctl.text.cost;
     let current = choices(ctl);
+    let at = Timestamp::now();
     let c = app.palette();
     app.costs.spawn_blocking(move || {
         let prices = switch.prices();
-        let report = read(&store, &id, prices)?;
+        let report = read(&store, &id, prices, at)?;
         Ok(rows(report, current, prices, c))
     });
 }

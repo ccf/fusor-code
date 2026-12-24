@@ -253,7 +253,7 @@ pub(crate) fn test_text() -> TuiText {
             _ => 1,
         },
         stats: |_, id, _| format!("stats for {id}\nmodel  input  output"),
-        cost: |_, _, _| Ok(test_cost(Decimal::new(1, 2), false)),
+        cost: |_, _, _, _| Ok(test_cost(Decimal::new(1, 2), false)),
         destinations: |lead, _, _, _| format!("{} (lead {})", lead.provider, lead.model),
         reconcile_notes: |_| Vec::new(),
     }
@@ -2906,6 +2906,7 @@ pub(crate) fn ignore_in(
 
 /// Launch's rules, as far as the chat's own tests need them.
 pub(crate) struct TestRoles {
+    pub gateway: Option<(ProviderId, &'static str)>,
     pub fixed: Option<String>,
     pub chosen: Option<String>,
     /// Models that cannot be used, with their marks and reasons.
@@ -2921,6 +2922,7 @@ pub(crate) struct TestRoles {
 impl Default for TestRoles {
     fn default() -> Self {
         Self {
+            gateway: None,
             fixed: None,
             chosen: None,
             missing: vec![],
@@ -2934,6 +2936,11 @@ impl Default for TestRoles {
 }
 
 impl crate::ModelRoles for TestRoles {
+    fn gateway(&self, provider: ProviderId) -> Option<String> {
+        let (id, host) = self.gateway?;
+        (id == provider).then(|| host.to_owned())
+    }
+
     fn fixed(&self) -> Option<String> {
         self.fixed.clone()
     }

@@ -377,12 +377,12 @@ pub(crate) fn keep_sidekick(app: &mut App) -> Result<Option<String>, String> {
 
 const POLICY_BLOCKED: &str = "policy reload failed. Check your settings files";
 
-/// A failed reload blocks any sidekick. A plan stop still applies if the person
-/// picks a sidekick on that plan after choosing None.
+/// A failed reload blocks any choice. A plan stop cannot be the reason under None.
 pub(crate) fn delegation_block(sup: &Supervisor) -> Option<&'static str> {
     if sup.policy_blocked() {
         return Some(POLICY_BLOCKED);
     }
+    sup.sidekick()?;
     Some(match sup.plan_stops().closed.first()? {
         PlanCause::SignInEnded => "ChatGPT sign-in ended",
         PlanCause::PlanLimit => "ChatGPT plan limit reached",

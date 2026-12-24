@@ -410,6 +410,32 @@ async fn status_says_where_code_goes_now_and_from_the_next_turn() {
 }
 
 #[tokio::test]
+async fn status_names_the_gateway_of_the_pending_and_current_lead() {
+    let e = env();
+    let mut c = waiting_for_luna(&e);
+    c.app.ctl.as_mut().unwrap().roles = Arc::new(crate::tests::TestRoles {
+        gateway: Some((ProviderId::OpenAi, "gateway.local:8080")),
+        ..Default::default()
+    });
+    let status = c.report("/status");
+    assert!(
+        status.contains(
+            "Where your code goes Anthropic the lead claude-opus-5-5 \
+             OpenAI the lead from the next turn gpt-6-luna · API at gateway.local:8080"
+        ),
+        "{status}"
+    );
+    c.send("next");
+    c.idle().await;
+    let status = c.report("/status");
+    assert!(
+        status.contains("OpenAI the lead gpt-6-luna · API at gateway.local:8080"),
+        "{status}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn choosing_the_model_in_use_cancels_a_waiting_change_of_destination() {
     let e = env();
     let mut c = waiting_for_luna(&e);
@@ -1697,8 +1723,8 @@ async fn the_spend_text_says_metered_once_a_plan_turn_was_seen() {
     for amount in ["0.00", "0.42"] {
         meter.charge(amount.parse().unwrap());
         c.app.ctl.as_mut().unwrap().text.cost = match amount {
-            "0.00" => |_, _, _| Ok(test_cost(Decimal::ZERO, true)),
-            _ => |_, _, _| Ok(test_cost(Decimal::new(42, 2), true)),
+            "0.00" => |_, _, _, _| Ok(test_cost(Decimal::ZERO, true)),
+            _ => |_, _, _, _| Ok(test_cost(Decimal::new(42, 2), true)),
         };
         let spend = format!("${amount} metered");
         assert_eq!(c.app.status.spend(), spend);

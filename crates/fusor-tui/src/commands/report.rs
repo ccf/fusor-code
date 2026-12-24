@@ -15,12 +15,13 @@ use crate::status::mode_name;
 use crate::transcript::{Kind, Row};
 use crate::{CriticChoice, model_name, sent_to};
 
-struct Report {
+struct Report<'a> {
     rows: Vec<Row>,
     colours: Palette,
+    roles: &'a dyn crate::ModelRoles,
 }
 
-impl Report {
+impl Report<'_> {
     fn group(&mut self, title: &'static str) {
         if !self.rows.is_empty() {
             self.rows.push(Row::new(Kind::Blank, ""));
@@ -75,11 +76,11 @@ impl Report {
 
     fn route(&mut self, model: &ModelRef, role: &str) {
         // Keep the full vendor/model id when the route is through OpenRouter.
-        self.fact(
-            crate::models::provider_name(model.provider),
-            role,
-            &model.model,
-        );
+        let note = match self.roles.gateway(model.provider) {
+            Some(host) => &format!("{} · API at {host}", model.model),
+            None => &model.model,
+        };
+        self.fact(crate::models::provider_name(model.provider), role, note);
     }
 
     fn session(&mut self, app: &App, ctl: &Controls) {
@@ -135,6 +136,7 @@ pub(super) fn status(app: &mut App) {
     let mut out = Report {
         rows: Vec::new(),
         colours: app.palette(),
+        roles: ctl.roles.as_ref(),
     };
     let waiting = ctl.waiting();
     let sidekick = ctl.sidekick();

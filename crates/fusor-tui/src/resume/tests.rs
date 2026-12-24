@@ -1287,7 +1287,7 @@ async fn a_resumed_key_sessions_spend_text_has_no_metered() {
     let e = env();
     let id = quarter_dollar_session(&e).await;
     let mut l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
-    l.text.cost = |_, _, _| Ok(crate::tests::test_cost(Decimal::new(25, 2), false));
+    l.text.cost = |_, _, _, _| Ok(crate::tests::test_cost(Decimal::new(25, 2), false));
     l.deps.meter.charge(Decimal::ONE);
     let mut c = chat(l);
     assert_eq!(c.app.status.spend(), "$1.00");

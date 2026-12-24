@@ -45,7 +45,7 @@ async fn plan_rows_use_the_roles_actual_payer_even_before_the_first_receipt() {
     // The lead moved to a key. The critic did not. A plan-only record
     // from a previous lead has no dollar amount either.
     l.providers.openai_label = crate::OpenAiLabel::Key;
-    l.text.cost = |_, _, _| {
+    l.text.cost = |_, _, _, _| {
         let mut report = test_cost(Decimal::ZERO, true);
         report.rows.retain(|_, cost| cost.plan);
         Ok(report)
@@ -65,6 +65,62 @@ async fn plan_rows_use_the_roles_actual_payer_even_before_the_first_receipt() {
 }
 
 #[tokio::test]
+async fn a_payer_change_keeps_both_payers_on_the_current_model() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.providers.openai_label = crate::OpenAiLabel::Key;
+    l.text.cost = |_, _, _, _| {
+        let mut report = test_cost(Decimal::ZERO, true);
+        report.rows.retain(|_, row| row.plan);
+        Ok(report)
+    };
+    let mut c = chat(l);
+    c.app.ctl.as_mut().unwrap().model = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let text = c.cost_report().await;
+    assert!(
+        text.contains("Lead GPT-6 Luna $0.00 metered + ChatGPT plan Sidekick"),
+        "{text}"
+    );
+    let ctl = c.app.ctl.as_mut().unwrap();
+    ctl.providers.openai_label = crate::OpenAiLabel::Plan;
+    ctl.text.cost = |_, _, _, _| {
+        let mut report = test_cost(Decimal::new(10, 2), false);
+        report.rows = BTreeMap::from([((CostRole::Lead, LUNA.into()), amount(10))]);
+        Ok(report)
+    };
+    let text = c.cost_report().await;
+    assert!(
+        text.contains("Lead GPT-6 Luna $0.10 metered + ChatGPT plan Sidekick"),
+        "{text}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn cost_compares_route_names_as_drawn() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.text.cost = |_, _, _, _| {
+        let mut report = test_cost(Decimal::new(3, 2), false);
+        report.rows = BTreeMap::from([
+            ((CostRole::Lead, "anthropic:f\too".into()), amount(1)),
+            ((CostRole::Lead, "openai:foo".into()), amount(2)),
+        ]);
+        Ok(report)
+    };
+    let mut c = chat(l);
+    let text = c.cost_report().await;
+    assert!(
+        text.contains("Lead anthropic:foo $0.01 earlier Lead openai:foo $0.02 earlier"),
+        "{text}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn cost_fits_both_widths_in_a_short_window() {
     for cols in [100, 60] {
         let e = env();
@@ -74,7 +130,7 @@ async fn cost_fits_both_widths_in_a_short_window() {
             provider: ProviderId::OpenAi,
             model: "gpt-6-luna".into(),
         });
-        l.text.cost = |_, _, _| {
+        l.text.cost = |_, _, _, _| {
             let mut report = test_cost(Decimal::new(38, 2), false);
             report.total = Charge::Known(Decimal::new(42, 2));
             report
@@ -179,7 +235,7 @@ async fn cost_uses_the_palette_and_keeps_every_word_down_to_one_cell() {
 async fn cost_keeps_subcents_earlier_routes_and_plan_use_by_role() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    l.text.cost = |_, _, _| {
+    l.text.cost = |_, _, _, _| {
         let mut report = test_cost(Decimal::new(5, 3), true);
         report.total = Charge::Known(Decimal::new(1, 2));
         report.rows.insert(
@@ -220,7 +276,7 @@ async fn cost_never_replaces_an_unknown_amount_with_zero_or_the_meter() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
     l.deps.meter.charge(Decimal::ONE);
-    l.text.cost = |_, _, _| {
+    l.text.cost = |_, _, _, _| {
         let mut report = test_cost(Decimal::new(18, 2), false);
         report.total = Charge::Unknown(Some(Decimal::new(18, 2)));
         report.rows.insert(
@@ -249,7 +305,7 @@ async fn cost_never_replaces_an_unknown_amount_with_zero_or_the_meter() {
         !screen.contains("$0.00") && !screen.contains("$1.00"),
         "{screen}"
     );
-    c.app.ctl.as_mut().unwrap().text.cost = |_, _, _| Err("unreadable session log".into());
+    c.app.ctl.as_mut().unwrap().text.cost = |_, _, _, _| Err("unreadable session log".into());
     let screen = c.cost_report().await;
     assert!(
         screen.contains("Cannot read") && screen.contains("unreadable session log"),
@@ -263,7 +319,7 @@ async fn cost_never_replaces_an_unknown_amount_with_zero_or_the_meter() {
 async fn a_wide_grapheme_cannot_clip_the_last_cent_of_a_report_row() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    l.text.cost = |_, _, _| {
+    l.text.cost = |_, _, _, _| {
         let mut report = test_cost(Decimal::new(19, 2), false);
         report.rows.clear();
         report.rows.insert(
@@ -293,7 +349,7 @@ async fn different_routes_are_named_even_across_roles_and_before_first_use() {
     let mut c = chat(l);
     for cents in [0, 4] {
         if cents > 0 {
-            c.app.ctl.as_mut().unwrap().text.cost = |_, _, _| {
+            c.app.ctl.as_mut().unwrap().text.cost = |_, _, _, _| {
                 let mut report = test_cost(Decimal::new(1, 2), false);
                 report.rows.insert(
                     (
@@ -329,7 +385,7 @@ async fn an_unknown_critic_does_not_taint_an_unused_sidekick() {
         provider: ProviderId::Anthropic,
         model: "claude-haiku-5-5".into(),
     });
-    l.text.cost = |_, _, _| {
+    l.text.cost = |_, _, _, _| {
         let mut report = test_cost(Decimal::new(25, 2), false);
         report.total = Charge::Unknown(Some(Decimal::new(25, 2)));
         report.rows.insert(
@@ -351,6 +407,57 @@ async fn an_unknown_critic_does_not_taint_an_unused_sidekick() {
     c.quit().await;
 }
 
+#[test]
+fn cost_takes_choices_and_the_receipt_cutoff_before_the_worker_runs() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let e = env();
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.text.cost = |store, id, _, at| {
+            let log = store.read_log(id).unwrap();
+            assert!(at < log.last().unwrap().ts);
+            Ok(test_cost(Decimal::new(1, 2), false))
+        };
+        let mut c = chat(l);
+        let (tx, rx) = mpsc::channel();
+        let hold = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)));
+        c.send("/cost");
+        let ctl = c.app.ctl.as_mut().unwrap();
+        ctl.model = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        ctl.store
+            .append(
+                &ctl.lock,
+                &fusor_protocol::LogEvent::SessionResumed {
+                    model: ctl.model.clone(),
+                    fusor_version: "test".into(),
+                },
+            )
+            .unwrap();
+        tx.send(()).unwrap();
+        hold.await.unwrap().unwrap();
+        c.app.finish_costs().await;
+        c.draw().unwrap();
+        let text = c
+            .committed()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("Lead Opus 5.5 $0.01 Sidekick None"), "{text}");
+        c.quit().await;
+    });
+}
+
 #[tokio::test]
 async fn a_slow_cost_read_keeps_input_and_redraw_live_and_replies_once_to_its_chat() {
     use crate::tests::end;
@@ -365,7 +472,7 @@ async fn a_slow_cost_read_keeps_input_and_redraw_live_and_replies_once_to_its_ch
     let e = env();
     let provider = Arc::new(HeldProvider::indexed(vec![end("held")], vec![]));
     let mut l = launch(&e, provider.clone(), None);
-    l.text.cost = |_, _, _| {
+    l.text.cost = |_, _, _, _| {
         let rx = RELEASE.lock().unwrap().take().unwrap();
         rx.recv_timeout(Duration::from_secs(15))
             .expect("input must continue while reading");
@@ -439,7 +546,7 @@ async fn a_charge_keeps_all_its_digits_together_when_it_fits_the_screen() {
 async fn a_checkpoint_without_a_model_stays_out_of_the_current_roles() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    l.text.cost = |_, _, _| {
+    l.text.cost = |_, _, _, _| {
         let mut report = test_cost(Decimal::new(25, 2), false);
         report.total = Charge::Unknown(Some(Decimal::new(35, 2)));
         report.issue = Some("a spend checkpoint differs from the sidekick logs".into());

@@ -3442,9 +3442,12 @@ fn without_the_folders_files_the_model_screen_opens_and_enter_saves() {
         let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick \
                      anthropic:claude-haiku-5-5. /model changes them in a chat.";
         assert!(rig.output.contains(saved), "{way}: {}", rig.output);
+        let host = anthropic.url.strip_prefix("http://").unwrap();
         rig.check_status(&[
             "Trust none (this folder's files are not loaded)",
-            "Where your code goes Anthropic the lead claude-opus-5-5 For a bug report",
+            &format!(
+                "Where your code goes Anthropic the lead claude-opus-5-5 · API at {host} For a bug report"
+            ),
         ]);
         rig.quit();
         let mut expected = before;

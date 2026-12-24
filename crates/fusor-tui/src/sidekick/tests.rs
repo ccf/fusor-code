@@ -1085,6 +1085,17 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
     c.pump_until(|c| panel_row(c, "t1").is_none_or(|r| r.contains("Delivered")) && !c.app.busy)
         .await;
 
+    // None closes delegation in its own right. The old stop still applies to Luna.
+    c.send("/model sidekick none");
+    assert_eq!(sup.sidekick(), None);
+    let status = c.report("/status");
+    assert!(
+        said(&mut c).contains(NONE_SAID) && status.contains("Delegation Off you chose no sidekick"),
+        "{status}"
+    );
+    c.send("/model sidekick haiku");
+    assert!(sup.accepting_tasks() && c.app.status.delegating);
+
     c.send("/model sidekick luna");
     let asked = question(&mut c);
     let when = "until then new tasks are refused";

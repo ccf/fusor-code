@@ -404,7 +404,7 @@ async fn chat(
             budget_note: output::budget_note,
             exit_code: output::exit_code,
             stats: stats_text,
-            cost: stats::session_cost,
+            cost: stats::session_cost_at,
             destinations: headless::destinations,
             reconcile_notes: headless::reconcile_notes,
         },

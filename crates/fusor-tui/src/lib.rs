@@ -165,6 +165,11 @@ pub struct SaveOffer {
 /// Choosing and saving models by launch's rules. `key` says that OpenAI requests moved
 /// to the person's API key during this chat.
 pub trait ModelRoles: Send + Sync {
+    /// Host and optional port of the provider's configured base URL.
+    fn gateway(&self, _provider: ProviderId) -> Option<String> {
+        None
+    }
+
     /// The managed policy that sets the critic, which a chat cannot change.
     fn fixed(&self) -> Option<String>;
     /// The critic asked for at launch, as [`InUse::critic`] has it.
@@ -207,7 +212,12 @@ pub struct TuiText {
     /// `/stats`: the session's usage and cost per model, as `fusor stats` prints it.
     pub stats: fn(&SessionStore, &SessionId, &PriceTable) -> String,
     /// `/cost`: the same session records as `/stats`, split by role and model.
-    pub cost: fn(&SessionStore, &SessionId, &PriceTable) -> Result<SessionCost, String>,
+    pub cost: fn(
+        &SessionStore,
+        &SessionId,
+        &PriceTable,
+        fusor_protocol::Timestamp,
+    ) -> Result<SessionCost, String>,
     /// Where code goes for each active role, grouped by provider as in `-p`.
     pub destinations: fn(&ModelRef, Option<&ModelRef>, OpenAiLabel, Option<&CriticRole>) -> String,
     /// What reconcile did, one line per session (Ruling T16).

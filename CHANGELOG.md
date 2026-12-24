@@ -42,13 +42,18 @@ Entries are written for people who use Fusor or script against it.
   ignored. The footer and `/status` mark partial spend, including after resume.
 - `/status` groups model settings, session details and code destinations,
   with the session ID and profile last. It names models still receiving code
-  from running tasks and explains why delegation is off. It also shows
-  enabled skill and command counts, Sandbox and Auto reviewer.
+  from running tasks and the host and port of a configured API gateway.
+  It explains why delegation is off, including when you chose no sidekick
+  after a plan limit. It also shows enabled skill and command counts,
+  Sandbox and Auto reviewer.
 - `/cost` shows one session total and the amounts for each role and model,
   including earlier models and scouts. It distinguishes providers, keeps
-  fractions of a cent and identifies plan use. It shows known charges and
-  flags missing or conflicting records. You can keep typing or interrupt
-  the lead while the report loads.
+  fractions of a cent and shows the current payer alongside earlier plan
+  or API key use. Models and charges reflect when you asked. If records
+  are missing or disagree, it explains why the total is incomplete and
+  shows the known amount. Spend known only from task checkpoints appears
+  under `Unattributed`. You can keep typing or interrupt the lead while
+  the report loads.
 - When Fusor asks permission, a card shows who is asking, why and what each
   answer covers. For an edit, the file name and line counts head the diff
   when a preview is available. A request to delete a symlink shows the

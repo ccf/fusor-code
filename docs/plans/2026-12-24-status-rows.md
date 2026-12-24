@@ -37,7 +37,9 @@ permission, a request, an account, a charge or a stored record.
 - Models gives effort, payer and the setting shown at launch. Carry the resolved
   source through resume, changes and undo. Omit missing sources. Include a
   pending lead, the reason for disabled delegation and critic depth or the
-  reason it stopped. Name a failed policy reload even with no sidekick.
+  reason it stopped. When the person chooses no sidekick, explain that choice
+  even after an earlier plan stop. Name a failed policy reload even with no
+  sidekick.
   This session holds context, cost, mode, trust, counts of
   enabled skills and commands, unavailable features, active scouts and plan
   decisions. In Auto mode say who answers requests.
@@ -45,20 +47,30 @@ permission, a request, an account, a charge or a stored record.
   Include the vendor and route, any change after a switch and all models kept
   by tasks in progress, even on the same provider. Leave a stopped critic out
   of the active routes. Include an earlier review while it can still retry.
+  For a configured API base URL, show the provider and the host with its
+  port. Omit credentials, path, query and fragment.
   Keep session id and profile last, under For a bug report.
 - In /cost show one bold total from this session's records with rows for roles
   and models, including past choices and scouts. Use decimal sums and keep
   at least two places and every significant fraction of a cent so the rows add
   up. Use the task claims to group scouts into one row per model. Distinguish
-  identical display names by route across the whole report. Mark the dollar
+  identical display names by route after cleaning them. Include the current
+  payer even when a previous payer used the same model. Mark the dollar
   total as metered when the plan was used. Keep known portions of incomplete
   sums beside the word Unknown. Mark a model's charge Unknown only when a
   receipt or price is missing. An unused metered model shows zero.
-- Read /cost off the UI thread. Deliver each result once to the requesting
-  chat. Keep readable charges if a journal fails. Compare each step's logs
-  with its latest cumulative spend checkpoint and count overlapping amounts
-  once. Report incomplete costs when a log is missing, a read fails or the
-  amounts disagree. Keep unassigned amounts separate from model charges.
+- Take the choices and receipt cutoff when the person asks. Read /cost off
+  the UI thread, through that time in every log and the journal. Deliver
+  each result once to the requesting chat. Keep readable charges on their
+  models. Explain missing or unreadable logs, sessions and journals, including
+  a lost log after resume and a vanished task that spent no dollars. A queued
+  claim alone needs no session yet.
+- Compare each step's logs with its latest cumulative spend checkpoint.
+  Mark disagreements and show incomplete totals as `Unknown ($X known)`,
+  including a known zero. Count every readable charge. Add only the excess
+  established by the checkpoints, on one `Unattributed` row with no model
+  or payer. Count possible overlaps once, even if a later attempt leaves
+  the known amount conservative. Leave budget checks and charges alone.
   End with the price date, the interrupted-answer caveat and the pointer
   to /stats. Leave the headless presentation intact.
 
@@ -71,6 +83,8 @@ permission, a request, an account, a charge or a stored record.
   extensions.rs and the provider names in models.rs.
 - In fusor-code, use launch.rs and tui_cmd.rs for resolved sources and the
   session summary, with role detail in stats.rs where needed.
+- In fusor-store, list logs whose metadata is missing separately. For /cost
+  only, use the logged session start to match a child to its parent and task.
 - In fusor-agent, carry the display flag for unknown charges on the meter.
   In fusor-supervisor, expose the existing policy reload state for /status.
 - Update the two pinned rows in docs/assets/fusor-startup.svg and describe the
@@ -84,7 +98,9 @@ styles at 100 and 60 columns, 14 rows, tiny widths, light and dark backgrounds,
 states, unknown and high context, changes, resume, trust, extension counts,
 off reasons, critic depth, task destinations and long paths. Check costs across
 roles, model changes, sub-cent amounts, partial prices, plan use, scouts and
-read failures. Preserve existing behavioural checks and the startup picture
-comparison. Update the terminal expectations and compile those tests without
-running them. Check formatting, both offline lint configurations and the
-offline suites of every changed crate.
+read failures. Delay a report across a switch. Lose one of two scouts on a
+step, damage a child log, and check cumulative checkpoints across steps.
+Check the gateway with credentials and IPv6. Preserve existing behavioural
+checks and the startup picture comparison. Update the terminal expectations
+and compile those tests without running them. Check formatting, both offline
+lint configurations and the offline suites of every changed crate.

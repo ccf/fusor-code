@@ -4424,6 +4424,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn status_gets_only_the_configured_host_and_port_for_each_provider() {
+        use ProviderId::{Anthropic, OpenAi, OpenRouter};
+
+        let f = Fixture::new();
+        let launch = switch_launch(
+            &f,
+            Some(OpenAi),
+            json!({
+                "openai":{"baseUrl":"https://name:pass@gateway.local:8080/prefix?tenant=test#frag"},
+                "openrouter":{"baseUrl":"http://[::1]:8123/api"}
+            }),
+        )
+        .await;
+        assert_eq!(launch.roles.gateway(Anthropic), None);
+        assert_eq!(
+            launch.roles.gateway(OpenAi).as_deref(),
+            Some("gateway.local:8080")
+        );
+        assert_eq!(
+            launch.roles.gateway(OpenRouter).as_deref(),
+            Some("[::1]:8123")
+        );
+    }
+
+    #[tokio::test]
     async fn a_provider_built_at_the_switch_uses_the_users_base_url_and_key() {
         let f = Fixture::new();
         let server = MockServer::start().await;
@@ -5664,6 +5689,8 @@ pub(crate) mod tests {
             let f = Fixture::new();
             let (store, id, _) = billed_session(&f).await;
             let lock = store.lock_session(&id).unwrap().unwrap();
+            // Give the billed child its claim so only the critic can be incomplete.
+            store.journal_append(&lock, &scout_claim()).unwrap();
             stats::tests::unfinished_critic(&store, &lock, access);
             drop(lock);
             let prices = stats::prices(&f.process().paths.fusor_dir).unwrap();
