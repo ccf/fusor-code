@@ -965,9 +965,9 @@ async fn context_tracks_the_installed_history() {
         let percent = format!("~{}%", expected / 1_000);
         let palette = c.app.palette();
         let style = if installed {
-            palette.value
+            palette.plain
         } else {
-            palette.attention
+            palette.plain.add_modifier(ratatui::style::Modifier::BOLD)
         };
         assert!(
             c.app.status_lines(160)[0]
@@ -2059,7 +2059,7 @@ fn the_spark_is_plain_without_true_colour() {
 }
 
 #[test]
-fn only_the_spark_pulses_beside_the_orange_state() {
+fn only_the_spark_pulses_beside_the_state() {
     use ratatui::style::{Color, Modifier};
 
     let e = env();
@@ -2079,7 +2079,7 @@ fn only_the_spark_pulses_beside_the_orange_state() {
         assert_eq!(buf[(1, 6)].symbol(), " ");
         assert_eq!(buf[(2, 6)].symbol(), "W");
         assert_eq!(buf[(1, 6)].fg, Color::Reset);
-        assert_eq!(buf[(2, 6)].fg, Color::Rgb(255, 154, 60));
+        assert_eq!(buf[(2, 6)].fg, Color::Reset);
         for x in [1, 2] {
             assert!(!buf[(x, 6)].modifier.contains(Modifier::DIM));
         }
@@ -2595,9 +2595,8 @@ fn delta(t: &str) -> LiveEvent {
     LiveEvent::TextDelta(t.into())
 }
 
-/// The committed rows, and whether each is drawn in the code colour.
+/// The committed rows, and whether each is drawn as highlighted code.
 fn rows_and_code(a: &mut App) -> Vec<(String, bool)> {
-    let cyan = Some(ratatui::style::Color::Cyan);
     a.transcript
         .take_pending()
         .into_iter()
@@ -2605,7 +2604,7 @@ fn rows_and_code(a: &mut App) -> Vec<(String, bool)> {
             let code = r
                 .line
                 .as_ref()
-                .is_some_and(|l| l.spans.iter().any(|s| s.style.fg == cyan));
+                .is_some_and(|l| l.spans.iter().any(|s| s.style.fg.is_some()));
             (r.text, code)
         })
         .collect()
@@ -2617,7 +2616,10 @@ fn rows_and_code(a: &mut App) -> Vec<(String, bool)> {
 fn answer_text_and_tool_rows_keep_their_order() {
     let e = env();
     let (mut a, _rx) = app(&e);
-    a.on_live(delta("| a | b |\n|---|---|\n| 1 | 2 |\nthen\n```\nlet x"));
+    a.set_colours(true, true, false);
+    a.on_live(delta(
+        "| a | b |\n|---|---|\n| 1 | 2 |\nthen\n```rust\nlet x",
+    ));
     a.on_live(call("b1", "Bash", json!({"command": "echo hi"})));
     a.on_live(result("b1", "hi", false));
     a.on_live(delta("after `y`\n"));
@@ -2631,16 +2633,16 @@ fn answer_text_and_tool_rows_keep_their_order() {
             "  ──┼──",
             "  1 │ 2",
             "  then",
-            "  ```",
+            "  ```rust",
             "  let x"
         ]
     );
     assert!(rows[5].1, "{rows:?}");
     assert_eq!(text[6], "");
     assert!(text[7].starts_with("✓ Bash(echo hi) · "), "{rows:?}");
-    assert_eq!(text[8..], ["  └ hi", "", "● after y"], "{rows:?}");
-    // The fence closed with its block: `after` is markdown, `y` inline code.
-    assert!(rows[10].1, "{rows:?}");
+    assert_eq!(text[8..], ["  └ hi", "", "● after `y`"], "{rows:?}");
+    // The fence closed with its block: `after` is markdown.
+    assert!(!rows[10].1, "{rows:?}");
 }
 
 /// A retry drops the failed attempt's open fence: the retried answer is not code.
@@ -2648,13 +2650,14 @@ fn answer_text_and_tool_rows_keep_their_order() {
 fn retry_resets_the_markdown_state() {
     let e = env();
     let (mut a, _rx) = app(&e);
-    a.on_live(delta("```\ncode\n"));
+    a.set_colours(true, true, false);
+    a.on_live(delta("```rust\nlet code\n"));
     a.on_live(LiveEvent::Retrying(fusor_protocol::ErrorClass::Dropped));
-    a.on_live(delta("plain\n"));
+    a.on_live(delta("let plain\n"));
     let rows = rows_and_code(&mut a);
     assert_eq!(
         rows.last(),
-        Some(&("● plain".to_owned(), false)),
+        Some(&("● let plain".to_owned(), false)),
         "{rows:?}"
     );
 }
@@ -2665,7 +2668,8 @@ fn retry_resets_the_markdown_state() {
 fn interrupt_resets_the_markdown_and_the_running_row() {
     let e = env();
     let (mut a, _rx) = app(&e);
-    a.on_live(delta("```\nhalf"));
+    a.set_colours(true, true, false);
+    a.on_live(delta("```rust\nlet half"));
     a.on_live(call("b1", "Bash", json!({"command": "sleep 9"})));
     assert!(a.tools.is_running());
     a.on_live(result(
@@ -2675,14 +2679,18 @@ fn interrupt_resets_the_markdown_and_the_running_row() {
     ));
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
     assert!(!a.tools.is_running());
-    a.on_live(delta("next\n"));
+    a.on_live(delta("let next\n"));
     let rows = rows_and_code(&mut a);
     assert!(
         rows.iter()
             .any(|(t, _)| t.starts_with("✗ Bash(sleep 9) · ")),
         "{rows:?}"
     );
-    assert_eq!(rows.last(), Some(&("● next".to_owned(), false)), "{rows:?}");
+    assert_eq!(
+        rows.last(),
+        Some(&("● let next".to_owned(), false)),
+        "{rows:?}"
+    );
 }
 
 /// Ctrl+O while an answer line is half streamed shows the output above it and leaves the
@@ -2691,20 +2699,21 @@ fn interrupt_resets_the_markdown_and_the_running_row() {
 fn ctrl_o_mid_line_keeps_the_answer_line_whole() {
     let e = env();
     let (mut a, _rx) = app(&e);
+    a.set_colours(true, true, false);
     let long: Vec<String> = (1..=12).map(|n| n.to_string()).collect();
     a.on_live(call("b1", "Bash", json!({"command": "seq 1 12"})));
     a.on_live(result("b1", &long.join("\n"), false));
-    a.on_live(delta("```\nhalf"));
+    a.on_live(delta("```rust\nlet half"));
     press(&mut a, ctrl('o'));
-    a.on_live(delta(" line\nnext\n```\n"));
+    a.on_live(delta(" line\nlet next\n```\n"));
     a.on_live(LiveEvent::BlockDone);
     let rows = rows_and_code(&mut a);
     let at = rows
         .iter()
-        .position(|(t, _)| t == "  half line")
+        .position(|(t, _)| t == "  let half line")
         .unwrap_or_else(|| panic!("{rows:?}"));
     assert!(
-        rows[at].1 && rows[at + 1] == ("  next".to_owned(), true),
+        rows[at].1 && rows[at + 1] == ("  let next".to_owned(), true),
         "{rows:?}"
     );
     // The rest of the output came before it.
@@ -2772,6 +2781,7 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
     );
 }
 
+mod colours;
 mod conversation;
 
 #[tokio::test]

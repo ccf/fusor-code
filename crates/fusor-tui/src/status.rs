@@ -154,9 +154,14 @@ impl App {
     ) -> (Line<'static>, String, bool) {
         let prompt = self.status_hints();
         let mut ready = false;
+        // Only a question, or a stop that the person has to lift, needs them.
+        let mut needed = false;
         let mut working = false;
         let choices: &[Hint] = match (prompt, self.quitting, self.busy) {
-            (Some(hints), _, _) => hints,
+            (Some(hints), _, _) => {
+                needed = self.asking();
+                hints
+            }
             (None, true, true) => &[("Quitting after this turn", ""), ("Quitting", "")],
             (None, true, false) => &[("Quitting", "")],
             (None, false, true) if self.interrupting => {
@@ -167,6 +172,7 @@ impl App {
                 &[("Working", "")]
             }
             (None, false, false) if exhausted => {
+                needed = true;
                 &[("Budget reached", ""), ("Budget…", ""), ("Budget", "")]
             }
             (None, false, false) => {
@@ -175,13 +181,15 @@ impl App {
             }
         };
         let (state, mut keys) = hint(width, choices);
+        // Keys that do nothing yet are not where the person can act.
+        let waits = self.approvals.current().is_some() && self.pausing(std::time::Instant::now());
         let mut line = Line::default();
         if prompt.is_none() && self.busy && state.width() + 2 <= width {
             line.push_span(Span::styled(self.spark.0.to_string(), c.spark));
             line.push_span(" ");
         }
         if !state.is_empty() {
-            let style = if ready { c.ready } else { c.attention };
+            let style = if needed { c.need } else { c.plain };
             line.push_span(Span::styled(state, style.add_modifier(Modifier::BOLD)));
         }
         let room = width.saturating_sub(line.width() + keys.width());
@@ -203,10 +211,10 @@ impl App {
         }
         for (i, key) in keys.split(SEP).enumerate() {
             if i > 0 {
-                line.push_span(Span::styled(SEP, c.separator));
+                line.push_span(Span::styled(SEP, c.dim));
             }
             if !key.is_empty() {
-                line.push_span(Span::styled(key, c.label));
+                line.push_span(Span::styled(key, if waits { c.dim } else { c.act }));
             }
         }
         (line, lead, ready)
@@ -250,37 +258,32 @@ impl App {
             width,
             &c,
             [
-                (LEAD, lead, c.value),
-                ("Effort: ", effort, c.value),
+                (LEAD, lead, c.plain),
+                ("Effort: ", effort, c.plain),
                 (
                     "Context: ",
                     context,
-                    if high { c.attention } else { c.value },
+                    if high {
+                        c.plain.add_modifier(Modifier::BOLD)
+                    } else {
+                        c.plain
+                    },
                 ),
                 (
                     "Cost: ",
                     s.spend(),
-                    if exhausted { c.attention } else { c.value },
+                    if exhausted { c.need } else { c.plain },
                 ),
                 (
                     "",
                     if ready { "/help for commands" } else { "" }.into(),
-                    c.label,
+                    c.act,
                 ),
             ],
         );
 
         // The reviewer and sandbox are unavailable in this build, in every mode.
-        let mode = if s.mode == PermissionMode::Default {
-            c.value
-        } else {
-            c.attention
-        };
-        let (delegation, style) = if s.delegating {
-            ("On", c.value)
-        } else {
-            ("Off", c.attention)
-        };
+        let delegation = if s.delegating { "On" } else { "Off" };
         let (label, name) = mode_fact(s.mode, width);
         let scouts = match self.panel.scouts {
             0 => String::new(),
@@ -295,12 +298,12 @@ impl App {
             width,
             &c,
             [
-                (label, name.into(), mode),
-                ("Scouts: ", scouts, c.value),
-                ("Delegation: ", delegation.into(), style),
-                ("Sidekick: ", sidekick, c.value),
-                ("Sandbox: ", "Off".into(), c.value),
-                ("Auto reviewer: ", "Off".into(), c.value),
+                (label, name.into(), c.plain),
+                ("Scouts: ", scouts, c.plain),
+                ("Delegation: ", delegation.into(), c.plain),
+                ("Sidekick: ", sidekick, c.plain),
+                ("Sandbox: ", "Off".into(), c.plain),
+                ("Auto reviewer: ", "Off".into(), c.plain),
             ],
         );
         vec![first, second]
@@ -336,14 +339,14 @@ fn fit_row(
             if row.width() + SEP.width() + label.width() + value.width() > width {
                 // Signal when even delegation is hidden on a tiny terminal.
                 if label == "Delegation: " && row.width() < width {
-                    row.push_span(Span::styled("…", colours.separator));
+                    row.push_span(Span::styled("…", colours.dim));
                 }
                 break;
             }
-            row.push_span(Span::styled(SEP, colours.separator));
+            row.push_span(Span::styled(SEP, colours.dim));
         }
         if !label.is_empty() {
-            row.push_span(Span::styled(label, colours.label));
+            row.push_span(Span::styled(label, colours.dim));
         }
         row.push_span(Span::styled(value, style));
     }

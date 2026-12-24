@@ -1066,10 +1066,10 @@ fn the_warning_says_when_a_change_of_destination_takes_effect() {
     assert_eq!(
         narrow[3..8],
         [
-            "  Estimate   about $1.65 at this size; more if this turn add",
-            "s to it",
-            "  Sent to    OpenAI through OpenRouter as well, from the nex",
-            "t turn",
+            "  Estimate   about $1.65 at this size; more if this turn",
+            "  adds to it",
+            "  Sent to    OpenAI through OpenRouter as well, from the",
+            "  next turn",
             "  (shown in full above)",
         ]
     );
@@ -1910,10 +1910,10 @@ async fn the_estimate_is_the_history_size_times_the_new_models_write_rate() {
         rendered(&c.app, 60, 10),
         [
             WARNING[0],
-            "  History    30,021 tokens at $10.00 per million (1h cache w",
-            "rite)",
+            "  History    30,021 tokens at $10.00 per million (1h cache",
+            "  write)",
             "  Estimate   up to about $0.30 to re-read this history, then",
-            " cached reads",
+            "  cached reads",
             "  (shown in full above)",
             "enter change · c compact first, then change · esc keep Opus",
             "5.5",
@@ -1938,7 +1938,7 @@ async fn compact_then_switch(e: &Env, mut c: Chat<TestBackend>, fake: &FakeProvi
     c.app.pause();
     press(&mut c, KeyCode::Char('c'));
     assert!(c.app.warning.is_none() && c.app.picker.is_none());
-    assert!(c.committed().join("\n").replace("\n  ", "").contains(&format!(
+    assert!(c.committed().join("\n").replace("\n  ", " ").contains(&format!(
         "model: anthropic:{next} from the next request, after the conversation is compacted on anthropic:claude-opus-5-5."
     )));
     c.send("second");
@@ -2399,10 +2399,10 @@ async fn the_short_form_keeps_the_live_figures_and_enter_records_the_one_shown()
         c.live_region(),
         [
             WARNING[0],
-            "  History    30,041 tokens at $4.00 per million (1h cache wr",
-            "ite)",
+            "  History    30,041 tokens at $4.00 per million (1h cache",
+            "  write)",
             "  Estimate   up to about $0.12 to re-read this history, then",
-            " cached reads",
+            "  cached reads",
             "  (shown in full above)",
             "enter change · c compact first, then change · esc keep Opus",
             "5.5",
@@ -2442,8 +2442,8 @@ async fn figures_with_no_room_in_the_area_are_written_above_again_when_they_chan
         [
             WARNING[0],
             "  (shown in full above)",
-            "enter change · c compact first, then cha",
-            "nge · esc keep Opus 5.5",
+            "enter change · c compact first, then",
+            "change · esc keep Opus 5.5",
         ]
         .join("\n")
     );
@@ -2827,8 +2827,8 @@ fn the_sent_to_row_of_a_new_destination_is_the_last_row_the_short_form_drops() {
     assert_eq!(
         warning_rows(&facts, 40, 3),
         [
-            "  Sent to    OpenAI as well, from the ne",
-            "xt turn",
+            "  Sent to    OpenAI as well, from the",
+            "  next turn",
             "window too small to confirm · esc"
         ]
     );

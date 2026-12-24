@@ -627,13 +627,13 @@ async fn an_approval_prompt_closes_the_revert_question() {
 #[tokio::test]
 async fn a_revert_question_that_does_not_fit_can_only_be_closed() {
     for (cols, rows, whole) in [
-        (24, 5, true),
-        (24, 4, false),
+        (24, 6, true),
+        (24, 5, false),
         (24, 3, false),
         (30, 5, true),
         (30, 3, false),
         (80, 2, true),
-        (12, 10, true),
+        (12, 11, true),
         (12, 6, false),
     ] {
         let e = env();
@@ -1064,13 +1064,14 @@ async fn a_resumed_session_with_held_landings_exits_needs_you() {
         // Nothing here is live or held by a supervisor: no dialog.
         assert!(c.app.quit_dialog.is_none() && c.app.quitting, "{cmd}");
         c.draw().unwrap();
-        // The note follows one blank row and wraps within the apply command.
+        // The note follows one blank row and wraps between words.
         let rows = c.committed();
         assert_eq!(rows[before], "");
         let said: String = rows[before + 1..]
             .iter()
             .map(|line| line.strip_prefix("  ").expect("indented note"))
-            .collect();
+            .collect::<Vec<_>>()
+            .join(" ");
         let addr = format!("{}/L1", id.tag());
         assert!(
             said.contains(&format!("{addr} stays held"))

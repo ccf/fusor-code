@@ -11,6 +11,7 @@ use std::time::Instant;
 use super::*;
 use crate::Unusable;
 use crate::ask::{Answer, Ask, Asking, Step, read};
+use crate::palette::Palette;
 use crate::{Input, shown_safely};
 
 /// A role as the screen opens.
@@ -531,7 +532,13 @@ impl Ask for FirstScreen<'_> {
 /// Show the screen on this process's terminal until it is answered. It leaves nothing behind.
 pub async fn first_models(models: FirstModels<'_>, input: &mut Input) -> io::Result<FirstAnswer> {
     let mut screen = FirstScreen::new(models);
-    screen.style = cursor_style(banner::colour_enabled(), banner::true_colour());
+    screen.style = Palette::new(
+        banner::colour_enabled(),
+        banner::true_colour(),
+        banner::light_background(),
+        ratatui::style::Color::Reset,
+    )
+    .act;
     let mut asking = Asking::over(screen, Instant::now());
     let answer = read(&mut asking, input).await?;
     Ok(asking.into_inner().answer(answer))

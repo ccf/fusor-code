@@ -1650,7 +1650,7 @@ fn sign_in(rig: &mut Rig, failed: bool, keep: bool) {
 
 fn one_notice(rig: &Rig, capped: bool, first: bool) {
     // Count whole output lines before the chat clears the terminal. The
-    // transcript then restores the usage note indented and wrapped at 100.
+    // transcript then restores the usage note indented and wrapped in 100 columns.
     let out = &rig.output;
     assert_eq!(out.matches(SIGNED_IN).count(), usize::from(first));
     assert_eq!(out.matches(&format!("{NOTICE}\r\n")).count(), 1, "{out}");
@@ -1660,8 +1660,10 @@ fn one_notice(rig: &Rig, capped: bool, first: bool) {
         "{out}"
     );
     let cols = rig.parser.screen().size().1.get();
-    let (start, end) = NOTICE.split_at(usize::from(cols) - 2);
-    let mut expected = format!("  {}\n  {end}\n", start.trim_end());
+    // The row breaks at its last space.
+    let at = NOTICE[..=usize::from(cols) - 2].rfind(' ').unwrap();
+    let (start, end) = NOTICE.split_at(at);
+    let mut expected = format!("  {start}\n  {}\n", end.trim_start());
     if capped {
         expected.push_str(&format!("  {BUDGET}\n"));
     }

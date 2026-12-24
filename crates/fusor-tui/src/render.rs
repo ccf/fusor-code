@@ -4,7 +4,7 @@
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -14,6 +14,7 @@ use crate::approvals::{asker_label, lasting_choice, subject};
 use crate::markdown::wrap_line;
 use crate::tool_rows;
 use crate::transcript::{Kind, Row};
+use crate::words;
 
 /// Eight rows for the chat, editor and status, plus the two input rules.
 pub const LIVE_HEIGHT: u16 = 10;
@@ -23,17 +24,17 @@ fn approval_hint(app: &App, width: u16) -> Option<Line<'static>> {
         return None;
     }
     let c = app.palette();
-    let label = |text| Span::styled(text, c.label);
-    let sep = Span::styled(crate::status::SEP, c.separator);
+    let key = |text| Span::styled(text, c.act);
+    let sep = Span::styled(crate::status::SEP, c.dim);
     let mut hint = Line::from(vec![
-        label("Task approvals"),
+        Span::styled("Task approvals", c.dim),
         sep.clone(),
-        label("y to allow"),
+        key("y to allow"),
         sep.clone(),
-        label("Esc to deny"),
+        key("Esc to deny"),
     ]);
     if hint.width() > usize::from(width) {
-        hint = Line::from(vec![label("y allow"), sep, label("Esc deny")]);
+        hint = Line::from(vec![key("y allow"), sep, key("Esc deny")]);
     }
     (hint.width() <= usize::from(width)).then_some(hint)
 }
@@ -131,11 +132,7 @@ fn notice_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(text) = &app.notice else {
         return Vec::new();
     };
-    let style = if app.colour_enabled {
-        Style::new().fg(Color::Red)
-    } else {
-        Style::new()
-    };
+    let style = app.palette().err;
     wrap(text, width.saturating_sub(2))
         .into_iter()
         .filter(|l| !l.trim().is_empty())
@@ -154,7 +151,7 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             lines.extend(rows);
         }
     };
-    for header in app.tools.running(app.spark, app.true_colour) {
+    for header in app.tools.running(app.spark.0, app.palette().spark) {
         block(vec![tool_rows::fit(&header, width)]);
     }
     // Sent while the lead works, and not yet taken by it.
@@ -179,6 +176,7 @@ pub fn render(app: &App, frame: &mut Frame) {
 /// editor or in a prompt's comment.
 pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let area = frame.area();
+    let c = app.palette();
     app.landings.rendered(false);
     if area.height < 2 || area.width < 4 {
         return None;
@@ -215,14 +213,13 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
             .plan_prompt
             .row_with_offer(crate::plan_prompt::offers_key(app))
     {
-        let c = app.palette();
         // Only the first sentence names a cause. The usage step is all hints.
         let (cause, hints) = row.split_at(row.find(". ").map_or(0, |i| i + 1));
         let line = Line::from(vec![
-            Span::styled(cause, c.attention),
-            Span::styled(hints, c.label),
+            Span::styled(cause, c.need),
+            Span::styled(hints, c.act),
         ]);
-        lines = wrap_line(&line, area.width, "");
+        lines = wrap_line(&line, area.width, 0);
     }
 
     // An approval replaces both the editor and its controls.
@@ -314,8 +311,8 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
         for (i, row) in rows.into_iter().enumerate() {
             let style = match i {
-                0 => Style::new().fg(Color::Yellow),
-                _ if i == selected => Style::new().add_modifier(Modifier::BOLD),
+                0 => c.need,
+                _ if i == selected => c.act.add_modifier(Modifier::BOLD),
                 _ => Style::new(),
             };
             lines.push(Line::styled(row, style));
@@ -324,22 +321,21 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         // A held landing's prompt row, under the rest and above the command popup.
         landing_rows = lines.len()..lines.len() + landing.len();
         for l in landing {
-            lines.push(Line::styled(l, Style::new().fg(Color::Yellow)));
+            lines.push(Line::styled(l, c.need));
         }
     }
     // The commands that complete what is typed, nearest the editor.
-    let cyan = Style::new().fg(Color::Cyan);
     let dim = Style::new().add_modifier(Modifier::DIM);
     let whole = popup.len() + count.min(2) <= popup_room;
     let used = if whole { popup.len() } else { packed.len() };
     if !whole {
         for row in packed {
-            lines.push(Line::styled(row, cyan));
+            lines.push(Line::styled(row, c.act));
         }
     } else {
         for (name, what) in popup {
             lines.push(Line::from(vec![
-                Span::styled(format!("{name:<13}"), cyan),
+                Span::styled(format!("{name:<13}"), c.act),
                 Span::styled(format!(" {what}"), dim),
             ]));
         }
@@ -353,7 +349,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     for t in more.iter().take(shown) {
         let hint = t.hint.iter().map(|h| format!(" {h}")).collect::<String>();
         let line = Line::from(vec![
-            Span::styled(format!("{:<13}", format!("/{}", t.name)), cyan),
+            Span::styled(format!("{:<13}", format!("/{}", t.name)), c.act),
             Span::raw(hint),
             Span::styled(format!(" {}", t.description), dim),
         ]);
@@ -376,10 +372,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         let start = (files.selected + 1).saturating_sub(room);
         for (i, path) in files.paths.iter().enumerate().skip(start).take(room) {
             let (mark, style) = if i == files.selected {
-                (
-                    "› ",
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )
+                ("› ", c.act.add_modifier(Modifier::BOLD))
             } else {
                 ("  ", Style::new())
             };
@@ -392,7 +385,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         let whole = cut <= landing_rows.start;
         app.landings.rendered(whole);
         if !whole && let Some(row) = app.landings.too_small(area.width) {
-            let row = Line::styled(row, Style::new().fg(Color::Yellow));
+            let row = Line::styled(row, c.need);
             lines.splice(landing_rows, [row]);
         }
     }
@@ -436,10 +429,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         let y = editor.y + u16::try_from(row).unwrap_or(0);
         frame.render_widget(
             Line::from(vec![
-                Span::styled(
-                    label,
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(label, c.act.add_modifier(Modifier::BOLD)),
                 Span::raw(visible),
             ]),
             Rect {
@@ -507,6 +497,7 @@ struct PromptBody {
 /// deciding whether to write the full prompt into scrollback.
 fn prompt_body(app: &App, area: Rect) -> Option<PromptBody> {
     let width = area.width;
+    let c = app.palette();
     let req = app.approvals.current()?;
     let (n, m) = app.approvals.position()?;
     let mut out = Vec::new();
@@ -516,10 +507,7 @@ fn prompt_body(app: &App, area: Rect) -> Option<PromptBody> {
         asker_label(&req.asker)
     );
     for l in wrap(&head, width) {
-        out.push(Line::styled(
-            l,
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        ));
+        out.push(Line::styled(l, c.need.add_modifier(Modifier::BOLD)));
     }
     let heading_rows = out.len();
     let inner = width.saturating_sub(2).max(1);
@@ -588,8 +576,8 @@ fn confirm_lines(app: &App, area: Rect) -> Vec<Line<'static>> {
     {
         return Vec::new();
     }
-    let line = Line::styled(row, app.palette().attention);
-    let lines = wrap_line(&line, area.width, "");
+    let line = Line::styled(row, app.palette().need);
+    let lines = wrap_line(&line, area.width, 0);
     if lines.len() + usize::from(2 + 2 * input_border(app, area)) > usize::from(area.height) {
         return Vec::new();
     }
@@ -603,7 +591,10 @@ pub fn confirm_fits(app: &App, area: Rect) -> bool {
 /// Keep each key with its action. Only a task list needs to give up rows
 /// here; without one, the existing single-line prompt stays as it was.
 fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
-    let key = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    // Every key, and the choice that is marked, is where the person can act.
+    let act = app.palette().act;
+    let key = act.add_modifier(Modifier::BOLD);
+    let on = act.add_modifier(Modifier::REVERSED);
     let bind = |name, label| Line::from(vec![Span::styled(name, key), Span::raw(label)]);
     let choices = match &app.prompt {
         PromptInput::Comment(_) => return Vec::new(),
@@ -613,9 +604,6 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
                 .current()
                 .map(|r| crate::approvals::asker_task(&r.asker))
                 .unwrap_or_default();
-            let on = Style::new()
-                .fg(Color::Green)
-                .add_modifier(Modifier::REVERSED);
             let pick = |chosen: bool, text: String| {
                 if chosen {
                     Span::styled(format!("● {text}"), on)
@@ -643,7 +631,7 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
                 choices.push(Line::from(vec![Span::styled("[a]", key), Span::raw(again)]));
             }
             let no = if *choice == PromptInput::No {
-                Style::new().fg(Color::Red).add_modifier(Modifier::REVERSED)
+                on
             } else {
                 Style::new()
             };
@@ -672,7 +660,7 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
             }
         }
         if len > limit {
-            lines.extend(wrap_line(&choice, width, ""));
+            lines.extend(wrap_line(&choice, width, 0));
         } else {
             row.spans.extend(choice.spans);
         }
@@ -691,7 +679,7 @@ fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
             Span::raw(" no "),
             Span::styled("[Tab]", key),
         ]);
-        return wrap_line(&Line::from(short), width, "");
+        return wrap_line(&Line::from(short), width, 0);
     }
     lines
 }
@@ -727,7 +715,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
         let (visible, before) = scrolled(&text, editor.cursor(), area.width, label.len());
         cursor = Some(label.len() + before);
         lines.push(Line::from(vec![
-            Span::styled(label, Style::new().fg(Color::Red)),
+            Span::styled(label, app.palette().act),
             Span::raw(visible),
         ]));
     } else {
@@ -743,31 +731,20 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
 
 /// `rows` as the terminal lines they take at `width`, each wrapped to fit.
 pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
+    let c = app.palette();
     let mut out = Vec::new();
     for row in rows {
-        let indent = if row.kind == Kind::Output {
-            "    "
-        } else {
-            "  "
-        };
+        let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
             if matches!(row.kind, Kind::ToolOk | Kind::ToolErr) {
                 out.push(tool_rows::fit(line, width));
                 continue;
             }
-            let mut wrapped = wrap_line(line, width, indent);
-            if row.kind == Kind::Assistant
-                && let Some(mark) = wrapped.first_mut().and_then(|l| l.spans.first_mut())
-                && mark.content == "●"
-            {
-                let blue = if app.true_colour {
-                    crate::palette::SKY
-                } else {
-                    Color::Blue
-                };
-                mark.style = Style::new().fg(blue);
-            }
-            out.extend(wrapped);
+            out.extend(wrap_line(
+                line,
+                width,
+                row.hang.unwrap_or_else(|| lead(line).max(indent)),
+            ));
             continue;
         }
         if row.kind == Kind::Under {
@@ -779,9 +756,9 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         let line = match row.kind {
             Kind::User | Kind::Prompt => {
                 let (mark, colour, body) = if row.kind == Kind::User {
-                    ("›", Color::Cyan, Style::new().add_modifier(Modifier::BOLD))
+                    ("›", c.act, Style::new().add_modifier(Modifier::BOLD))
                 } else {
-                    ("?", Color::Yellow, Style::new())
+                    ("?", c.need, Style::new())
                 };
                 if let Some(text) = row.text.strip_prefix(mark) {
                     Line::from(vec![
@@ -798,7 +775,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
             }
             _ => Line::raw(row.text.as_str()),
         };
-        out.extend(wrap_line(&line, width, indent));
+        out.extend(wrap_line(&line, width, lead(&line).max(indent)));
     }
     if !app.colour_enabled {
         for line in &mut out {
@@ -809,6 +786,12 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         }
     }
     out
+}
+
+/// The columns before the first word of `line`.
+fn lead(line: &Line<'_>) -> usize {
+    let text: Vec<char> = words::drawn(&line.to_string()).collect();
+    words::lead(&text)
 }
 
 /// Draws `lines` into `buf`, one per row from the top.
@@ -827,27 +810,28 @@ pub fn draw_lines(lines: &[Line<'_>], buf: &mut Buffer) {
     }
 }
 
-/// `text` broken into rows of at most `width` columns, at char boundaries; a tab is four
-/// spaces and other control characters are dropped. Empty text is no rows.
+/// `text` broken between words into rows of at most `width` columns, keeping each line's
+/// indent; a tab is four spaces and other control characters are dropped. Empty text is no
+/// rows.
 pub fn wrap(text: &str, width: u16) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
     let width = usize::from(width.max(1));
     let mut out = Vec::new();
-    for line in text.replace('\t', "    ").split('\n') {
-        let mut row = String::new();
-        let mut used = 0;
-        for c in line.chars().filter(|c| !c.is_control()) {
-            let w = c.width().unwrap_or(0);
-            if used + w > width && !row.is_empty() {
-                out.push(std::mem::take(&mut row));
-                used = 0;
-            }
-            row.push(c);
-            used += w;
+    for line in text.split('\n') {
+        let line: Vec<char> = words::drawn(line).collect();
+        let lead = line.iter().take_while(|c| **c == ' ').count();
+        let rows = words::rows(&line, width, lead);
+        if rows.is_empty() {
+            out.push(String::new());
         }
-        out.push(row);
+        for (i, row) in rows.into_iter().enumerate() {
+            let indent = if i == 0 { 0 } else { words::hang(lead, width) };
+            let mut drawn = " ".repeat(indent);
+            drawn.extend(&line[row]);
+            out.push(drawn);
+        }
     }
     out
 }
@@ -858,6 +842,7 @@ mod tests {
     use crate::tests::{app, chat, env, launch, rows};
     use fusor_agent::FakeProvider;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use std::sync::Arc;
 
     const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
@@ -1111,10 +1096,16 @@ mod tests {
         term.draw(|f| render(&a, f)).unwrap();
         let buf = term.backend().buffer();
         let screen = rows(buf);
-        assert_eq!(screen[..2].concat(), a.plan_prompt.row().unwrap());
+        assert_eq!(
+            screen[..2],
+            [
+                "ChatGPT plan limit reached.  Tab: [b]uy",
+                "more usage [n]ot now"
+            ]
+        );
         assert_eq!(screen[2], "› draft");
         assert_eq!(screen[5], "… 6 more");
-        for (x, style) in [(0, a.palette().attention), (29, a.palette().label)] {
+        for (x, style) in [(0, a.palette().need), (29, a.palette().act)] {
             assert_eq!(Some(buf[(x, 0)].fg), style.fg);
             assert!(!buf[(x, 0)].modifier.contains(Modifier::DIM));
         }
@@ -1612,11 +1603,76 @@ mod tests {
         assert_eq!(wrap("a\nb", 4), ["a", "b"]);
         assert_eq!(wrap("\tx", 8), ["    x"]);
     }
+
+    #[test]
+    fn wrap_breaks_between_words_and_inside_one_only_when_it_is_too_long() {
+        assert_eq!(wrap("no, with a comment", 12), ["no, with a", "comment"]);
+        // The space at the edge is dropped, and a word that just fits stays.
+        assert_eq!(wrap("one two", 3), ["one", "two"]);
+        assert_eq!(wrap("one   two", 4), ["one", "two"]);
+        assert_eq!(wrap("a abcdefgh", 4), ["a", "abcd", "efgh"]);
+        // The next row starts under the first word.
+        assert_eq!(wrap("  one two", 6), ["  one", "  two"]);
+        // Wide text has no spaces and breaks between any two characters.
+        assert_eq!(
+            wrap("ab \u{6f22}\u{5b57}\u{6f22}", 6),
+            ["ab \u{6f22}", "\u{5b57}\u{6f22}"]
+        );
+        for width in 1..=40 {
+            let text = "Push this branch, then deploy it to the staging region.";
+            let rows = wrap(text, width);
+            assert!(rows.iter().all(|r| r.width() <= usize::from(width)));
+            let letters = |s: &str| s.split_whitespace().collect::<String>();
+            assert_eq!(letters(&rows.concat()), letters(text), "{width}");
+            // No word that fits is cut.
+            for word in text.split(' ').filter(|w| w.width() <= usize::from(width)) {
+                assert!(rows.iter().any(|r| r.contains(word)), "{word} at {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_rows_start_under_the_first_word() {
+        let (a, _rx) = app(&env());
+        let shown = |row: Row, width| -> Vec<String> {
+            row_lines(&[row], width, &a)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let row = |kind, text: &str| Row::styled(kind, Line::raw(text.to_owned()));
+        assert_eq!(
+            shown(row(Kind::Assistant, "● \u{2022} one two three"), 12),
+            ["● \u{2022} one two", "    three"]
+        );
+        assert_eq!(
+            shown(row(Kind::Assistant, "  10. one two three"), 13),
+            ["  10. one two", "      three"]
+        );
+        assert_eq!(
+            shown(Row::new(Kind::User, "› one two three"), 10),
+            ["› one two", "  three"]
+        );
+        assert_eq!(
+            shown(Row::new(Kind::Output, "  └ one two three"), 12),
+            ["  └ one two", "    three"]
+        );
+        // The mark never stands alone on a row.
+        assert_eq!(
+            shown(row(Kind::Assistant, "● abcdefghij"), 8),
+            ["● abcdef", "  ghij"]
+        );
+        // In a very narrow window the indent leaves half the row for the text.
+        assert_eq!(
+            shown(Row::new(Kind::Output, "        abcdef"), 10),
+            ["        ab", "     cdef"]
+        );
+    }
     #[test]
     fn styled_rows_wrap_and_keep_their_styles() {
         let red = Style::new().fg(Color::Red);
         let line = Line::from(vec![Span::styled("abc", red), Span::raw("def")]);
-        let lines = wrap_line(&line, 4, "");
+        let lines = wrap_line(&line, 4, 0);
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(text, ["abcd", "ef"]);
         assert_eq!(lines[0].spans[0].style, red);

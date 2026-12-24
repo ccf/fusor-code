@@ -645,8 +645,8 @@ fn the_session_list_uses_status_colours_and_dims_ended_rows() {
             assert_eq!(cell.fg, style.fg.unwrap_or(Color::Reset), "{s}");
             assert_eq!(cell.modifier, style.add_modifier, "{s}");
         };
-        check(17, "Task approvals", colours.label);
-        check(17, "·", colours.separator);
+        check(17, "Task approvals", colours.dim);
+        check(17, "·", colours.dim);
         for text in [
             "○",
             "t1",
@@ -657,7 +657,7 @@ fn the_session_list_uses_status_colours_and_dims_ended_rows() {
             "↓ 1.2k tokens",
             "$",
         ] {
-            check(18, text, colours.value);
+            check(18, text, colours.plain);
         }
         for y in 18..=23 {
             let dim = if y == 23 {
@@ -665,14 +665,14 @@ fn the_session_list_uses_status_colours_and_dims_ended_rows() {
             } else {
                 Modifier::empty()
             };
-            check(y, "Sidekick:", colours.label.add_modifier(dim));
-            check(y, "·", colours.separator.add_modifier(dim));
+            check(y, "Sidekick:", colours.dim.add_modifier(dim));
+            check(y, "·", colours.dim.add_modifier(dim));
         }
         for y in 19..=22 {
-            check(y, "task number", colours.attention);
-            check(y, "Haiku", colours.attention);
+            check(y, "task number", colours.plain.add_modifier(Modifier::BOLD));
+            check(y, "Haiku", colours.plain.add_modifier(Modifier::BOLD));
         }
-        check(23, "Delivered", colours.value.add_modifier(Modifier::DIM));
+        check(23, "Delivered", colours.plain.add_modifier(Modifier::DIM));
     }
 }
 
@@ -1527,11 +1527,16 @@ fn summary_is_never_an_inbox_wait() {
     });
     let close = json!({"type":"compaction_closed", "id":6, "disposition":"failed"});
     let visible = |log: &[LogRecord]| {
-        transcript_tail(log, Path::new("."), &Scanner::empty())
-            .into_iter()
-            .map(|row| row.text)
-            .collect::<Vec<_>>()
-            .join("\n")
+        transcript_tail(
+            log,
+            Path::new("."),
+            &Scanner::empty(),
+            &crate::palette::Palette::default(),
+        )
+        .into_iter()
+        .map(|row| row.text)
+        .collect::<Vec<_>>()
+        .join("\n")
     };
     for (outcome, ending, note) in [
         (summary, install, "\n\n  Conversation compacted"),
@@ -2544,9 +2549,8 @@ pub(crate) fn sidekick_req(root: &Path, tool: &str, input: Value) -> fusor_agent
     }
 }
 
-/// The committed rows' text, and whether each is drawn in the plain code colour.
+/// The committed rows' text, and whether each is drawn as highlighted code.
 fn committed_code(a: &mut crate::app::App) -> Vec<(String, bool)> {
-    let cyan = Some(ratatui::style::Color::Cyan);
     a.transcript
         .take_pending()
         .into_iter()
@@ -2554,7 +2558,7 @@ fn committed_code(a: &mut crate::app::App) -> Vec<(String, bool)> {
             let code = r
                 .line
                 .as_ref()
-                .is_some_and(|l| l.spans.iter().any(|s| s.style.fg == cyan));
+                .is_some_and(|l| l.spans.iter().any(|s| s.style.fg.is_some()));
             (r.text, code)
         })
         .collect()
@@ -2567,23 +2571,26 @@ fn task_notes_and_a_sidekick_prompt_leave_the_lead_s_line_whole() {
     let e = env();
     fs::write(e.root.join("a.txt"), "old\n").unwrap();
     let (mut a, _rx) = bare_app(&e, true);
-    a.on_live(fusor_agent::LiveEvent::TextDelta("```\nhalf".into()));
+    a.set_colours(true, true, false);
+    a.on_live(fusor_agent::LiveEvent::TextDelta(
+        "```rust\nlet half".into(),
+    ));
     a.on_tasks(vec![], vec!["merged · t1 into the session".into()]);
     let (tx, _waiter) = tokio::sync::oneshot::channel();
     let edit = json!({"file_path": "a.txt", "old_string": "old", "new_string": "new"});
     a.on_request(sidekick_req(&e.root, "Edit", edit), tx);
     a.announce_prompt();
     a.on_live(fusor_agent::LiveEvent::TextDelta(
-        " line\nnext\n```\n".into(),
+        " line\nlet next\n```\n".into(),
     ));
     a.on_live(fusor_agent::LiveEvent::BlockDone);
     let rows = committed_code(&mut a);
     let at = rows
         .iter()
-        .position(|(t, _)| t == "  half line")
+        .position(|(t, _)| t == "  let half line")
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert!(rows[at].1, "{rows:#?}");
-    assert_eq!(rows[at + 1], ("  next".to_owned(), true), "{rows:#?}");
+    assert_eq!(rows[at + 1], ("  let next".to_owned(), true), "{rows:#?}");
     let before = |s: &str| rows[..at].iter().any(|(t, _)| t.contains(s));
     assert!(before("  merged · t1"), "{rows:#?}");
     assert!(before("asks to run Edit"), "{rows:#?}");
@@ -2616,14 +2623,24 @@ fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
             asker: fusor_agent::Asker::Lead,
             ..side.clone()
         };
-        let side = styled(crate::diff::for_request(&side));
+        let side = styled(crate::diff::for_request(
+            &side,
+            &crate::palette::Palette::default(),
+        ));
         assert!(
             side.iter().any(|(t, _)| t.contains("+fn c() {}")),
             "{tool}: {side:#?}"
         );
         // Every diff line is a styled row of its own.
         assert!(side.iter().all(|(_, s)| *s), "{tool}: {side:#?}");
-        assert_eq!(side, styled(crate::diff::for_request(&lead)), "{tool}");
+        assert_eq!(
+            side,
+            styled(crate::diff::for_request(
+                &lead,
+                &crate::palette::Palette::default()
+            )),
+            "{tool}"
+        );
     }
 }
 
@@ -2787,7 +2804,9 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let (mut a, _rx) = bare_app(&e, true);
     let rows: Vec<TaskRow> = (1..=8).map(|i| row(i, TaskState::Running)).collect();
     a.on_tasks(rows, vec![]);
-    a.on_live(fusor_agent::LiveEvent::TextDelta("```\nhalf".into()));
+    a.on_live(fusor_agent::LiveEvent::TextDelta(
+        "```rust\nlet half".into(),
+    ));
     a.on_live(fusor_agent::LiveEvent::ToolCall {
         id: "b1".into(),
         name: "Bash".into(),
