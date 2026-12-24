@@ -163,7 +163,7 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     let path = session_file(tmp.path(), &id, "journal.jsonl");
     let mut f = OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(
-        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":10,"entry":{"type":"future_thing"}}"#,
+        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":11,"entry":{"type":"future_thing"}}"#,
     )
     .unwrap();
     f.write_all(b"\n").unwrap();
@@ -172,8 +172,8 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     assert!(matches!(
         store.read_journal(&id),
         Err(StoreError::NewerSchema {
-            found: 10,
-            supported: 9
+            found: 11,
+            supported: 10
         })
     ));
     assert!(matches!(
@@ -206,28 +206,28 @@ fn journal_record_with_unknown_fields_still_reads() {
 }
 
 #[test]
-fn v1_store_migrates_to_v9() {
+fn v1_store_migrates_to_v10() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("store.json"), br#"{"schema":1}"#).unwrap();
     SessionStore::open(tmp.path()).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(tmp.path().join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 9 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 10 }));
 }
 
 #[test]
-fn new_store_writes_v9_without_migrating() {
+fn new_store_writes_v10_without_migrating() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("home");
     SessionStore::open(&root).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 9 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 10 }));
     // Opening it again is a no-op.
     SessionStore::open(&root).unwrap();
     assert_eq!(
         fs::read(root.join("store.json")).unwrap(),
-        br#"{"schema":9}"#
+        br#"{"schema":10}"#
     );
 }
 
@@ -862,4 +862,36 @@ fn a_claim_that_names_skills_needs_a_newer_reader() {
     }
     let records = store.read_journal(&id).unwrap();
     assert_eq!(records.iter().map(|r| r.schema).collect::<Vec<_>>(), [2, 9]);
+}
+
+#[test]
+fn a_claim_with_a_role_needs_a_newer_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(dir.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let role =
+        serde_json::json!({"name":"docs","source":"/work/.claude/agents/docs.md","version":"v1"});
+    // The role decides, whatever else the brief asks for.
+    for (role, skills) in [
+        (None, serde_json::json!([])),
+        (None, serde_json::json!(["check-links"])),
+        (Some(&role), serde_json::json!([])),
+        (Some(&role), serde_json::json!(["check-links"])),
+    ] {
+        let mut raw = serde_json::json!({
+            "type":"task_claimed","task":"t1",
+            "envelope":{"task_id":"t1","base_sha":"a".repeat(40),"plan_ref":{"step":"s1","version":1}},
+            "brief":{"kind":"query","goal":"read","files":[],"constraints":[],"acceptance":[],
+                "may_edit_tests":false,"capabilities":{},"budget":{"usd_cents":2,"wall_clock_s":1},
+                "skills":skills}
+        });
+        if let Some(role) = role {
+            raw["role"] = role.clone();
+        }
+        let entry = serde_json::from_value(raw).unwrap();
+        store.journal_append(&lock, &entry).unwrap();
+    }
+    let records = store.read_journal(&id).unwrap();
+    let schemas: Vec<_> = records.iter().map(|r| r.schema).collect();
+    assert_eq!(schemas, [2, 9, 10, 10]);
 }

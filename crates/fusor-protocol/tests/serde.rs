@@ -1499,6 +1499,32 @@ fn newer_journal_lines_with_unknown_contract_fields_still_read() {
 }
 
 #[test]
+fn a_claim_without_a_role_reads_and_writes_as_before() {
+    use fusor_protocol::journal::JournalEntry;
+    let old = include_str!("fixtures/journal.jsonl")
+        .lines()
+        .find(|l| l.contains(r#""type":"task_claimed""#))
+        .unwrap();
+    let entry: JournalEntry = serde_json::from_str(old).unwrap();
+    assert!(matches!(
+        entry,
+        JournalEntry::TaskClaimed { role: None, .. }
+    ));
+    assert_eq!(serde_json::to_string(&entry).unwrap(), old);
+
+    let mut raw: Value = serde_json::from_str(old).unwrap();
+    for role in [
+        json!({"name": "docs", "source": "/w/.claude/agents/docs.md", "version": "v1"}),
+        json!({"name": "docs", "source": "/w/.claude/agents/docs.md", "version": "v1",
+            "model": {"provider": "anthropic", "model": "claude-test"}}),
+    ] {
+        raw["role"] = role;
+        let entry: JournalEntry = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(entry).unwrap(), raw);
+    }
+}
+
+#[test]
 fn unavailable_answer_source_serializes_snake_case() {
     use fusor_protocol::journal::AnswerSource;
     let v = serde_json::to_value(AnswerSource::Unavailable).unwrap();

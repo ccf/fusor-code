@@ -1288,6 +1288,7 @@ fn fold_tasks<'a>(
                 task,
                 brief,
                 envelope,
+                ..
             } => {
                 out.insert(
                     *task,
