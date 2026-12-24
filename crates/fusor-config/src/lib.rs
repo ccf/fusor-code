@@ -7,6 +7,7 @@ mod imports;
 mod instructions;
 mod paths;
 mod report;
+pub mod roles;
 mod rules;
 mod settings;
 pub mod skills;

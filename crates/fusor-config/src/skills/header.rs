@@ -2,7 +2,7 @@
 //! Never include YAML values or parser excerpts in diagnostics.
 
 use std::fmt::Write;
-use std::io::BufRead;
+use std::io::{BufRead, Take};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -11,7 +11,7 @@ use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 use super::Kind;
 use crate::rules::{MAX_FRONTMATTER_BYTES, check_events, paths_in};
 
-pub(super) struct Header {
+pub(crate) struct Header {
     pub description: String,
     pub version: String,
     pub allowed_tools: Vec<String>,
@@ -27,7 +27,7 @@ pub(super) struct Header {
     pub notices: Vec<&'static str>,
 }
 
-fn text(doc: &Yaml, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn text(doc: &Yaml, key: &str) -> Result<Option<String>, String> {
     match &doc[key] {
         Yaml::BadValue => Ok(None),
         Yaml::String(s) => Ok(Some(s.trim().to_owned())),
@@ -68,9 +68,13 @@ fn flag(doc: &Yaml, key: &str, default: bool) -> Result<bool, String> {
     }
 }
 
-/// The entries of `allowed-tools`, `Tool` or `Tool(pattern)`. Whoever reads them as rules
-/// says which grant nothing, so none is a reason to skip the file.
-fn rules(value: &Yaml) -> Vec<String> {
+/// What [`rules`] gives for an entry that is not text. No entry of a file can hold a blank
+/// outside parentheses, so none reads like it.
+pub(crate) const NOT_TEXT: &str = "a value that is not text";
+
+/// The entries of a list of tools, `Tool` or `Tool(pattern)`. Whoever reads them says which
+/// mean nothing, so none is a reason to skip the file here.
+pub(crate) fn rules(value: &Yaml) -> Vec<String> {
     let items = match value {
         Yaml::BadValue | Yaml::Null => return Vec::new(),
         Yaml::Array(items) => items.as_slice(),
@@ -79,7 +83,7 @@ fn rules(value: &Yaml) -> Vec<String> {
     let mut rules = Vec::new();
     for item in items {
         let Some(text) = item.as_str() else {
-            rules.push("a value that is not text".into());
+            rules.push(NOT_TEXT.into());
             continue;
         };
         // A blank or comma inside parentheses belongs to the pattern.
@@ -123,7 +127,7 @@ fn names(doc: &Yaml, key: &str) -> Result<Option<Vec<String>>, String> {
     Ok(Some(names.into_iter().map(str::to_owned).collect()))
 }
 
-fn mapping(raw: &str) -> Result<Yaml, String> {
+pub(crate) fn mapping(raw: &str) -> Result<Yaml, String> {
     check_events(raw).map_err(|_| "invalid or unsupported YAML frontmatter")?;
     let docs = YamlLoader::load_from_str(raw).map_err(|_| "malformed YAML frontmatter")?;
     let mut docs = docs.into_iter();
@@ -138,49 +142,85 @@ fn mapping(raw: &str) -> Result<Yaml, String> {
     }
 }
 
+/// Reads a file line by line, as far as the header's limit.
+pub(crate) struct Lines<R> {
+    reader: Take<R>,
+    line: String,
+}
+
+impl<R: BufRead> Lines<R> {
+    pub fn new(reader: R) -> Self {
+        // Bound blank lines and a fallback description as well as the YAML.
+        Self {
+            reader: reader.take((MAX_FRONTMATTER_BYTES + 1) as u64),
+            line: String::new(),
+        }
+    }
+
+    fn next(&mut self) -> Result<bool, String> {
+        self.line.clear();
+        let n = self
+            .reader
+            .read_line(&mut self.line)
+            .map_err(|_| "cannot read the header as UTF-8")?;
+        if self.reader.limit() == 0 {
+            return Err("header or fallback description exceeds 64 KiB".into());
+        }
+        Ok(n != 0)
+    }
+
+    /// The YAML between the delimiters. `None` leaves the first line of a file without them.
+    pub fn frontmatter(&mut self) -> Result<Option<String>, String> {
+        self.next()?;
+        if self.line.starts_with('\u{feff}') {
+            self.line.remove(0);
+        }
+        if self.line.trim() != "---" {
+            return Ok(None);
+        }
+        if self.line.trim_end() != "---" {
+            return Err("indented opening delimiter in the header".into());
+        }
+        let mut raw = String::new();
+        loop {
+            if !self.next()? {
+                return Err("missing closing delimiter in the header".into());
+            }
+            if self.line.trim_end() == "---" {
+                self.line.clear();
+                return Ok(Some(raw));
+            }
+            raw.push_str(&self.line);
+        }
+    }
+}
+
+/// The hash of `parts`, as lower-case hex.
+pub(crate) fn hash(parts: &[&[u8]]) -> String {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update(part);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in digest.finalize() {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
 impl Header {
     /// `directory` holds the file, or is the whole `commands` folder, and `resolved` is
     /// where it leads.
-    pub(super) fn read(
+    pub(crate) fn read(
         reader: impl BufRead,
         kind: Kind,
         directory: &Path,
         resolved: &Path,
     ) -> Result<Self, String> {
-        // Bound blank lines and a fallback description as well as the YAML.
-        let mut reader = reader.take((MAX_FRONTMATTER_BYTES + 1) as u64);
-        let mut line = String::new();
-        let mut next = |line: &mut String| -> Result<bool, String> {
-            line.clear();
-            let n = reader
-                .read_line(line)
-                .map_err(|_| "cannot read skill header as UTF-8")?;
-            if reader.limit() == 0 {
-                return Err("skill header or fallback description exceeds 64 KiB".into());
-            }
-            Ok(n != 0)
-        };
-        next(&mut line)?;
-        if line.starts_with('\u{feff}') {
-            line.remove(0);
-        }
-        let mut raw = String::new();
-        let with_header = line.trim() == "---";
-        if with_header {
-            if line.trim_end() != "---" {
-                return Err("indented opening delimiter in skill header".into());
-            }
-            loop {
-                if !next(&mut line)? {
-                    return Err("missing closing delimiter in skill header".into());
-                }
-                if line.trim_end() == "---" {
-                    line.clear();
-                    break;
-                }
-                raw.push_str(&line);
-            }
-        }
+        let mut lines = Lines::new(reader);
+        let raw = lines.frontmatter()?;
+        let with_header = raw.is_some();
+        let raw = raw.unwrap_or_default();
         let doc = mapping(&raw)?;
         if kind == Kind::Skill
             && text(&doc, "name")?.is_some_and(|n| directory.file_name() != Some(n.as_ref()))
@@ -189,11 +229,11 @@ impl Header {
         }
         let mut description = text(&doc, "description")?.unwrap_or_default();
         if description.is_empty() {
-            while line.trim().is_empty() && next(&mut line)? {}
-            if !with_header && line.trim_start().starts_with("---") {
-                return Err("malformed opening delimiter in skill header".into());
+            while lines.line.trim().is_empty() && lines.next()? {}
+            if !with_header && lines.line.trim_start().starts_with("---") {
+                return Err("malformed opening delimiter in the header".into());
             }
-            description = line.trim().to_owned();
+            description = lines.line.trim().to_owned();
             if description.is_empty() {
                 return Err("missing description and first nonblank line".into());
             }
@@ -251,19 +291,12 @@ impl Header {
         };
         // The saved source already identifies an unlinked directory. Bind
         // aliases to their target too, without logging the resolved path.
-        let mut digest = Sha256::new();
+        let mut parts: Vec<&[u8]> = Vec::new();
         if directory != resolved {
-            digest.update(resolved.as_os_str().as_encoded_bytes());
-            digest.update([0]);
+            parts.extend([resolved.as_os_str().as_encoded_bytes(), &[0]]);
         }
-        let digest = digest
-            .chain_update(&raw)
-            .chain_update([0])
-            .chain_update(&description);
-        let mut version = String::with_capacity(64);
-        for b in digest.finalize() {
-            let _ = write!(version, "{b:02x}");
-        }
+        parts.extend([raw.as_bytes(), &[0], description.as_bytes()]);
+        let version = hash(&parts);
         Ok(Self {
             description,
             version,

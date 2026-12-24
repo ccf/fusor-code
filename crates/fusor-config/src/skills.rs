@@ -2,7 +2,7 @@
 //! Callers check the current read policy again before loading an individual file,
 //! and scan all metadata and text before use, storage or display.
 
-mod header;
+pub(crate) mod header;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,8 +41,8 @@ pub const RESERVED: &[&str] = &[
     "extensions",
 ];
 
-/// How many folders deep a command file can be.
-const COMMAND_DEPTH: usize = 8;
+/// How many folders deep a command or role file can be.
+const FILE_DEPTH: usize = 8;
 const MAX_NAME: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +176,7 @@ impl Skill {
 
 /// Follow each link from a pinned directory. A final canonical path alone
 /// would miss a link that takes the reader out of the skill and back in.
-fn within(fs: &dyn ReadFs, base: &Path, relative: &Path) -> Option<PathBuf> {
+pub(crate) fn within(fs: &dyn ReadFs, base: &Path, relative: &Path) -> Option<PathBuf> {
     let mut at = base.to_owned();
     let mut remaining = relative.to_owned();
     'resolve: for _ in 0..=40 {
@@ -212,7 +212,7 @@ fn within(fs: &dyn ReadFs, base: &Path, relative: &Path) -> Option<PathBuf> {
 
 impl MergedSettings {
     pub fn skill_enabled(&self, name: &str) -> bool {
-        enabled(&self.value, name)
+        enabled(&self.value, SKILLS, name)
     }
 
     /// A personal off switch cannot be overridden by a repository.
@@ -251,32 +251,37 @@ fn shell_switch(settings: &Value) -> bool {
         .is_none_or(|v| v == true)
 }
 
-fn enabled(settings: &Value, name: &str) -> bool {
-    settings.get("skills").is_none_or(|skills| {
-        skills.is_object()
-            && skills.get(name).is_none_or(|entry| {
+/// The settings object with the personal switch of each skill.
+const SKILLS: &str = "skills";
+
+/// Whether `<kind>.<name>.enabled` leaves an entry on.
+pub(crate) fn enabled(settings: &Value, kind: &str, name: &str) -> bool {
+    settings.get(kind).is_none_or(|entries| {
+        entries.is_object()
+            && entries.get(name).is_none_or(|entry| {
                 entry.is_object() && entry.get("enabled").is_none_or(|flag| flag == true)
             })
     })
 }
 
-fn disabled_names(settings: &Value) -> Option<BTreeSet<String>> {
-    let Some(skills) = settings.get("skills") else {
+/// The names of a kind turned off, `None` when that cannot be told.
+pub(crate) fn disabled_names(settings: &Value, kind: &str) -> Option<BTreeSet<String>> {
+    let Some(entries) = settings.get(kind) else {
         return Some(BTreeSet::new());
     };
     Some(
-        skills
+        entries
             .as_object()?
             .keys()
-            .filter(|name| !enabled(settings, name))
+            .filter(|name| !enabled(settings, kind, name))
             .cloned()
             .collect(),
     )
 }
 
 /// A missing settings file means defaults. A file we can no longer interpret
-/// could contain new disables, so withhold skills until the file is fixed.
-fn personal_settings(fs: &dyn ReadFs, paths: &ConfigPaths) -> Option<Value> {
+/// could contain new disables, so withhold everything until the file is fixed.
+pub(crate) fn personal_settings(fs: &dyn ReadFs, paths: &ConfigPaths) -> Option<Value> {
     let file = paths.fusor_dir.join("settings.json");
     // Like launch, allow personal settings to live in a dotfiles directory.
     // Still reject any link that passes through the checkout.
@@ -470,7 +475,7 @@ impl SkillCatalog {
             added: BTreeSet::new(),
             wanted: None,
         };
-        catalog.load(fs, disabled_names(&settings.value));
+        catalog.load(fs, disabled_names(&settings.value, SKILLS));
         catalog
     }
 
@@ -830,7 +835,7 @@ impl SkillCatalog {
         if self.unavailable {
             return None;
         }
-        let mut names = disabled_names(&personal_settings(fs, &self.live)?)?;
+        let mut names = disabled_names(&personal_settings(fs, &self.live)?, SKILLS)?;
         names.extend(self.disabled.iter().cloned());
         Some(names)
     }
@@ -847,13 +852,13 @@ impl SkillCatalog {
 
     pub fn refresh(&mut self, fs: &dyn ReadFs) {
         let settings = personal_settings(fs, &self.live);
-        self.load(fs, settings.as_ref().and_then(disabled_names));
+        self.load(fs, settings.and_then(|s| disabled_names(&s, SKILLS)));
     }
 
     /// Take up personal switches that changed, reading only the entries they name. New
     /// and changed files still wait for a refresh.
     pub fn apply_switches(&mut self, fs: &dyn ReadFs) {
-        let names = personal_settings(fs, &self.live).and_then(|s| disabled_names(&s));
+        let names = personal_settings(fs, &self.live).and_then(|s| disabled_names(&s, SKILLS));
         let Some(names) = names.filter(|_| !self.unavailable) else {
             return self.refresh(fs);
         };
@@ -1091,6 +1096,14 @@ impl SkillCatalog {
         }
     }
 
+    fn bounds(&self) -> Bounds<'_> {
+        Bounds {
+            root: &self.paths.project_root,
+            trusted: self.trusted,
+            project: self.project.as_ref(),
+        }
+    }
+
     /// The `skills` or `commands` folder of a configuration folder, as written and resolved.
     fn open(
         &mut self,
@@ -1100,32 +1113,11 @@ impl SkillCatalog {
         scope: Scope,
     ) -> Option<(PathBuf, PathBuf)> {
         let dir = config.join(folder);
-        let real = match locate(fs, &dir, Some(config)) {
-            Located::Missing => return None,
-            Located::Skipped(reason) => {
-                self.diagnostics.push((dir, reason));
-                return None;
-            }
-            Located::Found(real) => real,
-        };
-        if !self.in_scope(fs, scope, &dir, &real) {
-            self.diagnostics
-                .push((dir, format!("{folder} directory outside its scope")));
-            return None;
-        }
-        Some((dir, real))
-    }
-
-    /// The sorted entries of a folder. `dir` names it in a report.
-    fn entries(&mut self, fs: &dyn ReadFs, dir: &Path, real: &Path) -> Vec<PathBuf> {
-        match fs.read_dir(real) {
-            Ok(mut entries) => {
-                entries.sort();
-                entries
-            }
-            Err(e) => {
-                self.diagnostics.push((dir.to_owned(), e.to_string()));
-                Vec::new()
+        match self.bounds().open(fs, config, folder, scope) {
+            Ok(real) => Some((dir, real?)),
+            Err(why) => {
+                self.diagnostics.push((dir, why));
+                None
             }
         }
     }
@@ -1141,7 +1133,11 @@ impl SkillCatalog {
         let Some((dir, real)) = self.open(fs, config, "skills", scope) else {
             return;
         };
-        for entry in self.entries(fs, &dir, &real) {
+        let entries = match entries(fs, &real) {
+            Ok(entries) => entries,
+            Err(why) => return self.diagnostics.push((dir, why)),
+        };
+        for entry in entries {
             let Some(name) = entry.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -1164,47 +1160,23 @@ impl SkillCatalog {
         let Some((dir, real)) = self.open(fs, config, "commands", scope) else {
             return;
         };
-        let mut folders = vec![PathBuf::new()];
-        while let Some(at) = folders.pop() {
-            for entry in self.entries(fs, &dir.join(&at), &real.join(&at)) {
-                let Some(name) = entry.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if name.starts_with('.') {
-                    continue;
-                }
-                let relative = at.join(name);
-                let source = dir.join(&relative);
-                let link = matches!(fs.read_link(&entry), Ok(Some(_)));
-                if !name.ends_with(".md") {
-                    if link {
-                        let why = "linked folders are not read, only linked .md files";
-                        self.diagnostics.push((source, why.into()));
-                    } else if fs.is_dir(&entry) {
-                        if relative.components().count() < COMMAND_DEPTH {
-                            folders.push(relative);
-                        } else {
-                            self.diagnostics
-                                .push((source, "too many folders deep".into()));
-                        }
-                    }
-                    continue;
-                }
-                if !link && fs.is_dir(&entry) {
-                    continue;
-                }
-                let Some(name) = relative.to_str().and_then(|s| s.strip_suffix(".md")) else {
-                    continue;
-                };
-                // The separator cannot also be part of a file's own name.
-                if name.contains(':') {
-                    let why = "invalid command name";
-                    self.diagnostics.push((source, why.into()));
-                    continue;
-                }
-                let name = name.replace('/', ":");
-                self.admit(fs, Kind::Command, &name, source, &dir, base, scope);
+        for (relative, found) in markdown_files(fs, &real) {
+            let source = dir.join(&relative);
+            if let Err(why) = found {
+                self.diagnostics.push((source, why));
+                continue;
             }
+            let Some(name) = relative.to_str().and_then(|s| s.strip_suffix(".md")) else {
+                continue;
+            };
+            // The separator cannot also be part of a file's own name.
+            if name.contains(':') {
+                let why = "invalid command name";
+                self.diagnostics.push((source, why.into()));
+                continue;
+            }
+            let name = name.replace('/', ":");
+            self.admit(fs, Kind::Command, &name, source, &dir, base, scope);
         }
     }
 
@@ -1256,20 +1228,6 @@ impl SkillCatalog {
         self.candidates.push(candidate);
     }
 
-    fn in_scope(&self, fs: &dyn ReadFs, scope: Scope, path: &Path, real: &Path) -> bool {
-        if scope.is_repo() {
-            self.trusted
-                && fs
-                    .canonicalize(&self.paths.project_root)
-                    .is_ok_and(|root| same_project(fs, &root, real))
-        } else {
-            // Even in a trusted folder, never classify a checkout's files as personal.
-            self.project
-                .as_ref()
-                .is_none_or(|guard| guard.holds(Scope::User, fs, path, real).is_none())
-        }
-    }
-
     fn read(&mut self, fs: &dyn ReadFs, c: &mut Candidate) -> Result<Skill, String> {
         if self.unavailable || self.disabled.contains(&c.name) {
             return Err("turned off in settings".into());
@@ -1294,7 +1252,7 @@ impl SkillCatalog {
             }
             .into());
         };
-        if !self.in_scope(fs, c.scope, source, &real) || !(self.can_read)(source) {
+        if !self.bounds().hold(fs, c.scope, source, &real) || !(self.can_read)(source) {
             return Err(format!("{} header read refused", c.kind.name()));
         }
         let open = fs
@@ -1389,8 +1347,95 @@ impl SkillCatalog {
     }
 }
 
+/// Where the definitions of each scope may be read from.
+pub(crate) struct Bounds<'a> {
+    pub root: &'a Path,
+    pub trusted: bool,
+    pub project: Option<&'a Shut>,
+}
+
+impl Bounds<'_> {
+    /// Where a folder of definitions in a configuration folder leads, if there is one.
+    pub fn open(
+        &self,
+        fs: &dyn ReadFs,
+        config: &Path,
+        folder: &str,
+        scope: Scope,
+    ) -> Result<Option<PathBuf>, String> {
+        let dir = config.join(folder);
+        match locate(fs, &dir, Some(config)) {
+            Located::Missing => Ok(None),
+            Located::Skipped(reason) => Err(reason),
+            Located::Found(real) if self.hold(fs, scope, &dir, &real) => Ok(Some(real)),
+            Located::Found(_) => Err(format!("{folder} directory outside its scope")),
+        }
+    }
+
+    /// Whether `path`, which leads to `real`, belongs to `scope`.
+    pub fn hold(&self, fs: &dyn ReadFs, scope: Scope, path: &Path, real: &Path) -> bool {
+        if scope.is_repo() {
+            self.trusted
+                && fs
+                    .canonicalize(self.root)
+                    .is_ok_and(|root| same_project(fs, &root, real))
+        } else {
+            // Even in a trusted folder, never classify a checkout's files as personal.
+            self.project
+                .is_none_or(|guard| guard.holds(Scope::User, fs, path, real).is_none())
+        }
+    }
+}
+
+fn entries(fs: &dyn ReadFs, real: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut entries = fs.read_dir(real).map_err(|e| e.to_string())?;
+    entries.sort();
+    Ok(entries)
+}
+
+/// The Markdown files below a resolved folder, relative to it, and why each other entry
+/// there was skipped.
+pub(crate) fn markdown_files(fs: &dyn ReadFs, real: &Path) -> Vec<(PathBuf, Result<(), String>)> {
+    let mut found = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(at) = folders.pop() {
+        let entries = match entries(fs, &real.join(&at)) {
+            Ok(entries) => entries,
+            Err(why) => {
+                found.push((at, Err(why)));
+                continue;
+            }
+        };
+        for entry in entries {
+            let Some(name) = entry.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let relative = at.join(name);
+            let link = matches!(fs.read_link(&entry), Ok(Some(_)));
+            if name.ends_with(".md") {
+                if link || !fs.is_dir(&entry) {
+                    found.push((relative, Ok(())));
+                }
+            } else if link {
+                let why = "linked folders are not read, only linked .md files";
+                found.push((relative, Err(why.into())));
+            } else if fs.is_dir(&entry) {
+                if relative.components().count() < FILE_DEPTH {
+                    folders.push(relative);
+                } else {
+                    found.push((relative, Err("too many folders deep".into())));
+                }
+            }
+        }
+    }
+    found
+}
+
 // A submodule or worktree may have a .git file instead of a directory.
-fn same_project(fs: &dyn ReadFs, root: &Path, path: &Path) -> bool {
+pub(crate) fn same_project(fs: &dyn ReadFs, root: &Path, path: &Path) -> bool {
     path.starts_with(root)
         && !path
             .ancestors()

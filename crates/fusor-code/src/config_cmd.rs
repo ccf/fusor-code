@@ -2,6 +2,7 @@
 
 mod effective;
 mod resolve;
+mod roles;
 mod skills;
 pub(crate) use resolve::{Options, Purpose, Resolution};
 
@@ -321,13 +322,14 @@ pub fn run(mut flags: Options) -> u8 {
         }
         effective::print(&doc);
         skills::print(&doc);
+        roles::print(&doc);
         let text = scanner
             .redact(&report_text(&report, &policy.invalid_rules))
             .text;
         if text.is_empty()
-            && doc["skill_diagnostics"]
-                .as_array()
-                .is_none_or(Vec::is_empty)
+            && ["skill_diagnostics", "role_diagnostics"]
+                .iter()
+                .all(|key| doc[key].as_array().is_none_or(Vec::is_empty))
             && choices.skipped.reasons().next().is_none()
             && choices.skipped_critic.is_empty()
             && choices.import_error.is_none()

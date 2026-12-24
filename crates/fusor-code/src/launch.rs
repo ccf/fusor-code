@@ -5,7 +5,7 @@
 //! answers approvals through the receiver it keeps.
 
 mod skills;
-pub(crate) use skills::discover_skills;
+pub(crate) use skills::{discover_roles, discover_skills};
 
 use std::borrow::Cow;
 use std::io::{IsTerminal, Read};
