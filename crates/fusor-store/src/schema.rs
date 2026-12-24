@@ -10,7 +10,7 @@ use crate::{StoreError, write_atomic};
 
 /// The store root's schema and the highest record version this build can read.
 /// Each log and journal line records the minimum version its body needs.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// One migration step over the store root. `steps[v]` migrates schema `v` to `v + 1`.
 pub type Migration = fn(&Path) -> io::Result<()>;
@@ -26,6 +26,7 @@ const MIGRATIONS: &[Migration] = &[
     v6_to_v7,
     v7_to_v8,
     v8_to_v9,
+    v9_to_v10,
 ];
 
 /// Index 0 is never run: a new store is written at the current schema directly, so no store
@@ -82,6 +83,12 @@ fn v7_to_v8(_root: &Path) -> io::Result<()> {
 /// Older readers would restart a task without the skills its brief names. Claims without
 /// any keep their original records.
 fn v8_to_v9(_root: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Older readers would restart a task without the limits of its role. Claims without a role
+/// keep their original records.
+fn v9_to_v10(_root: &Path) -> io::Result<()> {
     Ok(())
 }
 

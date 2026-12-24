@@ -17,7 +17,7 @@ mod resume {
     use fusor_agent::{CreatedSession, Session};
     use fusor_policy::PermissionMode;
     use fusor_protocol::Usage;
-    use fusor_protocol::journal::{JournalEntry as J, LandingId};
+    use fusor_protocol::journal::{ClaimedRole, JournalEntry as J, LandingId};
     use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId, TaskState as S};
     use fusor_provider::retry::Clock;
     use fusor_supervisor::landing::{LandingOutcome, LandingState, Resolution, Resolver};
@@ -672,12 +672,17 @@ mod resume {
     }
 
     fn claim_on(h: &H, n: u32, step: u32, cents: u32) {
+        claim_in(h, n, step, cents, None);
+    }
+
+    fn claim_in(h: &H, n: u32, step: u32, cents: u32, role: Option<ClaimedRole>) {
         let task = TaskId(n);
         let mut brief = done_brief();
         brief.budget.usd_cents = cents;
         append(
             h,
             J::TaskClaimed {
+                role,
                 task,
                 envelope: TaskEnvelope {
                     task_id: task,
@@ -760,6 +765,29 @@ mod resume {
             .await
             .unwrap();
         assert_eq!(report.queued, [TaskId(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_resume_keeps_the_role_of_a_claim() {
+        let h = H::new(Opts::default()).await;
+        let role = ClaimedRole {
+            name: "docs".into(),
+            source: "/work/.claude/agents/docs.md".into(),
+            version: "v1".into(),
+            model: Some(fusor_protocol::ModelRef {
+                provider: fusor_protocol::ProviderId::Anthropic,
+                model: "claude-test".into(),
+            }),
+        };
+        claim_in(&h, 1, 1, 100, Some(role.clone()));
+        claim(&h, 2);
+        for n in [1, 2] {
+            moved(&h, n, S::Queued, S::Review, "Delivered");
+        }
+        let h = reopen(h).await;
+        assert_eq!(h.sup.task_role(TaskId(1)), Some(role));
+        assert_eq!(h.sup.task_role(TaskId(2)), None);
+        assert_eq!(h.sup.task_role(TaskId(3)), None);
     }
 
     #[tokio::test]
@@ -2750,6 +2778,7 @@ mod resume {
             append(
                 &h,
                 J::TaskClaimed {
+                    role: None,
                     task,
                     brief,
                     envelope: TaskEnvelope {

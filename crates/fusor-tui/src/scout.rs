@@ -80,6 +80,7 @@ impl QueryProgress {
                     task,
                     envelope,
                     brief,
+                    ..
                 } if brief.kind == TaskKind::Query => {
                     let goal = shown_safely(&brief.goal);
                     if let Some(base) = &envelope.base_sha {

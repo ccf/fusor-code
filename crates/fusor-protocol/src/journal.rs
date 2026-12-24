@@ -12,12 +12,12 @@ use std::time::Duration;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::ErrorClass;
 use crate::plan::PlanEntry;
 use crate::task::{
     CheckOutcome, Flag, GitSha, ParseIdError, StepId, TaskBrief, TaskEnvelope, TaskId, TaskResult,
     TaskState, short_id,
 };
+use crate::{ErrorClass, ModelRef};
 
 short_id!(
     /// A landing in the user's tree, sequential per session, shown as `L<n>`.
@@ -269,6 +269,18 @@ pub enum PlanAnswer {
     UseKey,
 }
 
+/// The subagent file a task took as its role when it was claimed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedRole {
+    pub name: String,
+    pub source: PathBuf,
+    /// Covers the file's header and body. An attempt runs only on the same version.
+    pub version: String,
+    /// The model the role chose, resolved once. `None` for the sidekick in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+}
+
 /// One journal record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -326,6 +338,9 @@ pub enum JournalEntry {
         task: TaskId,
         envelope: TaskEnvelope,
         brief: TaskBrief,
+        /// The task never runs without it: its limits hold for every attempt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<ClaimedRole>,
     },
     TaskMoved {
         task: TaskId,

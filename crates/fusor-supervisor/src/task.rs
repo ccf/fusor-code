@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, SpendMeter};
 use fusor_protocol::ModelRef;
+use fusor_protocol::journal::ClaimedRole;
 use fusor_protocol::task::{
     Budget, CheckOutcome, Finding, GitSha, StepId, TaskBrief, TaskEnvelope, TaskId, TaskKind,
     TaskState,
@@ -30,6 +31,8 @@ pub(crate) struct Task {
     pub step: StepId,
     pub brief: TaskBrief,
     pub envelope: TaskEnvelope,
+    /// The role it was claimed with, kept across attempts and restarts.
+    pub role: Option<ClaimedRole>,
     pub state: TaskState,
     /// Reconcile left this task alone. No driver or queue entry owns it.
     pub unreconciled: bool,

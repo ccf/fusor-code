@@ -391,6 +391,7 @@ impl Supervisor {
                     task,
                     envelope,
                     brief,
+                    role,
                 } => {
                     if envelope.base_sha.is_none()
                         && brief.kind != fusor_protocol::task::TaskKind::Query
@@ -404,7 +405,7 @@ impl Supervisor {
                     let share = splitting
                         .contains(&envelope.plan_ref.step)
                         .then(|| Decimal::new(i64::from(brief.budget.usd_cents), 2));
-                    self.insert_claim(st, envelope.clone(), brief.clone(), share);
+                    self.insert_claim(st, envelope.clone(), brief.clone(), role.clone(), share);
                     if let Some(t) = st.tasks.get_mut(task) {
                         t.claimed_at = r.ts.into();
                         t.busy = false;

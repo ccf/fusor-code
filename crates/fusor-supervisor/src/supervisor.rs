@@ -31,7 +31,7 @@ use fusor_git::{
     UserRepo, diff,
 };
 use fusor_policy::{Policy, PolicyOverlay};
-use fusor_protocol::journal::{BranchState, JournalEntry, LandMode, PlanCause};
+use fusor_protocol::journal::{BranchState, ClaimedRole, JournalEntry, LandMode, PlanCause};
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{
     Budget, ClaimedStatus, Flag, GitSha, PlanRef, ReviewPacket, SidekickReport, Status, StepId,
@@ -1303,6 +1303,11 @@ impl Supervisor {
         lock(&self.state).tasks.get(&task).map(|t| t.state)
     }
 
+    /// The role a task was claimed with, if any.
+    pub fn task_role(&self, task: TaskId) -> Option<ClaimedRole> {
+        lock(&self.state).tasks.get(&task)?.role.clone()
+    }
+
     /// Journals a human message without queueing it: `-p`'s prompt, which the lead already
     /// gets as its first user message. One that starts with a slash can name something that
     /// the session refuses, so it waits for [`Supervisor::message_accepted`].
@@ -1772,6 +1777,7 @@ impl Supervisor {
             task: id,
             envelope: envelope.clone(),
             brief: brief.clone(),
+            role: None,
         };
         self.append(st, &claim).map_err(|s| s.message())?;
         if brief.kind == TaskKind::Edit
@@ -1786,7 +1792,7 @@ impl Supervisor {
                 let _ = critic.rounds.skip(work, "Skipped in the task brief.");
             }
         }
-        self.insert_claim(st, envelope, brief, share);
+        self.insert_claim(st, envelope, brief, None, share);
         Ok(id)
     }
 
@@ -1796,6 +1802,7 @@ impl Supervisor {
         st: &mut State,
         envelope: TaskEnvelope,
         brief: TaskBrief,
+        role: Option<ClaimedRole>,
         share: Option<Decimal>,
     ) {
         let id = envelope.task_id;
@@ -1835,6 +1842,7 @@ impl Supervisor {
                 id,
                 step,
                 envelope,
+                role,
                 state: TaskState::Queued,
                 unreconciled: false,
                 counters: machine::TaskCounters {

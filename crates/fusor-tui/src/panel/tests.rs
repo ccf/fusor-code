@@ -72,6 +72,7 @@ fn query_claim(
     query_record(
         seq,
         JournalEntry::TaskClaimed {
+            role: None,
             task,
             brief: brief(TaskKind::Query, "When?\x1b[2J\nspoof", &[]),
             envelope: TaskEnvelope {
