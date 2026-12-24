@@ -1184,6 +1184,43 @@ async fn a_wildcard_that_matches_the_probe_cannot_promise_every_argument() {
 }
 
 #[tokio::test]
+async fn a_session_grant_does_not_last_as_long_as_a_project_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "notes", "!`touch marker`");
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.overlay
+            .add_exact("touch marker", fusor_policy::GrantScope::Session)
+            .unwrap();
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        chat.run("/notes").await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), first) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+    let (_, second) = typed(root, "/notes", &[]).await;
+    assert_eq!(first[0].details.cause, crate::ApprovalCause::Project);
+    assert_eq!(second[0].details.cause, crate::ApprovalCause::Uncovered);
+    assert!(!first[0].details.skill.as_ref().unwrap().lasts);
+}
+
+#[tokio::test]
+async fn a_list_of_arguments_can_add_an_output_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "notes", "!`uniq $ARGUMENTS`");
+    put(root, "one", "first");
+    let (_, first) = typed(root, "/notes one", &[]).await;
+    let (_, second) = typed(root, "/notes one two", &[]).await;
+    assert_eq!(first[0].details.cause, crate::ApprovalCause::Project);
+    assert_eq!(second[0].details.cause, crate::ApprovalCause::Uncovered);
+    assert!(!first[0].details.skill.as_ref().unwrap().lasts);
+}
+
+#[tokio::test]
 async fn a_read_only_git_log_can_keep_the_placeholder_promise() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);

@@ -128,7 +128,9 @@ dependency only if needed.
    on both halves gives the same commands as on the whole. Otherwise
    keep the written command. Underline the part that caused the question
    and make its short name (`git push`, `make`) bold and underlined in Why.
-   Give the same command name in Why and in coverage. Keep subcommands
+   Use the same name in Why and coverage unless the grant strips a
+   wrapper. Then label the covered command with the grant's exact words,
+   such as `make lint` for `timeout 10 make lint`. Keep subcommands
    such as `git lfs push` and skip global options so `git -C . push`
    reads as `git push`. If the policy identifies a Git push but a wrapper
    or executable path hides the Git command in the short name, use
@@ -194,12 +196,14 @@ dependency only if needed.
    Include the whatever clause only for placeholders in the written
    command and name them. Require that no ask or deny rule covers Bash
    and that an expansion with a different value in every placeholder
-   passes the read-only check. Evaluate that expansion on a copy of the
-   lasting policy with Bash allows removed and permission bypass off.
-   Never run or save it. If either check fails or cannot be made, use
+   passes the read-only check. Judge what lasts from the settings alone,
+   without the session overlay. For the alternate expansion also remove
+   Bash allows and turn off permission bypass. Never run or save it.
+   For a placeholder that can expand to several words (`$ARGUMENTS`),
+   or if either check fails or cannot be made, use
    `Yes, and approve this project's command until that file changes. Other values may still ask.`
    For a command without placeholders check the actual command against
-   the lasting policy. If it needs a temporary permission, end the
+   the settings alone. If it needs a temporary permission, end the
    choice with `It may still ask next time.`
    No `a` for project approval alone. If policy also asks for any reason,
    Why gives both causes and `y` says `Yes, once` since the question can
@@ -238,9 +242,13 @@ dependency only if needed.
    deciding coverage. Hide `a` if the trial fails. Evaluate the parts
    separately before and after the grant, including on lines longer
    than 32 parts. A matching rule alone cannot show that a question
-   stops. Hide `a` if no question stops or the parts cannot be checked.
-   Name parts only through 32. Use unnamed coverage for a useful grant
-   on a longer line.
+   stops. Hide `a` if no question stops. Name parts only through 32.
+   Use unnamed coverage for a useful grant on a longer line.
+
+   If the text cannot be cut to match the parsed parts, offer unnamed
+   coverage only when every grant matches its part's words and at least
+   one part is neither read-only nor in a Denied class and matches no
+   ask or allow rule. Otherwise hide `a`.
 
    Compare against `overlay.apply(&policy, None)`, without temporary
    skill permissions or task-only grants. A task's approval can widen
@@ -253,8 +261,8 @@ dependency only if needed.
    reason to use unnamed coverage. Name a covered part only if
    the grant changes it from not allowed to allowed. Say “still asks”
    only for a Denied class or a person's ask rule that also holds for the
-   lead. When the grant can help but a part cannot be located or another
-   cause leaves the outcome uncertain, keep `a` and name no parts. Omit
+   lead. When the checks above show the grant can help but the card
+   cannot name the parts with certainty, keep `a` and name no parts. Omit
    `a` for grants that add nothing or change nothing.
    The supervisor's acceptance question in
    `admit.rs` treats it as a plain yes and must omit it. If any of this

@@ -427,7 +427,23 @@ fn coverage(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    if written.len() != parts.len() || grants.len() != parts.len() {
+    if grants.len() != parts.len() {
+        return Coverage::None;
+    }
+    let same_words = |i: usize| grants[i].spec == Some(parts[i].argv.join(" "));
+    if written.len() != parts.len() {
+        use RuleKind::{Allow, Ask};
+        // Without reliable slices, only offer matching words and name no parts.
+        if (0..parts.len()).all(same_words)
+            && parts.iter().any(|p| {
+                !is_read_only(p)
+                    && denied_class(p).is_none()
+                    && !policy.ask.iter().any(|r| r.matches_command(p, Ask))
+                    && !policy.allow.iter().any(|r| r.matches_command(p, Allow))
+            })
+        {
+            return Coverage::Unnamed;
+        }
         return Coverage::None;
     }
     let mut named =
@@ -446,7 +462,7 @@ fn coverage(
                 // The wrapper can still ask while the grant silently
                 // permits the command inside it on its own.
                 let part = &parts[index];
-                if grants[index].spec != Some(part.argv.join(" ")) {
+                if !same_words(index) {
                     return Coverage::None;
                 }
                 // A task's limits may be absent for the lead and other tasks.
@@ -475,7 +491,11 @@ fn coverage(
     } else {
         let names = parts.iter().map(short_name).collect::<Vec<_>>();
         let label = |i: usize| {
-            if names.iter().filter(|s| **s == names[i]).count() == 1 {
+            if !same_words(i)
+                && let Some(words) = &grants[i].spec
+            {
+                words.clone()
+            } else if names.iter().filter(|s| **s == names[i]).count() == 1 {
                 names[i].clone()
             } else {
                 written[i].to_owned()

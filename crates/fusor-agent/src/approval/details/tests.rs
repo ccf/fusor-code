@@ -418,6 +418,46 @@ fn git_names_agree_between_why_and_coverage() {
 }
 
 #[test]
+fn a_quoted_separator_keeps_only_an_unnamed_grant_that_can_help() {
+    let (_dir, mut p) = policy();
+    let check = |p: &Policy, tail: &str| {
+        command(p, &format!("grep -E 'TODO|FIXME' README.md && {tail}")).coverage
+    };
+    assert_eq!(check(&p, "make lint"), ApprovalCoverage::Unnamed);
+    assert_eq!(check(&p, "git push origin x"), ApprovalCoverage::None);
+    assert_eq!(
+        check(&p, "make lint && timeout 10 touch marker"),
+        ApprovalCoverage::None
+    );
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.ask
+        .push(parse_rule("Bash(make lint)", origin.clone()).unwrap());
+    assert_eq!(check(&p, "make lint"), ApprovalCoverage::None);
+    p.allow
+        .push(parse_rule("Bash(touch marker)", origin).unwrap());
+    assert_eq!(
+        check(&p, "make lint && touch marker"),
+        ApprovalCoverage::None
+    );
+}
+
+#[test]
+fn a_covered_wrapper_names_the_exact_grant() {
+    let (_dir, p) = policy();
+    let line = "git push origin x && timeout 10 make lint";
+    assert_eq!(
+        command(&p, line).coverage,
+        ApprovalCoverage::Partial {
+            covered: vec!["make lint".into()],
+            still_ask: vec!["git push".into()],
+        }
+    );
+}
+
+#[test]
 fn a_grant_cannot_silently_allow_the_command_inside_a_wrapper_that_still_asks() {
     // The strict lexer refuses time as a command name. It can still
     // occur inside another wrapper.

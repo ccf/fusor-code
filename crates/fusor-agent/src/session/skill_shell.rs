@@ -102,10 +102,14 @@ fn lists(rules: &[Rule], command: &str) -> bool {
 }
 
 /// Only for describing a project approval. A literal command needs the
-/// lasting policy to allow it. Other values must pass on read-only grounds.
+/// settings to allow it. Other values must pass on read-only grounds.
 fn would_last(mut policy: Policy, command: &Command, call: ToolCall<'_>) -> bool {
     if command.placeholders.is_empty() {
         return evaluate(&policy, &call) == Decision::Allow;
+    }
+    // One alternate word cannot cover a list that can add an output file.
+    if command.placeholders.iter().any(|p| p == "$ARGUMENTS") {
+        return false;
     }
     let Some(other) = command.alternate.as_ref().filter(|s| *s != &command.run) else {
         return false;
@@ -286,9 +290,9 @@ impl Session {
         // Only the final check, just before asking, needs the presentation.
         // The earlier check in expansion merely rules out commands that cannot run.
         if let Some(details) = details {
-            let lasting = self.overlay.apply(&self.policy, None);
             *details = if let Some(why) = policy_reason {
-                let mut facts = ApprovalDetails::for_session(&policy, &lasting, &call, why);
+                let session = self.overlay.apply(&self.policy, None);
+                let mut facts = ApprovalDetails::for_session(&policy, &session, &call, why);
                 facts.policy_reason = Some(why.to_owned());
                 facts
             } else {
@@ -309,7 +313,7 @@ impl Session {
                 project: approve.is_some(),
                 lasts: approve.is_some()
                     && policy_reason.is_none()
-                    && would_last(lasting, command, call),
+                    && would_last(self.policy.clone(), command, call),
             });
         }
         let class = match decision {
