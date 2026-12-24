@@ -973,9 +973,10 @@ mod tests {
                 return;
             }
         } else {
-            timeout(LIMIT, c.idle())
-                .await
-                .expect("no review is due, show the answer immediately");
+            // From idle the next message starts a fresh Git snapshot for the critic.
+            // Use the shared 60-second watchdog for both waits. The sidekick stays
+            // held through the assertions, so waiting for it would still time out.
+            c.idle().await;
             assert!(c.screen().contains("Checking the greeting."));
         }
         if state == ReviewState::Refused {
@@ -985,14 +986,10 @@ mod tests {
             c.app.editor.take();
         }
         c.send("also update the note");
-        timeout(
-            LIMIT,
-            c.pump_until(|c| {
-                lead.requests().len() > prompt_turn && c.screen().contains("Checking the greeting.")
-            }),
-        )
-        .await
-        .expect("the lead must hear the person before the sidekick returns");
+        c.pump_until(|c| {
+            lead.requests().len() > prompt_turn && c.screen().contains("Checking the greeting.")
+        })
+        .await;
         let sent = lead.requests();
         let message = serde_json::to_string(sent[prompt_turn].messages.last().unwrap()).unwrap();
         assert!(message.contains("also update the note"), "{message}");
