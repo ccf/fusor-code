@@ -16,6 +16,7 @@ use fusor_protocol::BlobRef;
 use fusor_tools::envelope::untrusted;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 /// The policy's reason when only an allow rule is missing.
@@ -358,8 +359,8 @@ impl SessionSkills {
         self.active = active;
     }
 
-    fn activate(&mut self, name: &str, allow: Vec<Rule>, deny: &[String]) {
-        if let Some(tools) = skill_grants::brief(&allow) {
+    fn activate(&mut self, name: &str, allow: Vec<Rule>, deny: &[String], brief: Option<String>) {
+        if let Some(tools) = brief {
             let name = name.to_owned();
             self.active
                 .news
@@ -509,7 +510,12 @@ impl Session {
             .skills
             .as_ref()
             .is_some_and(|s| !s.active.news.is_empty());
-        if !news || self.overlay.apply(&self.policy, self.task).mode == PermissionMode::Plan {
+        if !news
+            || self.in_mode(
+                &self.overlay.apply(&self.policy, self.task),
+                PermissionMode::Plan,
+            )
+        {
             return;
         }
         let skills = self.skills.as_mut();
@@ -620,30 +626,23 @@ impl Session {
         cwd: &Path,
         input: &Value,
     ) -> Decision {
-        let decision = self.restrict_skill(
-            "Skill",
-            evaluate(
-                policy,
-                &ToolCall {
-                    tool: "Skill",
-                    input,
-                    cwd,
-                },
-            ),
-        );
+        let skill = ToolCall {
+            tool: "Skill",
+            input,
+            cwd,
+        };
+        let decision = self.decide(policy, "Skill", skill);
         let (Some(name), Some(path)) = (&call.name, &call.path) else {
             return decision;
         };
-        let read = self.restrict_skill(
-            "Read",
-            evaluate(
-                &reads(policy, path),
-                &ToolCall {
-                    tool: "Read",
-                    cwd,
-                    input: &json!({"file_path":path}),
-                },
-            ),
+        let read = self.decide(
+            &reads(policy, path),
+            "Skill",
+            ToolCall {
+                tool: "Read",
+                cwd,
+                input: &json!({"file_path":path}),
+            },
         );
         // Keep the frozen matcher's result and add a veto for names it could
         // mistake for parameter tests. Never manufacture an allow.
@@ -655,12 +654,12 @@ impl Session {
         // A recall gives no name.
         let mut input = input.clone();
         input["name"] = json!(name);
-        let named = evaluate(
+        let named = self.decide(
             &named,
-            &ToolCall {
-                tool: "Skill",
+            "Skill",
+            ToolCall {
                 input: &input,
-                cwd,
+                ..skill
             },
         );
         // Both asks require a person. Show the file and both reasons even
@@ -679,14 +678,40 @@ impl Session {
         };
         // A yes covers what follows from it, where anything may.
         if let Decision::Ask { reason, .. } = &mut decision
-            && policy.mode != PermissionMode::Plan
+            && !self.in_mode(policy, PermissionMode::Plan)
             && !self.ctx.is_scout()
             && !self.skills.as_ref().is_some_and(|s| s.text_only())
-            && let Some(tools) = skill_grants::all(&self.brought(call))
+            && let Some(tools) = skill_grants::all(&self.offered(&self.brought(call)))
         {
             reason.push_str(&format!(". Yes also allows, without asking: {tools}"));
         }
         decision
+    }
+
+    /// Limit what a yes promises. The policy still needs the original rules, since
+    /// an Edit rule can cover a Write too.
+    fn offered<'a>(&self, rules: &'a [Rule]) -> Cow<'a, [Rule]> {
+        let Some(role) = &self.task_role else {
+            return Cow::Borrowed(rules);
+        };
+        let patch = self.tools.get("apply_patch").is_some() && !role.excludes("apply_patch");
+        let available = |tool: &str| {
+            role.permits(tool)
+                && (tool == "Skill"
+                    || self.tools.get(tool).is_some()
+                    || (patch && matches!(tool, "Edit" | "Write")))
+        };
+        let mut offered = rules.to_vec();
+        offered.retain_mut(|rule| match rule.tool.as_str() {
+            tool if available(tool) => true,
+            "Edit" if available("Write") => {
+                rule.tool = "Write".into();
+                true
+            }
+            "Read" => available("Glob") || available("Grep"),
+            _ => false,
+        });
+        Cow::Owned(offered)
     }
 
     /// The rules that this use of the operation would put in force. A recall brings the text
@@ -758,6 +783,7 @@ impl Session {
     /// Everything but an expansion, whose commands can take a while.
     fn use_skill(&mut self, call: Resolved) -> Result<Used, StoreError> {
         let brought = self.brought(&call);
+        let brief = skill_grants::brief(&self.offered(&brought));
         let done = |out| Ok(Used::Done(out));
         let Some(skills) = &mut self.skills else {
             return done(ToolOutput::error("skills unavailable"));
@@ -799,7 +825,7 @@ impl Session {
                 else {
                     return done(ToolOutput::error("unknown skill invocation"));
                 };
-                skills.activate(name, brought, disallowed_tools);
+                skills.activate(name, brought, disallowed_tools, brief);
                 done(ToolOutput::ok(body))
             }
             Operation::Support { file, .. } => {
@@ -864,6 +890,7 @@ impl Session {
             Err(why) => return Ok(Err(why.into())),
         };
         let rules = self.skill_rules(skill);
+        let brief = skill_grants::brief(&self.offered(&rules));
         let Some(skills) = &mut self.skills else {
             return Ok(Err("skills unavailable".to_owned().into()));
         };
@@ -875,7 +902,7 @@ impl Session {
             allowed_tools: (!skill.allowed_tools.is_empty()).then(|| skill.allowed_tools.clone()),
             disallowed_tools: skill.disallowed_tools.clone(),
         };
-        skills.activate(&skill.name, rules, &skill.disallowed_tools);
+        skills.activate(&skill.name, rules, &skill.disallowed_tools, brief);
         let instructions = format!(
             "<skill name=\"{}\" invocation=\"{}\">\n{body}\n</skill>",
             tag_escaped(&skill.name),
@@ -916,7 +943,7 @@ impl Session {
             }
         }
         let cwd = guard(&self.ctx.cwd).clone();
-        let mut policy = self.with_skill_rules(self.overlay.apply(&self.policy, self.task));
+        let (_, mut policy) = self.call_policies();
         let unclear = if policy.unattended {
             None
         } else {
