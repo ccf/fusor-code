@@ -143,20 +143,18 @@ impl Session {
         if skills.text_only() {
             return Err(format!("{name} did not run, a query runs no commands"));
         }
-        let mut policy = self.with_skill_rules(self.overlay.apply(&self.policy, self.task));
-        let catalog = skills.shared.catalog();
-        if let Some(setting) = catalog.shell_off(&*skills.shared.fs()) {
+        let (_, mut policy) = self.call_policies();
+        if let Some(setting) = skills.shared.catalog().shell_off(&*skills.shared.fs()) {
             return Err(format!("{name} did not run, {setting} turns this off"));
         }
         if !self.scanner.scan(&command.run).is_empty() {
             return Err("a command in it did not run, it holds a secret".into());
         }
-        let paths = catalog.paths();
         // Its own list covers its commands, as it does the calls that follow.
         let own = self.skill_rules(skill);
         policy.allow.extend(own.iter().cloned());
         let input = json!({"command":command.run});
-        if policy.mode == PermissionMode::Plan {
+        if self.in_mode(&policy, PermissionMode::Plan) {
             return Err(format!("{name} did not run, plan mode is on"));
         }
         let cwd = guard(&self.ctx.cwd).clone();
@@ -165,7 +163,7 @@ impl Session {
             input: &input,
             cwd: &cwd,
         };
-        let mut decision = self.restrict_skill("Bash", evaluate(&policy, &call));
+        let mut decision = self.decide(&policy, "Bash", call);
         if skill.disallowed_tools.iter().any(|t| t == "Bash") {
             decision = Decision::Deny {
                 reason: "its own header excludes Bash".into(),
@@ -179,6 +177,8 @@ impl Session {
             decision = Decision::Deny { reason };
         }
         // A trust file that cannot be read approves nothing.
+        let catalog = skills.shared.catalog();
+        let paths = catalog.paths();
         let approve = catalog
             .shell_approval(skill, body, &command.written)
             .filter(|_| !lists(&own, &command.run))
@@ -186,7 +186,7 @@ impl Session {
                 !TrustStore::load(&paths.fusor_dir, &paths.home)
                     .is_ok_and(|t| t.is_content_trusted(ContentKind::SkillCommand, hash))
             });
-        let nobody = policy.unattended || policy.mode == PermissionMode::DontAsk;
+        let nobody = policy.unattended || self.in_mode(&policy, PermissionMode::DontAsk);
         let kind = skill.kind.name();
         let source = &skill.source;
         let source = source.strip_prefix(&paths.project_root).unwrap_or(source);
@@ -356,7 +356,7 @@ impl Session {
                     self.start_early().await;
                 }
                 let input = (&input, cwd.as_path());
-                self.execute("Bash", input.0, input.1, (policy, None), &decision, cancel)
+                self.execute("Bash", input.0, input.1, policy, &decision, cancel)
                     .await?
             }
         };
