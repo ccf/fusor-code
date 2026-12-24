@@ -330,7 +330,7 @@ with no metered entry. If Fusor cannot read the log, `fusor.plan_usage` is
 The `stream-json` line for a plan turn has `"billing": "plan"` and a `cost_usd`
 of `0`, a placeholder because Fusor cannot price the turn. Its `request` has
 `"max_tokens": null`. The new error classes are `sign_in_ended` and `plan_limit`.
-Opening the store upgrades it to schema 9 for folder identities, critic records, a
+Opening the store upgrades it to schema 10 for folder identities, critic records, a
 sidekick turned off in chat and tasks whose brief names skills.
 Older versions refuse the upgraded store. Log and journal lines keep the
 earliest schema that can read them.

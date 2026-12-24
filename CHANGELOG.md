@@ -54,7 +54,7 @@ Entries are written for people who use Fusor or script against it.
   needs an allow rule for `Skill`. If it cannot run, Fusor exits 1 and sends
   nothing. These prompts used to go to the lead as text, as others that start
   with a slash still do.
-- The session store moves to schema 9 when this version opens it. Fusor 0.8.0 and
+- The session store moves to schema 10 when this version opens it. Fusor 0.8.0 and
   older refuse it from then on.
 - Chat text breaks between words, and the next row starts under the first word.
   Shortened text ends a word with `…` when the first word fits. Diffs put the

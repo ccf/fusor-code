@@ -126,15 +126,18 @@ dependency only if needed.
    whole notice in a fresh copy above.
 3. **Command.** Break after top-level `&&` only where `split_commands`
    on both halves gives the same commands as on the whole. Otherwise
-   keep the written command. Underline the part that caused the question
-   and make its short name (`git push`, `make`) bold and underlined in Why.
+   keep the written command. Keep the command bold. Only in a chain,
+   underline the part that caused the question when its location is
+   certain. This also applies in the refusal and scope views and on the
+   compact card. In Why, keep the short name (`git push`, `make`) bold
+   and underlined even for a single command.
    Use the same name in Why and coverage unless the grant strips a
    wrapper. Then label the covered command with the grant's exact words,
    such as `make lint` for `timeout 10 make lint`. Keep subcommands
    such as `git lfs push` and skip global options so `git -C . push`
    reads as `git push`. If the policy identifies a Git push but a wrapper
    or executable path hides the Git command in the short name, use
-   `git push`. Underline only a part located with certainty.
+   `git push`.
    Build the explanation and the range of its name together. Keep
    newlines as separate rows.
 4. **Keys.** Keep the guard against answering before drawing or while
@@ -245,10 +248,11 @@ dependency only if needed.
    stops. Hide `a` if no question stops. Name parts only through 32.
    Use unnamed coverage for a useful grant on a longer line.
 
-   If the text cannot be cut to match the parsed parts, offer unnamed
-   coverage only when every grant matches its part's words and at least
-   one part is neither read-only nor in a Denied class and matches no
-   ask or allow rule. Otherwise hide `a`.
+   Without a role mode, the text may not split to match the parsed
+   parts. In that case offer unnamed coverage only when every grant
+   matches its part's words and at least one part is neither read-only
+   nor in a Denied class and matches no ask or allow rule. Otherwise
+   hide `a`.
 
    Compare against `overlay.apply(&policy, None)`, without temporary
    skill permissions or task-only grants. A task's approval can widen
@@ -269,6 +273,24 @@ dependency only if needed.
    requires changing `fusor-policy`, stop and say exactly what requires it.
    Merge questions in `queue.rs` and other tools keep their content and
    answers in the new form. Their redesign is separate work.
+9. **Task roles.** Explain the reason the session selected, including
+   when only the role's permission mode raised the question. If the
+   role excludes the tool, the call is refused without a card. Keep the
+   full scrubbed list of extra permissions offered by a skill, including
+   on the copy written above a compact card.
+
+   For both ordinary Bash calls and commands inside skills, try the
+   grant under the session mode and the role mode. A repeat stops asking
+   only if both allow it. Compare the outcomes before and after the
+   trial. Name parts only when both modes agree. When they disagree but
+   the grant helps, use unnamed coverage. Hide `a` when no question
+   would stop. Check even unnamed parts under both modes, respecting
+   quoted separators. A session grant also reaches the lead without the
+   task's role. Never omit a permission it would give the lead.
+
+   Project approval can outlast the task and apply to the lead and
+   later tasks. Keep the settings-only check in ruling 7 and use the
+   cautious wording whenever this task's role sets a mode.
 
 ## Files
 
@@ -348,6 +370,10 @@ smallest change that passes them and rerun the surrounding suite.
   placeholders, combined causes, edits, merges and other tools. Verify
   each promise against what actually asks again and compare reviewer,
   log and headless reasons byte for byte.
+- Check a session that bypasses questions paired with a role that asks,
+  and the reverse. Repeat a granted call and check the lead's permission
+  without the role. Exercise a protected path that still asks, a line
+  on which only some questions stop and a skill with a long offer.
 - Check widened task grants, expired skill permissions, a semicolon
   list, both sides of the 32 and 256 part limits, a failed trial on a
   long line, stripped wrappers, repeated fetches, alternate placeholder

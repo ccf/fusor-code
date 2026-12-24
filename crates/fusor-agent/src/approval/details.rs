@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use fusor_policy::{
-    GrantScope, Policy, PolicyOverlay, RuleKind, SimpleCommand, ToolCall, denied_class, evaluate,
-    is_read_only, resolve_links, split_commands,
+    GrantScope, PermissionMode, Policy, PolicyOverlay, RuleKind, SimpleCommand, ToolCall,
+    denied_class, evaluate, is_read_only, resolve_links, split_commands,
 };
 use fusor_protocol::Decision;
 use fusor_secrets::Scanner;
@@ -107,7 +107,7 @@ impl ApprovalDetails {
     /// `policy` is the snapshot that produced this ask, including the session's
     /// overlay and any permissions from skills in use.
     pub fn for_call(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::for_session(policy, policy, call, reason)
+        Self::for_session(policy, policy, None, call, reason)
     }
 
     /// Temporary skill rules help explain today's decision, but will be
@@ -115,20 +115,22 @@ impl ApprovalDetails {
     pub(crate) fn for_session(
         policy: &Policy,
         lasting: &Policy,
+        role: Option<PermissionMode>,
         call: &ToolCall<'_>,
         reason: &str,
     ) -> Self {
-        Self::describe(policy, Some(lasting), call, reason)
+        Self::describe(policy, Some(lasting), role, call, reason)
     }
 
     /// The supervisor can accept this command but has no grant path for it.
     pub fn acceptance(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::describe(policy, None, call, reason)
+        Self::describe(policy, None, None, call, reason)
     }
 
     fn describe(
         policy: &Policy,
         lasting: Option<&Policy>,
+        role: Option<PermissionMode>,
         call: &ToolCall<'_>,
         reason: &str,
     ) -> Self {
@@ -168,14 +170,23 @@ impl ApprovalDetails {
                         && args.iter().all(|word| !word.starts_with(['-', ':', '+'])));
             }
         }
+        // Both modes share the rules above. A fallback reason may come
+        // from the role alone, for example if the session bypasses asks.
+        let asked = |p: &Policy| matches!(evaluate(p, call), Decision::Ask { reason: actual, .. } if actual == reason);
         // add_exact deduplicates against earlier rules, so bound the trial
         // independently of the shorter limit for naming individual parts.
         if let Some(lasting) = lasting
             && parts.len() <= 256
             && (details.cause != ApprovalCause::Fallback
-                || matches!(evaluate(policy, call), Decision::Ask { reason: actual, .. } if actual == reason))
+                || asked(policy)
+                || role.is_some_and(|mode| {
+                    asked(&Policy {
+                        mode,
+                        ..policy.clone()
+                    })
+                }))
         {
-            details.coverage = coverage(lasting, call, line, &parts);
+            details.coverage = coverage(lasting, role, call, line, &parts);
         }
         details
     }
@@ -397,10 +408,37 @@ fn class_effect(class: &str) -> Option<&'static str> {
     })
 }
 
+/// Only after add_exact accepts the narrow grammar: quotes are entire
+/// single-quoted words with no escapes. Keep redirects like 2>&1 intact.
+fn quoted_parts(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        if c == '\'' {
+            quoted = !quoted;
+        }
+        if quoted || i < start {
+            continue;
+        }
+        let len = match c {
+            ';' | '|' => 1,
+            '&' if line[i..].starts_with("&&") => 2,
+            _ => continue,
+        };
+        parts.push(line[start..i].trim());
+        start = i + len;
+    }
+    parts.push(line[start..].trim());
+    parts.retain(|s| !s.is_empty());
+    parts
+}
+
 /// A fresh overlay on the already effective policy simulates the actual grant.
 /// Nothing here is kept, even when the user later accepts.
 fn coverage(
     policy: &Policy,
+    role: Option<PermissionMode>,
     call: &ToolCall<'_>,
     line: &str,
     parts: &[SimpleCommand],
@@ -411,17 +449,46 @@ fn coverage(
         return Coverage::None;
     };
     let after = trial.apply(policy, None);
+    // A widened grant also goes to the lead, without the task's role.
+    // Keep both readings. Only promise a name if the two agree both
+    // before and after the grant.
+    let role = role.map(|mode| {
+        let before = Policy {
+            mode,
+            ..policy.clone()
+        };
+        let after = trial.apply(&before, None);
+        (before, after)
+    });
+    let check = |call: &ToolCall<'_>| {
+        let before = evaluate(policy, call);
+        let granted = evaluate(&after, call);
+        let Some((other, next)) = &role else {
+            return (before, granted, true);
+        };
+        let other = evaluate(other, call);
+        let next = evaluate(next, call);
+        let agree = before == other && granted == next;
+        let both = |a, b| {
+            if a == Decision::Allow || matches!(b, Decision::Deny { .. }) {
+                b
+            } else {
+                a
+            }
+        };
+        (both(before, other), both(granted, next), agree)
+    };
     if parts.len() == 1 {
-        return if evaluate(&after, call) == Decision::Allow {
-            Coverage::All
-        } else {
-            Coverage::None
+        return match check(call) {
+            (Decision::Ask { .. }, Decision::Allow, true) => Coverage::All,
+            (Decision::Ask { .. }, Decision::Allow, false) => Coverage::Unnamed,
+            _ => Coverage::None,
         };
     }
 
     // add_exact accepted the narrow grammar. Its only separators are
     // &&, ||, | and ;. A cut inside a quoted word gives extra pieces.
-    let written: Vec<_> = line
+    let mut written: Vec<_> = line
         .split("&&")
         .flat_map(|s| s.split([';', '|']))
         .map(str::trim)
@@ -434,17 +501,26 @@ fn coverage(
     if written.len() != parts.len() {
         use RuleKind::{Allow, Ask};
         // Without reliable slices, only offer matching words and name no parts.
-        if (0..parts.len()).all(same_words)
-            && parts.iter().any(|p| {
+        if !(0..parts.len()).all(same_words) {
+            return Coverage::None;
+        }
+        if role.is_none() {
+            return if parts.iter().any(|p| {
                 !is_read_only(p)
                     && denied_class(p).is_none()
                     && !policy.ask.iter().any(|r| r.matches_command(p, Ask))
                     && !policy.allow.iter().any(|r| r.matches_command(p, Allow))
-            })
-        {
-            return Coverage::Unnamed;
+            }) {
+                Coverage::Unnamed
+            } else {
+                Coverage::None
+            };
         }
-        return Coverage::None;
+        // With a role, check even the unnamed parts under both modes.
+        written = quoted_parts(line);
+        if written.len() != parts.len() {
+            return Coverage::None;
+        }
     }
     let mut named =
         parts.len() <= 32 && super::command_parts(line).iter().all(|s| s.index.is_some());
@@ -456,7 +532,9 @@ fn coverage(
             input: &input,
             ..*call
         };
-        match (evaluate(policy, &single), evaluate(&after, &single)) {
+        let (before, granted, agree) = check(&single);
+        named &= agree;
+        match (before, granted) {
             (Decision::Ask { .. }, Decision::Allow) => covered.push(index),
             (_, Decision::Ask { reason, .. }) => {
                 // The wrapper can still ask while the grant silently
@@ -483,7 +561,7 @@ fn coverage(
     } else if !named {
         Coverage::Unnamed
     } else if still_ask.is_empty() {
-        if evaluate(&after, call) == Decision::Allow {
+        if matches!(check(call), (_, Decision::Allow, true)) {
             Coverage::All
         } else {
             Coverage::Unnamed

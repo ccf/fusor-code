@@ -4219,6 +4219,7 @@ impl Fold {
                     task,
                     envelope,
                     brief,
+                    ..
                 } => {
                     steps.insert(*task, envelope.plan_ref.step);
                     briefs.insert(*task, brief.clone());

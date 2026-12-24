@@ -248,6 +248,7 @@ fn leave_a_task(f: &Fixture, id: &SessionId, moved: bool) {
         task,
         mut envelope,
         brief,
+        role,
     } = scout_claim()
     else {
         unreachable!()
@@ -258,6 +259,7 @@ fn leave_a_task(f: &Fixture, id: &SessionId, moved: bool) {
         task,
         envelope,
         brief,
+        role,
     };
     store.journal_append(&lock, &claimed).unwrap();
     if !moved {

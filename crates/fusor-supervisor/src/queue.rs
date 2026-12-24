@@ -1820,6 +1820,7 @@ impl Fold {
                     task,
                     envelope,
                     brief,
+                    ..
                 } => {
                     f.tasks.insert(
                         task,

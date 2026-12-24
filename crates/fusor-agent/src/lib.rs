@@ -19,6 +19,7 @@ mod skill_grants;
 mod skill_history;
 mod skill_index;
 mod skill_template;
+mod task_role;
 mod task_skills;
 
 pub use approval::{
@@ -46,4 +47,5 @@ pub use session::{
     SessionError, SwitchRequest, TurnOutcome, refused,
 };
 pub use skill_grants::ignored_tools;
+pub use task_role::TaskRole;
 pub use task_skills::{SharedSkills, TaskPlace, TaskSkills};

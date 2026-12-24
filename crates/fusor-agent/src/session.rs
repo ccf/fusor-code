@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
-use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
+use fusor_policy::{LEAD_TOOLS, PermissionMode, Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::critic::{Call, Depth, LandingMark, Ran};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
@@ -43,6 +43,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::TaskRole;
 use crate::approval::{Answer, Answered, ApprovalDetails, ApprovalRequest, Approver, Asker};
 use crate::changes::{self, Tracker};
 use crate::compact::{CONTINUE, Compactor, instruction};
@@ -200,6 +201,7 @@ pub struct CreatedSession {
     snapshots: Option<(fusor_config::ConfigPaths, fusor_config::TrustState, bool)>,
     skills: Option<crate::SharedSkills>,
     task_skills: Option<crate::TaskSkills>,
+    task_role: Option<TaskRole>,
     id: SessionId,
     lock: Arc<LiveLock>,
     meta: SessionMeta,
@@ -216,6 +218,7 @@ impl CreatedSession {
             meta,
             skills: None,
             task_skills: None,
+            task_role: None,
             snapshots: None,
             reviews: Arc::default(),
             choices: vec![],
@@ -237,6 +240,7 @@ impl CreatedSession {
             meta,
             skills: None,
             task_skills: None,
+            task_role: None,
             snapshots: None,
             reviews: Arc::default(),
             choices: vec![],
@@ -261,6 +265,7 @@ impl CreatedSession {
             meta,
             skills: None,
             task_skills: None,
+            task_role: None,
             snapshots: None,
             reviews: Arc::default(),
             choices: vec![],
@@ -382,6 +387,14 @@ impl CreatedSession {
     pub fn with_task_skills(mut self, skills: crate::TaskSkills) -> Self {
         if self.meta.parent.is_some() {
             self.task_skills = Some(skills);
+        }
+        self
+    }
+
+    /// Give a sidekick or scout the instructions and limits of its role.
+    pub fn with_task_role(mut self, role: TaskRole) -> Self {
+        if self.meta.parent.is_some() {
+            self.task_role = Some(role);
         }
         self
     }
@@ -714,6 +727,7 @@ pub struct Session {
     /// Waits here while there is no critic, for a choice made in chat.
     idle_changes: Option<Tracker>,
     skills: Option<SessionSkills>,
+    task_role: Option<TaskRole>,
     provider: Arc<dyn Provider>,
     access: AccessSwitch,
     tools: ToolRegistry,
@@ -855,7 +869,7 @@ impl Session {
 
     fn open(
         deps: SessionDeps,
-        cfg: LeadConfig,
+        mut cfg: LeadConfig,
         resumed: Option<Replay>,
     ) -> Result<Self, SessionError> {
         let price = deps.prices.require_ref(&cfg.model)?.clone();
@@ -872,6 +886,7 @@ impl Session {
             lock,
             skills: catalog,
             task_skills,
+            task_role,
             snapshots,
             choices,
             rounds,
@@ -891,6 +906,9 @@ impl Session {
                 ),
             )?,
         };
+        if let Some(limit) = task_role.as_ref().and_then(|r| r.max_turns) {
+            cfg.max_turns = Some(cfg.max_turns.unwrap_or(limit).min(limit));
+        }
         let stored = deps.stored.unwrap_or_default();
         let mut ctx = ToolCtx::new(
             deps.project_root.clone(),
@@ -1057,6 +1075,7 @@ impl Session {
             changes,
             idle_changes,
             skills,
+            task_role,
             prefix_len: size::prefix_len(&system, &specs),
             system,
             specs,
@@ -1730,6 +1749,20 @@ impl Session {
         // The prompt is the user's (or, for a sidekick, the lead's brief) and goes as given.
         let typed = [content.len() - 1];
         let mut placed = Vec::new();
+        if let Some(mut file) = self.task_role.as_mut().and_then(|r| r.body.take()) {
+            file.text = self.redact(file.text, false)?;
+            file.path = self
+                .scanner
+                .redact(&file.path.to_string_lossy())
+                .text
+                .into();
+            placed.push(InstructionPlacement {
+                block: content.len(),
+                paths: vec![file.path.clone()],
+                skill: None,
+            });
+            content.push(text(instruction_text(&file)));
+        }
         // Outside the prefix, so that it is the same for every task with a list.
         if let Some(listing) = self.skills.as_mut().and_then(|s| s.take_listing()) {
             placed.push(InstructionPlacement {
@@ -2706,6 +2739,68 @@ impl Session {
         Ok(())
     }
 
+    fn in_mode(&self, policy: &Policy, mode: PermissionMode) -> bool {
+        policy.mode == mode || self.task_role.as_ref().and_then(|r| r.mode) == Some(mode)
+    }
+
+    /// Take one snapshot for the whole call. Only the decision gets the skills' rules.
+    fn call_policies(&self) -> (Policy, Policy) {
+        let policy = self.overlay.apply(&self.policy, self.task);
+        let allowed = self.with_skill_rules(policy.clone());
+        (policy, allowed)
+    }
+
+    /// A skill's file read still uses Skill as its name in the role's list.
+    fn decide(&self, policy: &Policy, name: &str, call: ToolCall<'_>) -> Decision {
+        let tool = self.tools.get(name);
+        let role = self.task_role.as_ref();
+        let skill = name == "Skill" && self.skills.is_some();
+        if role.is_some() && (LEAD_TOOLS.contains(&name) || (tool.is_none() && !skill)) {
+            return TaskRole::denied();
+        }
+        if self.ctx.is_scout() && tool.is_none() && !skill {
+            return Decision::Deny {
+                reason: format!("{name} is unavailable to a live scout"),
+            };
+        }
+        let role = role.filter(|_| self.cfg.final_tool != Some(name));
+        let in_mode = |mode| Policy {
+            mode,
+            ..policy.clone()
+        };
+        let scout = self.ctx.is_scout() && !skill && policy.mode != PermissionMode::Plan;
+        let plan = scout.then(|| in_mode(PermissionMode::Plan));
+        let other = role.and_then(|r| r.mode).map(in_mode);
+        let judge = |call: ToolCall<'_>| {
+            let policies = plan.iter().chain([policy]).chain(&other);
+            let decision = strictest(policies.map(|p| evaluate(p, &call)));
+            // A patch stands for a Write or Edit. A scout's extra Git check is still Bash.
+            let listed = if name == "apply_patch" {
+                call.tool
+            } else {
+                name
+            };
+            if role.is_some_and(|r| !r.permits(listed)) {
+                return TaskRole::denied();
+            }
+            self.restrict_skill(call.tool, decision)
+        };
+        let Some(calls) = tool.and_then(|t| t.canonical(call.input)) else {
+            return judge(call);
+        };
+        let decision = strictest(calls.iter().map(|(tool, input)| {
+            judge(ToolCall {
+                tool,
+                input,
+                cwd: call.cwd,
+            })
+        }));
+        if role.is_some_and(|r| r.excludes(name)) {
+            return TaskRole::denied();
+        }
+        self.restrict_skill(name, decision)
+    }
+
     /// Decides and runs one tool call, logging the decision. `None` if `cancel` fired while
     /// it ran or while its approval was pending.
     async fn call_tool(
@@ -2747,46 +2842,28 @@ impl Session {
             }
         }
         let cwd = guard(&self.ctx.cwd).clone();
-        // The overlay is read at every call, so a grant or write root added since the last
-        // call applies to this one.
-        let policy = self.overlay.apply(&self.policy, self.task);
-        // For the decision alone. A review checks what it reads without these.
-        let allowed = self.with_skill_rules(policy.clone());
-        // Scouts retain the lead's veto (including dontAsk). Plan mode independently
-        // checks every command with both parsers, even when an allow rule matches.
-        let plan = self.ctx.is_scout().then(|| {
-            let mut plan = allowed.clone();
-            plan.mode = fusor_policy::PermissionMode::Plan;
-            plan
-        });
-        let decide = |tool: &str, input: &Value| {
-            let call = ToolCall {
-                tool,
-                input,
-                cwd: &cwd,
-            };
-            strictest(plan.iter().chain([&allowed]).map(|p| evaluate(p, &call)))
-        };
+        let (policy, allowed) = self.call_policies();
         let skill =
             (name == "Skill" && self.skills.is_some()).then(|| self.resolve_skill(input, false));
-        let canonical = self.tools.get(name).and_then(|t| t.canonical(input));
-        let mut decision = match (&skill, canonical) {
-            (Some(Ok(call)), _) => self.skill_decision(call, &allowed, &cwd, input),
+        let mut decision = match &skill {
+            Some(Ok(call)) => self.skill_decision(call, &allowed, &cwd, input),
             // It only says why, so nobody is asked about a name that is not a task's.
-            (Some(Err(_)), _) if self.cfg.role != AgentRole::Lead => Decision::Allow,
-            // Judged as the calls it stands for; the log keeps the call as made (Ruling P7).
-            (_, Some(calls)) => self.restrict_skill(
+            Some(Err(_)) if self.cfg.role != AgentRole::Lead => {
+                if self.task_role.as_ref().is_some_and(|r| !r.permits(name)) {
+                    TaskRole::denied()
+                } else {
+                    Decision::Allow
+                }
+            }
+            _ => self.decide(
+                &allowed,
                 name,
-                strictest(
-                    calls
-                        .iter()
-                        .map(|(tool, input)| self.restrict_skill(tool, decide(tool, input))),
-                ),
+                ToolCall {
+                    tool: name,
+                    input,
+                    cwd: &cwd,
+                },
             ),
-            _ if plan.is_some() && self.tools.get(name).is_none() => Decision::Deny {
-                reason: format!("{name} is unavailable to a live scout"),
-            },
-            _ => self.restrict_skill(name, decide(name, input)),
         };
         if skill.is_some()
             && let Decision::Ask { reason, .. } | Decision::Deny { reason } = &mut decision
@@ -2807,9 +2884,8 @@ impl Session {
                     input,
                     cwd: &cwd,
                 };
-                // A live scout is checked under two policies. Preserve the
-                // full reason, including the scout label added by its supervisor.
-                let details = if plan.is_some() {
+                // Preserve the complete scout reason and supervisor label.
+                let details = if self.ctx.is_scout() {
                     ApprovalDetails {
                         home: allowed.home.clone(),
                         ..Default::default()
@@ -2821,6 +2897,7 @@ impl Session {
                     ApprovalDetails::for_session(
                         &allowed,
                         session.as_ref().unwrap_or(&policy),
+                        self.task_role.as_ref().and_then(|r| r.mode),
                         &call,
                         reason,
                     )
@@ -2854,7 +2931,7 @@ impl Session {
             let out = self.review_action(input);
             return Ok(Some(self.finish_tool(name, out, false)?));
         }
-        self.execute(name, input, &cwd, (policy, plan), &decision, cancel)
+        self.execute(name, input, &cwd, policy, &decision, cancel)
             .await
     }
 
@@ -2904,13 +2981,13 @@ impl Session {
     }
 
     /// Run a call that passed its decision, and any question, under the `policy` that made
-    /// it. `plan` is a live scout's. `None` if `cancel` fired while it ran.
+    /// it. `None` if `cancel` fired while it ran.
     async fn execute(
         &mut self,
         name: &str,
         input: &Value,
         cwd: &Path,
-        (policy, plan): (Policy, Option<Policy>),
+        policy: Policy,
         decision: &Decision,
         cancel: &CancellationToken,
     ) -> Result<Option<ToolOutput>, StoreError> {
@@ -2932,20 +3009,25 @@ impl Session {
             .set_keep_remote(self.overlay.keep_remote_credentials());
         // During a takeover, the lead's reads from the tasks root arrive enveloped (Ruling
         // S34). Checked before the call, from the working directory it runs in.
-        if let Some(mut plan) = plan {
-            if matches!(name, "Grep" | "Glob") {
-                if matches!(decision, Decision::Ask { .. }) {
-                    let root = ToolCall {
-                        tool: name,
-                        input,
-                        cwd,
-                    };
-                    apply_search_approval(&mut plan, &root, decision);
-                }
-                self.ctx.set_scout_search_policy(plan);
-            }
-        } else {
+        if !self.ctx.is_scout() {
             self.ctx.set_takeover_roots(takeover_roots(&policy));
+        }
+        let role_mode = self.task_role.as_ref().and_then(|r| r.mode);
+        if matches!(name, "Grep" | "Glob") && (self.ctx.is_scout() || role_mode.is_some()) {
+            // A search skips asks and denials alike, so this covers every role mode.
+            let mut plan = policy.clone();
+            plan.mode = PermissionMode::Plan;
+            // The root's worker check covers the whole walk. File rules still apply.
+            plan.worker = None;
+            if matches!(decision, Decision::Ask { .. }) {
+                let root = ToolCall {
+                    tool: name,
+                    input,
+                    cwd,
+                };
+                apply_search_approval(&mut plan, decision, |p| self.decide(p, name, root));
+            }
+            self.ctx.set_scout_search_policy(plan);
         }
         let envelopes = cfg!(debug_assertions) && self.envelopes(name, input);
         // A policy or the file itself can change during an approval wait.
@@ -3405,31 +3487,39 @@ fn takeover_roots(policy: &Policy) -> Vec<PathBuf> {
 /// matching. Child-only rules must still get a chance to match, even when
 /// the approved rule came first. Leave non-rule asks (e.g. unresolved links)
 /// alone.
-fn apply_search_approval(plan: &mut Policy, root: &ToolCall<'_>, approved: &Decision) {
+fn apply_search_approval(
+    plan: &mut Policy,
+    approved: &Decision,
+    decide: impl Fn(&Policy) -> Decision,
+) {
     let mut probe = plan.clone();
     probe.ask.clear();
-    if evaluate(&probe, root) != Decision::Allow {
+    if decide(&probe) != Decision::Allow {
         return;
     }
     plan.ask.retain(|rule| {
         probe.ask.clear();
         probe.ask.push(rule.clone());
-        evaluate(&probe, root) != *approved
+        decide(&probe) != *approved
     });
 }
 
-/// What the model gets for a `No` from `source`. "Do not retry" is said once.
-/// The strictest of `decisions`: the first Deny, else the first Ask, else Allow.
+/// Keep the first reason among equally strict decisions.
 fn strictest(decisions: impl Iterator<Item = Decision>) -> Decision {
-    let mut ask = None;
+    let (mut person, mut reviewable) = (None, None);
     for d in decisions {
-        match d {
+        let first = match d {
             Decision::Deny { .. } => return d,
-            Decision::Ask { .. } if ask.is_none() => ask = Some(d),
-            _ => {}
-        }
+            Decision::Ask {
+                class: AskClass::Person,
+                ..
+            } => &mut person,
+            Decision::Ask { .. } => &mut reviewable,
+            Decision::Allow => continue,
+        };
+        first.get_or_insert(d);
     }
-    ask.unwrap_or(Decision::Allow)
+    person.or(reviewable).unwrap_or(Decision::Allow)
 }
 
 /// What an ask refused for want of anyone to answer it returns.
@@ -3745,6 +3835,7 @@ mod tests {
     mod skill_history;
     mod skill_shell;
     mod skills;
+    mod task_role;
     mod task_skills;
     mod typed_skills;
 

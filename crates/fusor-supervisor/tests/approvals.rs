@@ -887,6 +887,7 @@ async fn a_changed_policy_lets_the_lead_restart() {
                 task: TaskId(2),
                 envelope,
                 brief,
+                ..
             } => Some((envelope.clone(), brief.clone())),
             _ => None,
         })

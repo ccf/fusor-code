@@ -8,15 +8,25 @@ use fusor_protocol::ParentRef;
 use serde_json::json;
 
 /// A child session of a lead at `root`, whose brief names these.
-struct Task {
-    session: Session,
-    fake: Arc<FakeProvider>,
+pub(super) struct Task {
+    pub(super) session: Session,
+    pub(super) fake: Arc<FakeProvider>,
     /// The lead stays open as long as its tasks.
     _lead: CreatedSession,
 }
 
 impl Task {
     fn new(root: &Path, names: &[&str], text_only: bool, script: Vec<Vec<ContentBlock>>) -> Self {
+        Self::with(root, names, text_only, script, |_, _| {})
+    }
+
+    pub(super) fn with(
+        root: &Path,
+        names: &[&str],
+        text_only: bool,
+        script: Vec<Vec<ContentBlock>>,
+        configure: impl FnOnce(&mut SessionDeps, &mut LeadConfig),
+    ) -> Self {
         let (mut d, mut cfg) = setup(root, None, TrustState::Trusted);
         let lead = d.session.take().unwrap();
         let env = BTreeMap::from([(
@@ -43,6 +53,7 @@ impl Task {
             task: "t1".parse().unwrap(),
             attempt: 1,
         };
+        d.task = Some(parent.task);
         let now = d.clock.utc_now();
         let meta = cfg.meta(root, root, false, now, AgentRole::Sidekick, Some(parent));
         let child = CreatedSession::child(&d.store, lead.lock(), meta).unwrap();
@@ -53,6 +64,7 @@ impl Task {
         });
         let fake = Arc::new(FakeProvider::new(script.into_iter().map(reply).collect()));
         d.provider = fake.clone();
+        configure(&mut d, &mut cfg);
         Self {
             session: Session::new(d, cfg).unwrap(),
             fake,

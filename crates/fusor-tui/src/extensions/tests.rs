@@ -463,6 +463,44 @@ async fn a_skill_with_a_list_says_what_it_may_do_without_asking() {
     }
 }
 
+#[tokio::test]
+async fn a_compact_skill_card_writes_the_full_scrubbed_offer_above() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/skills/release/SKILL.md",
+        "---\nallowed-tools: Bash(make build), Bash(make lint), Bash(make test), \
+         Bash(touch ${CLAUDE_PROJECT_DIR}/private), Bash(make clean), Edit\n---\nGo.",
+    );
+    let mut l = with_skills(&e, Arc::new(FakeProvider::default()));
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    let secret = e.root.join("private").display().to_string();
+    scanner.learn("PRIVATE", &secret);
+    l.deps.scanner = Some(scanner);
+    let origin = RuleOrigin {
+        scope: Scope::FusorUser,
+        base_dir: e.base.join("home"),
+    };
+    l.deps.policy.ask.push(parse_rule("Skill", origin).unwrap());
+    let mut c = chat_sized(l, 40, 14);
+    let card = invoke(&mut c, "/release", true).await;
+    assert!(card.contains("shown in full above"), "{card}");
+    let above = c
+        .committed()
+        .join("")
+        .replace('▌', "")
+        .split_whitespace()
+        .collect::<String>();
+    let offer = "Yes also allows, without asking: make build, make lint, make test, \
+                 touch [redacted: PRIVATE], make clean, edit files";
+    assert!(above.contains(&offer.replace(' ', "")), "{above}");
+    assert!(!above.contains(&secret), "{above}");
+    press(&mut c, KeyCode::Char('n'));
+    c.idle().await;
+    c.app.editor.take();
+    c.quit().await;
+}
+
 /// A long list or description leaves room for the other and for the file.
 #[tokio::test]
 async fn the_description_the_tools_and_the_file_all_show_for_a_long_list() {

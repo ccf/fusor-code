@@ -3658,6 +3658,7 @@ pub(crate) mod tests {
         use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId};
         let task = TaskId(1);
         JournalEntry::TaskClaimed {
+            role: None,
             task,
             envelope: TaskEnvelope {
                 task_id: task,
@@ -4095,7 +4096,7 @@ pub(crate) mod tests {
 
         use crate::Command::{Login, Logout};
         assert!(access::installed().is_some());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 9);
+        assert_eq!(fusor_store::SCHEMA_VERSION, 10);
         let parse = |argv: &[&str]| {
             crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };

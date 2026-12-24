@@ -2162,6 +2162,7 @@ fn print_on_a_recorded_none_names_an_unfinished_task() {
     };
     store.append(&lock, &none).unwrap();
     let claim = JournalEntry::TaskClaimed {
+        role: None,
         task: TaskId(1),
         envelope: TaskEnvelope {
             task_id: TaskId(1),
