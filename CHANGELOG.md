@@ -105,6 +105,9 @@ Entries are written for people who use Fusor or script against it.
 
 ### Fixed
 
+- In a plain folder or a Git repository with no commits, Fusor could put a landing
+  on hold with `SnapshotFailed` while cleaning up a finished task. It now rechecks
+  the directory if a Git ref or lock disappears during the snapshot.
 - `fusor setup` on a terminal no longer shows a key typed or pasted just before a key
   prompt or while a key is checked, and what you type before a `[y/N]` question appears
   no longer answers it. While setup is not asking such a question, Ctrl+Z and Ctrl+\ do

@@ -370,19 +370,30 @@ fn ensure(parent: &Dir, name: &str) -> io::Result<Dir> {
     }
 }
 
-/// Git writes pack files and ref locks in existing directories. Inspect the
-/// pinned tree without following links, including during the second check.
-fn check_storage(dir: &Dir) -> Result<(), GitError> {
-    fn inspect(dir: &Dir, depth: usize) -> Result<(), GitError> {
-        if depth > 128 {
-            return Err(GitError::Refused(
-                "private history is too deeply nested".into(),
-            ));
-        }
+fn inspect_storage(
+    dir: &Dir,
+    depth: usize,
+    lstat: &mut impl FnMut(&Dir, &[u8]) -> io::Result<Stat>,
+) -> Result<(), GitError> {
+    if depth > 128 {
+        return Err(GitError::Refused(
+            "private history is too deeply nested".into(),
+        ));
+    }
+    // Checkout cleanup can unlink a ref and then its lock after we list them.
+    // Recheck this directory from the start only for a vanished listed name.
+    let mut retries = 2;
+    'list: loop {
         for name in dir.names(usize::MAX)? {
-            let st = dir.lstat(&name)?;
+            let st = match lstat(dir, &name) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && retries > 0 => {
+                    retries -= 1;
+                    continue 'list;
+                }
+                result => result?,
+            };
             match st.kind {
-                Kind::Dir => inspect(&open_checked(dir, &name, &st)?, depth + 1)?,
+                Kind::Dir => inspect_storage(&open_checked(dir, &name, &st)?, depth + 1, lstat)?,
                 Kind::File if st.nlink == 1 => (),
                 _ => {
                     return Err(GitError::Refused(
@@ -391,10 +402,15 @@ fn check_storage(dir: &Dir) -> Result<(), GitError> {
                 }
             }
         }
-        Ok(())
+        return Ok(());
     }
+}
+
+/// Git writes pack files and ref locks in existing directories. Inspect the
+/// pinned tree without following links, including during the second check.
+fn check_storage(dir: &Dir) -> Result<(), GitError> {
     check_owner(dir, 0o077)?;
-    inspect(dir, 0)?;
+    inspect_storage(dir, 0, &mut Dir::lstat)?;
     for name in [b"commondir".as_slice(), b"objects/info/alternates"] {
         match dir.lstat(name) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -471,10 +487,91 @@ fn init(
 
 #[cfg(test)]
 mod tests {
-    use super::super::HarnessRepo;
-    use std::fs;
+    use super::{Dir, GitError, HarnessRepo, IDENTITY, inspect_storage};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
+    use std::{fs, io};
+
+    #[test]
+    fn inspection_survives_a_checkout_unpinned_after_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let (repo, base) = HarnessRepo::private(&home, Path::new("/project"), "s", b"id").unwrap();
+        let pin = "refs/fusor/base/s/t1";
+        repo.pin(pin, &base).unwrap();
+        let mut unpinned = false;
+        inspect_storage(repo.private_dir().unwrap(), 0, &mut |dir, name| {
+            if name == b"t1" {
+                repo.unpin_checkout(pin).unwrap();
+                unpinned = true;
+            }
+            dir.lstat(name)
+        })
+        .unwrap();
+        assert!(unpinned);
+    }
+
+    #[test]
+    fn inspection_checks_new_names_in_the_same_directory_after_a_lock_disappears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(tmp.path()).unwrap();
+        let refs = tmp.path().join("refs");
+        fs::create_dir(&refs).unwrap();
+        fs::write(refs.join("t1.lock"), "").unwrap();
+        let mut visits = 0;
+        let result = inspect_storage(&dir, 0, &mut |dir, name| {
+            if name == b"refs" {
+                visits += 1;
+            } else if name == b"t1.lock" {
+                fs::remove_file(refs.join("t1.lock")).unwrap();
+                symlink("missing", refs.join("t1")).unwrap();
+            }
+            dir.lstat(name)
+        });
+        assert!(matches!(result, Err(GitError::Refused(msg)) if msg.contains("unexpected link")));
+        assert_eq!(visits, 1);
+    }
+
+    #[test]
+    fn inspection_retries_only_missing_children_and_stops_under_churn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(tmp.path()).unwrap();
+        fs::write(tmp.path().join("t1"), "").unwrap();
+        for (errno, attempts) in [(libc::EACCES, 1), (libc::EIO, 1), (libc::ENOENT, 3)] {
+            let mut calls = 0;
+            let result = inspect_storage(&dir, 0, &mut |_, _| {
+                calls += 1;
+                assert!(calls <= attempts);
+                Err(io::Error::from_raw_os_error(errno))
+            });
+            assert!(matches!(result, Err(GitError::Io(e)) if e.raw_os_error() == Some(errno)));
+            assert_eq!(calls, attempts);
+        }
+    }
+
+    #[test]
+    fn inspection_fails_if_a_checked_directory_disappears_before_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(tmp.path()).unwrap();
+        let refs = tmp.path().join("refs");
+        fs::create_dir(&refs).unwrap();
+        let result = inspect_storage(&dir, 0, &mut |dir, name| {
+            let st = dir.lstat(name)?;
+            fs::remove_dir(&refs).unwrap();
+            Ok(st)
+        });
+        assert!(matches!(result, Err(GitError::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn private_history_requires_its_identity_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let open = || HarnessRepo::private(&home, Path::new("/project"), "s", b"id");
+        let (repo, _) = open().unwrap();
+        fs::remove_file(repo.path().join(IDENTITY)).unwrap();
+        assert!(matches!(open(), Err(GitError::Io(e)) if e.kind() == io::ErrorKind::NotFound));
+    }
 
     fn check_permissions(root: &Path) {
         let metadata = root.symlink_metadata().unwrap();
