@@ -2988,6 +2988,8 @@ impl Session {
             // A search skips asks and denials alike, so this covers every role mode.
             let mut plan = policy.clone();
             plan.mode = PermissionMode::Plan;
+            // The root's worker check covers the whole walk. File rules still apply.
+            plan.worker = None;
             if matches!(decision, Decision::Ask { .. }) {
                 let root = ToolCall {
                     tool: name,

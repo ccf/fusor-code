@@ -581,6 +581,94 @@ async fn private_searches_filter_each_file_only_with_a_role_mode() {
     }
 }
 
+async fn search_results(s: &mut Session, dir: &Path, names: &[&str]) {
+    let expected: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
+    for (tool, pattern) in [("Glob", "**/*"), ("Grep", "match")] {
+        let out = run(s, tool, json!({"path":dir,"pattern":pattern})).await;
+        assert!(!out.is_error, "{out:?}");
+        let mut paths: Vec<_> = out.content.lines().map(PathBuf::from).collect();
+        paths.sort();
+        assert_eq!(paths, expected, "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn approving_a_search_outside_the_task_still_checks_each_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = repo(&temp).join("work");
+    let outside = temp.path().canonicalize().unwrap().join("outside");
+    let all = ["blocked", "hidden", "notes"];
+    for name in all {
+        put(&outside, name, "match\n");
+    }
+    let s = &mut task(&work, "permissionMode: default", &[]).session;
+    let mut limits = worker(&work);
+    limits.never_write.push(outside.clone());
+    s.policy.worker = Some(limits);
+    s.policy.unattended = false;
+    s.policy.allow.clear();
+    let yes = Arc::new(Yes::default());
+    s.approver = yes.clone();
+
+    search_results(s, &outside, &all).await;
+    s.policy
+        .deny
+        .push(rule(&work, "Read(../../outside/blocked)"));
+    s.policy.ask.push(rule(&work, "Read(../../outside/hidden)"));
+    search_results(s, &outside, &["notes"]).await;
+    assert_eq!(guard(&yes.0).len(), 4);
+    s.policy.ask.insert(0, rule(&work, "Read"));
+    search_results(s, &outside, &["notes"]).await;
+    s.policy.ask.clear();
+    s.policy.deny = vec![rule(&work, "Read(./unrelated)")];
+    search_results(s, &outside, &all).await;
+    assert_eq!(guard(&yes.0).len(), 8);
+}
+
+#[tokio::test]
+async fn a_toolchain_secret_still_requires_approval_of_the_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = repo(&temp).join("work");
+    let cache = temp.path().canonicalize().unwrap().join("cache");
+    put(&cache, "notes", "match\n");
+    let s = &mut task(&work, "permissionMode: default", &[]).session;
+    let mut limits = worker(&work);
+    limits.toolchain_dirs.push(cache.clone());
+    s.policy.worker = Some(limits);
+    s.policy.unattended = false;
+    s.policy.ask.push(rule(&work, "Read(./unrelated)"));
+    let yes = Arc::new(Yes::default());
+    s.approver = yes.clone();
+    search_results(s, &cache, &["notes"]).await;
+    assert!(guard(&yes.0).is_empty());
+    put(&cache, ".env", "match\n");
+    search_results(s, &cache, &["notes"]).await;
+    assert_eq!(guard(&yes.0).len(), 2);
+}
+
+#[tokio::test]
+async fn a_private_search_follows_no_links_out_of_the_task_with_or_without_a_role() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let work = repo(&temp).join("work");
+    let src = work.join("src");
+    let outside = temp.path().join("outside");
+    put(&src, "local", "match\n");
+    put(&outside, "notes", "match\n");
+    symlink(&outside, src.join("dir")).unwrap();
+    symlink(outside.join("notes"), src.join("file")).unwrap();
+    let mut plain = Task::with(&work, &[], false, vec![], |_, _| {});
+    let mut role = task(&work, "permissionMode: default", &[]);
+    for s in [&mut plain.session, &mut role.session] {
+        s.policy.worker = Some(worker(&work));
+        s.policy.deny.push(rule(&work, "Read(./unrelated)"));
+        search_results(s, &src, &["local"]).await;
+        let out = run(s, "Glob", json!({"path":"src/dir","pattern":"*"})).await;
+        denied(&out, "outside the task directory");
+    }
+}
+
 async fn check_searches(
     root: &Path,
     mode: Option<PermissionMode>,
