@@ -13,10 +13,11 @@ if [ "$1" = -c ]; then
     esac
 fi
 if [ "$1" = -m ] && [ "$2" = swebench.harness.run_evaluation ]; then
-    run_id=""
+    run_id="" predictions=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --run_id) run_id="$2"; shift 2 ;;
+            --predictions_path) predictions="$2"; shift 2 ;;
             *) shift ;;
         esac
     done
@@ -26,13 +27,14 @@ if [ "$1" = -m ] && [ "$2" = swebench.harness.run_evaluation ]; then
         echo "$!" > "$root/harness-sleep-pid"
         wait "$!"
     fi
+    model=$(sed -n '1s/.*"model_name_or_path":"\([^"]*\)".*/\1/p' "$predictions")
     ids=""
     IFS=, read -ra resolved <<< "${STUB_RESOLVED_IDS:-}"
     for id in ${resolved[@]+"${resolved[@]}"}; do
         ids="${ids:+$ids,}\"$id\""
     done
     printf '{"resolved_ids":[%s],"unresolved_ids":[],"error_ids":[],"empty_patch_ids":[]}\n' \
-        "$ids" > "fusor-lead-only.$run_id.json"
+        "$ids" > "$model.$run_id.json"
     exit 0
 fi
 echo "fake python: unsupported arguments: $*" >&2

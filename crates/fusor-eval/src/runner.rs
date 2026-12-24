@@ -1,12 +1,11 @@
 //! Running tasks: the testbed a task runs in, the agent process, local tasks and the run as
 //! a whole.
 //!
-//! Every task runs its agent the same way: `fusor --print=<prompt> --land in-place --trust
-//! --output-format json --model <m> --effort <e>`, plus `--no-delegate` in the lead-only arm
-//! and `--approve-exec-config` when the run asks for it, with a fresh Fusor home whose
+//! An [`AgentSpec`] says how every task's agent runs: `fusor --print=<prompt> --trust
+//! --output-format json --model <m>` and the arm's own flags, with a fresh Fusor home whose
 //! `settings.json` is the permission profile, a tasks root beside it (`FUSOR_TASKS_DIR`), the
-//! environment `child_env` leaves, and, of the provider keys, only `ANTHROPIC_API_KEY`. Setup and acceptance commands get
-//! `child_env` alone, as the agent's own tools do.
+//! environment `child_env` leaves, and, of the provider keys, only those the arm names.
+//! Setup and acceptance commands get `child_env` alone, as the agent's own tools do.
 //!
 //! SIGINT, SIGTERM and SIGHUP stop the run cleanly: the running agent's process group gets
 //! SIGTERM, then SIGKILL after a grace period, its spend is recovered from its log, the
@@ -42,10 +41,12 @@ use crate::swebench;
 
 /// The arm that runs the lead alone, with `--no-delegate`.
 pub const LEAD_ONLY: &str = "lead-only";
-/// The only provider key the agent receives.
+/// The only provider key an agent of `fusor-eval run` receives.
 const AGENT_KEY: &str = "ANTHROPIC_API_KEY";
 /// How long a timed-out process group has after SIGTERM before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(5);
+/// The file SWE-bench predictions are written to, in the directory of their run.
+const PREDICTIONS: &str = "predictions.jsonl";
 const POLL: Duration = Duration::from_millis(20);
 
 /// Set by SIGINT, SIGTERM or SIGHUP.
@@ -352,19 +353,36 @@ fn shell(command: &str) -> Vec<String> {
     vec!["/bin/bash".into(), "-c".into(), command.into()]
 }
 
+/// The sidekick of an arm that delegates.
+#[derive(Clone)]
+pub struct Sidekick {
+    /// `--sidekick-model`.
+    pub model: String,
+    /// `--level`, which sets both efforts.
+    pub level: String,
+}
+
 /// How every task's agent runs.
+#[derive(Clone)]
 pub struct AgentSpec {
     /// The `fusor` binary, as the testbed sees it.
     pub bin: String,
     pub model: String,
-    pub effort: String,
+    /// `--effort`; `None` when a level sets it.
+    pub effort: Option<String>,
     /// The permission profile's bytes: the agent's user-level `settings.json`.
     pub profile: Vec<u8>,
     pub timeout: Duration,
     /// Passed as `--max-budget-usd`.
     pub budget_usd: Decimal,
-    /// `--no-delegate`: the lead-only arm.
-    pub no_delegate: bool,
+    /// `--land in-place`.
+    pub land_in_place: bool,
+    /// `None` runs the lead alone, with `--no-delegate`.
+    pub sidekick: Option<Sidekick>,
+    /// `--critic-model`; `None` leaves the flag out.
+    pub critic_model: Option<String>,
+    /// The provider keys the agent receives, by variable name.
+    pub keys: Vec<&'static str>,
     /// `--approve-exec-config`, for every agent run of the arm (Ruling 68).
     pub approve_exec_config: bool,
 }
@@ -434,6 +452,10 @@ impl AgentSpec {
         let mut r = ResultRow::new(id, arm);
         r.model = self.model.clone();
         r.effort = self.effort.clone();
+        if let Some(s) = &self.sidekick {
+            r.sidekick_model = Some(s.model.clone());
+            r.level = Some(s.level.clone());
+        }
         // What the agent was asked to run with, until its result says.
         r.approve_exec_config = self.approve_exec_config;
         r.permissions_sha256 = permissions_sha256(
@@ -445,28 +467,27 @@ impl AgentSpec {
 
     fn argv(&self, prompt: &str) -> Vec<String> {
         // `--print=` keeps a prompt that starts with `-` from being read as a flag.
-        [
-            &format!("--print={prompt}"),
-            "--land",
-            "in-place",
-            "--trust",
-            "--output-format",
-            "json",
-            "--model",
-            &self.model,
-            "--effort",
-            &self.effort,
-            "--max-budget-usd",
-            &self.budget_usd.to_string(),
-        ]
-        .iter()
-        .copied()
-        .chain(self.no_delegate.then_some("--no-delegate"))
-        .chain(self.approve_exec_config.then_some("--approve-exec-config"))
-        .fold(vec![self.bin.clone()], |mut v, a| {
-            v.push(a.to_owned());
-            v
-        })
+        let mut v = vec![self.bin.clone(), format!("--print={prompt}")];
+        let mut add = |args: &[&str]| v.extend(args.iter().map(|a| (*a).to_owned()));
+        if self.land_in_place {
+            add(&["--land", "in-place"]);
+        }
+        add(&["--trust", "--output-format", "json", "--model", &self.model]);
+        if let Some(effort) = &self.effort {
+            add(&["--effort", effort]);
+        }
+        add(&["--max-budget-usd", &self.budget_usd.to_string()]);
+        if let Some(critic) = &self.critic_model {
+            add(&["--critic-model", critic]);
+        }
+        match &self.sidekick {
+            Some(s) => add(&["--sidekick-model", &s.model, "--level", &s.level]),
+            None => add(&["--no-delegate"]),
+        }
+        if self.approve_exec_config {
+            add(&["--approve-exec-config"]);
+        }
+        v
     }
 }
 
@@ -515,7 +536,7 @@ pub fn run_agent(
             return false;
         }
     };
-    let cmd = tb.command(&spec.argv(prompt), &home, &[AGENT_KEY]);
+    let cmd = tb.command(&spec.argv(prompt), &home, &spec.keys);
     let start = Instant::now();
     let exit = run_timed(cmd, out, err, spec.timeout);
     row.wall_clock_s = Some(start.elapsed().as_secs_f64());
@@ -816,10 +837,9 @@ fn stage_class<'a>(exit: &Exit, class: &'a str) -> &'a str {
     }
 }
 
-/// The settings of one `fusor-eval run`.
+/// The settings of one `fusor-eval run`, which runs the [`LEAD_ONLY`] arm.
 pub struct RunConfig {
     pub tasks: PathBuf,
-    pub arm: String,
     pub permissions: PathBuf,
     pub out: PathBuf,
     pub fusor_bin: String,
@@ -842,45 +862,214 @@ pub struct RunOutcome {
     pub interrupted: bool,
 }
 
-/// Runs every task, grades the SWE-bench ones, and writes `results.jsonl` (rewritten after
-/// each task) and `summary.json` into the output directory. A signal stops the run after
-/// cleaning up the current task; the rows so far and the summary are still written, and
-/// grading is skipped.
-pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
-    install_signal_handlers();
-    let mut tasks = load_manifest(&cfg.tasks).map_err(|e| e.to_string())?;
-    if let Some(n) = cfg.limit {
-        tasks.truncate(n);
-    }
-    let datasets: Vec<&str> = {
-        let mut d: Vec<&str> = tasks
+/// What every arm of a run shares: the tasks, the permission profile and the host.
+pub(crate) struct Bench {
+    pub(crate) tasks: Vec<Task>,
+    /// The dataset of the SWE-bench tasks, if there are any.
+    pub(crate) dataset: Option<String>,
+    pub(crate) profile: Vec<u8>,
+    pub(crate) host: BTreeMap<String, String>,
+    python: String,
+    dataset_rows: HashMap<String, Value>,
+}
+
+impl Bench {
+    /// Reads the manifest and the profile, and starts nothing.
+    pub(crate) fn load(
+        tasks: &Path,
+        limit: Option<usize>,
+        permissions: &Path,
+        python: &str,
+    ) -> Result<Self, String> {
+        let mut tasks = load_manifest(tasks).map_err(|e| e.to_string())?;
+        if let Some(n) = limit {
+            tasks.truncate(n);
+        }
+        let mut datasets: Vec<&str> = tasks
             .iter()
             .filter_map(|t| match &t.kind {
                 TaskKind::Swebench(s) => Some(s.dataset.as_str()),
                 TaskKind::Local(_) => None,
             })
             .collect();
-        d.sort_unstable();
-        d.dedup();
-        d
-    };
-    if datasets.len() > 1 {
-        return Err(format!(
-            "the SWE-bench tasks name more than one dataset ({}); run each dataset separately",
-            datasets.join(", ")
-        ));
+        datasets.sort_unstable();
+        datasets.dedup();
+        if datasets.len() > 1 {
+            return Err(format!(
+                "the SWE-bench tasks name more than one dataset ({}); run each dataset separately",
+                datasets.join(", ")
+            ));
+        }
+        let dataset = datasets.first().map(|d| (*d).to_owned());
+        let profile = fs::read(permissions)
+            .map_err(|e| format!("cannot read {}: {e}", permissions.display()))?;
+        if !serde_json::from_slice::<Value>(&profile).is_ok_and(|v| v.is_object()) {
+            return Err(format!(
+                "{} is not a JSON settings object",
+                permissions.display()
+            ));
+        }
+        Ok(Self {
+            tasks,
+            dataset,
+            profile,
+            host: host_env(),
+            python: python.to_owned(),
+            dataset_rows: HashMap::new(),
+        })
     }
-    let dataset = datasets.first().map(|d| (*d).to_owned());
-    if dataset.is_some() && cfg.container_fusor_bin.is_none() {
+
+    /// Checks the harness and loads the SWE-bench tasks' rows, when there are any.
+    pub(crate) fn load_dataset(&mut self) -> Result<(), String> {
+        let Some(d) = &self.dataset else {
+            return Ok(());
+        };
+        swebench::check_harness_version(&self.python, &self.host)?;
+        let ids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TaskKind::Swebench(s) => Some(s.instance_id.clone()),
+                TaskKind::Local(_) => None,
+            })
+            .collect();
+        self.dataset_rows = swebench::load_rows(&self.python, d, &ids, &self.host)?;
+        Ok(())
+    }
+}
+
+/// One arm over the tasks of a [`Bench`].
+pub(crate) struct ArmRunner<'a> {
+    pub(crate) arm: &'a str,
+    bench: &'a Bench,
+    local: AgentSpec,
+    container: AgentSpec,
+    container_bin: Option<PathBuf>,
+}
+
+impl<'a> ArmRunner<'a> {
+    /// `spec` runs local tasks as it is, and SWE-bench tasks with `container_bin`, which
+    /// must be there when the bench has any.
+    pub(crate) fn new(
+        bench: &'a Bench,
+        arm: &'a str,
+        spec: AgentSpec,
+        container_bin: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            arm,
+            bench,
+            container: AgentSpec {
+                bin: swebench::CONTAINER_FUSOR.into(),
+                ..spec.clone()
+            },
+            local: spec,
+            container_bin,
+        }
+    }
+
+    /// Runs task `index`, with its logs and any prediction in `dir`.
+    pub(crate) fn run_task(
+        &self,
+        index: usize,
+        run_id: &str,
+        dir: &Path,
+    ) -> Result<ResultRow, String> {
+        let task = &self.bench.tasks[index];
+        let logs = dir.join("logs").join(&task.id);
+        fs::create_dir_all(&logs).map_err(|e| format!("cannot make {}: {e}", logs.display()))?;
+        Ok(match &task.kind {
+            TaskKind::Local(t) => {
+                run_local_task(&self.local, self.arm, &task.id, t, &self.bench.host, &logs)
+            }
+            TaskKind::Swebench(s) => {
+                let name = format!("{run_id}-{index}");
+                self.run_swebench_task(task, s, &name, &logs, &dir.join(PREDICTIONS))
+            }
+        })
+    }
+
+    fn run_swebench_task(
+        &self,
+        task: &Task,
+        s: &crate::manifest::SwebenchRef,
+        name: &str,
+        logs: &Path,
+        predictions: &Path,
+    ) -> ResultRow {
+        let spec = &self.container;
+        let Some(data) = self.bench.dataset_rows.get(&s.instance_id) else {
+            let mut row = spec.row(&task.id, self.arm);
+            eprintln!(
+                "fusor-eval: {}: {} is not in {}",
+                task.id, s.instance_id, s.dataset
+            );
+            failed_before_agent(&mut row, "dataset_row_missing");
+            return row;
+        };
+        let bin = self
+            .container_bin
+            .as_deref()
+            .expect("checked before the run");
+        match swebench::DockerTestbed::start(&s.image, Some(swebench::PLATFORM), bin, name) {
+            Ok(mut tb) => {
+                swebench::run_instance(spec, self.arm, task, data, &mut tb, logs, predictions)
+            }
+            Err(e) => {
+                let mut row = spec.row(&task.id, self.arm);
+                eprintln!("fusor-eval: {}: {e}", task.id);
+                failed_before_agent(&mut row, failure_class("testbed_failed"));
+                row
+            }
+        }
+    }
+
+    /// Grades the predictions in `dir` into `rows`. After a signal it only marks them
+    /// `not_graded`: grading takes long, and they stay for a later harness run.
+    pub(crate) fn grade(&self, rows: &mut [ResultRow], run_id: &str, dir: &Path) {
+        let predictions = dir.join(PREDICTIONS);
+        if interrupted() {
+            swebench::mark_not_graded(rows, &swebench::predicted_ids(&predictions), &Value::Null);
+        } else if let (Some(d), true) = (&self.bench.dataset, predictions.exists()) {
+            swebench::grade_rows(
+                &self.bench.python,
+                rows,
+                d,
+                &predictions,
+                run_id,
+                &model_name(self.arm),
+                dir,
+                &self.bench.host,
+            );
+        }
+    }
+}
+
+/// How a task went, for the progress line.
+pub(crate) fn outcome_text(row: &ResultRow) -> String {
+    format!(
+        "{}{}",
+        if row.resolved {
+            "resolved"
+        } else {
+            "unresolved"
+        },
+        row.error_class
+            .as_deref()
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default()
+    )
+}
+
+/// Runs every task, grades the SWE-bench ones, and writes `results.jsonl` (rewritten after
+/// each task) and `summary.json` into the output directory. A signal stops the run after
+/// cleaning up the current task; the rows so far and the summary are still written, and
+/// grading is skipped.
+pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
+    install_signal_handlers();
+    let mut bench = Bench::load(&cfg.tasks, cfg.limit, &cfg.permissions, &cfg.python)?;
+    if bench.dataset.is_some() && cfg.container_fusor_bin.is_none() {
         return Err("SWE-bench tasks need --container-fusor-bin".into());
-    }
-    let profile = fs::read(&cfg.permissions)
-        .map_err(|e| format!("cannot read {}: {e}", cfg.permissions.display()))?;
-    if !serde_json::from_slice::<Value>(&profile).is_ok_and(|v| v.is_object()) {
-        return Err(format!(
-            "{} is not a JSON settings object",
-            cfg.permissions.display()
-        ));
     }
     fs::create_dir_all(cfg.out.join("logs"))
         .map_err(|e| format!("cannot make {}: {e}", cfg.out.display()))?;
@@ -891,110 +1080,51 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
             cfg.out.display()
         ));
     }
+    let run_id = format!("fusor-eval-{LEAD_ONLY}-{}", Timestamp::now().eval_stamp());
+    bench.load_dataset()?;
 
-    let host = host_env();
-    let run_id = format!("fusor-eval-{}-{}", cfg.arm, Timestamp::now().eval_stamp());
-    let mut dataset_rows = HashMap::new();
-    if let Some(d) = &dataset {
-        swebench::check_harness_version(&cfg.python, &host)?;
-        let ids: Vec<String> = tasks
-            .iter()
-            .filter_map(|t| match &t.kind {
-                TaskKind::Swebench(s) => Some(s.instance_id.clone()),
-                TaskKind::Local(_) => None,
-            })
-            .collect();
-        dataset_rows = swebench::load_rows(&cfg.python, d, &ids, &host)?;
-    }
-
-    let local_spec = AgentSpec {
+    let spec = AgentSpec {
         bin: cfg.fusor_bin.clone(),
         model: cfg.model.clone(),
-        effort: cfg.effort.clone(),
-        profile,
+        effort: Some(cfg.effort.clone()),
+        profile: bench.profile.clone(),
         timeout: cfg.task_timeout,
         budget_usd: cfg.task_budget_usd,
-        no_delegate: cfg.arm == LEAD_ONLY,
+        land_in_place: true,
+        sidekick: None,
+        critic_model: None,
+        keys: vec![AGENT_KEY],
         approve_exec_config: cfg.approve_exec_config,
     };
-    let container_spec = AgentSpec {
-        bin: swebench::CONTAINER_FUSOR.into(),
-        profile: local_spec.profile.clone(),
-        model: cfg.model.clone(),
-        effort: cfg.effort.clone(),
-        timeout: cfg.task_timeout,
-        budget_usd: cfg.task_budget_usd,
-        no_delegate: local_spec.no_delegate,
-        approve_exec_config: cfg.approve_exec_config,
+    let runner = ArmRunner::new(&bench, LEAD_ONLY, spec, cfg.container_fusor_bin.clone());
+    let write = |rows: &[ResultRow]| {
+        write_results(&results_path, rows)
+            .map_err(|e| format!("cannot write {}: {e}", results_path.display()))
     };
-    let predictions = cfg.out.join("predictions.jsonl");
     let mut rows: Vec<ResultRow> = Vec::new();
-    for (i, task) in tasks.iter().enumerate() {
+    for (i, task) in bench.tasks.iter().enumerate() {
         if interrupted() {
             break;
         }
-        let logs = cfg.out.join("logs").join(&task.id);
-        fs::create_dir_all(&logs).map_err(|e| format!("cannot make {}: {e}", logs.display()))?;
-        let row = match &task.kind {
-            TaskKind::Local(t) => run_local_task(&local_spec, &cfg.arm, &task.id, t, &host, &logs),
-            TaskKind::Swebench(s) => run_swebench_task(
-                &container_spec,
-                cfg,
-                task,
-                s,
-                &dataset_rows,
-                &run_id,
-                i,
-                &logs,
-                &predictions,
-            ),
-        };
+        let row = runner.run_task(i, &run_id, &cfg.out)?;
         eprintln!(
-            "fusor-eval: [{}/{}] {}: {}{}",
+            "fusor-eval: [{}/{}] {}: {}",
             i + 1,
-            tasks.len(),
+            bench.tasks.len(),
             task.id,
-            if row.resolved {
-                "resolved"
-            } else {
-                "unresolved"
-            },
-            row.error_class
-                .as_deref()
-                .map(|c| format!(" ({c})"))
-                .unwrap_or_default()
+            outcome_text(&row)
         );
         rows.push(row);
-        write_results(&results_path, &rows)
-            .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
+        write(&rows)?;
     }
 
     if interrupted() {
         eprintln!("fusor-eval: interrupted; writing the results so far");
-        // Grading takes long: the predictions stay for a later harness run.
-        swebench::mark_not_graded(
-            &mut rows,
-            &swebench::predicted_ids(&predictions),
-            &Value::Null,
-        );
-        write_results(&results_path, &rows)
-            .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
-    } else if let (Some(d), true) = (&dataset, predictions.exists()) {
-        swebench::grade_rows(
-            &cfg.python,
-            &mut rows,
-            d,
-            &predictions,
-            &run_id,
-            &model_name(&cfg.arm),
-            &cfg.out,
-            &host,
-        );
-        write_results(&results_path, &rows)
-            .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
     }
+    runner.grade(&mut rows, &run_id, &cfg.out);
+    write(&rows)?;
 
-    let summary = summarize(&cfg.arm, &rows, Timestamp::now());
+    let summary = summarize(LEAD_ONLY, &rows, Timestamp::now());
     let text = serde_json::to_string_pretty(&summary).expect("a summary serializes") + "\n";
     write_atomic(&cfg.out.join("summary.json"), text.as_bytes())
         .map_err(|e| format!("cannot write the summary: {e}"))?;
@@ -1008,45 +1138,6 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
 /// The predictions' `model_name_or_path` for an arm.
 pub fn model_name(arm: &str) -> String {
     format!("fusor-{arm}")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_swebench_task(
-    spec: &AgentSpec,
-    cfg: &RunConfig,
-    task: &Task,
-    s: &crate::manifest::SwebenchRef,
-    rows: &HashMap<String, Value>,
-    run_id: &str,
-    index: usize,
-    logs: &Path,
-    predictions: &Path,
-) -> ResultRow {
-    let Some(data) = rows.get(&s.instance_id) else {
-        let mut row = spec.row(&task.id, &cfg.arm);
-        eprintln!(
-            "fusor-eval: {}: {} is not in {}",
-            task.id, s.instance_id, s.dataset
-        );
-        failed_before_agent(&mut row, "dataset_row_missing");
-        return row;
-    };
-    let bin = cfg
-        .container_fusor_bin
-        .as_deref()
-        .expect("checked before the run");
-    let name = format!("{run_id}-{index}");
-    match swebench::DockerTestbed::start(&s.image, Some(swebench::PLATFORM), bin, &name) {
-        Ok(mut tb) => {
-            swebench::run_instance(spec, &cfg.arm, task, data, &mut tb, logs, predictions)
-        }
-        Err(e) => {
-            let mut row = spec.row(&task.id, &cfg.arm);
-            eprintln!("fusor-eval: {}: {e}", task.id);
-            failed_before_agent(&mut row, failure_class("testbed_failed"));
-            row
-        }
-    }
 }
 
 #[cfg(test)]

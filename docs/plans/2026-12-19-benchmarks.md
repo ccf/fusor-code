@@ -160,9 +160,10 @@ runner to the same comparison once its terms are confirmed.
    from `fusor stats <session-id> --json` before discarding the sandbox.
 
 [Fusor's evaluation tool](../../evals/README.md) keeps its own sample and
-local tasks. Today it runs the lead alone. The planned [`fusor-eval compare`][g1]
-will run several configurations on the same tasks. Use its configuration
-and result formats in the adapter, including the new counts in `fusor stats`.
+local tasks. [`fusor-eval compare`](../../evals/README.md#comparing-arms) runs the
+lead alone and the lead with a sidekick on the same tasks. Arms with a critic and
+the new counts in `fusor stats` are [still to come][g1]. Use its configuration and
+result formats in the adapter.
 
 ## Where to run
 

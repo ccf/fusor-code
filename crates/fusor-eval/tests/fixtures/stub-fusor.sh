@@ -23,6 +23,10 @@ printf '%s' "$prompt" > "$rec/prompt"
 printf '%s\n' "$@" > "$rec/args"
 pwd -P >> "$rec/cwds"
 env > "$rec/env"
+# Every launch of a run with several, in order: args-1, env-1, args-2, ...
+launch=$(($(wc -l < "$rec/cwds")))
+cp "$rec/args" "$rec/args-$launch"
+cp "$rec/env" "$rec/env-$launch"
 cp "$FUSOR_HOME/settings.json" "$rec/settings.json"
 echo "$$" > "$rec/pid"
 git log --all --format=%H > "$rec/log-all" 2>/dev/null || true
@@ -61,5 +65,5 @@ fi
 cost="${STUB_COST:-0.25}"
 if [ "$cost" = "null" ]; then exact="null"; else exact="\"$cost\""; fi
 cat <<JSON
-{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"stub","num_turns":3,"duration_ms":10,"total_cost_usd":$cost,"usage":null,"fusor":{"total_cost_usd":$exact,"model_usage":{"claude-opus-5-5":{"input_tokens":10,"output_tokens":5}},"prices":{"as_of":"2026-11-01","stale":false},"outcome":{"kind":"completed","exit_code":0}}}
+{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"stub","num_turns":3,"duration_ms":10,"total_cost_usd":$cost,"usage":null,"fusor":{"total_cost_usd":$exact,"model_usage":{"claude-opus-5-5":{"input_tokens":10,"output_tokens":5}},"prices":{"as_of":"2026-11-01","stale":false},"outcome":{"kind":"completed","exit_code":0,"needs_you":${STUB_NEEDS_YOU:-null}}}}
 JSON
