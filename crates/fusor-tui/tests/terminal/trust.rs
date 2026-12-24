@@ -160,8 +160,7 @@ fn assert_quit(rig: &mut Rig) {
 #[test]
 fn a_bare_fusor_in_a_fresh_repository_asks_then_opens_the_chat_on_a_real_terminal() {
     let mut rig = opened_chat();
-    rig.send("/status\r");
-    rig.see("trust: this session");
+    rig.check_status(&["Trust this session"]);
     rig.quit();
 }
 
@@ -788,8 +787,7 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
     rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
     rig.see(READY);
-    rig.send("/status\r");
-    rig.see("trust: this session");
+    rig.check_status(&["Trust this session"]);
     assert!(rig.output.contains("Trusted "), "{}", rig.output);
     for hostile in ["\u{9b}", "\u{202e}", "\u{200b}", "\x1b[31mRED", "RED\r\nb"] {
         assert!(!rig.output.contains(hostile), "{hostile:?} in the output");
@@ -843,8 +841,7 @@ fn a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone() {
         "{}",
         rig.output
     );
-    rig.send("/status\r");
-    rig.see("delegation: off (.claude/settings.json is not a regular file)");
+    rig.check_status(&["Delegation Off .claude/settings.json is not a regular file"]);
     rig.quit();
 }
 
@@ -1020,7 +1017,7 @@ fn a_resume_with_an_unknown_provider_exits_2_before_the_trust_question() {
 
 pub(super) const WITHOUT: &str =
     "The lead works alone because this session started without the folder's files.";
-const NO_TRUST: &str = "trust: none (this folder's files are not loaded)";
+const NO_TRUST: &str = "Trust none (this folder's files are not loaded)";
 
 #[test]
 fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
@@ -1063,11 +1060,12 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
     rig.see(READY);
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
     rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
-    rig.see("Ready · Lead: Opus 5.5 · Effort: Medium");
+    rig.ready_with("Opus 5.5 · medium effort");
     assert!(rig.output.contains(WITHOUT));
-    rig.send("/status\r");
-    rig.see(NO_TRUST);
-    rig.see("delegation: off (this folder's files are not loaded)");
+    rig.check_status(&[
+        NO_TRUST,
+        "Delegation Off this folder's files are not loaded",
+    ]);
     // /clear must carry the choice even when the folder has since gained a rule.
     fs::write(
         project.join(".claude/settings.json"),
@@ -1152,8 +1150,7 @@ fn the_home_directory_starts_without_a_question_and_says_why() {
     let screen = rig.screen();
     let why = screen.find("Fusor never trusts ");
     assert!(why.is_some() && why < screen.find(WITHOUT), "{screen}");
-    rig.send("/status\r");
-    rig.see(NO_TRUST);
+    rig.check_status(&[NO_TRUST]);
     rig.quit();
 }
 
@@ -1347,8 +1344,7 @@ fn one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_
     let (home, project) = remembered();
     let mut again = Rig::bare(home, &project, &[], &[KEY], READY);
     assert!(!again.output.contains("Yes,"));
-    again.send("/status\r");
-    again.see("trust: remembered");
+    again.check_status(&["Trust remembered"]);
     again.quit();
 }
 
@@ -1376,7 +1372,7 @@ fn both_fusor_files_ask_again_for_a_new_rule_but_not_for_a_model_change() {
         write("sonnet", &["Bash(ls)"]);
         let mut again = Rig::bare(home.clone(), &project, &[], &[KEY], READY);
         again.assert_launch_row(&format!("Lead Sonnet 5.5 {file} Anthropic API key"));
-        again.see("Ready · Lead: Sonnet 5.5");
+        again.ready_with("Sonnet 5.5");
         again.quit();
 
         write("sonnet", &["Bash(ls)", "Bash(touch *)"]);
@@ -1499,8 +1495,7 @@ fn a_folder_anyone_can_write_is_not_offered_the_remembered_row_on_a_real_termina
     for never in ["Not remembered", "Fusor asks again only", "Saving"] {
         assert!(!rig.output.contains(never), "{}", rig.output);
     }
-    rig.send("/status\r");
-    rig.see("trust: this session");
+    rig.check_status(&["Trust this session"]);
     rig.quit();
     assert!(!rig.home.path().join(".fusor/trust.json").exists());
     assert!(!rig.home.path().join(".fusor/trust.lock").exists());

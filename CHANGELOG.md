@@ -36,6 +36,19 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- The two status rows keep the current action and its keys on the left and
+  the session cost on the right. The second row names the mode and sidekick.
+  It shows pending lead changes when space allows. Keys dim while temporarily
+  ignored. The footer and `/status` mark partial spend, including after resume.
+- `/status` groups model settings, session details and code destinations,
+  with the session ID and profile last. It names models still receiving code
+  from running tasks and explains why delegation is off. It also shows
+  enabled skill and command counts, Sandbox and Auto reviewer.
+- `/cost` shows one session total and the amounts for each role and model,
+  including earlier models and scouts. It distinguishes providers, keeps
+  fractions of a cent and identifies plan use. It shows known charges and
+  flags missing or conflicting records. You can keep typing or interrupt
+  the lead while the report loads.
 - When Fusor asks permission, a card shows who is asking, why and what each
   answer covers. For an edit, the file name and line counts head the diff
   when a preview is available. A request to delete a symlink shows the

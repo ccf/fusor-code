@@ -219,6 +219,12 @@ impl LandingView {
         self.confirm.is_some()
     }
 
+    /// Esc returns to the editor instead of interrupting the lead.
+    pub(crate) fn owns_escape(&self) -> bool {
+        self.running.is_none()
+            && (self.confirming_revert() || self.focused && self.current().is_some())
+    }
+
     /// Whether the row takes `key` now: a revert is waiting for its answer, the row is in
     /// front, or the key is the Tab that puts it there, pressed not while the row had just
     /// appeared mid-typing.
@@ -226,10 +232,11 @@ impl LandingView {
         let guarded = self
             .guard
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE);
-        self.running.is_none()
-            && (self.confirm.is_some()
-                || (self.current().is_some()
-                    && (self.focused || (key.code == KeyCode::Tab && !guarded))))
+        self.owns_escape()
+            || (key.code == KeyCode::Tab
+                && !guarded
+                && self.running.is_none()
+                && self.current().is_some())
     }
 
     /// A key for the row. Returns whether it took it, and the lines it writes to the

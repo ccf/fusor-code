@@ -211,6 +211,32 @@ pub(crate) fn no_providers() -> LeadProviders {
     }
 }
 
+pub(crate) fn test_cost(amount: Decimal, plan: bool) -> SessionCost {
+    let total = Charge::Known(amount);
+    let mut rows = BTreeMap::from([(
+        (CostRole::Lead, format!("anthropic:{MODEL}")),
+        ModelCost {
+            metered: Some(total),
+            plan: false,
+        },
+    )]);
+    if plan {
+        rows.insert(
+            (CostRole::Lead, "openai:gpt-6-luna".into()),
+            ModelCost {
+                metered: None,
+                plan: true,
+            },
+        );
+    }
+    SessionCost {
+        total,
+        rows,
+        stale: false,
+        issue: None,
+    }
+}
+
 /// The text `fusor-code` passes, as stand-ins.
 pub(crate) fn test_text() -> TuiText {
     TuiText {
@@ -227,7 +253,7 @@ pub(crate) fn test_text() -> TuiText {
             _ => 1,
         },
         stats: |_, id, _| format!("stats for {id}\nmodel  input  output"),
-        cost: |_, _, _| "cost $0.01: lead anthropic:claude-opus-5-5 $0.01".into(),
+        cost: |_, _, _| Ok(test_cost(Decimal::new(1, 2), false)),
         destinations: |lead, _, _, _| format!("{} (lead {})", lead.provider, lead.model),
         reconcile_notes: |_| Vec::new(),
     }
@@ -337,6 +363,10 @@ impl Chat<TestBackend> {
                     ev = self.live.recv() => ev.map(Step::Live),
                     Some((req, tx)) = recv(&mut self.requests) => Some(Step::Ask(Box::new(req), tx)),
                     _ = self.app.files.receive(&mut self.app.editor) => Some(Step::Again),
+                    Some(result) = self.app.costs.join_next() => {
+                        commands::cost::finish(&mut self.app, result);
+                        Some(Step::Again)
+                    }
                     // A withdrawn ask is noticed on the next pass.
                     _ = tokio::time::sleep(Duration::from_millis(10)) => Some(Step::Again),
                 }
@@ -365,6 +395,31 @@ impl Chat<TestBackend> {
         out
     }
 
+    /// Only this report, joining its wrapped and aligned columns for wording checks.
+    pub(crate) fn report(&mut self, command: &str) -> String {
+        self.draw().unwrap();
+        let before = self.committed().len();
+        self.send(command);
+        self.report_since(before)
+    }
+
+    pub(crate) async fn cost_report(&mut self) -> String {
+        self.draw().unwrap();
+        let before = self.committed().len();
+        self.send("/cost");
+        self.app.finish_costs().await;
+        self.draw().unwrap();
+        self.report_since(before)
+    }
+
+    fn report_since(&mut self, before: usize) -> String {
+        self.committed()[before..]
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub(crate) fn live_region(&mut self) -> String {
         let top = usize::from(self.term.get_frame().area().y);
         rows(self.term.backend().buffer())[top..].join("\n")
@@ -377,10 +432,7 @@ impl Chat<TestBackend> {
         assert_eq!(reading.tokens, tokens);
         assert!(reading.estimated);
         let percent = tokens * 100 / self.app.status.window.unwrap();
-        assert!(
-            self.live_region()
-                .contains(&format!("Context: ~{percent}%"))
-        );
+        assert!(self.live_region().contains(&format!("~{percent}% context")));
     }
 
     pub(crate) fn screen(&mut self) -> String {
@@ -838,8 +890,8 @@ async fn background_chat(e: &Env, threshold: u64) -> (Chat<TestBackend>, Arc<Hel
     held.release_at(0);
     c.idle().await;
     held.wait_for(1).await;
-    assert!(c.live_region().contains("Context: 80%"));
-    assert!(c.live_region().contains("Cost: $4.00"));
+    assert!(c.live_region().contains("80% context"));
+    assert!(c.live_region().contains("$4.00"));
     (c, held)
 }
 
@@ -854,7 +906,7 @@ async fn finish_in_background(c: &mut Chat<TestBackend>, held: &HeldProvider) {
     c.on_live(event);
     c.draw().unwrap();
     assert_eq!(c.app.status.context, reading);
-    assert!(c.live_region().contains("Cost: $8.65"), "{}", c.screen());
+    assert!(c.live_region().contains("$8.65"), "{}", c.screen());
     assert!(!c.screen().contains("private summary"));
     assert!(!has(&c.committed(), "Conversation compacted"));
 }
@@ -872,7 +924,7 @@ async fn background_compaction_ends_with_the_chat() {
             }
             c.on_event(key(KeyCode::Esc));
             assert!(!c.app.busy && !c.app.interrupting);
-            assert!(c.live_region().contains("Context: 80%"));
+            assert!(c.live_region().contains("80% context"));
             c.send(command);
             let ended = run_to_end(c).await;
             assert_eq!(ended.cleared, command == "/clear");
@@ -945,7 +997,7 @@ async fn context_tracks_the_installed_history() {
         held.release();
         c.send("hello");
         c.idle().await;
-        assert!(c.live_region().contains("Context: 60%"));
+        assert!(c.live_region().contains("60% context"));
         c.send("again");
         if streamed {
             held.release();
@@ -982,16 +1034,16 @@ async fn context_tracks_the_installed_history() {
         c.send("/status");
         assert!(has(
             &c.committed(),
-            &format!("context {percent} of 100000 tokens")
+            &format!("Context        {percent}  of 100,000 tokens")
         ));
         held.release();
         c.idle().await;
         let measured = c.app.status.context.unwrap();
         assert_eq!(measured.tokens, 100);
         assert!(!measured.estimated);
-        assert!(c.live_region().contains("Context: 0%"));
+        assert!(c.live_region().contains("0% context"));
         c.send("/status");
-        assert!(has(&c.committed(), "context 0% of 100000 tokens"));
+        assert!(has(&c.committed(), "Context        0%  of 100,000 tokens"));
         c.quit().await;
     }
 }
@@ -1873,9 +1925,14 @@ async fn ctrl_c_while_busy_interrupts_and_the_session_goes_on() {
     c.send("first");
     c.pump_until(|c| has(&c.committed(), "one")).await;
     assert!(
-        c.live_region().contains("Esc or Ctrl+C interrupts"),
+        c.live_region()
+            .contains("Working · Esc stops · Enter queues"),
         "{}",
         c.screen()
+    );
+    assert!(
+        c.report("/help")
+            .contains("Esc interrupts · Ctrl+C interrupts")
     );
     c.on_event(ctrl('c'));
     c.idle().await;
@@ -2017,34 +2074,39 @@ fn an_idle_chat_shows_no_spark() {
     let e = env();
     let (mut a, _rx) = app(&e);
     let ready = a.status_line();
-    assert!(ready.starts_with("Ready · ") && ready.contains(" · /help for commands · "));
+    assert!(ready.starts_with("Ready  ") && !ready.contains("/help for commands"));
     a.on_live(LiveEvent::Resumed);
-    assert!(a.status_line().starts_with("⋅ Working ("));
+    assert!(
+        a.status_line()
+            .starts_with("⋅ Working · Esc stops · Enter queues")
+    );
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
     assert_eq!(a.status_line(), ready);
     a.quitting = true;
-    assert!(a.status_line().starts_with("Quitting · "));
+    assert!(a.status_line().starts_with("Quitting  "));
 }
 
 #[test]
 fn a_busy_chat_leads_its_status_with_the_spark() {
     let e = env();
     let (mut a, _rx) = app(&e);
-    let facts = "Context: Window unknown · Cost: $0.00 · Mode: Default · Delegation: Off · Sandbox: Off · Auto reviewer: Off";
+    let expected = |state: &str| {
+        [
+            format!("{state:<58}Window unknown · $0.00"),
+            format!("{:<69}No sidekick", "Default mode"),
+        ]
+    };
     type_into(&mut a, "start");
     press(&mut a, key(KeyCode::Enter));
     assert_eq!(
-        a.status_line(),
-        format!("⋅ Working (Esc or Ctrl+C interrupts · Enter queues) · {facts}")
+        a.status_rows(80),
+        expected("⋅ Working · Esc stops · Enter queues")
     );
     press(&mut a, key(KeyCode::Esc));
-    assert_eq!(a.status_line(), format!("⋅ Interrupting… · {facts}"));
+    assert_eq!(a.status_rows(80), expected("⋅ Interrupting…"));
     type_into(&mut a, "/quit");
     press(&mut a, key(KeyCode::Enter));
-    assert_eq!(
-        a.status_line(),
-        format!("⋅ Quitting after this turn · {facts}")
-    );
+    assert_eq!(a.status_rows(80), expected("⋅ Quitting after this turn"));
 }
 
 #[test]

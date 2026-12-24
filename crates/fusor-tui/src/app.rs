@@ -59,6 +59,8 @@ pub struct App {
     pub tools: ToolRows,
     pub editor: Editor,
     pub files: Files,
+    /// Session reads belong to this chat and finish before it hands off the terminal.
+    pub costs: tokio::task::JoinSet<Result<Vec<Row>, String>>,
     /// A one-line message under the transcript, such as why a message was not sent.
     pub notice: Option<String>,
     /// Optional release notice, below the other status facts.
@@ -139,7 +141,7 @@ pub struct App {
     guard: Option<Instant>,
     /// When a prompt over the warning last gave the keys back to it.
     keys_back: Option<Instant>,
-    /// The warning's answer row was last drawn saying its keys wait.
+    /// The warning or plan prompt was last drawn with keys waiting.
     settling: bool,
     /// Ring the terminal's bell at the next draw.
     pub bell: bool,
@@ -181,6 +183,7 @@ impl App {
             tools: ToolRows::new(colours),
             editor: Editor::default(),
             files: Files::default(),
+            costs: Default::default(),
             notice: None,
             update_notice: None,
             busy: false,
@@ -283,10 +286,10 @@ impl App {
         self.settling = true;
     }
 
-    /// Whether the warning's answer row just stopped saying its keys wait, so the screen
-    /// changes.
+    /// Redraw once when the warning or the plan prompt starts taking keys.
     pub fn settle(&mut self, now: Instant) -> bool {
-        let waits = self.warning.is_some() && self.answers_wait(now);
+        let waits =
+            (self.warning.is_some() || self.plan_prompt.in_front()) && self.answers_wait(now);
         std::mem::replace(&mut self.settling, waits) && !waits
     }
 
@@ -303,6 +306,11 @@ impl App {
     pub fn wait_out(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.closed_by = Some((Instant::now(), key.code, ctrl));
+    }
+
+    pub(crate) fn repeat_blocked(&self, key: KeyCode, ctrl: bool, now: Instant) -> bool {
+        self.closed_by
+            .is_some_and(|(at, code, c)| (code, c) == (key, ctrl) && typing(Some(at), now))
     }
 
     pub fn set_rows(&mut self, rows: u16) {
@@ -373,14 +381,11 @@ impl App {
         let withdrawn =
             !(ctrl && key.code == KeyCode::Char('c')) && self.withdrawn_input(read, now);
         // Any other key ends the wait: the same key after it is meant.
-        if let Some((at, code, c)) = self.closed_by.take()
-            && (code, c) == (key.code, ctrl)
-            && typing(Some(at), now)
-        {
-            self.closed_by = Some((at, code, c));
+        if self.repeat_blocked(key.code, ctrl, now) {
             self.plan_prompt.leave_front();
             return;
         }
+        self.closed_by = None;
         let chord = std::mem::take(&mut self.chord);
         let armed = std::mem::take(&mut self.quit_armed);
         if withdrawn || (key.code == KeyCode::Enter && self.approval_enter_blocked(read)) {
@@ -1183,6 +1188,14 @@ impl App {
                         warning.reset();
                     }
                 }
+                // Choosing the first model again sets it in this session. An automatic
+                // undo, on the other hand, restores its original setting.
+                if undone.is_none()
+                    && let Some(ctl) = &mut self.ctl
+                    && ctl.first_lead.as_ref() == Some(&to)
+                {
+                    ctl.first_lead = None;
+                }
                 // Events arrive in order, each with the session's model at that moment.
                 self.show_model(to);
                 self.transcript.aside_note(&line);
@@ -1414,36 +1427,64 @@ impl App {
     pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
             return Some(match self.prompt {
-                _ if self.pausing(Instant::now()) => {
-                    &[("", "(keys active in a moment)"), ("", "Wait")]
-                }
-                PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],
+                _ if self.pausing(Instant::now()) => &[
+                    ("", &[("", "(keys active in a moment)")]),
+                    ("", &[("", "Wait")]),
+                ],
+                PromptInput::Choosing => &[("Waiting for your answer", &[]), ("Waiting", &[])],
                 PromptInput::Comment(_) => &[
-                    ("", "Type why, Enter sends · Esc goes back"),
-                    ("", "Enter sends · Esc back"),
-                    ("", "Esc back"),
+                    (
+                        "",
+                        &[
+                            ("", "Type why, "),
+                            ("Enter", " sends · "),
+                            ("Esc", " goes back"),
+                        ],
+                    ),
+                    ("", &[("Enter", " sends · "), ("Esc", " back")]),
+                    ("", &[("Esc", " back")]),
                 ],
                 PromptInput::Lasting { .. } if self.approvals.scope_clipped.get() => {
                     if self.approvals.session_only() {
-                        &[("", "Esc back")]
+                        &[("", &[("Esc", " back")])]
                     } else {
-                        &[("", "Tab scope · Esc back"), ("", "Esc back")]
+                        &[
+                            ("", &[("Tab", " scope · "), ("Esc", " back")]),
+                            ("", &[("Esc", " back")]),
+                        ]
                     }
                 }
                 PromptInput::Lasting { .. } if self.approvals.session_only() => &[
-                    ("", "Enter allows for this session · Esc goes back"),
-                    ("", "Enter yes · Esc back"),
-                    ("", "Esc back"),
+                    (
+                        "",
+                        &[
+                            ("Enter", " allows for this session · "),
+                            ("Esc", " goes back"),
+                        ],
+                    ),
+                    ("", &[("Enter", " yes · "), ("Esc", " back")]),
+                    ("", &[("Esc", " back")]),
                 ],
                 PromptInput::Lasting { .. } => &[
                     (
-                        "Don't ask again:",
-                        " Enter sends · Tab changes the scope · Esc goes back",
+                        "Don't ask again",
+                        &[
+                            ("", " · "),
+                            ("Enter", " sends · "),
+                            ("Tab", " changes the scope · "),
+                            ("Esc", " goes back"),
+                        ],
                     ),
-                    ("", "Tab scope · Enter yes · Esc back"),
-                    ("", "Tab scope Enter yes Esc back"),
-                    ("", "Enter yes · Esc back"),
-                    ("", "Esc back"),
+                    (
+                        "",
+                        &[("Tab", " scope · "), ("Enter", " yes · "), ("Esc", " back")],
+                    ),
+                    (
+                        "",
+                        &[("Tab", " scope "), ("Enter", " yes "), ("Esc", " back")],
+                    ),
+                    ("", &[("Enter", " yes · "), ("Esc", " back")]),
+                    ("", &[("Esc", " back")]),
                 ],
             });
         }
@@ -1452,17 +1493,39 @@ impl App {
         }
         if self.plan_prompt.in_front() {
             return Some(&[
-                ("ChatGPT plan:", " choose a letter · Esc: not now"),
-                ("", "Esc: not now"),
+                (
+                    "ChatGPT plan",
+                    &[("", " · choose a letter · "), ("Esc", " not now")],
+                ),
+                ("", &[("Esc", " not now")]),
             ]);
         }
         if self.files.open() {
             return Some(&[
-                ("", "↑↓ select · Tab or Enter inserts · Esc closes"),
-                ("", "↑↓ pick Tab/Enter add Esc back"),
-                ("", "Tab/Enter insert · Esc close"),
-                ("", "Tab add · Esc close"),
-                ("", "Esc close"),
+                (
+                    "",
+                    &[
+                        ("↑↓", " select · "),
+                        ("Tab", " or "),
+                        ("Enter", " inserts · "),
+                        ("Esc", " closes"),
+                    ],
+                ),
+                (
+                    "",
+                    &[
+                        ("↑↓", " pick "),
+                        ("Tab", "/"),
+                        ("Enter", " add "),
+                        ("Esc", " back"),
+                    ],
+                ),
+                (
+                    "",
+                    &[("Tab", "/"), ("Enter", " insert · "), ("Esc", " close")],
+                ),
+                ("", &[("Tab", " add · "), ("Esc", " close")]),
+                ("", &[("Esc", " close")]),
             ]);
         }
         None

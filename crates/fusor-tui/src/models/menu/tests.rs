@@ -137,13 +137,14 @@ async fn a_pick_takes_effect_with_its_rows() {
         said.contains("sending code to anthropic:claude-opus-5-5 and critic openai:gpt-6.3-astra"),
         "{said}"
     );
-    c.send("/status");
-    let status = c.committed().join("\n");
+    let status = c.report("/status");
     assert!(
-        status.contains("Critic: GPT-6.3 Astra · OpenAI API key · context"),
+        status.contains(
+            "Critic GPT-6.3 Astra high effort · context review OpenAI API key, set in this session"
+        ),
         "{status}"
     );
-    assert!(status.contains("code goes to: anthropic:claude-opus-5-5 and critic"));
+    assert!(status.contains("Where your code goes Anthropic the lead claude-opus-5-5 OpenAI the critic gpt-6.3-astra"), "{status}");
     // The list opens on it, and it is no longer a new destination.
     c.send("/model critic");
     let list = shown(&mut c);
@@ -152,12 +153,9 @@ async fn a_pick_takes_effect_with_its_rows() {
     press(&mut c, KeyCode::Esc);
     c.send("/model critic none");
     assert_eq!(critic(&c), None);
-    c.send("/status");
-    let status = c.committed().join("\n");
-    assert!(
-        status.lines().any(|l| l.trim() == "Critic: Off"),
-        "{status}"
-    );
+    let status = c.report("/status");
+    assert!(status.contains("Critic None session"), "{status}");
+    assert!(!status.contains("the critic"), "{status}");
     assert_eq!(recorded(&c, &e), ["openai:gpt-6.3-astra", "none"]);
     c.quit().await;
 }
@@ -486,6 +484,34 @@ Writes the changes listed above to ~/.fusor/settings.json.
             .join("\n")
             .contains("Saved .fusor/settings.json.")
     );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn status_keeps_the_previous_critics_route_until_its_review_finishes() {
+    let e = env();
+    std::fs::remove_dir(e.root.join(".git")).unwrap();
+    let sent =
+        Arc::new(HeldProvider::new(vec![end(r#"{"findings":[]}"#)]).with_id(ProviderId::OpenAi));
+    let lead = Arc::new(FakeProvider::new(vec![writes(&e), end("answer")]));
+    let mut l = start(&e, lead, TestRoles::default());
+    accept_edits(&e, &mut l);
+    crate::tests::with_critic(&e, &mut l, sent.clone());
+    let mut c = chat_sized(l, 60, 14);
+    c.send("go");
+    c.pump_until(|_| !sent.requests().is_empty()).await;
+    c.send("/model critic none");
+    let status = c.report("/status");
+    assert!(status.contains("Critic None session"), "{status}");
+    assert!(
+        status.contains("OpenAI a review in progress gpt-6.3-astra"),
+        "{status}"
+    );
+    sent.release();
+    c.idle().await;
+    let status = c.report("/status");
+    assert!(!status.contains("OpenAI"), "{status}");
+    assert!(!status.contains("gpt-6.3-astra"), "{status}");
     c.quit().await;
 }
 

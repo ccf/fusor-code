@@ -547,8 +547,7 @@ pub fn status_lines(app: &App) -> Vec<String> {
         let p = &app.plan_prompt;
         if p.key_chosen() {
             return vec![
-                "ChatGPT plan: limit reached; you chose your API key for the rest of this session"
-                    .into(),
+                "limit reached. You chose your API key for the rest of this session".into(),
             ];
         }
         for (cause, label) in [(PlanLimit, "limit reached"), (SignInEnded, "sign-in ended")] {
@@ -560,7 +559,7 @@ pub fn status_lines(app: &App) -> Vec<String> {
                 None if cause == PlanLimit && p.trying_again => "trying again",
                 None => continue,
             };
-            lines.push(format!("ChatGPT plan: {label}, {answer}"));
+            lines.push(format!("{label}, {answer}"));
         }
     }
     lines

@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
@@ -21,6 +22,8 @@ pub enum Kind {
     /// A tool call's output or diff, under its row.
     Output,
     Note,
+    /// A command result with a separate label column in its first span.
+    Report,
     /// A note that breaks between words, under the row it belongs to.
     Under,
     /// An approval prompt written out in full.
@@ -54,6 +57,28 @@ impl Row {
 
     pub fn note(text: impl std::fmt::Display) -> Self {
         Self::new(Kind::Note, format!("  {text}"))
+    }
+
+    /// Keep the label separate so a resize before scrollback can move the value
+    /// below it. An empty label starts a continuation or an unlabelled line.
+    pub(crate) fn report(
+        label: &str,
+        column: usize,
+        value: impl Into<Line<'static>>,
+        dim: Style,
+    ) -> Self {
+        let mut value = value.into();
+        for span in &mut value.spans {
+            if span.content.contains(char::is_control) {
+                span.content = crate::words::drawn(&span.content)
+                    .collect::<String>()
+                    .into();
+            }
+        }
+        let mut prefix = format!("  {label}");
+        prefix.push_str(&" ".repeat(column.saturating_sub(crate::words::width(&prefix))));
+        value.spans.insert(0, Span::styled(prefix, dim));
+        Self::styled(Kind::Report, value)
     }
 
     pub fn styled(kind: Kind, line: impl Into<Line<'static>>) -> Self {

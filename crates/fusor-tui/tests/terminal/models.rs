@@ -110,14 +110,14 @@ fn astra_starts_a_solo_chat_by_id_or_alias() {
             &project,
             &["--trust", "--model", model, "--no-delegate"],
             &[("OPENAI_API_KEY", "sk-FAKE-openai")],
-            "Ready · Lead: GPT-6.3 Astra",
+            READY,
         );
+        rig.ready_with("GPT-6.3 Astra");
         rig.assert_launch_row("Lead GPT-6.3 Astra --model OpenAI API key");
         rig.assert_launch_row("Sidekick None --no-delegate");
         rig.assert_launch_row("Critic None built-in default");
-        rig.see("Delegation: Off");
-        rig.send("/status\r");
-        rig.see("Critic: Off");
+        rig.see("No sidekick");
+        rig.check_status(&["Critic None built-in default"]);
         rig.send("hello\r");
         rig.see("from Astra");
         rig.quit();
@@ -159,8 +159,7 @@ fn a_trusted_repository_critic_reviews_a_draft_by_default() {
         "/draft",
         &[],
     );
-    rig.send("/status\r");
-    rig.see("Critic: GPT-6.3 Astra · OpenAI API key · context");
+    rig.check_status(&["Critic GPT-6.3 Astra high effort · context review OpenAI API key"]);
     rig.send("hello\r");
     rig.see("Corrected answer.");
     rig.see(READY);
@@ -255,8 +254,7 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
     rig.send("\r");
     rig.see("openai (critic gpt-6.3-astra from session, API key)");
     rig.see(READY);
-    rig.send("/status\r");
-    rig.see("Critic: GPT-6.3 Astra · OpenAI API key · context");
+    rig.check_status(&["Critic GPT-6.3 Astra high effort · context review OpenAI API key"]);
     rig.send("Second.\r");
     rig.see("Critic found no issues.");
     rig.see("Reviewed answer.");
@@ -358,7 +356,8 @@ fn the_picker_changes_the_lead_and_critic_with_one_answer() {
     rig.see("enter change");
     rig.send("\r");
     rig.see("critic claude-fable-5-2 from session");
-    rig.see("Opus 5.5 (GPT-6.3 Astra next turn)");
+    rig.ready_with("Opus 5.5");
+    rig.see("Next lead GPT-6.3 Astra next turn");
     rig.send("Second.\r");
     rig.see("From astra.");
     rig.see("This conversation is now sent to OpenAI.");
@@ -370,8 +369,7 @@ fn the_picker_changes_the_lead_and_critic_with_one_answer() {
     ] {
         assert!(!history.contains(gone), "{gone}: {history}");
     }
-    rig.send("/status\r");
-    rig.see("Critic: Fable 5.2 · Anthropic API key");
+    rig.check_status(&["Critic Fable 5.2 high effort · context review Anthropic API key"]);
     rig.quit();
 }
 
@@ -382,7 +380,7 @@ fn an_effort_chosen_in_chat_is_shown_and_saved_on_request() {
     trust::commit(&home);
     let settings = home.path().join(".fusor/settings.json");
     let mut rig = repository_chat(&home, &["--model", "opus", "--effort", "max"], &[KEY]);
-    rig.see("Effort: Max");
+    rig.see("max effort");
     rig.send("First.\r");
     rig.see("From opus.");
     rig.see(READY);
@@ -396,9 +394,9 @@ fn an_effort_chosen_in_chat_is_shown_and_saved_on_request() {
     rig.see("←→ effort · Tab next · Enter use · Esc cancel");
     rig.send("\r");
     rig.see("effort: high from the lead's next request and the sidekick's next attempt.");
-    rig.see("Effort: High");
+    rig.see("high effort");
     rig.send("/effort low\r");
-    rig.see("Effort: Low");
+    rig.see("low effort");
     let history = rig.screen_with_history();
     assert!(!history.contains("Choose models"), "{history}");
     let before = fs::read_to_string(&settings).unwrap_or_default();
@@ -450,7 +448,7 @@ fn a_sidekick_picked_in_chat_runs_the_next_task() {
         ],
         READY,
     );
-    rig.see("Sidekick: Haiku 5.5");
+    rig.see(&format!("{:<82}Sidekick Haiku 5.5", "Default mode"));
     rig.send("/model sidekick\r");
     rig.see("❯✓ Haiku 5.5");
     rig.send("\x1b[B");
@@ -463,15 +461,14 @@ fn a_sidekick_picked_in_chat_runs_the_next_task() {
     rig.see("Enter change");
     rig.send("\r");
     rig.see("sidekick: openai:gpt-6-luna from the next attempt.");
-    rig.see("Delegation: On · Sidekick: GPT-6 Luna");
+    rig.see(&format!("{:<81}Sidekick GPT-6 Luna", "Default mode"));
     rig.see(READY);
     rig.send("check the environment\r");
     rig.see("Sidekick: GPT-6 Luna · Running · ");
     rig.see("Waiting for your answer");
     rig.send("y");
     rig.see("check complete");
-    rig.send("/status\r");
-    rig.see("openai (sidekick gpt-6-luna)");
+    rig.check_status(&["OpenAI the sidekick gpt-6-luna"]);
     rig.quit();
 }
 
@@ -507,7 +504,7 @@ fn the_repository_can_choose_astra_over_opus_but_cannot_move_it_to_a_key() {
     let mut rig = repository_chat(&home, &[], &keys);
     rig.assert_launch_row("Lead GPT-6.3 Astra .fusor/settings.json OpenAI API key");
     rig.assert_launch_row("Sidekick GPT-6 Luna ~/.fusor/settings.json OpenAI API key");
-    rig.see("Ready · Lead: GPT-6.3 Astra");
+    rig.ready_with("GPT-6.3 Astra");
     let before = settings_bytes(&rig);
     rig.quit();
 
@@ -521,7 +518,7 @@ fn the_repository_can_choose_astra_over_opus_but_cannot_move_it_to_a_key() {
     plan.see("GPT-6.3 Astra from .fusor/settings.json is absent from your plan. Using Opus 5.5 from ~/.fusor/settings.json.");
     plan.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
     plan.assert_launch_row("Sidekick GPT-6 Luna ~/.fusor/settings.json OpenAI ChatGPT plan");
-    plan.see("Ready · Lead: Opus 5.5");
+    plan.ready_with("Opus 5.5");
     plan.quit();
     assert_eq!(settings_bytes(&plan), before);
     assert_eq!(fs::read_to_string(shared).unwrap(), choice);
@@ -573,7 +570,7 @@ fn a_local_model_can_change_the_upstream_vendor_and_run_alone() {
         "Lead GPT-6 Luna .fusor/settings.local.json OpenAI through OpenRouter API key",
     );
     rig.assert_launch_row("Sidekick None .fusor/settings.local.json");
-    rig.see("Delegation: Off");
+    rig.see("No sidekick");
     rig.quit();
 }
 
@@ -592,12 +589,11 @@ fn a_local_effort_applies_to_the_sidekick_when_the_flag_sets_the_lead() {
     let mut rig = repository_chat(&home, &["--effort", "medium"], &[KEY]);
     rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
     rig.assert_launch_row("Sidekick Haiku 5.5 ~/.fusor/settings.json Anthropic API key");
-    rig.see("Ready · Lead: Opus 5.5 · Effort: Medium");
+    rig.ready_with("Opus 5.5 · medium effort");
     rig.see("pairEffort low comes from .fusor/settings.local.json");
     rig.see("profile.level max comes from .fusor/settings.json");
     assert!(!rig.screen().contains("pairEffort high"));
-    rig.send("/status\r");
-    rig.see("profile: opus-haiku@2/max");
+    rig.check_status(&["Profile opus-haiku@2/max"]);
     rig.quit();
 }
 
@@ -630,9 +626,8 @@ fn a_settings_file_and_a_lead_switch_leave_the_next_chat_its_repository_sidekick
     rig.see("model: openai:gpt-6.2-sol from the next request");
     rig.send("hello\r");
     rig.see("from Sol");
-    rig.see("Ready · Lead: GPT-6.2 Sol");
-    rig.send("/status\r");
-    rig.see("openai (lead gpt-6.2-sol, sidekick gpt-6.1-terra)");
+    rig.ready_with("GPT-6.2 Sol");
+    rig.check_status(&["OpenAI the lead gpt-6.2-sol OpenAI the sidekick gpt-6.1-terra"]);
     rig.quit();
 
     let mut next = repository_chat(&home, &[], &env);
@@ -670,15 +665,10 @@ fn openai_auth_survives_clear_and_resume_in_both_directions() {
         let args = [&flags[..], &["--openai-auth", flag]].concat();
         let mut rig = Rig::bare_fresh(home.clone(), &project, &args, &env, READY);
         let status = |rig: &mut Rig| {
-            let start = rig.output.len();
-            rig.send("/status\r");
-            rig.wait_for("fresh destinations", |r| {
-                r.output[start..]
-                    .split_once("code goes to:")
-                    .is_some_and(|(_, destination)| destination.contains(')'))
-            });
-            let expected = format!("openai (lead gpt-6-luna, {payer})");
-            assert!(rig.output[start..].contains(&expected), "{}", rig.screen());
+            rig.check_status(&[
+                &format!("OpenAI {payer}, set by --model"),
+                "OpenAI the lead gpt-6-luna",
+            ]);
         };
         status(&mut rig);
         rig.clear_chat();
@@ -926,7 +916,7 @@ fn the_claude_preview_can_be_cancelled_then_confirmed_on_the_next_launch() {
             rig.send("1");
             rig.see("❯ 1. Save these defaults");
             rig.send("\r");
-            rig.see("Ready · Lead: Sonnet 5.5");
+            rig.ready_with("Sonnet 5.5");
             rig.quit();
             let saved = settings_value(&rig);
             assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
@@ -966,7 +956,7 @@ fn an_upgrade_names_the_old_lead_and_lead_only_effort_once_in_chat() {
     rig.see("Your lead was Sonnet 5.5 from ~/.claude/settings.json (model).");
     rig.see("Your lead effort was high from ~/.claude/settings.json (effortLevel).");
     rig.see("Saved lead.model and effortLevel in ~/.fusor/settings.json.");
-    rig.see("Ready · Lead: Sonnet 5.5");
+    rig.ready_with("Sonnet 5.5");
     let saved = settings_value(&rig);
     assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
     assert_eq!(saved["effortLevel"], "high");
@@ -977,7 +967,7 @@ fn an_upgrade_names_the_old_lead_and_lead_only_effort_once_in_chat() {
     let changed = r#"{"model":"haiku","permissions":{"defaultMode":"plan"}}"#;
     fs::write(&source, changed).unwrap();
     let mut again = repository_chat(&home, &[], &[KEY]);
-    again.see("Ready · Lead: Sonnet 5.5");
+    again.ready_with("Sonnet 5.5");
     again.assert_mode("plan");
     assert!(!again.screen().contains("Your lead was"));
     assert_eq!(settings_value(&again), saved);
@@ -1702,10 +1692,16 @@ fn continue_with_chatgpt_reaches_chat_in_one_process() {
         rig.send("s");
         rig.see(READY);
         one_notice(&rig, capped, true);
-        rig.send("/status\r");
-        rig.see("openai (lead gpt-6-luna, ChatGPT plan)");
+        let status = rig.status_report();
+        assert!(
+            status.contains("OpenAI ChatGPT plan") && status.contains("OpenAI the lead gpt-6-luna"),
+            "{status}"
+        );
         if capped {
-            rig.see("delegation: off (this folder's files are not loaded)");
+            assert!(
+                status.contains("Delegation Off this folder's files are not loaded"),
+                "{status}"
+            );
         }
         rig.send("hello\r");
         rig.see("plan reply");
@@ -2287,8 +2283,7 @@ fn after_no_the_key_step_and_the_launch_question_follow_and_use_nothing_of_the_f
     rig.send("\r");
     // The answer settles this run, so the model screen does not follow.
     rig.see(READY);
-    rig.send("/status\r");
-    rig.see("trust: none (this folder's files are not loaded)");
+    rig.check_status(&["Trust none (this folder's files are not loaded)"]);
     leave_chat(&mut rig);
     assert!(restored(&rig));
     assert!(!rig.output.contains(CHOOSE), "{}", rig.output);
@@ -2368,8 +2363,8 @@ fn typing_during_the_last_key_check_never_reaches_chat() {
     assert!(fusor_tools::poll_input(&tty, WAIT_LIMIT).unwrap());
     openai.release.send(()).unwrap();
     // The rig serves only the lead's provider. The saved Haiku sidekick cannot start.
-    rig.see("Ready · Lead: GPT-6 Luna");
-    rig.see("Delegation: Off");
+    rig.ready_with("GPT-6 Luna");
+    rig.see("No sidekick");
     check_empty_chat(&mut rig);
     leave_chat(&mut rig);
     assert!(restored(&rig));
@@ -2935,21 +2930,15 @@ fn a_pick_for_one_run_holds_through_clear_until_a_save() {
     rig.see("lead Opus 5.5, sidekick Haiku 5.5");
     rig.send("s");
     rig.see(READY);
-    let picked = "code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)";
-    rig.send("/status\r");
-    rig.see(picked);
+    let picked = "Where your code goes Anthropic the lead claude-opus-5-5 Anthropic the sidekick claude-haiku-5-5";
+    rig.check_status(&[picked]);
     assert_eq!(settings_value(&rig), json!({"launchBanner": "off"}));
     let status_after_clear = |rig: &mut Rig| {
         rig.clear_chat();
-        let start = rig.output.len();
-        rig.send("/status\r");
-        rig.wait_for("the status of the next chat", |r| {
-            r.output[start..].contains("code goes to:")
-        });
-        rig.output[start..].to_owned()
+        rig.status_report()
     };
     let status = status_after_clear(&mut rig);
-    rig.see(picked);
+    assert!(status.contains(picked), "{status}");
     assert!(!status.contains("luna"), "{status}");
 
     rig.send("/model sidekick none\r");
@@ -2961,7 +2950,10 @@ fn a_pick_for_one_run_holds_through_clear_until_a_save() {
     let saved = settings_value(&rig);
     assert_eq!(saved["sidekick"], json!({"model": "none"}));
     let status = status_after_clear(&mut rig);
-    rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+    assert!(
+        status.contains("Where your code goes Anthropic the lead claude-opus-5-5 For a bug report"),
+        "{status}"
+    );
     assert!(!status.contains("haiku"), "{status}");
     rig.quit();
     assert_eq!(rig.output.matches(CHOOSE).count(), 1, "{}", rig.output);
@@ -2986,7 +2978,7 @@ fn a_flag_that_an_answer_replaced_does_not_return_after_a_save() {
     rig.send("\r");
     rig.see(READY);
     let answered = rig.output.len();
-    let pair = "code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)";
+    let pair = "Where your code goes Anthropic the lead claude-opus-5-5 Anthropic the sidekick claude-haiku-5-5";
     for saved in [false, true] {
         if saved {
             rig.send("/model save\r");
@@ -2995,12 +2987,7 @@ fn a_flag_that_an_answer_replaced_does_not_return_after_a_save() {
             rig.see("Saved ~/.fusor/settings.json.");
         }
         rig.clear_chat();
-        let start = rig.output.len();
-        rig.send("/status\r");
-        rig.wait_for("the status of the next chat", |r| {
-            r.output[start..].contains("code goes to:")
-        });
-        rig.see(pair);
+        rig.check_status(&[pair]);
     }
     rig.quit();
     assert!(!rig.output[answered..].contains("No row is marked."));
@@ -3278,7 +3265,7 @@ fn first_run_with_an_openai_key_starts_a_chat_on_astra_with_terra() {
     rig.see("Sends code to OpenAI, your API key: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra");
     rig.assert_no_chat();
     rig.send("\r");
-    rig.see("Ready · Lead: GPT-6.3 Astra");
+    rig.ready_with("GPT-6.3 Astra");
     rig.see("Saved to ~/.fusor/settings.json: lead openai:gpt-6.3-astra");
     let saved = settings_value(&rig);
     assert_eq!(saved["lead"], json!({"model":"openai:gpt-6.3-astra"}));
@@ -3286,8 +3273,9 @@ fn first_run_with_an_openai_key_starts_a_chat_on_astra_with_terra() {
     assert!(saved.get("critic").is_none() && saved.get("pairEffort").is_none());
     rig.send("hello\r");
     rig.see("first answer");
-    rig.send("/status\r");
-    rig.see("code goes to: openai (lead gpt-6.3-astra, sidekick gpt-6.1-terra)");
+    rig.check_status(&[
+        "Where your code goes OpenAI the lead gpt-6.3-astra OpenAI the sidekick gpt-6.1-terra",
+    ]);
     rig.quit();
     let store = fusor_store::SessionStore::open(&home.path().join(".fusor")).unwrap();
     let list = store.sessions().unwrap();
@@ -3408,9 +3396,7 @@ fn a_pick_that_cannot_be_saved_says_why_and_the_chat_opens_with_it() {
     // The chat clears that line, and says it again.
     rig.see("Fusor will ask again next time.");
     assert!(!rig.output.contains("Saved to"), "{}", rig.output);
-    rig.send("/status\r");
-    rig.see("delegation: on");
-    rig.see("code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)");
+    rig.check_status(&["Delegation On", "Where your code goes Anthropic the lead claude-opus-5-5 Anthropic the sidekick claude-haiku-5-5"]);
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
     assert_eq!(settings_bytes(&rig), before);
@@ -3456,9 +3442,10 @@ fn without_the_folders_files_the_model_screen_opens_and_enter_saves() {
         let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick \
                      anthropic:claude-haiku-5-5. /model changes them in a chat.";
         assert!(rig.output.contains(saved), "{way}: {}", rig.output);
-        rig.send("/status\r");
-        rig.see("trust: none (this folder's files are not loaded)");
-        rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+        rig.check_status(&[
+            "Trust none (this folder's files are not loaded)",
+            "Where your code goes Anthropic the lead claude-opus-5-5 For a bug report",
+        ]);
         rig.quit();
         let mut expected = before;
         expected["lead"] = json!({"model": "anthropic:claude-opus-5-5"});
@@ -3868,6 +3855,9 @@ fn a_screen_due_while_a_signal_ends_fusor_never_opens() {
             assert!(restored(&rig), "{case}\n{}", stty(&rig));
             assert_eq!(status.exit_code(), 130, "{case}");
             assert!(!rig.output.contains(screen), "{case}");
+            if screen == READY {
+                rig.assert_no_chat();
+            }
             // Bracketed paste, which each screen turns on as it opens.
             assert!(!rig.output.contains("\x1b[?2004h"), "{case}");
             assert!(!rig.output.contains("panicked"), "{case}");

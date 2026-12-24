@@ -830,3 +830,46 @@ async fn a_literal_project_command_asks_again_when_only_its_file_changes() {
         c.quit().await;
     }
 }
+
+#[tokio::test]
+async fn status_counts_only_enabled_skills_and_commands_including_lead_only_entries() {
+    let e = env();
+    files(&e);
+    // Let the project's release skill win instead of its broken personal namesake.
+    fs::remove_dir_all(e.base.join("home/.claude/skills/release")).unwrap();
+    put(
+        &e.base,
+        "home/.claude/skills/search/SKILL.md",
+        "---\nuser-invocable: false\ndescription: Look up an item.\n---\nLook.",
+    );
+    let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 60, 14);
+    c.send("/status");
+    assert!(
+        has(
+            &c.committed(),
+            "  Skills         2 skills and 2 commands on  /extensions"
+        ),
+        "{}",
+        c.screen()
+    );
+    c.send("/extensions");
+    for _ in 0..6 {
+        if row(&c.live_region(), "❯").contains("/standup") {
+            break;
+        }
+        press(&mut c, KeyCode::Down);
+    }
+    assert!(row(&c.live_region(), "❯").contains("/standup"));
+    press(&mut c, KeyCode::Char(' '));
+    press(&mut c, KeyCode::Esc);
+    c.send("/status");
+    assert!(
+        has(
+            &c.committed(),
+            "  Skills         2 skills and 1 command on  /extensions"
+        ),
+        "{}",
+        c.screen()
+    );
+    c.quit().await;
+}

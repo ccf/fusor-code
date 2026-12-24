@@ -138,7 +138,7 @@ fn switch(e: &Entry) -> Option<bool> {
     }
 }
 
-fn counts(view: &View) -> String {
+pub(crate) fn counts(view: &View, number: impl Fn(usize) -> String) -> String {
     let on = |kind| {
         let on = view.entries.iter();
         on.filter(|e| e.kind == kind && e.state == State::On)
@@ -147,8 +147,10 @@ fn counts(view: &View) -> String {
     let (skills, commands) = (on(Kind::Skill), on(Kind::Command));
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     format!(
-        "{skills} skill{} and {commands} command{} on",
+        "{} skill{} and {} command{} on",
+        number(skills),
         plural(skills),
+        number(commands),
         plural(commands)
     )
 }
@@ -287,7 +289,8 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('r') => {
             shared.refresh();
-            screen.said = Some(format!("Read again: {}.", counts(&shared.view())));
+            let on = counts(&shared.view(), |n| n.to_string());
+            screen.said = Some(format!("Read again: {on}."));
         }
         KeyCode::Char(' ') => {
             let Some((e, on)) = entries.get(i).and_then(|e| Some((e, switch(e)?))) else {

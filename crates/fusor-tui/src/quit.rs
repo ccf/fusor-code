@@ -302,10 +302,26 @@ pub(crate) fn cancel_instead(app: &mut App) -> bool {
 pub(crate) fn state(app: &App) -> Option<&'static [Hint]> {
     if app.quit_dialog.is_some() {
         return Some(&[
-            ("Quit?", " p park · w wait · c cancel"),
-            ("Quit?", " p park w wait c cancel"),
-            ("", "p park w wait c cancel"),
-            ("Quit?", ""),
+            (
+                "Quit?",
+                &[
+                    ("", " · "),
+                    ("p", " park · "),
+                    ("w", " wait · "),
+                    ("c", " cancel"),
+                ],
+            ),
+            (
+                "Quit?",
+                &[
+                    ("", " "),
+                    ("p", " park "),
+                    ("w", " wait "),
+                    ("c", " cancel"),
+                ],
+            ),
+            ("", &[("p", " park "), ("w", " wait "), ("c", " cancel")]),
+            ("Quit?", &[]),
         ]);
     }
     // Ctrl+C changes meaning as soon as Park is chosen, even while the
@@ -313,33 +329,36 @@ pub(crate) fn state(app: &App) -> Option<&'static [Hint]> {
     if app.end_choice == Some(RunEnd::Quit) {
         if !app.ending && app.busy {
             return Some(&[
-                ("Quitting after this turn", " · Ctrl+C cancels tasks"),
-                ("Quitting", " · Ctrl+C cancels tasks"),
-                ("Quitting", " Ctrl+C cancels tasks"),
-                ("Quitting", " Ctrl+C cancels"),
-                ("Quitting", ""),
+                (
+                    "Quitting after this turn",
+                    &[("", " · "), ("Ctrl+C", " cancels tasks")],
+                ),
+                ("Quitting", &[("", " · "), ("Ctrl+C", " cancels tasks")]),
+                ("Quitting", &[("", " "), ("Ctrl+C", " cancels tasks")]),
+                ("Quitting", &[("", " "), ("Ctrl+C", " cancels")]),
+                ("Quitting", &[]),
             ]);
         }
         return Some(&[
             (
                 "Parking the tasks; a merge in progress finishes first…",
-                " (Ctrl+C cancels the tasks)",
+                &[("", " · "), ("Ctrl+C", " cancels the tasks")],
             ),
-            ("Parking", " · Ctrl+C cancels tasks"),
-            ("Parking", " Ctrl+C cancels tasks"),
-            ("Parking", " Ctrl+C cancels"),
-            ("Parking", ""),
+            ("Parking", &[("", " · "), ("Ctrl+C", " cancels tasks")]),
+            ("Parking", &[("", " "), ("Ctrl+C", " cancels tasks")]),
+            ("Parking", &[("", " "), ("Ctrl+C", " cancels")]),
+            ("Parking", &[]),
         ]);
     }
     if !app.ending {
         return None;
     }
     Some(match app.end_choice {
-        Some(RunEnd::Interrupted) => &[("Cancelling the tasks…", ""), ("Cancelling", "")],
+        Some(RunEnd::Interrupted) => &[("Cancelling the tasks…", &[]), ("Cancelling", &[])],
         _ => &[
-            ("The session ended; stopping its tasks…", ""),
-            ("Stopping tasks", ""),
-            ("Stopping", ""),
+            ("The session ended; stopping its tasks…", &[]),
+            ("Stopping tasks", &[]),
+            ("Stopping", &[]),
         ],
     })
 }

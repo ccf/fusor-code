@@ -610,7 +610,7 @@ async fn resume_interrupted_query(private: bool) {
     } else {
         assert!(lines.contains("Scout · t1 · result withdrawn"), "{lines}");
         assert!(lines.contains("dropped"), "{lines}");
-        assert!(!c.app.status_line().contains("Scouts: 1"));
+        assert!(!c.app.status_line().contains("1 scout"));
         assert!(fake.requests().is_empty());
     }
     c.quit().await;
@@ -1286,17 +1286,22 @@ async fn the_picker_shows_unknown_for_costs_that_overflow() {
 async fn a_resumed_key_sessions_spend_text_has_no_metered() {
     let e = env();
     let id = quarter_dollar_session(&e).await;
-    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    l.text.cost = |_, _, _| Ok(crate::tests::test_cost(Decimal::new(25, 2), false));
     l.deps.meter.charge(Decimal::ONE);
     let mut c = chat(l);
     assert_eq!(c.app.status.spend(), "$1.00");
     assert!(!c.app.status_line().contains("metered"));
-    for command in ["/cost", "/status"] {
+    for (command, expected) in [
+        ("/cost", "$0.25 so far in this session"),
+        ("/status", "Cost           $1.00"),
+    ] {
         c.app.transcript.take_pending();
         crate::commands::run(&mut c.app, command);
+        c.app.finish_costs().await;
         let rows = c.app.transcript.take_pending();
         let rows: Vec<&str> = rows.iter().map(|r| r.text.trim()).collect();
-        assert!(rows.contains(&"spend so far: $1.00"), "{rows:?}");
+        assert!(rows.contains(&expected), "{rows:?}");
         assert!(rows.iter().all(|r| !r.contains("metered")), "{rows:?}");
     }
     c.quit().await;

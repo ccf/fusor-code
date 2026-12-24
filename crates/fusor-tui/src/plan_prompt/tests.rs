@@ -552,16 +552,16 @@ fn hooks(c: &mut TestChat) {
 #[tokio::test]
 async fn status_names_the_stop_and_the_answer() {
     let (_env, mut c) = with_prompt();
-    c.send("/status");
-    assert!(!c.screen().contains("ChatGPT plan: limit"));
+    assert!(!c.report("/status").contains("ChatGPT plan limit"));
     hooks(&mut c);
-    c.send("/status");
-    let unanswered = "ChatGPT plan: limit reached, not answered";
-    assert!(c.screen().contains(unanswered));
+    let unanswered = "ChatGPT plan limit reached, not answered";
+    assert!(c.report("/status").contains(unanswered));
     usage(&mut c);
     press(&mut c, Esc);
-    c.send("/status");
-    assert!(c.screen().contains("ChatGPT plan: limit reached, not now"));
+    assert!(
+        c.report("/status")
+            .contains("ChatGPT plan limit reached, not now")
+    );
 }
 
 #[tokio::test]
@@ -1011,8 +1011,7 @@ mod choice {
 
     const K: KeyCode = Char('k');
     const Y: KeyCode = Char('y');
-    const CHOSEN: &str =
-        "ChatGPT plan: limit reached; you chose your API key for the rest of this session";
+    const CHOSEN: &str = "limit reached. You chose your API key for the rest of this session";
     const PAID: &str =
         "OpenAI requests now use your API key for the rest of this session. They are metered.";
     const BACK: &str = "This session was moved to your OpenAI API key before; this launch uses your ChatGPT plan again.";
@@ -1642,22 +1641,22 @@ mod choice {
                 press(&mut c, Enter);
             }
             let access = |c: &TestChat| c.app.ctl.as_ref().unwrap().critic_switch.access();
-            let status = |c: &mut TestChat| {
-                c.send("/status");
-                c.committed().join("\n")
-            };
             if on_plan {
                 assert_eq!(access(&c), Some(Access::Plan));
-                let said = status(&mut c);
-                let row = format!("Critic: {model} · OpenAI ChatGPT plan · context");
+                let said = c.report("/status");
+                let row = format!(
+                    "Critic {model} high effort · context review OpenAI ChatGPT plan, set in this session"
+                );
                 assert!(said.contains(&row), "{said}");
             }
             c.app.on_plan_stops(stops(&[PlanLimit]));
             choose(&mut c);
             assert_eq!(access(&c), Some(Access::Metered));
             let provider = if on_plan { "OpenAI" } else { "Anthropic" };
-            let said = status(&mut c);
-            let row = format!("Critic: {model} · {provider} API key · context");
+            let said = c.report("/status");
+            let row = format!(
+                "Critic {model} high effort · context review {provider} API key, set in this session"
+            );
             assert!(said.contains(&row), "{said}");
             let choices: Vec<_> = e
                 .store
@@ -1699,6 +1698,24 @@ mod choice {
     }
 
     #[tokio::test]
+    async fn status_explains_why_the_stopped_critic_receives_no_code() {
+        let e = env();
+        let mut c = stopped_critic(&e).await;
+        let status = c.report("/status");
+        let (models, routes) = status.split_once("Where your code goes").unwrap();
+        assert!(models.contains(
+            "Critic GPT-6.3 Astra high effort · context review OpenAI ChatGPT plan, set in this session Stopped plan limit reached"
+        ), "{models}");
+        assert!(
+            routes.contains("Anthropic the lead claude-opus-5-5"),
+            "{routes}"
+        );
+        assert!(!routes.contains("the critic"), "{routes}");
+        assert!(!routes.contains("gpt-6.3-astra"), "{routes}");
+        c.quit().await;
+    }
+
+    #[tokio::test]
     async fn the_key_choice_says_that_a_stopped_critic_is_on_again() {
         let e = env();
         let mut c = stopped_critic(&e).await;
@@ -1713,10 +1730,11 @@ mod choice {
         );
         // Nothing is in progress, so the next request needs no mention.
         assert!(!said.contains("from your next request"), "{said}");
-        c.send("/status");
-        let said = c.committed().join("\n");
+        let said = c.report("/status");
         assert!(
-            said.contains("Critic: GPT-6.3 Astra · OpenAI API key · context"),
+            said.contains(
+                "Critic GPT-6.3 Astra high effort · context review OpenAI API key, set in this session"
+            ),
             "{said}"
         );
         c.quit().await;
@@ -2101,4 +2119,37 @@ mod choice {
             )
         );
     }
+}
+
+#[tokio::test]
+async fn the_plan_hint_lights_esc_after_the_typing_pause() {
+    use ratatui::style::Modifier;
+    use std::time::Instant;
+
+    let (_env, mut c) = with_prompt();
+    c.app.colour_enabled = true;
+    press(&mut c, Tab);
+    let palette = c.app.palette();
+    let esc = |a: &App, width| {
+        a.status_lines(width)[0]
+            .spans
+            .iter()
+            .find(|span| span.content == "Esc")
+            .unwrap()
+            .style
+    };
+    assert_eq!(c.app.status_rows(11)[0], "Esc not now");
+    assert!(c.app.status_rows(60)[0].starts_with("ChatGPT plan · choose a letter · Esc not now"));
+    for width in [11, 60] {
+        assert_eq!(esc(&c.app, width), palette.dim);
+    }
+    assert!(!c.app.settle(Instant::now()));
+    c.app.pause();
+    assert!(c.app.settle(Instant::now()));
+    for width in [11, 60] {
+        assert_eq!(esc(&c.app, width), palette.act.add_modifier(Modifier::BOLD));
+    }
+    assert!(!c.app.settle(Instant::now()));
+    press(&mut c, Esc);
+    c.quit().await;
 }

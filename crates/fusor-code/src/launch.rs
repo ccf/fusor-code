@@ -2009,6 +2009,10 @@ async fn assemble(
         models.sidekick_source = ModelSource::Unavailable;
     }
     let mut role_lines = role_lines(&models, Some(&critic), paths, &selection, &scanner);
+    // Carry the same labels into the chat, including a choice of no sidekick.
+    let setting = |origin| safe_line(&model_label(None, origin, paths).1, &scanner);
+    first_run.lead_source = Some(setting(&models.lead_source));
+    first_run.sidekick_source = Some(setting(&models.sidekick_source));
     if print {
         if !disclose_before_restart {
             show_roles(&role_lines, true);
@@ -2564,9 +2568,8 @@ impl Recorded {
     }
 }
 
-/// Carry forward the same costs as /cost while holding the lead lock, before
-/// starting a supervisor or writing anything to the conversation, so no resumed task can
-/// spend against the session ceiling before it is counted.
+/// Count the known log charges against the ceiling before a resumed task
+/// can spend. A checkpoint discrepancy affects only the displayed estimate.
 pub(crate) fn reopen(
     store: &SessionStore,
     id: &SessionId,
@@ -2594,7 +2597,7 @@ pub(crate) fn reopen(
             return Err(exit::USAGE);
         }
     }
-    let summary = stats::Summary::for_reopen(store, id, prices).map_err(|e| {
+    let (summary, partial) = stats::Summary::for_reopen(store, id, prices).map_err(|e| {
         eprintln!("fusor: cannot read the log of session {id}: {e}");
         exit::FAILED
     })?;
@@ -2615,6 +2618,9 @@ pub(crate) fn reopen(
         );
     }
     meter.charge(summary.known_usd);
+    if partial {
+        meter.mark_partial();
+    }
     if summary.has_plan() {
         meter.mark_plan();
     }
@@ -3654,7 +3660,7 @@ pub(crate) mod tests {
         assert!(io.starts().is_empty() && io.reads == 1);
     }
 
-    fn scout_claim() -> JournalEntry {
+    pub(crate) fn scout_claim() -> JournalEntry {
         use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId};
         let task = TaskId(1);
         JournalEntry::TaskClaimed {
@@ -5579,6 +5585,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
+        assert!(launch.meter.is_partial());
     }
 
     #[tokio::test]
@@ -5665,12 +5672,14 @@ pub(crate) mod tests {
             if access == Access::Plan {
                 assert!(opened.is_ok());
                 assert!(capped.has_plan());
+                assert!(!capped.is_partial());
                 assert_eq!(capped.spent(), Decimal::ONE);
             } else {
                 assert_eq!(opened.err(), Some(exit::REFUSED));
                 let meter = SpendMeter::new(None, None);
                 let _lead = reopen(&store, &id, &prices, &meter, None).unwrap();
                 assert_eq!(meter.spent(), Decimal::new(104, 2));
+                assert!(meter.is_partial());
             }
         }
     }

@@ -299,7 +299,7 @@ fn three_tasks_preserve_eight_streaming_rows_at_80_by_24() {
     }
     assert_eq!(screen[9], "›");
     assert!(screen[11].starts_with("Ready"));
-    assert!(screen[12].starts_with("Mode: "));
+    assert!(screen[12].starts_with("Default mode"));
     assert!(!has(&screen, "Task approvals"));
     assert!(screen[15].starts_with("○ t3"));
 }
@@ -393,11 +393,16 @@ async fn the_next_task_poll_shows_a_stopped_supervisor_without_changing_routing(
     let fake = Arc::new(FakeProvider::default());
     let (launch, sup) = delegating(&fx, fake.clone(), fake, None).await;
     let mut c = chat(launch);
-    assert!(c.app.status_line().contains("Delegation: On"));
+    assert!(c.app.status_line().ends_with("Sidekick Haiku 5.5"));
+    assert!(c.report("/status").contains("Delegation On"));
     sup.stop_for_tests("journal failed");
     c.poll_tasks();
     assert!(c.app.delegating);
-    assert!(c.app.status_line().contains("Delegation: Off"));
+    assert!(c.app.status_line().ends_with("Sidekick Haiku 5.5 · off"));
+    assert!(
+        c.report("/status")
+            .contains("Delegation Off the supervisor stopped")
+    );
     c.quit().await;
 }
 
@@ -1832,7 +1837,11 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     .await;
     let mut c = chat(l);
     c.draw().unwrap();
-    assert!(c.live_region().contains("Delegation: On"), "{}", c.screen());
+    assert!(
+        c.live_region().contains("Sidekick Haiku 5.5"),
+        "{}",
+        c.screen()
+    );
     c.send("where is the readme?");
     // The sidekick is held mid-request: its task runs.
     c.pump_until(|c| {
@@ -1840,7 +1849,7 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     })
     .await;
     let r = panel_row(&mut c, "t1").unwrap();
-    assert!(c.app.status_rows(80)[1].contains("Scouts: 1"));
+    assert!(c.app.status_rows(80)[1].contains("1 scout"));
     assert!(has(&c.committed(), "Scout · t1"));
     for part in ["find the readme", "Sidekick: Haiku 5.5", "$"] {
         assert!(r.contains(part), "{part} in {r}");
@@ -1857,7 +1866,7 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     })
     .await;
     // Ended, it stays until the next prompt, and goes then.
-    assert!(!c.app.status_line().contains("Scouts: 1"));
+    assert!(!c.app.status_line().contains("1 scout"));
     c.send("thanks");
     c.idle().await;
     assert!(panel_row(&mut c, "t1").is_none(), "{}", c.screen());
@@ -2064,7 +2073,7 @@ async fn a_task_stopped_on_the_plan_raises_the_row_through_the_poll() {
     let fx = fixture();
     let (mut c, _sup, lead) = stopped_sidekick(&fx, false).await;
     assert!(
-        !c.app.status_line().contains("Scouts: 1"),
+        !c.app.status_line().contains("1 scout"),
         "{}",
         c.app.status_line()
     );
@@ -2893,9 +2902,13 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "L1 held: "), "{all}");
     // The editor scrolls to its cursor's line, above the lower rule and two status rows.
     assert_eq!(a.status_rows(80).len(), 2, "{all}");
-    let n = s.iter().position(|row| row.starts_with("Mode: ")).unwrap() - 1;
+    let n = s
+        .iter()
+        .position(|row| row.starts_with("Default mode"))
+        .unwrap()
+        - 1;
     assert!(
-        s[n + 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        s[n + 1].ends_with("No sidekick") && s[n + 1].len() == 80,
         "{all}"
     );
     assert!(s[n + 2].starts_with("○ t"), "{all}");
@@ -2926,9 +2939,13 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "/quit"), "{all}");
     assert!(has(&s, "… 3 more"), "{all}");
     assert_eq!(s[n - 2], "› /", "{all}");
-    let n = s.iter().position(|row| row.starts_with("Mode: ")).unwrap() - 1;
+    let n = s
+        .iter()
+        .position(|row| row.starts_with("Default mode"))
+        .unwrap()
+        - 1;
     assert!(
-        s[n + 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        s[n + 1].ends_with("No sidekick") && s[n + 1].len() == 80,
         "{all}"
     );
     a.editor.set(&draft);
@@ -2948,9 +2965,13 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "nestednested"), "{all}");
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "▌ y yes"), "{all}");
-    let n = s.iter().position(|row| row.starts_with("Mode: ")).unwrap() - 1;
+    let n = s
+        .iter()
+        .position(|row| row.starts_with("Default mode"))
+        .unwrap()
+        - 1;
     assert!(
-        s[n + 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        s[n + 1].ends_with("No sidekick") && s[n + 1].len() == 80,
         "{all}"
     );
 }

@@ -24,9 +24,23 @@ pub fn line_width(line: &Line<'_>) -> usize {
 /// Break a pre-sanitized line at word boundaries, preserving whole
 /// graphemes, their styles and even an empty row.
 pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+    wrap_styled(line, width, None)
+}
+
+/// Keep a report's continuation lines under its value.
+pub fn wrap_indented(line: &Line<'_>, width: u16, lead: usize) -> Vec<Line<'static>> {
+    wrap_styled(line, width, Some(lead))
+}
+
+fn wrap_styled(line: &Line<'_>, width: u16, indent: Option<usize>) -> Vec<Line<'static>> {
+    let lead = indent.unwrap_or_default();
     let glyphs: Vec<_> = line.styled_graphemes(Style::new()).collect();
-    let ranges = break_rows(&glyphs, usize::from(width), 0, |g| {
-        (g.symbol == " ", usize::from(g.symbol.cell_width()))
+    let ranges = break_rows(&glyphs, usize::from(width), lead, |g| {
+        (
+            g.symbol == " ",
+            usize::from(g.symbol.cell_width()),
+            indent.is_some() && g.symbol == "$",
+        )
     });
     if ranges.is_empty() {
         return vec![Line::default()];
@@ -35,6 +49,9 @@ pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
         .into_iter()
         .map(|range| {
             let mut row = Line::default();
+            if range.start != 0 && lead > 0 {
+                row.push_span(" ".repeat(hang(lead, usize::from(width))));
+            }
             for run in glyphs[range].chunk_by(|a, b| a.style == b.style) {
                 let text: String = run.iter().map(|g| g.symbol).collect();
                 row.push_span(Span::styled(text, run[0].style));
@@ -89,16 +106,18 @@ pub fn hang(lead: usize, width: usize) -> usize {
 /// breaks. Rows after the first have [`hang`] fewer columns. The first row never ends
 /// inside its `lead`, which would leave a mark alone on it.
 pub fn rows(text: &[char], width: usize, lead: usize) -> Vec<Range<usize>> {
-    break_rows(text, width, lead, |c| (*c == ' ', c.width().unwrap_or(0)))
+    break_rows(text, width, lead, |c| {
+        (*c == ' ', c.width().unwrap_or(0), false)
+    })
 }
 
-/// The same break points for plain text and for the card's styled
-/// graphemes. Each item supplies whether it is a space and its width.
+/// Each item supplies whether it is a space, its width and whether to
+/// prefer breaking here to splitting a long word.
 fn break_rows<T>(
     text: &[T],
     width: usize,
     lead: usize,
-    measure: impl Fn(&T) -> (bool, usize),
+    measure: impl Fn(&T) -> (bool, usize, bool),
 ) -> Vec<Range<usize>> {
     let width = width.max(1);
     let mut out = Vec::new();
@@ -118,12 +137,17 @@ fn break_rows<T>(
         let mut cut = None;
         let mut previous = None;
         for (i, c) in text.iter().enumerate().skip(start) {
-            let (space, w) = measure(c);
+            let (space, w, fallback) = measure(c);
             if used > least
                 && !space
                 && previous.is_some_and(|(gap, cols)| gap || (w == 2 && cols == 2))
             {
                 next = Some(i);
+            }
+            // On the narrowest reports the amount alone might fit but its
+            // opening parenthesis might not. Prefer a normal word break.
+            if fallback && used > least {
+                cut.get_or_insert(i);
             }
             // Spaces may run past the edge: none is drawn where the row breaks.
             if used + w > room && i > start {

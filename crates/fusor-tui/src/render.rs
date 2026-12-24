@@ -7,7 +7,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::App;
 use crate::card::Layout;
@@ -33,10 +33,10 @@ fn approval_hint(app: &App, width: u16) -> Option<Line<'static>> {
         sep.clone(),
         key("Esc to deny"),
     ]);
-    if hint.width() > usize::from(width) {
+    if words::line_width(&hint) > usize::from(width) {
         hint = Line::from(vec![key("y allow"), sep, key("Esc deny")]);
     }
-    (hint.width() <= usize::from(width)).then_some(hint)
+    (words::line_width(&hint) <= usize::from(width)).then_some(hint)
 }
 
 fn input_border(app: &App, area: Rect) -> u16 {
@@ -62,7 +62,7 @@ fn render_status(
     if rows.len() > limit {
         rows.truncate(limit);
         let last = &mut rows[limit - 1];
-        if last.width() < usize::from(area.width)
+        if words::line_width(last) < usize::from(area.width)
             && !last.spans.last().is_some_and(|s| s.content.ends_with('…'))
         {
             last.push_span("…");
@@ -91,7 +91,7 @@ fn render_status(
         rows.extend(tasks);
         if let Some(notice) = &app.update_notice
             && rows.len() + reserved + controls + chat + 1 < height
-            && notice.width() + 2 <= usize::from(area.width)
+            && words::width(notice) + 2 <= usize::from(area.width)
         {
             rows.push(Line::styled(format!("  {notice}"), c.muted()));
         }
@@ -574,6 +574,37 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         }
         let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
+            if row.kind == Kind::Report {
+                let prefix = &line.spans[0];
+                let column = words::width(&prefix.content);
+                // Give up indentation before splitting a dollar figure, even
+                // for a price with many decimal places on a narrow screen.
+                let amount = row
+                    .text
+                    .split_whitespace()
+                    .filter(|word| word.contains('$'))
+                    .map(words::width)
+                    .max()
+                    .unwrap_or(0);
+                let room = usize::from(width).saturating_sub(amount);
+                if column <= usize::from(width) / 2 && column <= room {
+                    out.extend(words::wrap_indented(line, width, column));
+                } else {
+                    // Stack the label and value when the label would occupy
+                    // most of the window. Never clip a route, reason or price.
+                    let indent = words::hang(2, usize::from(width)).min(room);
+                    let pad = " ".repeat(indent);
+                    let label = prefix.content.trim();
+                    if !label.is_empty() {
+                        let label = Line::styled(format!("{pad}{label}"), prefix.style);
+                        out.extend(words::wrap_indented(&label, width, indent));
+                    }
+                    let mut value = line.clone();
+                    value.spans[0] = Span::raw(pad);
+                    out.extend(words::wrap_indented(&value, width, indent));
+                }
+                continue;
+            }
             if row.kind == Kind::Prompt {
                 if words::line_width(line) <= usize::from(width) {
                     out.push(line.clone());
@@ -688,6 +719,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
     use std::sync::Arc;
+    use unicode_width::UnicodeWidthStr;
 
     const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
 
@@ -1032,7 +1064,7 @@ mod tests {
             assert!(
                 screen[screen.len() - 2..]
                     .iter()
-                    .any(|r| r.starts_with("Ready · "))
+                    .any(|r| r.starts_with("Ready  "))
             );
             let cursor = term.backend().cursor_position();
             assert_eq!(screen[usize::from(cursor.y)], "  three");
@@ -1060,7 +1092,7 @@ mod tests {
         a.editor.set("/sta");
         let screen = rows(draw(&a, 2).backend().buffer());
         assert_eq!(screen[0], "/stats · /status");
-        assert!(screen[1].starts_with("Ready · "));
+        assert!(screen[1].starts_with("Ready  "));
 
         a.editor.set("draft");
         a.on_landings(vec![LandingInfo {
@@ -1170,7 +1202,10 @@ mod tests {
             let mut term = ratatui::Terminal::new(TestBackend::new(width, 17)).unwrap();
             term.draw(|f| render(&a, f)).unwrap();
             let screen = rows(term.backend().buffer());
-            let mode = screen.iter().position(|l| l.starts_with("Mode: ")).unwrap();
+            let mode = screen
+                .iter()
+                .position(|l| l.starts_with("Default mode"))
+                .unwrap();
             let hint = if width >= 41 {
                 "Task approvals · y to allow · Esc to deny"
             } else {

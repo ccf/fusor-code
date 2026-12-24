@@ -221,6 +221,9 @@ impl Runner<'_> {
                 None => None,
             };
             let (cost, _) = charge_attempt(access, price, usage.as_ref(), &mut spend, self.meter);
+            if access == Access::Metered && usage.is_none() {
+                self.meter.mark_partial();
+            }
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mut wait = None;
             let mut report = match (self.stopped(), sent) {

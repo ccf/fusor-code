@@ -121,7 +121,7 @@ fn a_key_sessions_spend_text_is_unchanged() {
 }
 
 #[test]
-fn status_line_shows_mode_spend_and_sandbox_off() {
+fn status_rows_keep_mode_and_spend_and_leave_unavailable_features_to_status() {
     let meter = Arc::new(SpendMeter::new(None, None));
     meter.charge("0.5".parse().unwrap());
     let mut status = Status {
@@ -140,30 +140,38 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
     let line = a.status_line();
     for part in [
         "claude-opus-5-5",
-        "Effort: Medium",
-        "Context: 25%",
-        "Cost: $0.50",
-        "Mode: Accept edits",
-        "Delegation: On",
-        "Sandbox: Off",
+        "medium effort",
+        "25% context",
+        "$0.50",
+        "Accept edits mode",
+        "Sidekick on",
     ] {
         assert!(line.contains(part), "{part}: {line}");
     }
-    assert!(line.contains("Auto reviewer: Off"), "{line}");
+    assert!(
+        !line.contains("Auto reviewer") && !line.contains("Sandbox"),
+        "{line}"
+    );
     // `auto` has no reviewer in this build (Ruling T1).
     status.mode = PermissionMode::Auto;
     status.delegating = false;
     let (a, _rx) = app(status);
     let line = a.status_line();
-    assert!(line.contains("Auto reviewer: Off"), "{line}");
-    assert!(line.contains("Delegation: Off"), "{line}");
+    assert!(
+        !line.contains("Auto reviewer") && !line.contains("Sandbox"),
+        "{line}"
+    );
+    assert!(
+        line.contains("No sidekick") && line.contains("Auto mode"),
+        "{line}"
+    );
     // At 80 columns all the facts fit on two rows.
     let rows = a.status_rows(80);
     assert!(
         rows.len() > 1 && rows.iter().all(|r| r.chars().count() <= 80),
         "{rows:?}"
     );
-    assert!(rows.concat().contains("Sandbox: Off"));
+    assert!(rows[0].ends_with("25% context · $0.50") && rows[1].ends_with("No sidekick"));
 }
 
 #[tokio::test]
@@ -175,7 +183,8 @@ async fn the_status_line_shows_the_models_name_and_status_keeps_the_reference() 
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        screen.contains(&format!("Lead           {OPUS}  medium effort"))
+            && screen.contains(&format!("Anthropic      the lead  {FIRST}")),
         "{screen}"
     );
     c.quit().await;
@@ -236,9 +245,10 @@ async fn model_switch_applies_to_the_next_request() {
         ),
         "{screen}"
     );
+    let live = c.live_region();
     assert!(
-        c.live_region()
-            .contains(&format!("{OPUS} ({SONNET} next request)"))
+        live.contains(OPUS) && live.contains(&format!("Next lead {SONNET} next request")),
+        "{live}"
     );
     // Nothing was sent for the command.
     assert_eq!(fake.requests().len(), 1);
@@ -270,18 +280,21 @@ async fn the_status_line_shows_a_waiting_change_until_its_request() {
     c.send(&format!("/model {OTHER}"));
     let line = c.app.status_line();
     assert!(
-        line.contains(&format!("{OPUS} ({SONNET} next request)")),
+        line.contains(OPUS) && line.contains(&format!("Next lead {SONNET} next request")),
         "{line}"
     );
     assert_eq!(c.app.status.window, Some(1_000_000));
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        screen.contains(&format!("Lead           {OPUS}  medium effort"))
+            && screen.contains(&format!("Anthropic      the lead  {FIRST}")),
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("next: anthropic:{OTHER}, from the next request")),
+        screen.contains(&format!(
+            "Next lead      anthropic:{OTHER}  from the next request"
+        )),
         "{screen}"
     );
     c.send("hello");
@@ -325,13 +338,19 @@ async fn the_status_line_says_next_turn_for_a_waiting_change_of_destination() {
             c.draw().unwrap();
         }
         let line = c.app.status_line();
-        assert!(line.contains(&format!("{OPUS} ({name} {when})")), "{line}");
+        assert!(
+            line.contains(OPUS) && line.contains(&format!("Next lead {name} {when}")),
+            "{line}"
+        );
         assert!(has(
             &c.committed(),
             &format!("model: {id} from the {when}.")
         ));
         c.send("/status");
-        assert!(has(&c.committed(), &format!("next: {id}, from the {when}")));
+        assert!(has(
+            &c.committed(),
+            &format!("Next lead      {id}  from the {when}")
+        ));
     }
     assert!(fake.requests().is_empty());
     c.quit().await;
@@ -350,7 +369,11 @@ fn waiting_for_luna(e: &Env) -> Chat<TestBackend> {
     assert!(c.app.warning.is_some());
     c.app.pause();
     key(&mut c.app, KeyCode::Enter);
-    assert!(c.app.status_line().contains("GPT-6 Luna next turn"));
+    assert!(
+        c.app
+            .status_line()
+            .contains("Next lead GPT-6 Luna next turn")
+    );
     c
 }
 
@@ -360,19 +383,19 @@ async fn status_says_where_code_goes_now_and_from_the_next_turn() {
     let mut c = waiting_for_luna(&e);
     c.send("/status");
     let before = c.committed();
-    assert!(has(&before, "next: openai:gpt-6-luna, from the next turn"));
     assert!(has(
         &before,
-        "code goes to: anthropic (lead claude-opus-5-5)"
+        "Next lead      openai:gpt-6-luna  from the next turn · medium effort"
     ));
-    assert!(has(&before, "code will go to: openai (lead gpt-6-luna)"));
+    assert!(has(&before, "Anthropic      the lead  claude-opus-5-5"));
+    assert!(has(
+        &before,
+        "OpenAI         the lead from the next turn  gpt-6-luna"
+    ));
     c.send("next");
     c.idle().await;
     c.send("/status");
-    assert!(has(
-        &c.committed(),
-        "code goes to: openai (lead gpt-6-luna)"
-    ));
+    assert!(has(&c.committed(), "OpenAI         the lead  gpt-6-luna"));
     c.quit().await;
 
     let mut c = chat(launch_with_other(&e, Arc::default()));
@@ -380,9 +403,9 @@ async fn status_says_where_code_goes_now_and_from_the_next_turn() {
     c.send("/status");
     assert!(has(
         &c.committed(),
-        "next: anthropic:claude-sonnet-5-5, from the next request"
+        "Next lead      anthropic:claude-sonnet-5-5  from the next request"
     ));
-    assert!(!has(&c.committed(), "code will go to:"));
+    assert!(!has(&c.committed(), "the lead from the next turn"));
     c.quit().await;
 }
 
@@ -466,7 +489,7 @@ async fn choose_original_with_queued_event(replace: bool) {
     // The event says the session is on OTHER, and the request to go back still waits.
     let live = c.live_region();
     assert!(
-        live.contains(&format!("{SONNET} ({OPUS} next request)")),
+        live.contains(SONNET) && live.contains(&format!("Next lead {OPUS} next request")),
         "{live}"
     );
     c.send("/status");
@@ -476,11 +499,14 @@ async fn choose_original_with_queued_event(replace: bool) {
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("model: anthropic:{OTHER} · effort")),
+        screen.contains(&format!("Lead           {SONNET}  medium effort"))
+            && screen.contains(&format!("Anthropic      the lead  {OTHER}")),
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("next: anthropic:{FIRST}, from the next request")),
+        screen.contains(&format!(
+            "Next lead      anthropic:{FIRST}  from the next request"
+        )),
         "{screen}"
     );
     c.send("second");
@@ -553,7 +579,7 @@ async fn a_choice_made_before_an_undo_is_shown_waits_on_the_status_line() {
     c.on_live(switched(OTHER, FIRST, true));
     let line = c.app.status_line();
     assert!(
-        line.contains(&format!("{OPUS} ({SONNET} next request)")),
+        line.contains(OPUS) && line.contains(&format!("Next lead {SONNET} next request")),
         "{line}"
     );
     assert!(taken(&c));
@@ -586,7 +612,7 @@ async fn choices_made_before_a_change_is_shown_end_on_the_last_one() {
     c.idle().await;
     let line = c.app.status_line();
     assert!(
-        line.contains(&format!("{SONNET} ({OPUS} next request)")),
+        line.contains(SONNET) && line.contains(&format!("Next lead {OPUS} next request")),
         "{line}"
     );
     c.send("second");
@@ -626,7 +652,8 @@ async fn a_drop_read_after_its_replacement_was_taken_does_not_hide_the_change() 
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{OTHER} · effort")),
+        screen.contains(&format!("Lead           {SONNET}  medium effort"))
+            && screen.contains(&format!("Anthropic      the lead  {OTHER}")),
         "{screen}"
     );
     c.quit().await;
@@ -652,7 +679,7 @@ async fn an_older_drop_does_not_clear_a_new_request_for_the_same_model() {
     assert!(
         c.app
             .status_line()
-            .contains(&format!("({SONNET} next request)"))
+            .contains(&format!("Next lead {SONNET} next request"))
     );
     c.send("first");
     c.idle().await;
@@ -819,11 +846,11 @@ async fn the_status_line_goes_back_when_a_change_is_dropped() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains("model: anthropic:claude-opus-5-5"),
+        screen.contains("Anthropic      the lead  claude-opus-5-5"),
         "{screen}"
     );
-    assert!(screen.contains("of 1000000 tokens"), "{screen}");
-    assert!(!screen.contains("next: "), "{screen}");
+    assert!(screen.contains("of 1,000,000 tokens"), "{screen}");
+    assert!(!screen.contains("Next lead "), "{screen}");
     c.quit().await;
 }
 
@@ -882,10 +909,10 @@ async fn the_status_line_goes_back_when_a_change_is_undone() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains("model: anthropic:claude-opus-5-5"),
+        screen.contains("Anthropic      the lead  claude-opus-5-5"),
         "{screen}"
     );
-    assert!(screen.contains("of 1000000 tokens"), "{screen}");
+    assert!(screen.contains("of 1,000,000 tokens"), "{screen}");
     c.quit().await;
 }
 
@@ -930,7 +957,7 @@ async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
     // The session is on OTHER, whatever was chosen since. The newer choice still waits.
     let live = c.live_region();
     assert!(
-        live.contains(&format!("{SONNET} ({HAIKU} next request)")),
+        live.contains(SONNET) && live.contains(&format!("Next lead {HAIKU} next request")),
         "{live}"
     );
     let screen = c.screen();
@@ -941,11 +968,14 @@ async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{OTHER} · effort")),
+        screen.contains(&format!("Lead           {SONNET}  medium effort"))
+            && screen.contains(&format!("Anthropic      the lead  {OTHER}")),
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("next: anthropic:{NEWER}, from the next request")),
+        screen.contains(&format!(
+            "Next lead      anthropic:{NEWER}  from the next request"
+        )),
         "{screen}"
     );
     c.quit().await;
@@ -1070,7 +1100,8 @@ async fn unpriced_model_is_refused() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        screen.contains(&format!("Lead           {OPUS}  medium effort"))
+            && screen.contains(&format!("Anthropic      the lead  {FIRST}")),
         "{screen}"
     );
     c.send("hi");
@@ -1088,7 +1119,7 @@ async fn permissions_command_switches_the_leads_mode() {
     let mut c = chat(l);
     c.send("/permissions plan");
     assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
-    assert!(c.live_region().contains("Mode: Plan"), "{}", c.screen());
+    assert!(c.live_region().contains("Plan mode"), "{}", c.screen());
     // The modes that skip asking come only from the command line (Ruling T11).
     c.send("/permissions bypassPermissions");
     assert!(
@@ -1251,7 +1282,7 @@ async fn shift_tab_cycles_default_accept_edits_plan() {
     // A journal with only mode changes has no supervisor or landings.
     assert_eq!(crate::landings::journal_lines(&e.store, &c.id), None);
     assert!(
-        c.live_region().contains("Mode: Accept edits"),
+        c.live_region().contains("Accept edits mode"),
         "{}",
         c.screen()
     );
@@ -1448,7 +1479,7 @@ async fn key_help_and_completion_are_unchanged() {
     let mut expected = vec!["  commands:".to_owned()];
     expected.extend(old.map(|(name, what)| format!("    {name:<13} {what}")));
     expected.push(
-        "  keys: Enter sends · Ctrl+J new line · Esc interrupts · Shift+Tab switches the mode · \
+        "  keys: Enter sends · Ctrl+J new line · Esc interrupts · Ctrl+C interrupts · Shift+Tab switches the mode · \
          Ctrl+O shows tool output"
             .into(),
     );
@@ -1507,7 +1538,10 @@ async fn status_shows_the_profile_and_level() {
     let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
     c.send("/status");
     let screen = c.screen();
-    assert!(screen.contains("profile: generic@2/standard"), "{screen}");
+    assert!(
+        screen.contains("Profile        generic@2/standard"),
+        "{screen}"
+    );
     c.quit().await;
 }
 
@@ -1527,7 +1561,11 @@ async fn status_names_the_critic_even_without_delegation() {
         }
         let mut c = chat(l);
         c.send("/status");
-        assert!(c.committed().iter().any(|l| l.trim() == "Critic: Off"));
+        assert!(
+            c.committed()
+                .iter()
+                .any(|l| l.trim() == format!("Critic         None  {source}"))
+        );
         assert!(fake.requests().is_empty());
         c.quit().await;
     }
@@ -1543,21 +1581,21 @@ async fn status_gives_the_critic_route_source_payer_and_depth() {
             "gpt-6.3-astra",
             Access::Metered,
             Depth::default(),
-            "Critic: GPT-6.3 Astra · OpenAI API key · context",
+            "Critic         GPT-6.3 Astra  high effort · context review\n                 OpenAI API key, set in .fusor/settings.json",
         ),
         (
             ProviderId::OpenAi,
             "gpt-6.3-astra",
             Access::Plan,
             Depth::Diff,
-            "Critic: GPT-6.3 Astra · OpenAI ChatGPT plan · diff",
+            "Critic         GPT-6.3 Astra  high effort · diff review\n                 OpenAI ChatGPT plan, set in .fusor/settings.json",
         ),
         (
             ProviderId::OpenRouter,
             "openai/gpt-6-luna",
             Access::Metered,
             Depth::Context,
-            "Critic: GPT-6 Luna · OpenAI through OpenRouter API key · context",
+            "Critic         GPT-6 Luna  high effort · context review\n                 OpenAI through OpenRouter API key, set in .fusor/settings.json",
         ),
     ] {
         let e = env();
@@ -1577,18 +1615,16 @@ async fn status_gives_the_critic_route_source_payer_and_depth() {
             access,
             depth,
         });
-        l.text.destinations = |_, _, _, critic| {
-            let critic = critic.unwrap();
-            format!("{} from {}", critic.model, critic.source)
-        };
         let mut c = crate::tests::chat_sized(l, 110, 30);
         c.send("/status");
         let rows = c.committed();
-        assert!(has(&rows, expected), "{rows:?}");
-        assert!(has(
-            &rows,
-            &format!("code goes to: {provider}:{model} from .fusor/settings.json")
-        ));
+        assert!(rows.join("\n").contains(expected), "{rows:?}");
+        let route = if provider == ProviderId::OpenAi {
+            "OpenAI"
+        } else {
+            "OpenRouter"
+        };
+        assert!(has(&rows, &format!("{route:<15}the critic  {model}")));
         assert!(fake.requests().is_empty());
         c.quit().await;
     }
@@ -1609,7 +1645,7 @@ async fn status_says_why_delegation_is_off() {
         c.send("/status");
         let screen = c.screen();
         assert!(
-            screen.contains(&format!("delegation: off ({reason})")),
+            screen.contains(&format!("Delegation     Off  {reason}")),
             "{screen}"
         );
         c.quit().await;
@@ -1627,15 +1663,18 @@ async fn status_shows_the_profile_of_the_lead_in_use() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        screen.contains(&format!("Lead           {OPUS}  medium effort"))
+            && screen.contains(&format!("Anthropic      the lead  {FIRST}")),
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("next: anthropic:{OTHER}, from the next request")),
+        screen.contains(&format!(
+            "Next lead      anthropic:{OTHER}  from the next request"
+        )),
         "{screen}"
     );
     // The one that waits does not lead yet.
-    let profile = |lead| format!("profile: {lead}@2/max");
+    let profile = |lead| format!("Profile        {lead}@2/max");
     assert!(screen.contains(&profile(FIRST)), "{screen}");
     assert!(!screen.contains(&profile(OTHER)), "{screen}");
     c.send("hi");
@@ -1648,6 +1687,8 @@ async fn status_shows_the_profile_of_the_lead_in_use() {
 
 #[tokio::test]
 async fn the_spend_text_says_metered_once_a_plan_turn_was_seen() {
+    use crate::tests::test_cost;
+    use rust_decimal::Decimal;
     let e = env();
     let l = launch(&e, Arc::new(FakeProvider::default()), None);
     let meter = l.deps.meter.clone();
@@ -1655,36 +1696,41 @@ async fn the_spend_text_says_metered_once_a_plan_turn_was_seen() {
     meter.mark_plan();
     for amount in ["0.00", "0.42"] {
         meter.charge(amount.parse().unwrap());
+        c.app.ctl.as_mut().unwrap().text.cost = match amount {
+            "0.00" => |_, _, _| Ok(test_cost(Decimal::ZERO, true)),
+            _ => |_, _, _| Ok(test_cost(Decimal::new(42, 2), true)),
+        };
         let spend = format!("${amount} metered");
         assert_eq!(c.app.status.spend(), spend);
         assert!(c.app.status_line().contains(&spend));
-        let expected = format!("spend so far: {spend}");
         c.app.transcript.take_pending();
         super::run(&mut c.app, "/cost");
+        c.app.finish_costs().await;
         let rows = texts(&c.app.transcript.take_pending());
         assert_eq!(
             rows.iter().find(|r| !r.is_empty()).unwrap().trim(),
-            expected
+            format!("{spend} so far in this session")
         );
         super::run(&mut c.app, "/status");
         assert!(
             texts(&c.app.transcript.take_pending())
                 .iter()
-                .any(|r| r.trim() == expected)
+                .any(|r| r == &format!("  Cost           {spend}"))
         );
     }
     c.quit().await;
 }
 
 #[tokio::test]
-async fn cost_shows_the_profile_and_level() {
+async fn the_profile_and_level_move_from_cost_to_the_bug_report() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
     l.solo = Arc::new(|_| "opus-haiku@2/max".into());
     let mut c = chat(l);
-    c.send("/cost");
-    let screen = c.screen();
-    assert!(screen.contains("profile: opus-haiku@2/max"), "{screen}");
+    let cost = c.cost_report().await;
+    assert!(!cost.contains("opus-haiku@2/max"), "{cost}");
+    let status = c.report("/status");
+    assert!(status.ends_with("Profile opus-haiku@2/max"), "{status}");
     c.quit().await;
 }
 
@@ -1698,22 +1744,24 @@ async fn status_and_cost_say_where_code_goes_and_what_it_cost() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains("code goes to: anthropic (lead claude-opus-5-5)"),
+        screen.contains("Anthropic      the lead  claude-opus-5-5"),
         "{screen}"
     );
     assert!(
-        screen.contains("sandbox: off (not in this build)"),
+        screen.contains("Sandbox        Off  not in this build"),
         "{screen}"
     );
     c.send("/cost");
+    c.app.finish_costs().await;
+    c.draw().unwrap();
     let screen = c.screen();
     assert!(
-        screen.contains("lead anthropic:claude-opus-5-5"),
+        screen.contains("Lead       Opus 5.5       $0.01"),
         "{screen}"
     );
     // An interrupted answer's request is not counted, and the chat says so.
     assert!(
-        screen.contains("an answer you interrupt is not counted"),
+        screen.contains("An answer that you interrupt is not counted"),
         "{screen}"
     );
     c.send("/stats");
@@ -1794,10 +1842,10 @@ async fn status_says_how_the_folder_is_trusted() {
         let lines: Vec<_> = screen.lines().collect();
         let mode = lines
             .iter()
-            .position(|s| s.contains("mode: default"))
+            .position(|s| s.contains("Mode           Default"))
             .unwrap();
         assert!(
-            lines[mode + 1].contains(&format!("trust: {trust}")),
+            lines[mode + 1].contains(&format!("Trust          {trust}")),
             "{screen}"
         );
         c.quit().await;
@@ -1814,12 +1862,202 @@ async fn status_says_the_folders_files_are_not_loaded() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains("trust: none (this folder's files are not loaded)"),
+        screen.contains("Trust          none (this folder's files are not loaded)"),
         "{screen}"
     );
     assert!(
-        screen.contains("delegation: off (this folder's files are not loaded)"),
+        screen.contains("Delegation     Off  this folder's files are not loaded"),
         "{screen}"
     );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn status_sources_follow_applied_changes_and_automatic_undo() {
+    let e = env();
+    let mut launch = launch_with_other(&e, Arc::new(FakeProvider::default()));
+    launch.first_run.lead_source = Some("--model".into());
+    let mut c = chat(launch);
+    fn source(c: &Chat<TestBackend>) -> Option<&str> {
+        c.app.ctl.as_ref().unwrap().lead_source()
+    }
+    c.send(&format!("/model {OTHER}"));
+    assert_eq!(source(&c), Some("--model"));
+    assert!(
+        c.report("/status")
+            .contains("Anthropic API key, set by --model")
+    );
+    c.send(&format!("/model {FIRST}"));
+    assert_eq!(source(&c), Some("--model"));
+    c.on_live(switched(FIRST, OTHER, false));
+    assert_eq!(source(&c), Some("session"));
+    // An interrupted trial can be replaced before either model answers.
+    let third = "claude-haiku-5-5";
+    c.on_live(switched(OTHER, third, false));
+    c.on_live(switched(third, FIRST, true));
+    assert_eq!(source(&c), Some("--model"));
+    // An explicit choice to switch back is itself a new setting.
+    c.on_live(switched(FIRST, OTHER, false));
+    c.on_live(switched(OTHER, FIRST, false));
+    assert_eq!(source(&c), Some("session"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn status_groups_align_and_survive_a_short_window() {
+    for width in [60, 100] {
+        let e = env();
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.first_run.trust = "this session".into();
+        l.first_run.lead_source = Some("~/.fusor/settings.json".into());
+        l.first_run.sidekick_source = Some("--no-delegate".into());
+        l.delegation_off = Some("--no-delegate".into());
+        let mut c = crate::tests::chat_sized(l, width, 14);
+        c.send("/status");
+        let screen = c.committed();
+        let start = screen
+            .iter()
+            .position(|s| s == "  Models")
+            .unwrap_or_else(|| panic!("{screen:#?}"));
+        let id = format!("  Session        {}", c.id);
+        let mut expected = vec![
+            "  Models",
+            "  Lead           Opus 5.5  medium effort",
+            "                 Anthropic API key, set in ~/.fusor/settings.json",
+            "  Sidekick       None  --no-delegate",
+            "  Critic         None  built-in default",
+            "",
+            "  This session",
+            "  Context        0%  of 1,000,000 tokens",
+            "  Cost           $0.00",
+            "  Mode           Default",
+            "  Trust          this session",
+            "  Skills         0 skills and 0 commands on  /extensions",
+            "  Sandbox        Off  not in this build",
+            "  Auto reviewer  Off  not in this build",
+            "",
+            "  Where your code goes",
+            "  Anthropic      the lead  claude-opus-5-5",
+            "",
+            "  For a bug report",
+            &id,
+            "  Profile        generic@2/standard",
+        ];
+        if width == 60 {
+            expected[2] = "                 Anthropic API key, set in";
+            expected.insert(3, "                 ~/.fusor/settings.json");
+        }
+        assert_eq!(&screen[start..start + expected.len()], expected, "{width}");
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn status_wraps_notes_under_values_and_keeps_reasons_even_on_tiny_screens() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.deps.policy.mode = PermissionMode::Auto;
+    l.delegation_off = Some("this project's settings file is not a regular file".into());
+    let mut c = chat(l);
+    c.app.panel.scouts = 1234;
+    c.app.status.window = None;
+    c.app.transcript.take_pending();
+    super::run(&mut c.app, "/status");
+    let pending = c.app.transcript.take_pending();
+    let report = |width| {
+        crate::render::row_lines(&pending, width, &c.app)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let wide = report(100);
+    assert!(
+        has(
+            &wide,
+            "  Auto reviewer  Off  not in this build. Requests come to you"
+        ),
+        "{wide:?}"
+    );
+    assert!(has(&wide, "  Scouts         1,234 active"));
+    assert!(has(&wide, "  Context        Window unknown"));
+    let narrow = report(60);
+    assert!(has(&narrow, "                 regular file"), "{narrow:?}");
+    let contents = |lines: &[String]| {
+        lines
+            .iter()
+            .flat_map(|l| l.split_whitespace())
+            .collect::<String>()
+    };
+    for width in 1..=60 {
+        let lines = report(width);
+        assert_eq!(contents(&lines), contents(&wide), "{width}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| crate::words::width(line) <= usize::from(width)),
+            "{width} {lines:?}"
+        );
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn status_uses_the_terminal_palette_for_headings_labels_values_and_notes() {
+    use crate::palette::Background;
+    use ratatui::style::Modifier;
+
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    for (colour, rgb, background) in [
+        (true, true, Background::Dark),
+        (true, true, Background::Light),
+        (true, false, Background::Unknown),
+        (false, false, Background::Unknown),
+    ] {
+        let app = &mut c.app;
+        app.colour_enabled = colour;
+        app.true_colour = rgb;
+        app.background = background;
+        let palette = app.palette();
+        app.transcript.take_pending();
+        super::run(app, "/status");
+        let rows = app.transcript.take_pending();
+        let lines = crate::render::row_lines(&rows, 60, app);
+        for (name, col, style) in [
+            ("Models", 2, palette.plain.add_modifier(Modifier::BOLD)),
+            ("Lead", 2, palette.dim),
+            ("Opus 5.5", 17, palette.plain),
+            ("medium effort", 27, palette.dim),
+            ("Anthropic API key", 17, palette.dim),
+            ("Context", 2, palette.dim),
+            ("0%", 17, palette.plain),
+            ("of 1,000,000 tokens", 21, palette.dim),
+            ("generic@2/standard", 17, palette.dim),
+        ] {
+            let line = lines.iter().find(|l| l.to_string().contains(name)).unwrap();
+            assert_eq!(line.to_string().find(name), Some(col));
+            for g in line
+                .styled_graphemes(ratatui::style::Style::new())
+                .skip(col)
+                .take(name.len())
+            {
+                assert_eq!(g.style, style, "{name} in {line:?}");
+            }
+        }
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn status_groups_large_figures_without_changing_model_ids_or_sources() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.first_run.lead_source = Some("team2026/settings.json".into());
+    l.deps.meter.charge("12345.67".parse().unwrap());
+    l.deps.meter.mark_plan();
+    let mut c = chat(l);
+    let status = c.report("/status");
+    assert!(status.contains("set in team2026/settings.json"), "{status}");
+    assert!(status.contains("Cost $12,345.67 metered"), "{status}");
     c.quit().await;
 }

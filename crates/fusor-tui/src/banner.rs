@@ -660,7 +660,12 @@ mod tests {
             ]
         );
         let e = env();
-        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.stand_in = Some(fusor_protocol::ModelRef {
+            provider: fusor_protocol::ProviderId::Anthropic,
+            model: "claude-haiku-5-5".into(),
+        });
+        let mut c = chat(l);
         c.app.status.delegating = true;
         assert_eq!(rows[25..27], c.app.status_rows(WIDTH));
         c.quit().await;
