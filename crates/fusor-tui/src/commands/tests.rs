@@ -1748,6 +1748,7 @@ fn overwriting_a_file_too_large_to_preview_says_so() {
     const SAYS: &str = "existing file too large to preview; it will be replaced";
     // The prompt.
     let req = fusor_agent::ApprovalRequest {
+        details: Default::default(),
         tool: "Write".into(),
         input: input.clone(),
         reason: "writes a file".into(),
@@ -1755,11 +1756,8 @@ fn overwriting_a_file_too_large_to_preview_says_so() {
         asker: fusor_agent::Asker::Lead,
         class: fusor_protocol::AskClass::Person,
     };
-    let rows = texts(&crate::diff::for_request(
-        &req,
-        &crate::palette::Palette::default(),
-    ))
-    .join("\n");
+    let rows =
+        texts(&crate::diff::for_request(&req, &crate::palette::Palette::default()).rows).join("\n");
     assert!(rows.contains(SAYS), "{rows}");
     assert!(
         !rows.contains("+ small") && !rows.contains("small"),

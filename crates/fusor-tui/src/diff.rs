@@ -128,32 +128,72 @@ pub fn for_call(
     }
 }
 
-/// The diff an approval prompt for a file-changing call shows, against the file as it is
-/// now, while the call waits; no rows for any other call. Over [`DIFF_CAP`] lines it is cut,
-/// and the rest counted.
-pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Vec<Row> {
-    let file = ["file_path", "path"]
-        .iter()
-        .find_map(|k| req.input.get(*k).and_then(Value::as_str))
-        .map(|p| req.cwd.join(p));
-    let before = file.as_deref().and_then(fusor_tools::file_before);
-    let existing = file
-        .as_deref()
-        .is_some_and(|f| std::fs::metadata(f).is_ok_and(|m| m.is_file()));
-    if let Some(row) = too_large(&req.tool, &req.input, before.as_deref(), existing) {
-        return vec![row];
-    }
-    let Some((path, lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
-        return Vec::new();
+/// A snapshot taken once as the question comes to the front. Counts
+/// cover the whole diff, even when the preview itself reaches its cap.
+pub struct Preview {
+    pub verb: &'static str,
+    pub available: bool,
+    pub rows: Vec<Row>,
+}
+
+pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
+    let path = crate::approvals::subject(req);
+    let file = req.cwd.join(&path);
+    let before = fusor_tools::file_before(&file);
+    let meta = std::fs::symlink_metadata(&file);
+    let existing = meta.as_ref().is_ok_and(|m| m.is_file())
+        || meta.as_ref().is_ok_and(|m| m.is_symlink()) && file.is_file();
+    let missing = meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let verb = match (req.tool.as_str(), req.input["type"].as_str()) {
+        ("apply_patch", Some("delete_file")) => "delete",
+        ("Write", _) | ("apply_patch", Some("create_file")) if missing => "create",
+        _ => "change",
     };
+    if let Some(row) = too_large(&req.tool, &req.input, before.as_deref(), existing) {
+        return Preview {
+            verb,
+            available: false,
+            rows: vec![Row::new(Kind::Output, crate::shown_safely(&row.text))],
+        };
+    }
+    let Some((path, mut lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
+        return Preview {
+            verb,
+            available: false,
+            rows: vec![],
+        };
+    };
+    for line in &mut lines {
+        line.text = crate::shown_safely(&line.text.replace('\t', "    "));
+    }
+    let count = |change| lines.iter().filter(|l| l.change == change).count();
+    let header = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(crate::shown_safely(&path), ratatui::style::Modifier::BOLD),
+        Span::raw("  "),
+        Span::styled(
+            format!("+{}", count(Change::Added)),
+            colours(Change::Added, c.background).0,
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("-{}", count(Change::Removed)),
+            colours(Change::Removed, c.background).0,
+        ),
+    ]);
     let (mut shown, rest) = rows(&path, &lines, c);
+    shown.insert(0, Row::styled(Kind::Output, header));
     if !rest.is_empty() {
         shown.push(Row::new(
             Kind::Output,
             format!("    … {} more diff lines", rest.len()),
         ));
     }
-    shown
+    Preview {
+        verb,
+        available: !lines.is_empty(),
+        rows: shown,
+    }
 }
 
 /// For a call that replaces a whole file which exists but is too large (or not text) to
@@ -604,6 +644,7 @@ mod tests {
 
     fn request(tool: &str, input: Value, cwd: &std::path::Path) -> fusor_agent::ApprovalRequest {
         fusor_agent::ApprovalRequest {
+            details: Default::default(),
             tool: tool.into(),
             input,
             cwd: cwd.to_owned(),
@@ -633,13 +674,15 @@ mod tests {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            tx.send(for_request(&req, &crate::palette::Palette::default()).len())
+            tx.send(texts(
+                &for_request(&req, &crate::palette::Palette::default()).rows,
+            ))
         });
         let n = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the preview blocked on a FIFO");
         // Against no file: the new content alone.
-        assert_eq!(n, 1);
+        assert_eq!(n, ["  pipe  +1 -0", "  1 +x"]);
         let big = dir.path().join("big.txt");
         std::fs::File::create(&big)
             .unwrap()
@@ -652,7 +695,7 @@ mod tests {
         );
         // An existing file too large to read is not shown as all additions.
         assert_eq!(
-            texts(&for_request(&req, &crate::palette::Palette::default())),
+            texts(&for_request(&req, &crate::palette::Palette::default()).rows),
             ["  └ big.txt: existing file too large to preview; it will be replaced"]
         );
     }

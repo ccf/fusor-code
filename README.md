@@ -243,6 +243,13 @@ Set `pairEffort` for both models or `effortLevel` for the lead alone.
 collapsed and full. `fusor --continue` continues the latest session in this project that
 received a prompt, and `fusor --resume` lets you pick one.
 
+When a tool needs permission, read the card before answering. Press `y` to
+approve what it describes. **`n` or <kbd>Esc</kbd> refuses immediately.** To
+give a reason, press <kbd>Tab</kbd> instead, then <kbd>Enter</kbd> to send
+it or <kbd>Esc</kbd> to go back. Where `a` is offered, the card says which
+commands it covers. For a sidekick, <kbd>Tab</kbd> switches between that
+task and the whole session, and <kbd>Enter</kbd> confirms the choice.
+
 ## Unattended runs
 
 `-p` runs one prompt, prints the result and exits, for scripts and CI.

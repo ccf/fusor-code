@@ -2309,8 +2309,11 @@ async fn attended_landing_applies_while_the_lead_waits() {
     c.app.pause();
     c.draw().unwrap();
     let shown = c.live_region();
-    assert!(shown.contains(&format!("t1 · {SIDEKICK}")), "{shown}");
-    assert!(shown.contains("don't ask again in t1"), "{shown}");
+    assert!(shown.contains("t1 · Haiku 5.5"), "{shown}");
+    assert!(
+        shown.contains("stop asking about this command. You choose where."),
+        "{shown}"
+    );
     assert!(shown.contains("make --version"), "{shown}");
     c.on_event(key(KeyCode::Char('a')));
     c.on_event(key(KeyCode::Enter));
@@ -2543,6 +2546,14 @@ async fn a_message_the_supervisor_refuses_goes_back_to_the_editor() {
 
 pub(crate) fn sidekick_req(root: &Path, tool: &str, input: Value) -> fusor_agent::ApprovalRequest {
     fusor_agent::ApprovalRequest {
+        details: fusor_agent::ApprovalDetails {
+            coverage: if tool == "Bash" {
+                fusor_agent::ApprovalCoverage::All
+            } else {
+                Default::default()
+            },
+            ..Default::default()
+        },
         tool: tool.into(),
         input,
         cwd: root.to_path_buf(),
@@ -2585,7 +2596,7 @@ fn task_notes_and_a_sidekick_prompt_leave_the_lead_s_line_whole() {
     let (tx, _waiter) = tokio::sync::oneshot::channel();
     let edit = json!({"file_path": "a.txt", "old_string": "old", "new_string": "new"});
     a.on_request(sidekick_req(&e.root, "Edit", edit), tx);
-    a.announce_prompt();
+    a.announce_prompt(80, false);
     a.on_live(fusor_agent::LiveEvent::TextDelta(
         " line\nlet next\n```\n".into(),
     ));
@@ -2599,7 +2610,10 @@ fn task_notes_and_a_sidekick_prompt_leave_the_lead_s_line_whole() {
     assert_eq!(rows[at + 1], ("  let next".to_owned(), true), "{rows:#?}");
     let before = |s: &str| rows[..at].iter().any(|(t, _)| t.contains(s));
     assert!(before("  merged · t1"), "{rows:#?}");
-    assert!(before("asks to run Edit"), "{rows:#?}");
+    assert!(
+        before("  a.txt  +1 -1") && !before("asks to run Edit"),
+        "{rows:#?}"
+    );
     assert!(rows[..at].iter().any(|(t, _)| t == "  1 +new"), "{rows:#?}");
 }
 
@@ -2629,10 +2643,8 @@ fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
             asker: fusor_agent::Asker::Lead,
             ..side.clone()
         };
-        let side = styled(crate::diff::for_request(
-            &side,
-            &crate::palette::Palette::default(),
-        ));
+        let side =
+            styled(crate::diff::for_request(&side, &crate::palette::Palette::default()).rows);
         assert!(
             side.iter().any(|(t, _)| t.contains("+fn c() {}")),
             "{tool}: {side:#?}"
@@ -2641,10 +2653,7 @@ fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
         assert!(side.iter().all(|(_, s)| *s), "{tool}: {side:#?}");
         assert_eq!(
             side,
-            styled(crate::diff::for_request(
-                &lead,
-                &crate::palette::Palette::default()
-            )),
+            styled(crate::diff::for_request(&lead, &crate::palette::Palette::default()).rows),
             "{tool}"
         );
     }
@@ -2715,11 +2724,15 @@ fn a_wrapped_sidekick_heading_leaves_the_command_in_view() {
         ),
         tx,
     );
-    // Six prompt rows and two status rows fit exactly. One row
-    // shorter, the compact version must still include the command.
-    for (height, detail) in [(8, "in: /repo"), (7, "shown in full above")] {
+    // The task and answers need more than the old six rows. Keep the
+    // command in both compact views and the folder on the full card.
+    for (height, detail) in [
+        (16, "Folder  /repo"),
+        (8, "shown in full above"),
+        (7, "shown in full above"),
+    ] {
         let s = layout(30, height)(&a);
-        for part in ["Allow Bash? · t1", "touch marker", detail, "[y] yes"] {
+        for part in ["The sidekick on t1", "touch marker", detail, "▌ y "] {
             assert!(has(&s, part), "{part} missing in {s:?}");
         }
     }
@@ -2783,16 +2796,21 @@ async fn a_short_terminal_with_a_full_panel_keeps_the_approval_command() {
         vec![],
     );
     let (tx, _rx) = tokio::sync::oneshot::channel();
-    c.app.on_request(
-        sidekick_req(&e.root, "Bash", json!({"command": "touch marker"})),
-        tx,
-    );
+    // Even the packed answers fit above one task row with a short reason.
+    // Make the reason long enough to require the full card in scrollback.
+    let mut request = sidekick_req(&e.root, "Bash", json!({"command": "touch marker"}));
+    request.reason = format!("{}end of reason", "check this command first. ".repeat(30));
+    c.app.on_request(request, tx);
     c.draw().unwrap();
     let committed = c.committed();
     let live = c.live_region();
-    assert!(has(&committed, "touch marker"), "{committed:?}\n{live}");
     assert!(
-        live.contains("touch marker") && live.contains("[y] yes"),
+        has(&committed, "touch marker") && has(&committed, "end of reason"),
+        "{committed:?}\n{live}"
+    );
+    assert!(live.contains("shown in full above"), "{live}");
+    assert!(
+        live.contains("touch marker") && live.contains("▌ y yes"),
         "{live}"
     );
     c.app.approvals.clear();
@@ -2890,9 +2908,9 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     a.editor.set(&draft);
 
     let (tx, _waiter) = tokio::sync::oneshot::channel();
-    // With a one-row working directory, a four-row path lets the full card fit
-    // exactly. Force a fifth row at 78 columns per indented line.
-    let file = format!("{}/a.txt", "nested".repeat(52));
+    // Even the packed answers and a reduced task list cannot fit beside
+    // this path. The compact title must still show the start of the path.
+    let file = format!("{}/a.txt", "nested".repeat(188));
     let edit = json!({"file_path": file, "old_string": "old", "new_string": "new"});
     a.on_request(sidekick_req(Path::new("/repo"), "Edit", edit), tx);
     let s = screen(&a);
@@ -2900,10 +2918,10 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "… 3 more"), "{all}");
     // Its card and diff are written above, but a long diff scrolls the card away: the
     // command stays in the live region too.
-    assert!(has(&s, "Allow Edit? · t1"), "{all}");
-    assert!(has(&s, "  nestednested"), "{all}");
+    assert!(has(&s, "The sidekick on t1 wants to change"), "{all}");
+    assert!(has(&s, "nestednested"), "{all}");
     assert!(has(&s, "(shown in full above)"), "{all}");
-    assert!(has(&s, "[y] yes"), "{all}");
+    assert!(has(&s, "▌ y yes"), "{all}");
     let n = s.iter().position(|row| row.starts_with("Mode: ")).unwrap() - 1;
     assert!(
         s[n + 1].ends_with("Sandbox: Off · Auto reviewer: Off"),

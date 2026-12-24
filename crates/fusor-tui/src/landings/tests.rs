@@ -772,6 +772,10 @@ async fn a_resolve_that_panics_reports_an_error() {
 
 fn approval_request() -> fusor_agent::ApprovalRequest {
     fusor_agent::ApprovalRequest {
+        details: fusor_agent::ApprovalDetails {
+            coverage: fusor_agent::ApprovalCoverage::All,
+            ..Default::default()
+        },
         tool: "Bash".into(),
         input: json!({"command": "cargo doc"}),
         cwd: PathBuf::from("/repo"),

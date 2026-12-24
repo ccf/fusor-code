@@ -8,6 +8,7 @@ mod approvals;
 pub mod ask;
 mod background;
 mod banner;
+mod card;
 mod chat_inbox;
 mod commands;
 mod complete;
@@ -1289,7 +1290,12 @@ impl<B: Backend + Clone> Chat<B> {
         }
         let result = self.draw_frame();
         if result.is_ok() {
-            self.app.frame_drawn();
+            let area = self.term.get_frame().area();
+            if !self.app.approvals.is_empty() && !render::can_draw(area) {
+                self.app.approvals.hidden();
+            } else {
+                self.app.frame_drawn();
+            }
         }
         // Include the synchronized flush. Start the same quiet second as the
         // model warning when the question first appears or returns after resize.
@@ -1384,6 +1390,10 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn wanted_height(&self, rows: u16) -> u16 {
+        let area = Rect::new(0, 0, self.last_size.width, rows);
+        if let Some(height) = render::approval_height(&self.app, area) {
+            return height + u16::from(rows == height + 1);
+        }
         let Some(mut height) = self.app.overlay_rows() else {
             return live_height(rows, self.app.delegating);
         };
@@ -1476,16 +1486,10 @@ impl<B: Backend + Clone> Chat<B> {
             self.app.notice = Some(format!("the picker closed: {e}"));
         }
         let area = self.term.get_frame().area();
-        // A prompt too tall for the live region, or one with a diff, is written in full above
-        // it, once.
-        let diff = self
-            .app
-            .approvals
-            .current()
-            .is_some_and(|r| diff::has_diff(&r.tool));
-        if diff || !prompt_fits(&self.app, area) {
-            self.app.announce_prompt();
-        } else if self.app.approvals.current().is_none() {
+        if self.app.approvals.current().is_some() {
+            self.app
+                .announce_prompt(area.width, !prompt_fits(&self.app, area));
+        } else {
             models::announce(&mut self.app, area);
         }
         if self.app.plan_prompt.confirming() {

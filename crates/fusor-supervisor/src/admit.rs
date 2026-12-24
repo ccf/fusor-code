@@ -166,14 +166,12 @@ impl Supervisor {
                 )));
             }
             let input = json!({ "command": c });
-            let decision = evaluate(
-                &policy,
-                &ToolCall {
-                    tool: "Bash",
-                    input: &input,
-                    cwd: &cwd,
-                },
-            );
+            let call = ToolCall {
+                tool: "Bash",
+                input: &input,
+                cwd: &cwd,
+            };
+            let decision = evaluate(&policy, &call);
             let (reason, class) = match decision {
                 Decision::Allow => continue,
                 Decision::Deny { reason } => {
@@ -204,6 +202,7 @@ impl Supervisor {
             let answered = self
                 .approver
                 .ask(ApprovalRequest {
+                    details: fusor_agent::ApprovalDetails::acceptance(&policy, &call, &reason),
                     tool: "Bash".into(),
                     input,
                     cwd: cwd.clone(),

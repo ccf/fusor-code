@@ -1051,6 +1051,7 @@ impl Supervisor {
             return false;
         }
         let req = ApprovalRequest {
+            details: Default::default(),
             tool: "Merge".into(),
             input: serde_json::json!({
                 "task": id.to_string(),

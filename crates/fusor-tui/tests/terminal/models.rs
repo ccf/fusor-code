@@ -2842,7 +2842,11 @@ fn a_folder_with_rules_answered_yes_meets_the_model_screen_with_only_the_persons
     // The rule the person accepted approves the command with no question.
     rig.send("make it\r");
     rig.see("finished the tool");
-    assert!(!rig.output.contains("Allow Bash?"), "{}", rig.output);
+    assert!(
+        !rig.output.contains("The lead wants to run a command"),
+        "{}",
+        rig.output
+    );
     assert!(project.join("made.txt").exists());
     rig.quit();
 }

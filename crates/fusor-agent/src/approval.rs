@@ -10,6 +10,11 @@ use fusor_protocol::task::TaskId;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+mod details;
+mod parts;
+pub use details::{ApprovalCause, ApprovalCoverage, ApprovalDetails, SkillCommand};
+pub use parts::{CommandPart, command_parts};
+
 /// The comment on the `No` given when nobody can answer, with [`AnswerSource::Unavailable`].
 pub const NOBODY_CAN_ANSWER: &str = "nobody can approve this now";
 
@@ -24,6 +29,8 @@ pub struct ApprovalRequest {
     pub cwd: PathBuf,
     /// The policy's reason for asking.
     pub reason: String,
+    /// Presentation only. The reviewer and the journal use the original reason.
+    pub details: ApprovalDetails,
     pub asker: Asker,
     /// Who may answer: the reviewer only for a reviewable ask (Ruling S1).
     pub class: AskClass,

@@ -46,6 +46,13 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn title(&self, id: TaskId) -> Option<&str> {
+        self.rows
+            .iter()
+            .find(|r| r.task.id == id)
+            .map(|r| r.task.title.as_str())
+    }
+
     /// Takes the supervisor's rows as they are now. Returns whether a task has just ended or
     /// been parked, for the bell.
     pub fn update(&mut self, rows: Vec<TaskRow>, now: SystemTime) -> bool {

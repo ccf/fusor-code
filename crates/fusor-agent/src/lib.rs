@@ -21,7 +21,10 @@ mod skill_index;
 mod skill_template;
 mod task_skills;
 
-pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
+pub use approval::{
+    Answer, Answered, ApprovalCause, ApprovalCoverage, ApprovalDetails, ApprovalRequest, Approver,
+    Asker, ChannelApprover, CommandPart, DenyAll, SkillCommand, command_parts,
+};
 pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};
 pub use compactions::{CompactionInfo, CompactionWait, classify_compactions};
 pub use fake::{FakeProvider, HeldProvider, ScriptedTurn};

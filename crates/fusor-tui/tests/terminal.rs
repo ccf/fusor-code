@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+#[path = "terminal/approvals.rs"]
+mod approvals;
 #[path = "terminal/extensions.rs"]
 mod extensions;
 #[path = "terminal/models.rs"]
@@ -1327,7 +1329,12 @@ fn approval_is_answerable_under_a_pty() {
     rig.send("make it\r");
     rig.see("Waiting for your answer");
     let screen = rig.screen();
-    for part in ["Allow Bash?", "lead", "touch made.txt", "why:", "[y] yes"] {
+    for part in [
+        "▌ The lead wants to run a command",
+        "▌   touch made.txt",
+        "▌ Why     ",
+        "▌ y    Yes, once",
+    ] {
         assert!(screen.contains(part), "{part} missing in {screen}");
     }
     let file = rig.project.join("made.txt");
@@ -2547,12 +2554,18 @@ fn a_narrow_terminal_keeps_the_approval_command_in_view() {
     let screen = rig.screen();
     // The command could also be in the card above the live prompt.
     let (_, prompt) = screen
-        .split_once("Allow Bash?")
+        .rsplit_once("▌ The lead wants to run a")
         .unwrap_or_else(|| panic!("{screen}"));
-    for part in ["touch made.txt", "[y] yes", "Waiting for your answer", "…"] {
+    for part in [
+        "▌ command",
+        "▌   touch made.txt",
+        "▌ y    Yes, once",
+        "Waiting for your answer",
+        "…",
+    ] {
         assert!(prompt.contains(part), "{part} missing in {screen}");
     }
-    rig.send("n\r");
+    rig.send("n");
     rig.see("finished the tool");
     rig.quit();
 }

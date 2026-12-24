@@ -393,6 +393,7 @@ async fn held_lead_ask(
     let ask = tokio::spawn(async move {
         approver
             .ask(fusor_agent::ApprovalRequest {
+                details: Default::default(),
                 tool: "Bash".into(),
                 input: json!({"command": "cargo test"}),
                 cwd: PathBuf::from("/"),

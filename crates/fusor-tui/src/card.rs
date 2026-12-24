@@ -1,0 +1,764 @@
+//! The rows an approval needs, from the full question down to its scrollback pointer.
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use crate::app::{App, PromptInput};
+use crate::editor::Editor;
+use crate::markdown::wrap_line;
+use crate::palette::Palette;
+use crate::shown_safely;
+
+type Rows = Vec<Line<'static>>;
+
+#[derive(Default)]
+pub(crate) struct Card {
+    pub title: String,
+    /// One line per hard break, with any underlining already applied.
+    pub command: Rows,
+    pub facts: Vec<(&'static str, Line<'static>)>,
+    pub answers: Vec<Choice>,
+    pub scopes: Option<(String, String)>,
+    pub scope_title: Option<String>,
+}
+
+pub(crate) struct Choice {
+    pub key: &'static str,
+    pub text: String,
+    pub packed: String,
+}
+
+pub(crate) struct Layout {
+    pub lines: Rows,
+    /// Relative to the first line, before bottom alignment.
+    pub cursor: Option<(u16, u16)>,
+    /// A compact card needs its full question in scrollback.
+    pub fits: bool,
+}
+
+struct Page {
+    width: u16,
+    c: Palette,
+}
+
+impl Page {
+    fn bar(&self) -> Line<'static> {
+        Line::from(Span::styled("▌", self.c.need))
+    }
+
+    fn key(&self, key: &'static str) -> Span<'static> {
+        Span::styled(key, self.c.act.add_modifier(Modifier::BOLD))
+    }
+
+    /// Wrap only the value, then add its margin. On windows too narrow even
+    /// for the label and one wide glyph the label gets its own line.
+    fn rows(&self, label: Option<Span<'static>>, column: u16, mut value: Line<'static>) -> Rows {
+        let mut rows = Vec::new();
+        let mut label = label;
+        let mut column = column;
+        if column + 2 > self.width {
+            if let Some(prefix) = label.take() {
+                rows.extend(self.rows(None, 2, Line::from(prefix)));
+            }
+            column = 2;
+        }
+        for span in &mut value.spans {
+            span.content = shown_safely(&span.content).into();
+        }
+        for line in wrap_line(&value, self.width - column, 0) {
+            let mut row = self.bar();
+            if let Some(prefix) = label.take() {
+                row.push_span(" ");
+                row.push_span(prefix);
+            }
+            if !line.spans.is_empty() {
+                row.push_span(" ".repeat(usize::from(column).saturating_sub(row.width())));
+                row.spans.extend(line.spans);
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn title(&self, title: &str, position: Option<(usize, usize)>) -> Rows {
+        let mark = position
+            .filter(|&(at, count)| at < count)
+            .map(|(at, count)| Span::styled(format!("{at} of {count}"), self.c.dim));
+        // A long title wraps before the count, even in the compact card.
+        let width = mark.as_ref().map_or(self.width, |s| {
+            self.width.saturating_sub(s.width() as u16 + 1)
+        });
+        let header = Page {
+            width: if width >= 4 { width } else { self.width },
+            c: self.c,
+        };
+        let value = Span::styled(title.to_owned(), self.c.need.add_modifier(Modifier::BOLD));
+        let mut title = header.rows(None, 2, Line::from(value));
+        if let Some(mark) = mark {
+            if width >= 4 {
+                crate::models::right(&mut title[0], mark, usize::from(self.width));
+            } else {
+                title.extend(self.rows(None, 2, Line::from(mark)));
+            }
+        }
+        title
+    }
+
+    fn guide(&self, keys: &[(&'static str, &'static str)]) -> Rows {
+        let mut row = Line::default();
+        for &(key, action) in keys {
+            if !row.spans.is_empty() {
+                row.push_span(Span::styled(" · ", self.c.dim));
+            }
+            row.push_span(self.key(key));
+            row.push_span(Span::styled(format!(" {action}"), self.c.dim));
+        }
+        self.rows(None, 2, row)
+    }
+
+    /// Keep a key and its meaning together. An answer too long for one
+    /// row rules out this form, leaving the full card above as the fallback.
+    fn packed(&self, answers: &[Choice]) -> Option<Rows> {
+        let mut lines = Vec::new();
+        let mut row = self.bar();
+        let width = usize::from(self.width);
+        for choice in answers {
+            let key = self.key(choice.key);
+            let text = Span::raw(format!(" {}", shown_safely(&choice.packed)));
+            let len = key.width() + text.width();
+            if 2 + len > width {
+                return None;
+            }
+            if row.width() > 1 && row.width() + 3 + len > width {
+                lines.push(row);
+                row = self.bar();
+            }
+            if row.width() > 1 {
+                row.push_span(Span::styled(" · ", self.c.dim));
+            } else {
+                row.push_span(" ");
+            }
+            row.push_span(key);
+            row.push_span(text);
+        }
+        if row.width() > 1 {
+            lines.push(row);
+        }
+        Some(lines)
+    }
+
+    /// After the full card is in scrollback, leave a reminder of the keys.
+    /// Only show a meaning if it fits in full, including any lasting effect.
+    fn keys(&self, choices: &[Choice]) -> Line<'static> {
+        let width = usize::from(self.width);
+        for gap in [" · ", "  ", " "] {
+            let mut row = self.bar();
+            for choice in choices {
+                let key = self.key(choice.key);
+                let sep = if row.width() == 1 { " " } else { gap };
+                if gap == " " && row.width() + 1 + key.width() > width {
+                    break;
+                }
+                row.push_span(Span::styled(sep, self.c.dim));
+                row.push_span(key);
+                if gap != " " && matches!(choice.key, "y" | "n") {
+                    row.push_span(format!(" {}", shown_safely(&choice.packed)));
+                }
+            }
+            if row.width() <= width {
+                return row;
+            }
+        }
+        self.bar()
+    }
+
+    fn comment(&self, editor: &Editor) -> (Line<'static>, u16) {
+        let label = ["No, because: ", "No: ", ""]
+            .into_iter()
+            .find(|s| s.len() + 4 <= usize::from(self.width))
+            .unwrap_or("");
+        let start = 2 + label.len();
+        let text: Vec<_> = shown_safely(editor.text()).chars().collect();
+        let (field, before) = crate::render::scrolled(&text, editor.cursor(), self.width, start);
+        let mut row = self.bar();
+        row.push_span(" ");
+        row.push_span(Span::styled(label, Modifier::BOLD));
+        row.push_span(field);
+        (row, (start + before) as u16)
+    }
+}
+
+/// The middle section holds facts, a refusal field, or the scope choices.
+/// A subview replaces the answers with its own keys.
+struct Sections {
+    page: Page,
+    title: Rows,
+    command: Rows,
+    facts: Rows,
+    answers: Rows,
+    caret: Option<u16>,
+    selection: Option<std::ops::Range<usize>>,
+}
+
+impl Card {
+    /// The complete question for scrollback. Never copy a comment being edited there.
+    pub fn full(&self, app: &App, width: u16) -> Rows {
+        let mut parts = self.sections(app, width, &PromptInput::Choosing);
+        // A joined question can name more tasks than the scope picker can
+        // show in one row. Leave both choices with the complete question.
+        if let Some((local, global)) = &self.scopes
+            && self.answers.iter().any(|a| a.key == "a")
+        {
+            parts.answers.push(parts.page.bar());
+            parts
+                .answers
+                .extend(parts.page.rows(None, 2, self.scope_heading()));
+            for label in [local, global] {
+                parts.answers.extend(parts.page.rows(
+                    Some(Span::raw("•")),
+                    4,
+                    Line::from(Span::raw(label.clone())),
+                ));
+            }
+        }
+        parts.join(true, true, true).lines
+    }
+
+    fn scope_heading(&self) -> Line<'static> {
+        let text = self
+            .scope_title
+            .clone()
+            .unwrap_or_else(|| "Stop asking about this command".into());
+        Line::from(Span::raw(text))
+    }
+
+    /// Fewest rows without sending the full question to scrollback.
+    pub fn packed(&self, app: &App, width: u16) -> usize {
+        let mut parts = self.sections(app, width, &app.prompt);
+        parts.pack(&self.answers);
+        parts.height()
+    }
+
+    pub fn layout(&self, app: &App, width: u16, room: usize) -> Layout {
+        let mut parts = self.sections(app, width, &app.prompt);
+        let core = parts.height();
+        let inside = core
+            + usize::from(!parts.command.is_empty())
+            + usize::from(!parts.facts.is_empty())
+            + usize::from(!parts.answers.is_empty());
+        if core <= room {
+            return parts.join(inside + 2 <= room, inside <= room, true);
+        }
+        parts.pack(&self.answers);
+        let fits = parts.height() <= room;
+        if !fits {
+            parts.compact(&self.answers, room);
+        }
+        parts.join(false, false, fits)
+    }
+
+    fn sections(&self, app: &App, width: u16, prompt: &PromptInput) -> Sections {
+        let c = app.palette();
+        let page = Page {
+            width: width.max(4),
+            c,
+        };
+        let title = page.title(&self.title, app.approvals.position());
+        let mut command = Vec::new();
+        for mut part in self.command.iter().cloned() {
+            part.style = part.style.add_modifier(Modifier::BOLD);
+            command.extend(page.rows(None, 4, part));
+        }
+        let mut facts = Vec::new();
+        if let Some(notice) = &app.notice {
+            facts.extend(page.rows(None, 2, Line::from(Span::styled(notice.clone(), c.err))));
+        }
+        let mut answers = Vec::new();
+        let mut caret = None;
+        let mut selection = None;
+        match prompt {
+            PromptInput::Comment(editor) => {
+                let (row, column) = page.comment(editor);
+                caret = Some(column);
+                facts.push(row);
+                answers = page.guide(&[("Enter", "sends it"), ("Esc", "goes back")]);
+            }
+            PromptInput::Lasting { session } => {
+                let (local, global) = self.scopes.clone().unwrap_or_else(|| {
+                    let task = app
+                        .approvals
+                        .current()
+                        .map(|r| crate::approvals::asker_task(&r.asker))
+                        .unwrap_or_default();
+                    (
+                        format!("in {task} only"),
+                        "everywhere in this session".into(),
+                    )
+                });
+                facts.extend(page.rows(None, 2, self.scope_heading()));
+                for (label, chosen) in [(local, !*session), (global, *session)] {
+                    let cursor = chosen.then(|| page.key("❯"));
+                    let style = if chosen {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    };
+                    let first = facts.len();
+                    facts.extend(page.rows(cursor, 4, Line::from(Span::styled(label, style))));
+                    if chosen {
+                        selection = Some(first..facts.len());
+                    }
+                }
+                answers = page.guide(&[
+                    ("Tab", "switches"),
+                    ("Enter", "says yes"),
+                    ("Esc", "goes back"),
+                ]);
+            }
+            PromptInput::Choosing => {
+                for (name, value) in &self.facts {
+                    facts.extend(page.rows(Some(Span::styled(*name, c.dim)), 10, value.clone()));
+                }
+                for answer in &self.answers {
+                    answers.extend(page.rows(
+                        Some(page.key(answer.key)),
+                        7,
+                        Line::from(Span::raw(answer.text.clone())),
+                    ));
+                }
+            }
+        }
+
+        Sections {
+            page,
+            title,
+            command,
+            facts,
+            answers,
+            caret,
+            selection,
+        }
+    }
+}
+
+impl Sections {
+    fn height(&self) -> usize {
+        self.title.len() + self.command.len() + self.facts.len() + self.answers.len()
+    }
+
+    fn pack(&mut self, choices: &[Choice]) {
+        if self.selection.is_none()
+            && self.caret.is_none()
+            && let Some(packed) = self.page.packed(choices)
+            && packed.len() < self.answers.len()
+        {
+            self.answers = packed;
+        }
+    }
+
+    /// The full question is above. Keep the pointer and answer controls
+    /// ahead of the heading and the first line of the command. A field or
+    /// selected scope must stay visible even when there is only one row.
+    fn compact(&mut self, choices: &[Choice], room: usize) {
+        let page = &self.page;
+        let width = usize::from(page.width);
+        let keep = room.saturating_sub(1);
+        if self.caret.is_some() || self.selection.is_some() {
+            if self.facts.len() > keep {
+                if let Some(selection) = &self.selection {
+                    self.facts = self.facts[selection.clone()].to_vec();
+                    self.facts.truncate(keep.max(1));
+                } else {
+                    // Any error message precedes the field.
+                    self.facts
+                        .drain(..self.facts.len().saturating_sub(keep.max(1)));
+                }
+            }
+            self.answers.truncate(keep.saturating_sub(self.facts.len()));
+        } else {
+            self.facts.clear();
+            let subject = (self.title.len() + self.command.len()).min(2);
+            if self.answers.len() > keep.saturating_sub(subject) {
+                self.answers.clear();
+                if keep > 0 {
+                    self.answers.push(page.keys(choices));
+                }
+            }
+        }
+        let controls = self.facts.len() + self.answers.len();
+        let subject = room.saturating_sub(controls + 1);
+        // The file path is part of the title and can start on its next row.
+        self.title.truncate(if self.command.is_empty() {
+            subject
+        } else {
+            subject.min(1)
+        });
+        self.command.truncate(usize::from(subject >= 2));
+        if controls < room {
+            let pointer = ["(shown in full above)", "(see above)", "above", "↑"]
+                .into_iter()
+                .find(|s| 2 + s.chars().count() <= width)
+                .unwrap_or("↑");
+            self.command
+                .extend(page.rows(None, 2, Line::styled(pointer, page.c.muted())));
+        }
+        if room == 0 {
+            self.facts.clear();
+            self.caret = None;
+        }
+    }
+
+    fn join(self, outside: bool, inside: bool, fits: bool) -> Layout {
+        let Self {
+            page,
+            title,
+            command,
+            facts,
+            answers,
+            caret,
+            ..
+        } = self;
+        let mut lines = Vec::new();
+        if outside {
+            lines.push(Line::default());
+        }
+        lines.extend(title);
+        let mut append = |rows: Rows| {
+            if inside && !rows.is_empty() {
+                lines.push(page.bar());
+            }
+            lines.extend(rows);
+            lines.len()
+        };
+        append(command);
+        let end = append(facts);
+        let cursor = caret.map(|x| (x, end.saturating_sub(1) as u16));
+        append(answers);
+        if outside {
+            lines.push(Line::default());
+        }
+        Layout {
+            lines,
+            cursor,
+            fits,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::PromptInput;
+    use crate::editor::Editor;
+    use crate::tests::{app, env};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Modifier, Stylize};
+
+    fn question() -> Card {
+        Card {
+            title: "The lead wants to run a command".into(),
+            command: vec![
+                Line::from(vec!["git push origin retry-backoff".underlined(), " &&".into()]),
+                Line::from("./deploy.sh --env staging --region eu-west-1 --wait"),
+            ],
+            facts: vec![
+                ("Why", Line::from(vec![
+                    "git push".bold().underlined(),
+                    " always asks first. It sends your commits to a remote.".into(),
+                ])),
+                ("Folder", Line::from("~/src/orbit")),
+            ],
+            answers: [
+                ("y", "Yes, run the whole line once", "yes, once"),
+                ("a", "Yes, and stop asking about this ./deploy.sh command this session. git push still asks.", "yes, and allow this ./deploy.sh all session"),
+                ("n", "No", "no"),
+                ("Tab", "No, and say why", "no, and why"),
+            ].into_iter().map(|(key, text, packed)| Choice { key, text: text.into(), packed: packed.into() }).collect(),
+            ..Card::default()
+        }
+    }
+
+    #[test]
+    fn the_bar_marks_every_inner_row_and_the_values_keep_their_columns() {
+        let (mut a, _rx) = app(&env());
+        for colour in [true, false] {
+            a.set_colours(colour, true, false);
+            let c = a.palette();
+            for width in [100, 60] {
+                let full = question().full(&a, width);
+                let n = if width == 100 { 14 } else { 16 };
+                assert_eq!(full.len(), n);
+                assert!(full[0].spans.is_empty() && full[n - 1].spans.is_empty());
+                let mut buf = Buffer::empty(Rect::new(0, 0, width, n as u16));
+                crate::render::draw_lines(&full, &mut buf);
+                let rows = crate::tests::rows(&buf);
+                for y in 1..n as u16 - 1 {
+                    assert_eq!(buf[(0, y)].symbol(), "▌");
+                    assert_eq!(buf[(0, y)].fg, c.need.fg.unwrap_or(Color::Reset));
+                }
+                assert_eq!(rows[1], "▌ The lead wants to run a command");
+                assert_eq!(rows[2], "▌");
+                assert_eq!(rows[3], "▌   git push origin retry-backoff &&");
+                assert_eq!(buf[(2, 1)].fg, c.need.fg.unwrap_or(Color::Reset));
+                assert!(buf[(2, 1)].modifier.contains(Modifier::BOLD));
+                for (x, y) in [(4, 3), (10, 6)] {
+                    assert!(
+                        buf[(x, y)]
+                            .modifier
+                            .contains(Modifier::BOLD | Modifier::UNDERLINED)
+                    );
+                }
+                assert_eq!(buf[(34, 3)].modifier, Modifier::BOLD);
+                for (x, y) in [(4, 3), (10, 6), (7, n as u16 - 3)] {
+                    assert_eq!(buf[(x, y)].fg, Color::Reset);
+                }
+                assert_eq!(buf[(2, 6)].modifier, c.dim.add_modifier);
+                assert_eq!(rows[n - 3], "▌ n    No");
+                assert_eq!(rows[n - 2], "▌ Tab  No, and say why");
+                let tab = &buf[(2, n as u16 - 2)];
+                assert_eq!(tab.fg, c.act.fg.unwrap_or(Color::Reset));
+                assert!(tab.modifier.contains(Modifier::BOLD));
+                if width == 60 {
+                    assert_eq!(rows[7], "▌         to a remote.");
+                    assert_eq!(rows[12], "▌      this session. git push still asks.");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blanks_go_before_answers_pack_and_only_then_does_the_card_point_above() {
+        let (a, _rx) = app(&env());
+        let card = question();
+        for (width, full, packed) in [(100, 14, 6), (60, 16, 9)] {
+            assert_eq!(card.layout(&a, width, usize::MAX).lines.len(), full);
+            assert_eq!(card.packed(&a, width), packed);
+            let outside = card.layout(&a, width, full - 2);
+            assert_eq!(outside.lines.len(), full - 2);
+            assert_eq!(outside.lines[1].to_string(), "▌");
+            let inside = card.layout(&a, width, full - 5);
+            assert_eq!(inside.lines.len(), full - 5);
+            assert!(inside.lines[1].to_string().contains("git push origin"));
+            let short = card.layout(&a, width, packed);
+            assert!(short.fits);
+            let rows = short.lines.iter().map(Line::to_string).collect::<Vec<_>>();
+            if width == 100 {
+                assert_eq!(
+                    rows[5],
+                    "▌ y yes, once · a yes, and allow this ./deploy.sh all session · n no · Tab no, and why"
+                );
+            } else {
+                assert_eq!(
+                    &rows[6..],
+                    [
+                        "▌ y yes, once",
+                        "▌ a yes, and allow this ./deploy.sh all session · n no",
+                        "▌ Tab no, and why"
+                    ]
+                );
+            }
+            let compact = card.layout(&a, width, packed - 1);
+            assert!(!compact.fits);
+            assert!(
+                compact
+                    .lines
+                    .iter()
+                    .any(|l| l.to_string().contains("shown in full above"))
+            );
+        }
+    }
+
+    #[test]
+    fn subviews_keep_the_subject_and_hide_the_facts_and_answers() {
+        let (mut a, _rx) = app(&env());
+        let mut card = question();
+        card.scopes = Some(("in t1 only".into(), "everywhere in this session".into()));
+        a.prompt = PromptInput::Lasting { session: false };
+        let scope = card.layout(&a, 60, 20);
+        let rows = scope.lines.iter().map(Line::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            &rows[6..11],
+            [
+                "▌ Stop asking about this command",
+                "▌ ❯ in t1 only",
+                "▌   everywhere in this session",
+                "▌",
+                "▌ Tab switches · Enter says yes · Esc goes back",
+            ]
+        );
+        a.prompt = PromptInput::Lasting { session: true };
+        assert_eq!(
+            card.layout(&a, 60, 20).lines[8].to_string(),
+            "▌ ❯ everywhere in this session"
+        );
+        let mut edit = Editor::default();
+        edit.set("use ./check.sh lint");
+        a.prompt = PromptInput::Comment(edit);
+        let comment = card.layout(&a, 60, 20);
+        assert_eq!(comment.cursor, Some((34, 6)));
+        assert_eq!(
+            comment.lines[6].to_string(),
+            "▌ No, because: use ./check.sh lint"
+        );
+        assert_eq!(
+            comment.lines[8].to_string(),
+            "▌ Enter sends it · Esc goes back"
+        );
+        for layout in [scope, comment] {
+            let rows = layout
+                .lines
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(rows.contains("git push origin"));
+            assert!(!rows.contains("Folder") && !rows.contains("Yes,"));
+        }
+        let full = card.full(&a, 60);
+        assert!(full.iter().any(|l| l.to_string().contains("Folder")));
+        assert!(!full.iter().any(|l| l.to_string().contains("./check.sh")));
+    }
+
+    #[test]
+    fn wide_and_untrusted_text_stays_inside_the_bar_at_every_size() {
+        let (mut a, _rx) = app(&env());
+        let mut card = question();
+        card.title = "hostile\n\x1b[2J\u{202e}title".into();
+        assert_eq!(card.full(&a, 80)[1].to_string(), "▌ hostile??[2J?title");
+        card.command.push("日本語\r\x1b[31m".into());
+        card.facts.push(("From", "a\u{2066}b".into()));
+        a.notice = Some("not sent: \x1b[0m".into());
+        for width in 4..=60 {
+            let full = card.full(&a, width);
+            let rows = full
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("");
+            assert!(!rows.contains(['\x1b', '\r', '\u{202e}', '\u{2066}']));
+            assert!(rows.contains('語') && rows.contains('本'));
+            for room in [1, 2, 5, 9, 14, 20] {
+                let layout = card.layout(&a, width, room);
+                assert!(layout.lines.len() <= room, "width {width}, room {room}");
+                for line in full.iter().chain(&layout.lines) {
+                    assert!(line.width() <= usize::from(width), "width {width}: {line}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn too_little_room_never_leaves_only_the_other_scope_in_view() {
+        let (mut a, _rx) = app(&env());
+        let mut card = question();
+        card.scopes = Some(("in t1 only".into(), "everywhere in this session".into()));
+        for (session, scope) in [(false, "in t1 only"), (true, "everywhere in this session")] {
+            a.prompt = PromptInput::Lasting { session };
+            for room in 1..=6 {
+                let view = card.layout(&a, 60, room);
+                assert!(!view.fits);
+                assert!(
+                    view.lines
+                        .iter()
+                        .any(|l| l.to_string() == format!("▌ ❯ {scope}"))
+                );
+                if room > 1 {
+                    assert!(
+                        view.lines
+                            .iter()
+                            .any(|l| l.to_string().contains("shown in full above"))
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn compact_saves_a_row_for_the_command_and_never_shortens_a_lasting_yes_to_once() {
+        let (a, _rx) = app(&env());
+        let mut card = question();
+        card.title = "The sidekick on t1 wants to run a command".into();
+        card.command = vec![Line::from("make lint")];
+        card.answers[1].packed = "yes, choose where".into();
+        for width in [27, 30, 40] {
+            let layout = card.layout(&a, width, 4);
+            let rows = layout.lines.iter().map(Line::to_string).collect::<Vec<_>>();
+            assert!(!layout.fits);
+            assert!(rows[0].starts_with("▌ The sidekick on t1"));
+            assert_eq!(rows[1], "▌   make lint");
+            assert_eq!(rows[2], "▌ (shown in full above)");
+            assert!(
+                rows[3].starts_with("▌ y yes, once")
+                    && rows[3].contains("n no")
+                    && rows[3].ends_with("Tab"),
+                "{rows:?}"
+            );
+            assert!(
+                layout
+                    .lines
+                    .iter()
+                    .all(|row| row.width() <= usize::from(width))
+            );
+        }
+        card.answers[0].packed = "yes, until that file changes".into();
+        let layout = card.layout(&a, 30, 4);
+        assert!(!layout.lines[3].to_string().contains("once"));
+    }
+    #[test]
+    fn partial_and_joined_scopes_stay_explicit_even_when_moved_above() {
+        let (mut a, _rx) = app(&env());
+        a.prompt = PromptInput::Lasting { session: false };
+        let mut card = question();
+        card.scopes = Some((
+            "in t1, t2 and for the lead all session".into(),
+            "everywhere in this session".into(),
+        ));
+        card.scope_title = Some("Stop asking about this ./deploy.sh command".into());
+        for lines in [card.full(&a, 80), card.layout(&a, 80, 40).lines] {
+            let text = lines
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("Stop asking about this ./deploy.sh command"),
+                "{text}"
+            );
+            assert!(
+                text.contains("in t1, t2 and for the lead all session"),
+                "{text}"
+            );
+            assert!(text.contains("everywhere in this session"), "{text}");
+        }
+    }
+    #[test]
+    fn only_a_question_with_more_waiting_has_a_count() {
+        let page = Page {
+            width: 60,
+            c: Palette::default(),
+        };
+        let numbered = page.title("Ask", Some((2, 3)));
+        assert_eq!(numbered[0].width(), 60);
+        assert!(numbered[0].to_string().ends_with("2 of 3"));
+        let narrow = Page { width: 40, ..page };
+        let wrapped = narrow.title("The sidekick on t1 wants to run a command", Some((1, 2)));
+        assert_eq!(wrapped[0].width(), 40);
+        assert!(wrapped[0].to_string().ends_with("1 of 2"));
+        assert!(wrapped.last().unwrap().to_string().ends_with("command"));
+        for position in [Some((1, 1)), Some((3, 3))] {
+            assert_eq!(page.title("Ask", position)[0].to_string(), "▌ Ask");
+        }
+    }
+
+    #[test]
+    fn a_short_edit_card_keeps_the_start_of_a_path_on_the_next_row() {
+        let (a, _rx) = app(&env());
+        let mut card = question();
+        card.command.clear();
+        card.title = "The lead wants to change /project/long/folder/and/long/name".into();
+        let compact = card.layout(&a, 30, 4);
+        assert!(!compact.fits);
+        assert_eq!(compact.lines[0].to_string(), "▌ The lead wants to change");
+        assert!(compact.lines[1].to_string().starts_with("▌ /project/"));
+        assert_eq!(compact.lines[2].to_string(), "▌ (shown in full above)");
+    }
+}

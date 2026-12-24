@@ -1954,3 +1954,34 @@ async fn a_running_task_keeps_its_mode_across_a_reload() {
     let task = h.sup.task_policy_for_tests(TaskId(1)).unwrap();
     assert_eq!(task.mode, PermissionMode::Default);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sidekick_card_predicts_the_scope_of_the_repeated_command() {
+    use fusor_policy::GrantScope;
+    for (scope, expected) in [(GrantScope::Task(TaskId(1)), 2), (GrantScope::Session, 1)] {
+        let approver = Scripted::answering(Answer::YesRule { scope });
+        let h = H::new(Opts {
+            approver: Some(approver.clone()),
+            ..Opts::default()
+        })
+        .await;
+        let mut first = echoes("a");
+        first.insert(
+            1,
+            call("again", "Bash", json!({"command": "make --version"})),
+        );
+        h.router.sidekick("t1", first);
+        h.router.sidekick("t2", echoes("b"));
+        run_edit(&h).await;
+        let asked = approver.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].details.private_copy);
+        assert_eq!(asked[0].details.name, "make");
+        assert_eq!(
+            asked[0].details.coverage,
+            fusor_agent::ApprovalCoverage::All
+        );
+        run_edit(&h).await;
+        assert_eq!(approver.asked().len(), expected);
+    }
+}

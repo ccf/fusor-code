@@ -2,6 +2,7 @@
 //! orange is something Fusor needs from the person, and blue is where they can act.
 
 use super::*;
+use fusor_agent::{ApprovalCoverage, ApprovalDetails, Asker};
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
@@ -86,23 +87,27 @@ fn drawn_in(buf: &Buffer, colour: Color) -> Vec<String> {
     out
 }
 
-fn ask(a: &mut App, command: &str) {
-    ask_now(a, command);
+fn ask(a: &mut App, width: u16) {
+    ask_now(a, "git push", Asker::Lead, ApprovalCoverage::None);
     a.pause();
-    a.announce_prompt();
+    a.announce_prompt(width, true);
 }
 
 /// A question that appears while the person may be typing.
-fn ask_now(a: &mut App, command: &str) {
+fn ask_now(a: &mut App, command: &str, asker: Asker, coverage: ApprovalCoverage) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::mem::forget(rx);
     a.on_request(
         fusor_agent::ApprovalRequest {
+            details: ApprovalDetails {
+                coverage,
+                ..Default::default()
+            },
             tool: "Bash".into(),
             input: json!({ "command": command }),
             cwd: "/repo".into(),
             reason: "not on the allow list".into(),
-            asker: fusor_agent::Asker::Lead,
+            asker,
             class: fusor_protocol::AskClass::Person,
         },
         tx,
@@ -151,17 +156,32 @@ fn nothing_is_orange_until_fusor_needs_the_person() {
                 }
             }
 
-            ask(&mut a, "git push");
-            assert_eq!(
-                drawn_in(&committed(&mut a, width), s.orange),
-                ["?"],
-                "{case}"
-            );
-            assert_eq!(
-                drawn_in(&live(&a, width), s.orange),
-                ["Allow Bash? · lead · 1 of 1", "Waiting for your answer"],
-                "{case}"
-            );
+            ask(&mut a, width);
+            let title = "The lead wants to run a command";
+            for (buf, waiting) in [(committed(&mut a, width), false), (live(&a, width), true)] {
+                let screen = rows(&buf);
+                let bars = screen
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.starts_with('▌'));
+                let mut count = 0;
+                for (y, _) in bars {
+                    assert_eq!(buf[(0, y as u16)].fg, s.orange, "{case}");
+                    count += 1;
+                }
+                assert!(count > 0, "{case}: {screen:#?}");
+                let orange = drawn_in(&buf, s.orange);
+                let words: Vec<_> = orange
+                    .iter()
+                    .map(|s| s.trim_start_matches('▌').trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut expected = vec![title];
+                if waiting {
+                    expected.push("Waiting for your answer");
+                }
+                assert_eq!(words, expected, "{case}: {screen:#?}");
+            }
         }
     }
 }
@@ -199,7 +219,7 @@ fn blue_is_where_the_person_can_act() {
             // Keys that do not act yet are not blue.
             let mut a = app_in(s);
             a.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-            ask_now(&mut a, "git push");
+            ask_now(&mut a, "git push", Asker::Lead, ApprovalCoverage::None);
             let buf = live(&a, width);
             assert!(
                 rows(&buf)
@@ -212,24 +232,34 @@ fn blue_is_where_the_person_can_act() {
             );
 
             let mut a = app_in(s);
-            ask(&mut a, "git push");
-            let blue = drawn_in(&live(&a, width), s.blue);
-            for key in ["[y]", "[n]", "[Tab]"] {
+            ask_now(
+                &mut a,
+                "make lint",
+                Asker::Sidekick {
+                    task: fusor_protocol::task::TaskId(1),
+                    model: "claude-haiku-5-5".into(),
+                },
+                ApprovalCoverage::All,
+            );
+            a.pause();
+            let buf = live(&a, width);
+            let blue = drawn_in(&buf, s.blue);
+            for key in ["y", "a", "n", "Tab"] {
                 assert!(blue.contains(&key.to_owned()), "{case}: {blue:?}");
             }
-            // The marked answer is where the next key acts, whichever answer it is.
-            a.prompt = crate::app::PromptInput::No;
-            let buf = live(&a, width);
-            let marked = drawn_in(&buf, s.blue);
-            assert!(marked.iter().any(|t| t == "[n] no"), "{case}: {marked:?}");
+            assert!(rows(&buf).iter().any(|s| s == "▌ n    No"));
             assert!(drawn_in(&buf, Color::Red).is_empty(), "{case}");
-            a.prompt = crate::app::PromptInput::Lasting { session: true };
+            a.frame_drawn();
+            a.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+            a.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
             let buf = live(&a, width);
-            let marked = drawn_in(&buf, s.blue);
-            assert!(
-                marked.iter().any(|t| t == "● all tasks this session"),
-                "{case}: {marked:?}"
-            );
+            let screen = rows(&buf);
+            let y = screen
+                .iter()
+                .position(|s| s == "▌ ❯ everywhere in this session")
+                .unwrap_or_else(|| panic!("{case}: {screen:#?}")) as u16;
+            assert_eq!(buf[(2, y)].fg, s.blue);
+            assert!(buf[(4, y)].modifier.contains(Modifier::BOLD));
             assert!(drawn_in(&buf, Color::Green).is_empty(), "{case}");
         }
     }

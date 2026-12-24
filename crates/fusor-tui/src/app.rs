@@ -16,9 +16,7 @@ use fusor_secrets::Scanner;
 use ratatui::style::Color;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::approvals::{
-    ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, scope_for, subject, typing,
-};
+use crate::approvals::{ApprovalQueue, PAUSE, quiet_long_enough, scope_for, subject, typing};
 use crate::banner;
 use crate::chat_inbox::{Steering, UserInput};
 use crate::commands::{self, Controls};
@@ -37,8 +35,6 @@ pub enum PromptInput {
     /// Nothing chosen yet.
     #[default]
     Choosing,
-    /// No is chosen: Enter sends it, Tab adds a comment.
-    No,
     /// No, with a comment being typed.
     Comment(Editor),
     /// A task's "don't ask again" is chosen: Enter sends it, Tab switches its scope between
@@ -633,6 +629,9 @@ impl App {
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
         if self.approvals.push(req, waiter) {
             self.prompt_shown(Instant::now());
+        } else if self.approvals.unread() && matches!(self.prompt, PromptInput::Lasting { .. }) {
+            // A joined caller may change the offered scopes or remove the grant.
+            self.prompt = PromptInput::Choosing;
         }
     }
 
@@ -704,6 +703,7 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
+        self.prepare_preview();
         // A key for the plan row can already be on its way to this prompt.
         if self.plan_prompt.in_front() || typing(self.last_key, now) {
             self.guard = Some(now);
@@ -717,33 +717,7 @@ impl App {
         }
     }
 
-    /// Writes the prompt on screen in full above the live region, once, for a prompt too tall
-    /// for it or one that changes a file, whose diff goes under it.
-    pub fn announce_prompt(&mut self) {
-        let Some(req) = self.approvals.current().cloned() else {
-            return;
-        };
-        if !self.approvals.announce() {
-            return;
-        }
-        let card = vec![
-            format!(
-                "{} asks to run {}:",
-                crate::approvals::asker_label(&req.asker),
-                req.tool
-            ),
-            subject(&req),
-            format!("why: {}", req.reason),
-            format!("in: {}", req.cwd.display()),
-        ];
-        // The lead's own request already closed its run in tool_started.
-        let colours = self.palette();
-        self.transcript
-            .prompt_card(&card, crate::diff::for_request(&req, &colours));
-    }
-
-    /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
-    /// only), `n` picks No, which Enter sends and Tab adds a comment to, and Esc denies.
+    /// The first No is final. Tab starts a refusal with an optional reason.
     fn prompt_key(&mut self, key: KeyEvent, ctrl: bool) {
         if let PromptInput::Comment(editor) = &mut self.prompt {
             match key.code {
@@ -758,7 +732,7 @@ impl App {
                     let comment = (!comment.is_empty()).then_some(comment);
                     self.answer(Answer::No { comment });
                 }
-                KeyCode::Esc => self.prompt = PromptInput::No,
+                KeyCode::Esc => self.prompt = PromptInput::Choosing,
                 KeyCode::Char('u') if ctrl => editor.clear_to_start(),
                 KeyCode::Char(c) if !ctrl => editor.insert(c),
                 KeyCode::Backspace => editor.backspace(),
@@ -786,7 +760,7 @@ impl App {
         match key.code {
             KeyCode::Char('y' | 'Y') => self.answer(Answer::Yes),
             KeyCode::Char('a' | 'A') => match self.approvals.current() {
-                Some(req) if lasting_choice(req).is_some() => {
+                Some(req) if self.approvals.offers_grant() => {
                     // A task's choice of scope is the person's to make; the lead's is the
                     // session.
                     if req.asker == fusor_agent::Asker::Lead {
@@ -797,12 +771,8 @@ impl App {
                 }
                 _ => {}
             },
-            KeyCode::Char('n' | 'N') => self.prompt = PromptInput::No,
             KeyCode::Tab => self.prompt = PromptInput::Comment(Editor::default()),
-            KeyCode::Enter if self.prompt == PromptInput::No => {
-                self.answer(Answer::No { comment: None });
-            }
-            KeyCode::Esc => self.answer(Answer::No { comment: None }),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => self.answer(Answer::No { comment: None }),
             _ => {}
         }
     }
@@ -819,11 +789,19 @@ impl App {
                 (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
-            self.transcript.aside_note(&format!(
-                "allowed, and not asked again{whom} · {} {}",
+            let note = match &req.details.coverage {
+                fusor_agent::ApprovalCoverage::Partial { covered, still_ask } => format!(
+                    "allowed, and not asked again{whom} for {} · still asks for {}",
+                    covered.join(", "),
+                    still_ask.join(", ")
+                ),
+                _ => format!("allowed, and not asked again{whom}"),
+            };
+            self.transcript.aside_note(&crate::shown_safely(&format!(
+                "{note} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
-            ));
+            )));
         }
         if self.approvals.current().is_some() {
             self.prompt_shown(Instant::now());
@@ -841,11 +819,11 @@ impl App {
             Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
         if let Some(req) = self.approvals.answer(answer) {
-            self.transcript.aside_note(&format!(
+            self.transcript.aside_note(&crate::shown_safely(&format!(
                 "{note} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
-            ));
+            )));
         }
         // The next prompt starts afresh: a held or repeated key answers nothing unread.
         if self.approvals.current().is_some() {
@@ -1309,7 +1287,7 @@ impl App {
     /// Whether y and Esc answer a task on the current prompt.
     pub(crate) fn task_approval_keys(&self) -> bool {
         self.approvals.task_waiting()
-            && matches!(self.prompt, PromptInput::Choosing | PromptInput::No)
+            && matches!(self.prompt, PromptInput::Choosing)
             && !self.pausing(Instant::now())
     }
 
@@ -1321,13 +1299,6 @@ impl App {
                     &[("", "(keys active in a moment)"), ("", "Wait")]
                 }
                 PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],
-                PromptInput::No => &[
-                    ("No:", " Enter sends it · Tab adds a comment"),
-                    ("No:", " Enter sends · Tab comment"),
-                    ("", "Enter no · Tab comment"),
-                    ("", "Enter no"),
-                    ("No:", ""),
-                ],
                 PromptInput::Comment(_) => &[
                     ("", "Type why, Enter sends · Esc goes back"),
                     ("", "Enter sends · Esc back"),

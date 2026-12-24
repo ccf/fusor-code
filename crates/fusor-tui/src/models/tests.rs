@@ -121,6 +121,7 @@ fn ask(app: &mut App) -> oneshot::Receiver<Answered> {
     let (tx, rx) = oneshot::channel();
     app.on_request(
         ApprovalRequest {
+            details: Default::default(),
             tool: "Bash".into(),
             input: serde_json::json!({"command": "one\ntwo\nthree\nfour\nfive"}),
             cwd: "/repo".into(),
@@ -313,7 +314,7 @@ async fn an_approval_prompt_takes_the_keys_and_the_picker_returns_as_it_was() {
     c.app.pause();
     c.draw().unwrap();
     let live = c.live_region();
-    assert!(live.contains("Allow Bash?") && !live.contains("Choose models"));
+    assert!(live.contains("▌ The lead wants to run a command") && !live.contains("Choose models"));
     c.type_str("y");
     assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
     c.draw().unwrap();
@@ -2130,7 +2131,7 @@ async fn the_warning_owns_its_keys() {
     c.app.pause();
     c.draw().unwrap();
     let live = c.live_region();
-    assert!(live.contains("Allow Bash?") && !live.contains(WARNING[0]));
+    assert!(live.contains("▌ The lead wants to run a command") && !live.contains(WARNING[0]));
     press(&mut c, KeyCode::Char('y'));
     assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
     assert_eq!(rendered(&c.app, 80, 10), before);
@@ -2352,9 +2353,10 @@ async fn an_answer_to_a_prompt_over_the_warning_does_not_answer_the_warning() {
     let mut rx = ask(&mut c.app);
     c.draw().unwrap();
     c.type_str("n");
-    press(&mut c, KeyCode::Enter);
     assert_eq!(rx.try_recv().unwrap().answer, Answer::No { comment: None });
-    // The second of a doubled Enter, and a `c` typed on.
+    // Two Enters typed on after refusing, and a `c`.
+    press(&mut c, KeyCode::Enter);
+    unanswered(&c);
     press(&mut c, KeyCode::Enter);
     unanswered(&c);
     c.type_str("c");
@@ -2381,10 +2383,12 @@ async fn a_prompt_withdrawn_over_the_warning_hands_it_no_key() {
     c.type_str("c");
     unanswered(&c);
 
-    // Withdrawn under a finger resting on Enter, with No chosen a while ago.
+    // Withdrawn under a finger resting on Enter, with the refusal field open.
     c.app.pause();
     let rx = ask(&mut c.app);
-    c.type_str("n");
+    c.draw().unwrap();
+    press(&mut c, KeyCode::Tab);
+    assert!(matches!(c.app.prompt, PromptInput::Comment(_)));
     c.app.pause();
     drop(rx);
     assert!(c.app.withdraw());

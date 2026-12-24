@@ -460,6 +460,7 @@ async fn an_approval_takes_the_row_out_of_front() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     c.app.on_request(
         ApprovalRequest {
+            details: Default::default(),
             tool: "Bash".into(),
             input: serde_json::json!({"command":"cargo doc"}),
             cwd: e.root.clone(),
@@ -1203,6 +1204,7 @@ mod choice {
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             c.app.on_request(
                 ApprovalRequest {
+                    details: Default::default(),
                     tool: "Bash".into(),
                     input: serde_json::json!({"command":"cargo doc"}),
                     cwd: e.root.clone(),
@@ -1325,6 +1327,7 @@ mod choice {
                     let (tx, mut rx) = tokio::sync::oneshot::channel();
                     c.app.on_request(
                         ApprovalRequest {
+                            details: Default::default(),
                             tool: "Bash".into(),
                             input: serde_json::json!({"command":"cargo doc"}),
                             cwd: e.root.clone(),

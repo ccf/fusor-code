@@ -233,10 +233,16 @@ mode none of them run, so a skill or command that needs one is refused.
 A command that the file's own
 [`allowed-tools`](#tools-a-skill-can-use-without-asking) covers runs without a
 question. Any other command from the project's files also needs your approval the
-first time and whenever its file changes. The question shows the command, its folder
-and the file it comes from. One yes covers both the approval and that run. The
-approval covers the skill or command file, not a script that its command runs. If
-such a script changes, Fusor does not ask for approval again.
+first time and whenever its file changes. The card shows the command, its folder
+and the file it comes from. When the command includes placeholders, you also see
+it as written. For example, approving `git log --oneline -5 $0` covers other
+values of `$0` until that file changes. If a script the command runs changes,
+that alone does not renew the question.
+
+If your permission rules also require a question, the card gives both reasons.
+Pressing `y` approves the project's command and lets it run this time. Your
+rules can still ask the next time it runs. Press `n` or <kbd>Esc</kbd> to
+refuse at once, or <kbd>Tab</kbd> to say why before you refuse.
 
 Values such as `$0` and `${CLAUDE_SKILL_DIR}` go into a command as quoted
 words, so do not put quotes around them. Inside quotes, `$(...)`, a comment or a

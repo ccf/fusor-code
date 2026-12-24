@@ -1719,6 +1719,7 @@ fn registry_refuses_duplicate_names() {
 #[tokio::test]
 async fn nobody_can_answer_is_unavailable_not_the_user() {
     let req = ApprovalRequest {
+        details: Default::default(),
         tool: "Bash".into(),
         input: json!({"command": "make"}),
         cwd: PathBuf::from("/p"),
@@ -3278,4 +3279,97 @@ async fn numeric_secrets_in_tool_input_are_withheld_from_scout_logs_and_requests
         }
     );
     assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn approval_details_predict_only_the_grants_that_change_a_repeat() {
+    use fusor_agent::{ApprovalCause as Cause, ApprovalCoverage as Coverage};
+    let e = env();
+    let mut base = attended(&e);
+    base.ask.push(
+        fusor_policy::parse_rule(
+            "Bash(touch guarded)",
+            fusor_config::RuleOrigin {
+                scope: Scope::User,
+                base_dir: e.root.clone(),
+            },
+        )
+        .unwrap(),
+    );
+    let line = "touch guarded && mkdir new";
+    let commands = [
+        line,
+        line,
+        "mkdir new",
+        "touch single",
+        "touch single",
+        "touch once",
+        "touch once",
+    ];
+    let mut turns: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            calls(vec![tool_use(
+                &format!("b{i}"),
+                "Bash",
+                json!({"command": c}),
+            )])
+        })
+        .collect();
+    turns.push(end("done"));
+    let fake = Arc::new(FakeProvider::new(turns));
+    let grant = Answer::YesRule {
+        scope: GrantScope::Session,
+    };
+    let no = Answer::No { comment: None };
+    let approver = Arc::new(Scripted::new(vec![
+        grant.clone(),
+        no.clone(),
+        grant,
+        Answer::Yes,
+        no,
+    ]));
+    let mut d = deps(&e, &fake, base);
+    d.approver = approver.clone();
+    let overlay = d.overlay.clone();
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let requests = approver.asked();
+    assert_eq!(requests.len(), 5);
+    let first = &requests[0];
+    assert_eq!(
+        first.reason,
+        "`touch guarded` matches the ask rule Bash(touch guarded)"
+    );
+    assert_eq!(
+        first.details.cause,
+        Cause::Rule("Bash(touch guarded)".into())
+    );
+    assert_eq!(
+        first.details.coverage,
+        Coverage::Partial {
+            covered: vec!["mkdir".into()],
+            still_ask: vec!["touch".into()]
+        }
+    );
+    assert_eq!(requests[1].input["command"], line);
+    assert_eq!(requests[1].details.coverage, Coverage::None);
+    assert_eq!(requests[2].input["command"], "touch single");
+    assert_eq!(requests[2].details.coverage, Coverage::All);
+    assert_eq!(requests[3].input, requests[4].input);
+    assert_eq!(requests[3].input["command"], "touch once");
+    assert_eq!(overlay.grants().len(), 3);
+    let log = decisions(&e.store, s.id());
+    for (index, req) in [0, 1, 3, 5, 6].into_iter().zip(&requests) {
+        assert_eq!(
+            log[index],
+            Decision::Ask {
+                class: req.class,
+                reason: req.reason.clone()
+            }
+        );
+    }
+    assert_eq!(log[2], Decision::Allow);
+    assert_eq!(log[4], Decision::Allow);
 }

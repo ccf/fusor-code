@@ -687,6 +687,7 @@ async fn an_approval_takes_the_keys_and_the_draft_returns() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     c.app.on_request(
         fusor_agent::ApprovalRequest {
+            details: Default::default(),
             tool: "Bash".into(),
             input: serde_json::json!({"command": "ls"}),
             cwd: "/repo".into(),
@@ -699,7 +700,9 @@ async fn an_approval_takes_the_keys_and_the_draft_returns() {
     c.app.pause();
     c.draw().unwrap();
     let asked = shown(&mut c);
-    assert!(asked.contains("Allow Bash?") && !asked.contains("Choose models"));
+    assert!(
+        asked.contains("▌ The lead wants to run a command") && !asked.contains("Choose models")
+    );
     press(&mut c, KeyCode::Char('y'));
     assert_eq!(rx.try_recv().unwrap().answer, fusor_agent::Answer::Yes);
     assert_eq!(shown(&mut c), before);

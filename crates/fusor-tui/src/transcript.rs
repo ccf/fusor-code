@@ -366,17 +366,14 @@ impl Transcript {
         self.aside_note(text);
     }
 
-    /// An approval card stays together with its preview, even while the lead streams.
-    pub fn prompt_card(&mut self, lines: &[String], diff: Vec<Row>) {
-        let card = lines
-            .iter()
-            .flat_map(|s| s.split('\n'))
-            .enumerate()
-            .map(|(i, l)| {
-                let prefix = if i == 0 { "? " } else { "  " };
-                Row::new(Kind::Prompt, format!("{prefix}{l}"))
-            });
-        self.block(card.chain(diff));
+    /// Keep a question that did not fit together, including blank bar rows.
+    /// A sidekick's question must not close an unfinished answer or quiet run.
+    pub fn prompt_card(&mut self, lines: Vec<Line<'static>>) {
+        self.block(
+            lines
+                .into_iter()
+                .map(|line| Row::styled(Kind::Prompt, line)),
+        );
     }
 
     /// The banner can finish before a message arrives or after replay was queued.

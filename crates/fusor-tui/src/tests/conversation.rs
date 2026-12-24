@@ -199,6 +199,10 @@ fn a_sidekick_prompt_does_not_split_the_leads_run() {
         let (tx, _waiter) = oneshot::channel();
         a.on_request(
             ApprovalRequest {
+                details: fusor_agent::ApprovalDetails {
+                    coverage: fusor_agent::ApprovalCoverage::All,
+                    ..Default::default()
+                },
                 tool: "Bash".into(),
                 input: json!({"command": "cargo build"}),
                 cwd: e.root.clone(),
@@ -271,6 +275,7 @@ async fn a_sidekicks_card_does_not_split_the_leads_run() {
         let (tx, mut waiter) = oneshot::channel();
         c.on_request(
             ApprovalRequest {
+                details: Default::default(),
                 tool: "Edit".into(),
                 input: json!({"file_path": "a.txt", "old_string": "alpha", "new_string": "beta"}),
                 cwd: e.root.clone(),
@@ -289,7 +294,7 @@ async fn a_sidekicks_card_does_not_split_the_leads_run() {
         assert_eq!(waiter.try_recv().unwrap().answer, fusor_agent::Answer::Yes);
     })
     .await;
-    assert_eq!(rows[..2], ["", "? t1 · test asks to run Edit:"]);
+    assert_eq!(rows[..2], ["", "  a.txt  +1 -1"]);
     assert_eq!(rows[rows.len() - 2..], ["", "  allowed · Edit a.txt"]);
 }
 
@@ -521,8 +526,8 @@ fn only_logged_events_close_the_run() {
     a.transcript.aside_note("two");
     assert_eq!(plain(&mut a), ["", "  two"]);
     run(&mut a, "WebFetch", "a", "", false);
-    a.transcript.prompt_card(&["allow?".into()], vec![]);
-    assert_eq!(plain(&mut a), ["", "? allow?"]);
+    a.transcript.prompt_card(vec![Line::from("▌ allow?")]);
+    assert_eq!(plain(&mut a), ["", "▌ allow?"]);
     a.transcript.finish();
     assert_eq!(plain(&mut a), ["", "  Searched 1 pattern, fetched 1 page"]);
 }
@@ -620,14 +625,26 @@ fn trailing_blank_lines_never_double_the_gap() {
     let (mut a, _rx) = app(&env());
     run(&mut a, "Bash", "printf", "a\n\n", false);
     a.transcript.aside_note("x\n\n");
-    a.transcript.prompt_card(&["allow?\n   \n".into()], vec![]);
+    a.transcript.prompt_card(vec![
+        Line::from("▌ allow?"),
+        Line::default(),
+        Line::default(),
+    ]);
     a.transcript.user("yes\n\n");
     a.transcript.aside_note("   \n\n");
     a.transcript.note("next");
     assert_eq!(
         plain(&mut a)[1..],
         [
-            "  └ a", "", "  x", "", "? allow?", "", "› yes", "", "  next"
+            "  └ a",
+            "",
+            "  x",
+            "",
+            "▌ allow?",
+            "",
+            "› yes",
+            "",
+            "  next"
         ]
     );
 
@@ -695,31 +712,37 @@ async fn streaming_and_committed_rows_have_the_same_spacing_after_the_banner() {
 #[test]
 fn the_approval_card_keeps_blank_lines() {
     let (mut a, _rx) = app(&env());
-    a.transcript.prompt_card(
-        &[
-            "lead asks to run Bash:".into(),
-            "cat > Makefile <<'EOF'\nall:\n\n\techo hi\nEOF".into(),
-            "   ".into(),
-            "why: build".into(),
-        ],
-        vec![],
+    let (tx, _waiter) = oneshot::channel();
+    a.on_request(
+        ApprovalRequest {
+            tool: "Bash".into(),
+            input: json!({"command":"cat > Makefile <<'EOF'\nall:\n\n\techo hi\nEOF"}),
+            cwd: "/repo".into(),
+            reason: "build".into(),
+            asker: fusor_agent::Asker::Lead,
+            class: fusor_protocol::AskClass::Person,
+            details: Default::default(),
+        },
+        tx,
     );
+    a.announce_prompt(80, true);
     let card = a.transcript.take_pending();
     assert!(
         card.iter()
             .all(|r| r.kind == crate::transcript::Kind::Prompt)
     );
     assert_eq!(
-        rows(&screen(&row_lines(&card, 80, &a))),
+        rows(&screen(&row_lines(&card, 80, &a)))[..9],
         [
-            "? lead asks to run Bash:",
-            "  cat > Makefile <<'EOF'",
-            "  all:",
-            "",
-            "      echo hi",
-            "  EOF",
-            "",
-            "  why: build",
+            "▌ The lead wants to run a command",
+            "▌",
+            "▌   cat > Makefile <<'EOF'",
+            "▌   all:",
+            "▌",
+            "▌       echo hi",
+            "▌   EOF",
+            "▌",
+            "▌ Why     build",
         ]
     );
 }
@@ -748,14 +771,18 @@ fn blank_lines_inside_output_are_kept_as_part_of_the_block() {
         "\n  \none\n\n   \nsecond\n\n",
         false,
     );
-    a.transcript
-        .prompt_card(&["ask".into(), "begin\n\nend".into()], vec![]);
     a.colour_enabled = true;
+    let card = crate::card::Card {
+        title: "ask".into(),
+        command: vec![Line::from("begin"), Line::default(), Line::from("end")],
+        ..Default::default()
+    };
+    a.transcript.prompt_card(card.full(&a, 80));
     let buf = screen(&take(&mut a, 80));
     let lines = rows(&buf);
     assert_eq!(buf[(0, 6)].fg, a.palette().need.fg.unwrap());
-    assert_eq!(buf[(2, 6)].fg, Color::Reset);
-    assert_eq!(buf[(2, 7)].fg, Color::Reset);
+    assert_eq!(buf[(2, 6)].fg, a.palette().need.fg.unwrap());
+    assert_eq!(buf[(4, 8)].fg, Color::Reset);
     assert_eq!(
         lines[1..],
         [
@@ -764,10 +791,11 @@ fn blank_lines_inside_output_are_kept_as_part_of_the_block() {
             "",
             "    second",
             "",
-            "? ask",
-            "  begin",
-            "",
-            "  end"
+            "▌ ask",
+            "▌",
+            "▌   begin",
+            "▌",
+            "▌   end"
         ]
     );
 }

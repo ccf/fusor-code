@@ -768,3 +768,103 @@ async fn a_resumed_review_lists_the_commands_that_ran_before_the_message() {
     );
     assert!(!review.contains("echo older > older.txt"), "{review}");
 }
+
+#[tokio::test]
+async fn approval_details_distinguish_saved_project_text_from_a_policy_grant() {
+    use crate::{ApprovalCause as Cause, ApprovalCoverage as Coverage};
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(
+        root,
+        "notes",
+        "---\narguments: day\n---\n!`touch $0 $day $ARGUMENTS[1]`",
+    );
+    let (_, asked) = typed(root, "/notes one two", &["Bash(touch *)"]).await;
+    let q = &asked[0];
+    assert_eq!(q.details.cause, Cause::Project);
+    let skill = q.details.skill.as_ref().unwrap();
+    assert!(skill.project && skill.lasts);
+    assert_eq!(skill.name, "notes");
+    assert_eq!(skill.kind, "command");
+    assert_eq!(skill.file, ".claude/commands/notes.md");
+    assert_eq!(skill.written, "touch $0 $day $ARGUMENTS[1]");
+    assert_eq!(skill.placeholders, ["$0", "$day", "$ARGUMENTS[1]"]);
+    assert_eq!(q.details.coverage, Coverage::None);
+    assert!(
+        typed(root, "/notes three four", &["Bash(touch *)"])
+            .await
+            .1
+            .is_empty()
+    );
+
+    command(root, "notes", "!`touch $0`");
+    let (_, asked) = typed(root, "/notes one", &[]).await;
+    let q = &asked[0];
+    assert_eq!(q.details.cause, Cause::Uncovered);
+    let skill = q.details.skill.as_ref().unwrap();
+    assert!(skill.project && !skill.lasts);
+    assert_eq!(q.details.coverage, Coverage::All);
+    let (_, again) = typed(root, "/notes one", &[]).await;
+    assert_eq!(again.len(), 1);
+    let skill = again[0].details.skill.as_ref().unwrap();
+    assert!(!skill.project && !skill.lasts);
+    assert_eq!(again[0].details.coverage, Coverage::All);
+}
+
+#[tokio::test]
+async fn a_project_approval_and_a_policy_grant_have_different_reach() {
+    use crate::{ApprovalCause as Cause, ApprovalCoverage as Coverage};
+    use fusor_policy::GrantScope;
+    for sticky in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        skill(root, "stamp", "!`touch $0`");
+        let script = Script::default();
+        for text in ["/stamp one", "/stamp two"] {
+            guard(&script.waits).push_back(vec![LeadEvent::human(text)]);
+        }
+        let mut asks = None;
+        let mut chat = Chat::with(root, 3, script, |d| {
+            if sticky {
+                d.policy.ask.push(rule(root, "Bash(touch *)"));
+            }
+            asks = Some(asking(d));
+        });
+        let mut asks = asks.unwrap();
+        let run = async {
+            chat.run("/stamp one").await;
+            chat.session.approver = Arc::new(crate::DenyAll);
+        };
+        let answer = if sticky {
+            Answer::Yes
+        } else {
+            Answer::YesRule {
+                scope: GrantScope::Session,
+            }
+        };
+        let ((), asked) = tokio::join!(run, answering(&mut asks, answer));
+        assert_eq!(
+            commands(&chat.session),
+            ["touch 'one'", "touch 'one'", "touch 'two'"]
+        );
+        let first = &asked[0];
+        let skill = first.details.skill.as_ref().unwrap();
+        assert!(skill.project && !skill.lasts);
+        assert_eq!(skill.kind, "skill");
+        assert_eq!(skill.placeholders, ["$0"]);
+        if sticky {
+            assert_eq!(asked.len(), 3);
+            assert_eq!(first.details.cause, Cause::Rule("Bash(touch *)".into()));
+            assert_eq!(first.details.coverage, Coverage::None);
+            assert!(chat.session.overlay.grants().is_empty());
+        } else {
+            // The policy grant is just for the first value of $0.
+            assert_eq!(asked.len(), 2);
+            assert_eq!(first.details.coverage, Coverage::All);
+            assert_eq!(chat.session.overlay.grants().len(), 2);
+        }
+        let last = asked.last().unwrap();
+        assert_eq!(last.input["command"], "touch 'two'");
+        assert!(!last.details.skill.as_ref().unwrap().project);
+    }
+}

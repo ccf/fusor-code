@@ -965,7 +965,13 @@ impl Session {
                     return refused(&self.scanner.redact(&why).text);
                 }
                 let reason = format!("you typed /{name}, and {reason}");
-                let asked = self.ask_person("Skill", &input, &cwd, reason, class, &cancel);
+                let tool = ToolCall {
+                    tool: "Skill",
+                    input: &input,
+                    cwd: &cwd,
+                };
+                let details = ApprovalDetails::for_call(&policy, &tool, &reason);
+                let asked = self.ask_person(tool, reason, class, details, &cancel);
                 let Some(answered) = asked.await else {
                     return refused("interrupted");
                 };

@@ -291,7 +291,7 @@ async fn a_message_after_a_refused_first_command_is_sent_and_shown() {
     c.app.steer_for_test("second of two");
     c.app.pause();
     press(&mut c, KeyCode::Char('n'));
-    press(&mut c, KeyCode::Enter);
+    assert!(c.app.approvals.is_empty());
     c.pump_until(|c| has(&c.committed(), "› second of two"))
         .await;
     c.idle().await;
@@ -305,6 +305,17 @@ async fn a_message_after_a_refused_first_command_is_sent_and_shown() {
     c.quit().await;
 }
 
+fn card_text(c: &mut Chat<TestBackend>) -> String {
+    c.app.pause();
+    c.draw().unwrap();
+    c.live_region()
+        .lines()
+        .filter_map(|l| l.strip_prefix('▌'))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[tokio::test]
 async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
     for cols in [100, 60] {
@@ -315,22 +326,25 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
         let mut c = chat_sized(with_skills(&e, fake.clone()), cols, 30);
         c.send("/review docs");
         c.pump_until(|c| c.app.approvals.current().is_some()).await;
-        let screen = c.screen();
-        let joined = |s: &str| s.split_whitespace().collect::<String>();
+        let screen = card_text(&mut c);
         for part in [
-            "Allow Bash? · lead · 1 of 1",
+            "The review command wants to run a command",
             "git log --oneline -5 'docs'",
-            "why: its output goes into the command review, from .claude/commands/review.md.",
-            "This project's command is new or changed. Yes approves it until that file changes",
-            "with any values in `git log --oneline -5 $0`",
-            "in: /",
+            "Why This command comes from this project, and it is new or changed. Its output becomes part of the command.",
+            "From .claude/commands/review.md",
+            "As git log --oneline -5 $0",
+            "Folder /",
+            "Yes, and don't ask again until that file changes, whatever $0 is",
         ] {
-            assert!(joined(&screen).contains(&joined(part)), "{part}: {screen}");
+            assert!(screen.contains(part), "{part}: {screen}");
         }
+        assert!(
+            !screen.contains("1 of 1") && !screen.contains("stop asking"),
+            "{screen}"
+        );
         assert!(fake.requests().is_empty());
-        c.app.pause();
         press(&mut c, KeyCode::Char('n'));
-        press(&mut c, KeyCode::Enter);
+        assert!(c.app.approvals.is_empty());
         c.idle().await;
         assert_eq!(c.app.editor.text(), "/review docs");
         let notice = c.app.notice.clone().unwrap();
@@ -379,7 +393,10 @@ async fn a_skill_with_a_list_says_what_it_may_do_without_asking() {
         c.send("use it yourself");
         c.pump_until(|c| c.app.approvals.current().is_some()).await;
         let screen = c.screen();
-        let words = screen.split_whitespace().collect::<String>();
+        let words = screen
+            .replace('▌', "")
+            .split_whitespace()
+            .collect::<String>();
         let said = format!("Yes also allows, without asking: {tools}").replace(' ', "");
         assert!(words.contains(&said), "{screen}");
         c.app.pause();
@@ -498,4 +515,174 @@ async fn an_unknown_name_offers_the_nearest_and_says_why_a_known_one_cannot_run(
     }
     assert!(fake.requests().is_empty());
     c.quit().await;
+}
+
+/// Stop at a question or the end of a turn, so a wrong promise fails with
+/// the actual question rather than the test timing out.
+async fn invoke(c: &mut Chat<TestBackend>, message: &str, asks: bool) -> String {
+    c.send(message);
+    c.pump_until(|c| !c.app.busy || !c.app.approvals.is_empty())
+        .await;
+    assert_eq!(!c.app.approvals.is_empty(), asks, "{}", c.screen());
+    card_text(c)
+}
+
+#[tokio::test]
+async fn a_project_yes_covers_other_values_of_the_written_placeholders() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/skills/list/SKILL.md",
+        "Read this.\n!`cat $0`",
+    );
+    put(&e.root, "one", "first value");
+    put(&e.root, "two", "second value");
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
+    let first = invoke(&mut c, "/list one", true).await;
+    for text in [
+        "The list skill wants to run a command",
+        "cat 'one'",
+        "From .claude/skills/list/SKILL.md",
+        "As cat $0",
+        "Yes, and don't ask again until that file changes, whatever $0 is",
+    ] {
+        assert!(first.contains(text), "{text} missing in {first}");
+    }
+    assert!(!first.contains("stop asking"));
+    press(&mut c, KeyCode::Char('a'));
+    assert!(c.app.approvals.current().is_some());
+    press(&mut c, KeyCode::Char('y'));
+    c.idle().await;
+    invoke(&mut c, "/list two", false).await;
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(format!("{:?}", requests[1].messages).contains("second value"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_project_yes_leaves_the_policy_question_until_the_person_grants_the_command() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/skills/stamp/SKILL.md",
+        "Mark it.\n!`touch stamp`",
+    );
+    let fake = Arc::new(FakeProvider::new(vec![
+        end("one"),
+        end("two"),
+        end("three"),
+    ]));
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
+    let path = e.root.join("stamp");
+    for (first, key) in [(true, 'y'), (false, 'a')] {
+        let card = invoke(&mut c, "/stamp", true).await;
+        assert!(
+            card.contains("The stamp skill wants to run a command"),
+            "{card}"
+        );
+        assert_eq!(card.contains("new or changed"), first, "{card}");
+        assert_eq!(
+            card.contains("Yes approves the project command until that file changes"),
+            first,
+            "{card}"
+        );
+        assert!(
+            card.contains("No rule of yours covers touch, so Fusor asks you."),
+            "{card}"
+        );
+        assert!(card.contains("y Yes, once"), "{card}");
+        assert!(
+            card.contains("a Yes, and stop asking about this command this session"),
+            "{card}"
+        );
+        assert!(
+            !card.contains("As touch") && !card.contains("whatever"),
+            "{card}"
+        );
+        assert!(!path.exists());
+        press(&mut c, KeyCode::Char(key));
+        c.idle().await;
+        fs::remove_file(&path).unwrap();
+    }
+    invoke(&mut c, "/stamp", false).await;
+    assert!(path.exists());
+    assert_eq!(fake.requests().len(), 3);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_project_approval_cannot_silence_a_persons_ask_rule() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/commands/inspect.md",
+        "Inspect it.\n!`cat data`",
+    );
+    put(&e.root, "data", "sample");
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut launch = with_skills(&e, fake.clone());
+    let origin = RuleOrigin {
+        scope: Scope::FusorUser,
+        base_dir: e.base.join("home"),
+    };
+    launch
+        .deps
+        .policy
+        .ask
+        .push(parse_rule("Bash(cat *)", origin).unwrap());
+    let mut c = chat_sized(launch, 100, 30);
+    for first in [true, false] {
+        let card = invoke(&mut c, "/inspect", true).await;
+        assert_eq!(card.contains("new or changed"), first, "{card}");
+        assert_eq!(
+            card.contains("Yes approves the project command until that file changes"),
+            first,
+            "{card}"
+        );
+        assert!(
+            card.contains("Your rule Bash(cat *) asks about cat."),
+            "{card}"
+        );
+        assert!(
+            card.contains("y Yes, once") && !card.contains("stop asking"),
+            "{card}"
+        );
+        press(&mut c, KeyCode::Char('a'));
+        assert!(c.app.approvals.current().is_some());
+        press(&mut c, KeyCode::Char('y'));
+        c.idle().await;
+    }
+    assert_eq!(fake.requests().len(), 2);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_literal_project_command_asks_again_when_only_its_file_changes() {
+    let e = env();
+    put(&e.root, "data", "sample");
+    for instruction in ["Inspect it.", "Count the lines."] {
+        put(
+            &e.base,
+            "project/.claude/commands/inspect.md",
+            &format!("{instruction}\n!`cat data`"),
+        );
+        let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+        let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
+        let card = invoke(&mut c, "/inspect", true).await;
+        assert!(
+            card.contains("Yes, and don't ask again until that file changes"),
+            "{card}"
+        );
+        assert!(
+            !card.contains("whatever") && !card.contains("As cat") && !card.contains("stop asking"),
+            "{card}"
+        );
+        press(&mut c, KeyCode::Char('y'));
+        c.idle().await;
+        invoke(&mut c, "/inspect", false).await;
+        assert_eq!(fake.requests().len(), 2);
+        c.quit().await;
+    }
 }

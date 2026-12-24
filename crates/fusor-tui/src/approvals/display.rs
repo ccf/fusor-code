@@ -1,0 +1,371 @@
+//! What an approval says. The original request remains with its waiters.
+
+use fusor_agent::{
+    ApprovalCause, ApprovalCoverage, ApprovalRequest, Asker, SkillCommand, command_parts,
+};
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+
+use super::{asker_label, subject};
+use crate::app::App;
+use crate::card::{Card, Choice};
+use crate::{diff, shown_safely};
+
+/// Locate the cause in the original command before replacing controls. A
+/// hard line break is always a separate row, even an empty one.
+pub(super) fn command(req: &ApprovalRequest) -> Vec<Line<'static>> {
+    if diff::has_diff(&req.tool) {
+        return Vec::new();
+    }
+    let text = subject(req);
+    if req.tool != "Bash" {
+        return vec![Line::from(shown_safely(&text))];
+    }
+    let mut rows = Vec::new();
+    for part in command_parts(&text) {
+        let underline = part.index.is_some() && part.index == req.details.part;
+        let mut source = part.text;
+        if !rows.is_empty() {
+            source = source.trim_start_matches(' ');
+            source = source.strip_prefix('\n').unwrap_or(source);
+        }
+        for line in source.split('\n') {
+            let value = shown_safely(&line.replace('\t', "    "));
+            let mut row = Line::default();
+            if underline {
+                let name = value.trim();
+                if !name.is_empty() {
+                    let start = value.len() - value.trim_start().len();
+                    row.push_span(value[..start].to_owned());
+                    row.push_span(Span::styled(name.to_owned(), Modifier::UNDERLINED));
+                    row.push_span(value[start + name.len()..].to_owned());
+                }
+            } else {
+                row.push_span(value);
+            }
+            rows.push(row);
+        }
+        if part.and
+            && let Some(last) = rows.last_mut()
+        {
+            last.push_span("&&");
+        }
+    }
+    rows
+}
+
+pub(super) fn folder(req: &ApprovalRequest) -> String {
+    if req.details.private_copy
+        && let Asker::Sidekick { task, .. } = req.asker
+    {
+        return format!("Fusor's private copy for {task}");
+    }
+    let home = &req.details.home;
+    if home.is_absolute()
+        && let Some(rest) = req
+            .cwd
+            .strip_prefix(home)
+            .ok()
+            .or_else(|| req.cwd.strip_prefix(home.canonicalize().ok()?).ok())
+    {
+        return if rest.as_os_str().is_empty() {
+            "~".into()
+        } else {
+            format!("~/{}", rest.display())
+        };
+    }
+    req.cwd.display().to_string()
+}
+
+fn whatever(skill: &SkillCommand) -> String {
+    match skill.placeholders.as_slice() {
+        [] => String::new(),
+        [one] => format!(", whatever {one} is"),
+        many => format!(", whatever the values of {}", many.join(", ")),
+    }
+}
+
+fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> {
+    let details = &req.details;
+    let mut why = Line::default();
+    let mut policy = details.explanation(&req.reason);
+    if details.acceptance {
+        why.push_span("Fusor may run this check more than once in fresh copies. ");
+    }
+    if let Some(skill) = &details.skill
+        && skill.project
+    {
+        why.push_span(format!("This command comes from this project, and it is new or changed. Its output becomes part of the {}.", skill.kind));
+        if skill.lasts {
+            return why;
+        }
+        why.push_span(format!(
+            " Yes approves the project command until that file changes{}. ",
+            whatever(skill)
+        ));
+    }
+    if let Some(file) = preview {
+        if details.cause == ApprovalCause::Edit {
+            policy = match file.verb {
+                "create" => "It creates a file in your folder.".into(),
+                "delete" => "It deletes a file in your folder.".into(),
+                _ => policy,
+            };
+        }
+        if !policy.ends_with(['.', '?', '!']) {
+            policy.push('.');
+        }
+        policy.push_str(if file.available {
+            " The change is above."
+        } else {
+            " The preview is unavailable."
+        });
+    }
+    let name = &details.name;
+    // Locate the name by its place in the sentence. A plain search may
+    // underline a word in the rule or a letter in "asks" instead.
+    let at = match &details.cause {
+        ApprovalCause::Rule(_) => policy
+            .strip_suffix('.')
+            .and_then(|s| s.strip_suffix(name))
+            .map(str::len),
+        ApprovalCause::Uncovered => policy.find("covers ").map(|i| i + "covers ".len()),
+        ApprovalCause::DeniedClass(_) if policy.starts_with(name) => Some(0),
+        ApprovalCause::DeniedClass(_) => policy
+            .find("because this ")
+            .map(|i| i + "because this ".len()),
+        _ => None,
+    };
+    if !name.is_empty()
+        && let Some((before, rest)) = at.map(|i| policy.split_at(i))
+        && let Some(after) = rest.strip_prefix(name)
+    {
+        why.push_span(before.to_owned());
+        why.push_span(Span::styled(
+            name.clone(),
+            Modifier::BOLD | Modifier::UNDERLINED,
+        ));
+        why.push_span(after.to_owned());
+    } else {
+        why.push_span(policy);
+    }
+    why
+}
+
+fn choice(key: &'static str, text: impl Into<String>, packed: impl Into<String>) -> Choice {
+    Choice {
+        key,
+        text: text.into(),
+        packed: packed.into(),
+    }
+}
+
+fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
+    let lead = req.asker == Asker::Lead;
+    let (which, still) = match &req.details.coverage {
+        ApprovalCoverage::Partial { covered, still_ask } => {
+            let which = if covered.len() == 1 {
+                format!("this {} command", covered[0])
+            } else {
+                format!("these commands ({})", covered.join(", "))
+            };
+            let verb = if still_ask.len() == 1 { "asks" } else { "ask" };
+            (which, format!(" {} still {verb}.", still_ask.join(", ")))
+        }
+        ApprovalCoverage::All if req.details.multiple => {
+            ("each command on this line separately".into(), String::new())
+        }
+        _ => ("this command".into(), String::new()),
+    };
+    let packed = match (&req.details.coverage, lead) {
+        (ApprovalCoverage::Partial { covered, .. }, true) => {
+            if covered.len() == 1 {
+                format!("yes, and allow this {} all session", covered[0])
+            } else {
+                format!("yes, allow {} all session", covered.join(", "))
+            }
+        }
+        (ApprovalCoverage::Partial { covered, .. }, false) => {
+            format!("yes, choose where for {}", covered.join(", "))
+        }
+        (_, true) if req.details.multiple => "yes, allow each command all session".into(),
+        (_, false) if req.details.multiple => "yes, choose where for each command".into(),
+        (_, true) => "yes, allow all session".into(),
+        (_, false) => "yes, choose where".into(),
+    };
+    let scope = match (lead, still.is_empty()) {
+        (true, true) => " this session",
+        (true, false) => " this session.",
+        (false, _) => ". You choose where.",
+    };
+    let title = if !lead && !still.is_empty() {
+        Some(format!("Stop asking about {which}.{still}"))
+    } else if !lead && req.details.multiple {
+        Some("Stop asking about each command, even separately".into())
+    } else {
+        None
+    };
+    (
+        choice(
+            "a",
+            format!("Yes, and stop asking about {which}{scope}{still}"),
+            packed,
+        ),
+        title,
+    )
+}
+
+impl App {
+    pub(crate) fn prepare_preview(&mut self) {
+        let palette = self.palette();
+        if let Some(p) = self.approvals.items.front_mut()
+            && p.preview.is_none()
+            && diff::has_diff(&p.request().tool)
+        {
+            p.preview = Some(diff::for_request(p.request(), &palette));
+        }
+    }
+
+    pub(crate) fn card(&self) -> Option<Card> {
+        let p = self.approvals.items.front()?;
+        let req = p.request();
+        let details = &req.details;
+        let mut card = Card {
+            command: p.command.clone(),
+            ..Card::default()
+        };
+        let who = match &req.asker {
+            Asker::Lead => "The lead".to_owned(),
+            Asker::Sidekick { task, model } => {
+                let name = fusor_provider::catalogue::names()
+                    .find(|m| m.id == model)
+                    .map_or(model.as_str(), |m| m.name);
+                let mut value = Line::from(vec![
+                    Span::styled(task.to_string(), Modifier::BOLD),
+                    Span::raw(format!(" · {name}")),
+                ]);
+                if let Some(title) = self.panel.title(*task) {
+                    value.push_span(format!(" · {title}"));
+                }
+                card.facts.push(("Task", value));
+                format!("The sidekick on {task}")
+            }
+            Asker::Runtime { .. } => "Fusor".into(),
+        };
+        card.title = if let Some(file) = &p.preview {
+            format!("{who} wants to {} {}", file.verb, subject(req))
+        } else if let Some(skill) = &details.skill {
+            format!("The {} {} wants to run a command", skill.name, skill.kind)
+        } else if req.tool == "Bash" {
+            format!("{who} wants to run a command")
+        } else {
+            format!("Allow {}? · {}", req.tool, asker_label(&req.asker))
+        };
+        card.facts.push(("Why", why(req, p.preview.as_ref())));
+        if let Some(skill) = &details.skill {
+            card.facts
+                .push(("From", Line::from(Span::raw(skill.file.clone()))));
+            if skill.written != subject(req) {
+                for (i, line) in skill.written.split('\n').enumerate() {
+                    card.facts.push((
+                        if i == 0 { "As" } else { "" },
+                        Line::from(Span::raw(line.to_owned())),
+                    ));
+                }
+            }
+        }
+        card.facts
+            .push(("Folder", Line::from(Span::raw(p.folder.clone()))));
+        let joined = p.waiters.len() > 1;
+        if joined {
+            let other = p
+                .waiters
+                .iter()
+                .skip(1)
+                .map(|w| asker_label(&w.req.asker))
+                .collect::<Vec<_>>()
+                .join(", ");
+            card.facts.push((
+                "Also",
+                Line::from(Span::raw(format!("This answer also applies to {other}."))),
+            ));
+            if req.asker != Asker::Lead {
+                let mut tasks = std::collections::BTreeSet::new();
+                let mut lead = false;
+                for w in &p.waiters {
+                    match &w.req.asker {
+                        Asker::Lead => lead = true,
+                        Asker::Sidekick { task, .. } | Asker::Runtime { task } => {
+                            tasks.insert(*task);
+                        }
+                    }
+                }
+                let tasks = tasks
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let local = if lead {
+                    format!("in {tasks}, plus the lead's grant for the whole session")
+                } else {
+                    format!("in {tasks} only")
+                };
+                card.scopes = Some((local, "everywhere in this session".into()));
+            }
+        }
+        let yes = if details.acceptance {
+            choice(
+                "y",
+                "Yes, use this check for the task",
+                "yes, approve this check",
+            )
+        } else if let Some(skill) = &details.skill
+            && skill.lasts
+        {
+            let text = format!(
+                "Yes, and don't ask again until that file changes{}",
+                whatever(skill)
+            );
+            choice("y", text.clone(), text)
+        } else if let Some(file) = &p.preview {
+            let action = match file.verb {
+                "create" => "Yes, create this file",
+                "delete" => "Yes, delete this file",
+                _ => "Yes, make this change",
+            };
+            choice("y", action, "yes")
+        } else if details.multiple && !details.skill.as_ref().is_some_and(|s| s.project) {
+            choice("y", "Yes, run the whole line once", "yes, once")
+        } else if req.tool == "Bash" {
+            choice("y", "Yes, once", "yes, once")
+        } else {
+            choice("y", "Yes", "yes")
+        };
+        card.answers.push(yes);
+        if self.approvals.offers_grant() {
+            let (answer, title) = grant(req);
+            card.scope_title = title;
+            card.answers.push(answer);
+        }
+        card.answers.push(choice("n", "No", "no"));
+        card.answers
+            .push(choice("Tab", "No, and say why", "no, and why"));
+        Some(card)
+    }
+
+    /// An edit's preview appears once. A later resize may independently
+    /// require the complete question to be written above the short form.
+    pub(crate) fn announce_prompt(&mut self, width: u16, overflow: bool) {
+        if let Some(p) = self.approvals.items.front_mut()
+            && let Some(file) = &mut p.preview
+        {
+            self.transcript.block(std::mem::take(&mut file.rows));
+        }
+        if overflow
+            && self.approvals.announce()
+            && let Some(card) = self.card()
+        {
+            self.transcript.prompt_card(card.full(self, width));
+        }
+    }
+}

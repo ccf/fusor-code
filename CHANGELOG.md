@@ -18,8 +18,10 @@ Entries are written for people who use Fusor or script against it.
   `` !`git log --oneline -5` `` or as a block that opens with ```` ```! ````. Each
   runs before anything is sent, as an ordinary `Bash` call with your permission
   rules. One from a project also needs your approval once and after each change to
-  its file, unless the file's own `allowed-tools` covers it. If a command is refused
-  or fails, nothing is sent. Set `extensions.skillShell` to `false` to turn this off.
+  its file, unless the file's own `allowed-tools` covers it. The question shows
+  the file and which arguments you can change without asking again. If a command
+  is refused or fails, nothing is sent. Set `extensions.skillShell` to `false` to
+  turn this off.
 - The lead can name skills and commands in a task's brief. The sidekick or scout
   sees a short list of those and of the skills whose `paths` match the brief's files,
   and loads one when it needs it, with the same permission rules and questions.
@@ -32,6 +34,12 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- When Fusor asks permission, a card shows who is asking, why and what each
+  answer covers. For an edit, the file name and line counts head the diff
+  above it. For a command, `a` appears only when it can stop a later question.
+  If part of the line will still ask, the card names it.
+- **`n` now says no at once**, like <kbd>Esc</kbd>. To give a reason, press
+  <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>.
 - `allowed-tools` in a skill now lets the tools it lists run without a question while
   the skill is in use, as in Claude Code. It used to limit the skill to those tools.
   Patterns such as `Bash(git *)` work, where Fusor used to skip the file. Tools it

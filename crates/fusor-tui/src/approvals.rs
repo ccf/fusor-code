@@ -9,14 +9,31 @@ use fusor_policy::GrantScope;
 use fusor_protocol::journal::AnswerSource;
 use tokio::sync::oneshot;
 
+mod display;
+
+struct Waiter {
+    req: ApprovalRequest,
+    tx: oneshot::Sender<Answered>,
+}
+
 /// One prompt: a request and every asker waiting on its answer, each with who it is.
 struct Pending {
-    req: ApprovalRequest,
-    waiters: Vec<(Asker, oneshot::Sender<Answered>)>,
+    waiters: Vec<Waiter>,
+    folder: String,
+    command: Vec<ratatui::text::Line<'static>>,
+    preview: Option<crate::diff::Preview>,
     /// Whether the prompt was written above the live region in full, because it did not fit.
     announced: bool,
     /// Whether a frame with the prompt reached the terminal.
     drawn: bool,
+}
+
+impl Pending {
+    /// Empty groups are removed by prune. The first live request supplies
+    /// the title, policy explanation and default scope.
+    fn request(&self) -> &ApprovalRequest {
+        &self.waiters[0].req
+    }
 }
 
 /// What [`ApprovalQueue::prune`] withdrew.
@@ -42,14 +59,19 @@ impl ApprovalQueue {
     /// Queues `req`, whose answer goes back through `waiter`. Returns whether it is a new
     /// prompt on screen, which happens only when the queue was empty.
     pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> bool {
-        if let Some(p) = self.items.iter_mut().find(|p| same(&p.req, &req)) {
-            p.waiters.push((req.asker, waiter));
+        if let Some(p) = self.items.iter_mut().find(|p| same(p.request(), &req)) {
+            p.waiters.push(Waiter { req, tx: waiter });
+            // The answer now covers another caller. The old card and
+            // any copy of it in scrollback no longer say enough.
+            p.announced = false;
+            p.drawn = false;
             return false;
         }
-        let asker = req.asker.clone();
         self.items.push_back(Pending {
-            req,
-            waiters: vec![(asker, waiter)],
+            folder: display::folder(&req),
+            command: display::command(&req),
+            preview: None,
+            waiters: vec![Waiter { req, tx: waiter }],
             announced: false,
             drawn: false,
         });
@@ -59,11 +81,27 @@ impl ApprovalQueue {
     /// Drops every asker that stopped waiting, and every prompt left with none.
     pub fn prune(&mut self) -> Withdrawn {
         let before = self.waiting();
-        for p in &mut self.items {
-            p.waiters.retain(|(_, w)| !w.is_closed());
-        }
-        let on_screen = self.items.front().is_some_and(|p| p.waiters.is_empty());
-        self.items.retain(|p| !p.waiters.is_empty());
+        let on_screen = self
+            .items
+            .front()
+            .is_some_and(|p| p.waiters[0].tx.is_closed());
+        self.items.retain_mut(|p| {
+            let changed = p.waiters[0].tx.is_closed();
+            let count = p.waiters.len();
+            p.waiters.retain(|w| !w.tx.is_closed());
+            let Some(first) = p.waiters.first() else {
+                return false;
+            };
+            if changed {
+                p.drawn = false;
+                p.command = display::command(&first.req);
+                p.folder = display::folder(&first.req);
+            }
+            if p.waiters.len() != count {
+                p.announced = false;
+            }
+            true
+        });
         self.settle();
         Withdrawn {
             any: before != self.waiting(),
@@ -73,7 +111,7 @@ impl ApprovalQueue {
 
     /// The prompt on screen: the oldest.
     pub fn current(&self) -> Option<&ApprovalRequest> {
-        self.items.front().map(|p| &p.req)
+        self.items.front().map(Pending::request)
     }
 
     /// A task can join a prompt first raised by the lead, or leave it again.
@@ -81,7 +119,7 @@ impl ApprovalQueue {
         self.items.front().is_some_and(|p| {
             p.waiters
                 .iter()
-                .any(|(asker, tx)| *asker != Asker::Lead && !tx.is_closed())
+                .any(|w| w.req.asker != Asker::Lead && !w.tx.is_closed())
         })
     }
 
@@ -101,15 +139,28 @@ impl ApprovalQueue {
     /// Returns the request answered.
     pub fn answer_each(&mut self, answer: impl Fn(&Asker) -> Answer) -> Option<ApprovalRequest> {
         let p = self.items.pop_front()?;
-        for (asker, w) in p.waiters {
-            let _ = w.send(Answered {
-                answer: answer(&asker),
+        let mut first = None;
+        for w in p.waiters {
+            let _ = w.tx.send(Answered {
+                answer: answer(&w.req.asker),
                 source: AnswerSource::User,
             });
+            first.get_or_insert(w.req);
         }
         self.answered += 1;
         self.settle();
-        Some(p.req)
+        first
+    }
+
+    /// A single key answers every joined request. Never offer a lasting
+    /// answer on the strength of only one of their policies.
+    pub fn offers_grant(&self) -> bool {
+        self.items.front().is_some_and(|p| {
+            p.waiters.iter().all(|w| {
+                lasting_choice(&w.req).is_some()
+                    && w.req.details.coverage == p.request().details.coverage
+            })
+        })
     }
 
     /// Marks the prompt on screen as written in full above the live region. Returns whether
@@ -128,6 +179,12 @@ impl ApprovalQueue {
     pub fn drawn(&mut self) {
         if let Some(p) = self.items.front_mut() {
             p.drawn = true;
+        }
+    }
+
+    pub fn hidden(&mut self) {
+        if let Some(p) = self.items.front_mut() {
+            p.drawn = false;
         }
     }
 
@@ -186,7 +243,15 @@ fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
 /// offered only for a `Bash` command, which the prompt shows in full (Ruling T10). The lead's
 /// grant lasts the session; a task's lasts that task, unless the person widens it.
 pub fn lasting_choice(req: &ApprovalRequest) -> Option<GrantScope> {
-    (req.tool == "Bash").then(|| scope_for(&req.asker, false))
+    use fusor_agent::ApprovalCoverage;
+    let details = &req.details;
+    let project = details.skill.as_ref().is_some_and(|s| s.project);
+    let useful = match details.coverage {
+        ApprovalCoverage::None => false,
+        ApprovalCoverage::All => true,
+        ApprovalCoverage::Partial { .. } => !project,
+    };
+    (req.tool == "Bash" && useful && !details.acceptance).then(|| scope_for(&req.asker, false))
 }
 
 /// The scope a lasting grant has for `asker`: the session for the lead, and for a task its

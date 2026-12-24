@@ -6,6 +6,7 @@
 use super::*;
 use crate::skill_template::{self, Command, Piece};
 use crate::tag_escaped;
+use crate::{ApprovalCause, SkillCommand};
 use fusor_config::skills::Skill;
 use fusor_config::{ContentKind, TrustStore};
 use fusor_policy::{
@@ -126,7 +127,7 @@ impl Session {
         let expansion = Expansion { pieces, body };
         for piece in &expansion.pieces {
             if let Piece::Command(command) = piece {
-                let check = self.check_command(skill, &expansion.body, command)?;
+                let check = self.check_command(skill, &expansion.body, command, None)?;
                 if let Decision::Deny { reason } = check.decision {
                     return Err(reason);
                 }
@@ -137,7 +138,13 @@ impl Session {
 
     /// The ordinary decision for a `Bash` call in the current folder, under the tool lists
     /// of this skill too, joined with the approval that a project's command needs.
-    fn check_command(&self, skill: &Skill, body: &str, command: &Command) -> Result<Check, String> {
+    fn check_command(
+        &self,
+        skill: &Skill,
+        body: &str,
+        command: &Command,
+        details: Option<&mut ApprovalDetails>,
+    ) -> Result<Check, String> {
         let name = shown(&command.run);
         let skills = self.skills.as_ref().ok_or("skills unavailable")?;
         if skills.text_only() {
@@ -237,6 +244,33 @@ impl Session {
         if let Some(why) = policy_reason {
             reason.push_str(&format!(". {why}"));
         }
+        // Only the final check, just before asking, needs the presentation.
+        // The earlier check in expansion merely rules out commands that cannot run.
+        if let Some(details) = details {
+            let clean = |s: &str| self.scanner.redact(s).text;
+            *details = if let Some(why) = policy_reason {
+                let mut facts = ApprovalDetails::for_call(&policy, &call, why);
+                facts.policy_reason = Some(tag_escaped(&clean(why)));
+                facts
+            } else {
+                ApprovalDetails {
+                    cause: ApprovalCause::Project,
+                    multiple: split_commands(&command.run).is_ok_and(|v| v.len() > 1),
+                    home: policy.home.clone(),
+                    private_copy: policy.worker.is_some() && cwd == policy.project_root,
+                    ..Default::default()
+                }
+            };
+            details.skill = Some(SkillCommand {
+                name: clean(&skill.name),
+                kind,
+                file: clean(&source.to_string()),
+                written: clean(&command.written),
+                placeholders: command.placeholders.clone(),
+                project: approve.is_some(),
+                lasts: approve.is_some() && policy_reason.is_none(),
+            });
+        }
         let class = match decision {
             Decision::Ask { class, .. } if approve.is_none() => class,
             // Only a person can approve what a project supplies.
@@ -321,10 +355,12 @@ impl Session {
         }) {
             return Ok(Err("it was turned off meanwhile".to_owned().into()));
         }
-        let Check { decision, approve } = match self.check_command(skill, body, command) {
-            Ok(check) => check,
-            Err(why) => return Ok(Err(why.into())),
-        };
+        let mut details = ApprovalDetails::default();
+        let Check { decision, approve } =
+            match self.check_command(skill, body, command, Some(&mut details)) {
+                Ok(check) => check,
+                Err(why) => return Ok(Err(why.into())),
+            };
         if let Decision::Deny { reason } = decision {
             return Ok(Err(reason.into()));
         }
@@ -335,7 +371,12 @@ impl Session {
         self.log_call(id, "Bash", &input, decision.clone())?;
         let mut out = None;
         if let Decision::Ask { reason, class } = &decision {
-            let asked = self.ask_person("Bash", &input, &cwd, reason.clone(), *class, cancel);
+            let call = ToolCall {
+                tool: "Bash",
+                input: &input,
+                cwd: &cwd,
+            };
+            let asked = self.ask_person(call, reason.clone(), *class, details, cancel);
             match asked.await {
                 None => out = Some(None),
                 Some(answered) => {

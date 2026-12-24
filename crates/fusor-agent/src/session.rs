@@ -43,7 +43,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::approval::{Answer, Answered, ApprovalRequest, Approver, Asker};
+use crate::approval::{Answer, Answered, ApprovalDetails, ApprovalRequest, Approver, Asker};
 use crate::changes::{self, Tracker};
 use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::critic::task_of;
@@ -2802,8 +2802,23 @@ impl Session {
                 ))));
             }
             Decision::Ask { reason, class } => {
+                let call = ToolCall {
+                    tool: name,
+                    input,
+                    cwd: &cwd,
+                };
+                // A live scout is checked under two policies. Preserve the
+                // full reason, including the scout label added by its supervisor.
+                let details = if plan.is_some() {
+                    ApprovalDetails {
+                        home: allowed.home.clone(),
+                        ..Default::default()
+                    }
+                } else {
+                    ApprovalDetails::for_call(&allowed, &call, reason)
+                };
                 let Some(answered) = self
-                    .ask_person(name, input, &cwd, reason.clone(), *class, cancel)
+                    .ask_person(call, reason.clone(), *class, details, cancel)
                     .await
                 else {
                     return Ok(None);
@@ -2839,14 +2854,19 @@ impl Session {
     /// if `cancel` fired first.
     async fn ask_person(
         &self,
-        name: &str,
-        input: &Value,
-        cwd: &Path,
+        call: ToolCall<'_>,
         reason: String,
         class: AskClass,
+        details: ApprovalDetails,
         cancel: &CancellationToken,
     ) -> Option<Answered> {
+        let ToolCall {
+            tool: name,
+            input,
+            cwd,
+        } = call;
         let req = ApprovalRequest {
+            details,
             tool: name.to_owned(),
             input: input.clone(),
             cwd: cwd.to_owned(),

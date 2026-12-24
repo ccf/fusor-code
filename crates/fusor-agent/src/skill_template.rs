@@ -51,6 +51,8 @@ pub(crate) struct Command {
     pub written: String,
     /// With every value in place, quoted.
     pub run: String,
+    /// References as written, in first-use order, for the project approval.
+    pub placeholders: Vec<String>,
 }
 
 /// An expanded body in order. Nothing in it is read for placeholders again.
@@ -168,6 +170,7 @@ impl Values<'_> {
     fn fill(
         &self,
         template: &str,
+        mut placeholder: impl FnMut(&str),
         mut put: impl FnMut(Value<'_>) -> Result<(), String>,
     ) -> Result<bool, String> {
         let mut used = false;
@@ -213,6 +216,7 @@ impl Values<'_> {
                     (name.parse().map_err(|_| invalid)?, false)
                 } else {
                     if name == "ARGUMENTS" {
+                        placeholder(name);
                         put(Value::Arguments)?;
                         used = true;
                         continue;
@@ -231,12 +235,15 @@ impl Values<'_> {
                     put(Value::Missing)?;
                 } else {
                     // A missing position stays literal. Missing names receive empty text.
+                    // A later invocation can supply it under the same approval.
+                    placeholder(&key[..key.len() - rest.len()]);
                     put(Value::Literal("$"))?;
                     rest = key;
                     continue;
                 }
                 used = true;
             }
+            placeholder(&key[..key.len() - rest.len()]);
         }
         put(Value::Literal(rest))?;
         Ok(used)
@@ -248,7 +255,14 @@ impl Values<'_> {
         let (mut run, mut probe) = (String::new(), String::new());
         let mut count = 0;
         let mut lists = Vec::new();
-        let used = self.fill(written, |value| {
+        let mut placeholders = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut remember = |key: &str| {
+            if seen.insert(key.to_owned()) {
+                placeholders.push(format!("${key}"));
+            }
+        };
+        let used = self.fill(written, &mut remember, |value| {
             match value {
                 Value::Literal(text) => {
                     run.push_str(text);
@@ -287,7 +301,14 @@ impl Values<'_> {
         }
         let written = written.trim().to_owned();
         let run = run.trim().to_owned();
-        Ok((Command { written, run }, used))
+        Ok((
+            Command {
+                written,
+                run,
+                placeholders,
+            },
+            used,
+        ))
     }
 }
 
@@ -384,16 +405,20 @@ pub(crate) fn expand(
     for part in parts {
         match part {
             Part::Text(part) => {
-                used |= values.fill(part, |value| {
-                    let value = match value {
-                        Value::Literal(s) | Value::One(s) => s,
-                        Value::Arguments => arguments,
-                        Value::Missing => "",
-                    };
-                    fits(value)?;
-                    text.push_str(value);
-                    Ok(())
-                })?;
+                used |= values.fill(
+                    part,
+                    |_| {},
+                    |value| {
+                        let value = match value {
+                            Value::Literal(s) | Value::One(s) => s,
+                            Value::Arguments => arguments,
+                            Value::Missing => "",
+                        };
+                        fits(value)?;
+                        text.push_str(value);
+                        Ok(())
+                    },
+                )?;
             }
             Part::Command(part) => {
                 let (command, argument) = values.command(part)?;
