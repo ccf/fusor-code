@@ -248,8 +248,10 @@ approve what it describes. **`n` or <kbd>Esc</kbd> refuses immediately.** To
 give a reason, press <kbd>Tab</kbd> instead, then <kbd>Enter</kbd> to send
 it or <kbd>Esc</kbd> to go back. Where `a` is offered, the card explains
 what it allows and warns if some commands may still ask. For a sidekick,
-<kbd>Tab</kbd> switches between that task and the whole session, and
-<kbd>Enter</kbd> confirms the choice.
+`a` normally selects that task alone. Press <kbd>Tab</kbd> to switch
+between the task and the whole session. If only the session would benefit,
+Fusor shows just that choice. Press <kbd>Enter</kbd> to confirm the scope
+shown or <kbd>Esc</kbd> to go back.
 
 ## Unattended runs
 

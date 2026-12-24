@@ -215,7 +215,11 @@ fn an_unlocated_command_keeps_a_useful_grant() {
     };
     assert_eq!(run("make lint"), Decision::Allow);
     assert!(matches!(run("make verify"), Decision::Ask { .. }));
-    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Unnamed);
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
+    assert_eq!(
+        command(&p, "make lint; make verify").coverage,
+        ApprovalCoverage::Unnamed
+    );
 }
 
 #[test]
@@ -348,7 +352,11 @@ fn permission_for_an_unsplittable_line_does_not_claim_separate_checks() {
         cwd: &p.project_root,
     };
     assert_eq!(evaluate(&grant.apply(&p, None), &call), Decision::Allow);
-    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Unnamed);
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
+    assert_eq!(
+        command(&p, "make lint; make verify").coverage,
+        ApprovalCoverage::Unnamed
+    );
 }
 
 #[test]
@@ -472,6 +480,89 @@ fn an_unnamed_role_grant_must_not_silently_strip_a_wrapper() {
         let role = Some(PermissionMode::BypassPermissions);
         let facts = ApprovalDetails::for_session(&p, &p, role, &call, &reason);
         assert_eq!(facts.coverage, ApprovalCoverage::None, "{line}");
+    }
+}
+
+#[test]
+fn a_wrapped_command_already_granted_for_the_session_does_not_hide_a_new_grant() {
+    let (_dir, p) = policy();
+    let overlay = PolicyOverlay::new();
+    overlay.add_exact("make lint", GrantScope::Session).unwrap();
+    let policy = overlay.apply(&p, None);
+    assert_eq!(
+        command(&policy, "timeout 10 make lint && touch marker").coverage,
+        ApprovalCoverage::All
+    );
+    assert_eq!(overlay.grants().len(), 1);
+    assert_eq!(
+        command(&policy, "timeout 10 make lint && git push").coverage,
+        ApprovalCoverage::None
+    );
+}
+
+#[test]
+fn a_single_command_names_the_rule_without_redirects_or_assignments() {
+    let (_dir, p) = policy();
+    for line in [
+        "tee report.txt < one.txt",
+        "tee report.txt > /dev/null",
+        "tee report.txt 2>&1",
+        "LANG=C tee report.txt",
+    ] {
+        assert_eq!(
+            command(&p, line).coverage,
+            ApprovalCoverage::Partial {
+                covered: vec!["tee report.txt".into()],
+                still_ask: vec![],
+            },
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_redirect_is_not_a_limit_on_the_saved_rule() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.ask
+        .push(parse_rule("Bash(tee audit.txt)", origin).unwrap());
+    let line = "tee report.txt < one.txt && tee audit.txt < one.txt";
+    let trial = PolicyOverlay::new();
+    let rules = trial.add_exact(line, GrantScope::Session).unwrap();
+    assert_eq!(rules[0].spec.as_deref(), Some("tee report.txt"));
+    let after = trial.apply(&p, None);
+    let run = |text| {
+        evaluate(
+            &after,
+            &ToolCall {
+                tool: "Bash",
+                input: &json!({"command":text}),
+                cwd: &p.project_root,
+            },
+        )
+    };
+    assert_eq!(run("tee report.txt < two.txt"), Decision::Allow);
+    assert!(matches!(
+        run("tee audit.txt < one.txt"),
+        Decision::Ask { .. }
+    ));
+    // The second rule drops a redirect too, but its part still asks.
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
+    assert_eq!(
+        command(&p, "tee report.txt < one.txt && tee audit.txt").coverage,
+        ApprovalCoverage::Partial {
+            covered: vec!["tee report.txt".into()],
+            still_ask: vec!["tee audit.txt".into()],
+        }
+    );
+    for line in [
+        "tee report.txt < one.txt; touch marker",
+        "echo 'a&b' && timeout 10 make lint && tee audit.txt",
+    ] {
+        assert_eq!(command(&p, line).coverage, ApprovalCoverage::None, "{line}");
     }
 }
 

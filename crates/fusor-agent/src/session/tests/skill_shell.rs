@@ -1277,51 +1277,174 @@ async fn a_literal_project_command_stops_asking_only_if_the_settings_allow_it() 
 }
 
 #[tokio::test]
-async fn a_reloaded_ask_rule_limits_the_project_approval_for_other_values() {
+async fn a_project_approval_cannot_count_on_a_takeover_folder() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
-    command(root, "notes", "!`cat $0`");
-    put(root, "one", "first");
-    put(root, "two", "second");
+    let tasks = root.parent().unwrap().join("tasks");
+    let work = tasks.join("t1/work");
+    fs::create_dir_all(&work).unwrap();
+    command(root, "notes", "!`touch ../tasks/t1/work/marker`");
     let mut asks = None;
-    let script = Script::default();
-    guard(&script.waits).push_back(vec![LeadEvent::human("/notes two")]);
-    let mut chat = Chat::with(root, 2, script, |d| asks = Some(asking(d)));
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        allow(d, &["Bash(touch *)"]);
+        d.overlay.set_tasks_dir(Some(tasks));
+        d.overlay.set_write_roots(vec![work.clone()]);
+        asks = Some(asking(d));
+    });
     let mut asks = asks.unwrap();
-    let mut updated = chat.session.policy.clone();
-    updated.ask.push(rule(root, "Bash(cat two)"));
-    chat.session.overlay.set_base(Some(updated));
     let run = async {
-        chat.run("/notes one").await;
+        let cancel = CancellationToken::new();
+        assert!(chat.session.accept_prompt("/notes", &cancel).await);
+        assert!(work.join("marker").exists());
+        chat.session.overlay.set_write_roots(vec![]);
+        assert!(chat.session.accept_prompt("/notes", &cancel).await);
         chat.session.approver = Arc::new(crate::DenyAll);
     };
     let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].details.cause, crate::ApprovalCause::Project);
-    assert_eq!(
-        seen[1].details.cause,
-        crate::ApprovalCause::Rule("Bash(cat two)".into())
-    );
-    assert!(seen[0].details.skill.as_ref().unwrap().lasts);
     assert!(!seen[1].details.skill.as_ref().unwrap().project);
+    assert!(!seen[0].details.skill.as_ref().unwrap().lasts);
+}
+
+#[tokio::test]
+async fn bypass_allows_the_current_value_but_a_task_cannot_speak_for_the_lead() {
+    for task in [None, Some(TaskId(1))] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        command(root, "notes", "!`touch $0`");
+        let mut asks = None;
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            d.task = task;
+            free(d);
+            asks = Some(asking(d));
+        });
+        let mut asks = asks.unwrap();
+        let run = async {
+            chat.run("/notes first").await;
+            chat.session.approver = Arc::new(crate::DenyAll);
+        };
+        let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+        assert!(root.join("first").is_file());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].details.cause, crate::ApprovalCause::Project);
+        let skill = seen[0].details.skill.as_ref().unwrap();
+        assert_eq!(skill.placeholders, ["$0"]);
+        assert_eq!(skill.lasts, task.is_none());
+        // The lead can already be in default mode while the task still bypasses.
+        let (_, next) = typed(root, "/notes first", &[]).await;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].details.cause, crate::ApprovalCause::Uncovered);
+        assert!(!next[0].details.skill.as_ref().unwrap().project);
+    }
+}
+
+#[tokio::test]
+async fn refusing_git_log_shows_the_placeholder_and_keeps_the_project_unapproved() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "notes", "!`git log --oneline --no-merges -20 $0`");
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| asks = Some(asking(d)));
+    let mut asks = asks.unwrap();
+    let run = async {
+        let cancel = CancellationToken::new();
+        for _ in 0..2 {
+            assert!(!chat.session.accept_prompt("/notes main", &cancel).await);
+        }
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::No { comment: None }));
+    assert_eq!(seen.len(), 2);
+    for req in seen {
+        let skill = req.details.skill.as_ref().unwrap();
+        assert_eq!(skill.placeholders, ["$0"]);
+        assert!(skill.project && skill.lasts);
+    }
+}
+
+#[tokio::test]
+async fn reloaded_rules_check_each_value_of_an_approved_project_command() {
+    for (text, deny) in [
+        ("Bash(cat two)", false),
+        ("B*(cat two)", false),
+        ("Bash(cat two)", true),
+        ("Read(sample)", true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        command(root, "notes", "!`cat $0`");
+        put(root, "one", "first");
+        put(root, "two", "second");
+        let mut asks = None;
+        let script = Script::default();
+        guard(&script.waits).push_back(vec![LeadEvent::human("/notes two")]);
+        let mut chat = Chat::with(root, 2, script, |d| asks = Some(asking(d)));
+        let mut asks = asks.unwrap();
+        let mut updated = chat.session.policy.clone();
+        let rules = if deny {
+            &mut updated.deny
+        } else {
+            &mut updated.ask
+        };
+        rules.push(rule(root, text));
+        chat.session.overlay.set_base(Some(updated));
+        let run = async {
+            chat.run("/notes one").await;
+            chat.session.approver = Arc::new(crate::DenyAll);
+        };
+        let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+        assert_eq!(seen[0].details.cause, crate::ApprovalCause::Project);
+        let skill = seen[0].details.skill.as_ref().unwrap();
+        assert!(skill.project && skill.lasts);
+        assert_eq!(skill.placeholders, ["$0"]);
+        if deny {
+            assert_eq!(seen.len(), 1);
+            if text == "Read(sample)" {
+                assert_eq!(commands(&chat.session), ["cat 'one'", "cat 'two'"]);
+            } else {
+                assert_eq!(commands(&chat.session), ["cat 'one'"]);
+                assert!(chat.refused()[0].1.contains(text));
+            }
+        } else {
+            assert_eq!(seen.len(), 2);
+            assert_eq!(
+                seen[1].details.cause,
+                crate::ApprovalCause::Rule(text.into())
+            );
+            assert!(!seen[1].details.skill.as_ref().unwrap().project);
+        }
+    }
 }
 
 #[tokio::test]
 async fn project_approval_counts_a_reloaded_allow_but_not_task_or_inherited_grants() {
     use fusor_policy::GrantScope;
-    for source in ["settings", "task", "parent"] {
+    let t1 = Some(TaskId(1));
+    for (source, task) in [
+        ("settings", None),
+        ("settings", t1),
+        ("flag at /", None),
+        ("task", t1),
+        ("parent", t1),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let root = &repo(&temp);
         command(root, "notes", "!`touch marker`");
         let mut asks = None;
         let mut chat = Chat::with(root, 1, Script::default(), |d| {
-            d.task = Some(TaskId(1));
+            d.task = task;
             asks = Some(asking(d));
         });
         let overlay = &chat.session.overlay;
         let mut updated = chat.session.policy.clone();
         match source {
             "settings" => updated.allow.push(rule(root, "Bash(touch marker)")),
+            "flag at /" => {
+                let mut flag = rule(Path::new("/"), "Bash(touch marker)");
+                flag.origin.scope = fusor_config::Scope::Flag;
+                updated.allow.push(flag);
+            }
             "task" => {
                 overlay
                     .add_exact("touch marker", GrantScope::Task(TaskId(1)))
@@ -1345,8 +1468,8 @@ async fn project_approval_counts_a_reloaded_allow_but_not_task_or_inherited_gran
         assert_eq!(seen[0].details.cause, crate::ApprovalCause::Project);
         assert_eq!(
             seen[0].details.skill.as_ref().unwrap().lasts,
-            source == "settings",
-            "{source}"
+            source == "settings" && task.is_none(),
+            "{source} {task:?}"
         );
     }
 }

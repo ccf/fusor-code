@@ -19,10 +19,11 @@ Entries are written for people who use Fusor or script against it.
   runs before anything is sent, as an ordinary `Bash` call with your permission
   rules. One from a project also needs your approval once and after each change to
   its file, unless the file's own `allowed-tools` covers it. The question shows
-  the file, names any placeholders such as `$0` and warns that different
-  values may need permission. Fusor checks each command before it runs. If a
-  command is refused or fails, nothing is sent. Set `extensions.skillShell` to
-  `false` to turn this off.
+  the file, says how long approval lasts and warns that other values of
+  placeholders such as `$0` may need permission. Even the same command can
+  ask again after a task or takeover ends. Fusor checks each command before
+  it runs. If a command is refused or fails, nothing is sent. Set
+  `extensions.skillShell` to `false` to turn this off.
 - The lead can name skills and commands in a task's brief. The sidekick or scout
   sees a short list of those and of the skills whose `paths` match the brief's files,
   and loads one when it needs it, with the same permission rules and questions.
@@ -37,9 +38,13 @@ Entries are written for people who use Fusor or script against it.
 
 - When Fusor asks permission, a card shows who is asking, why and what each
   answer covers. For an edit, the file name and line counts head the diff
-  when a preview is available. For a command, `a` offers a lasting approval.
-  The card names the commands that will still ask when it can tell, and
-  warns you when the effect is uncertain.
+  when a preview is available. Where `a` offers a lasting approval, the
+  card shows what it covers, including when the saved command leaves out
+  a wrapper or redirect. It names the commands that will still ask when
+  it can tell, and warns you when the effect is uncertain. For a sidekick,
+  choose the task or the whole session when both can benefit. After you
+  switch with <kbd>Tab</kbd>, <kbd>Enter</kbd> works only once the new
+  choice appears.
 - **`n` now says no at once**, like <kbd>Esc</kbd>. To give a reason, press
   <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>.
 - `allowed-tools` in a skill now lets the tools it lists run without a question while

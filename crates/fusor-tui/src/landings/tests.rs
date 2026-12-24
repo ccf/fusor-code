@@ -831,6 +831,8 @@ async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
     c.on_event(key(KeyCode::Char('a')));
     c.on_event(key(KeyCode::Tab));
     assert!(!in_front(&c));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("❯ everywhere in this session"));
     c.on_event(key(KeyCode::Enter));
     assert_eq!(
         answer.await.unwrap().answer,

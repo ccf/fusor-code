@@ -230,18 +230,34 @@ fn unnamed_grants_keep_the_key_and_the_caveat_in_both_scopes() {
     }
 }
 
-#[test]
-fn project_only_trust_without_a_general_allow_explains_the_limit() {
-    for (written, placeholders, caveat) in [
+#[tokio::test]
+async fn project_only_trust_without_a_general_allow_explains_the_limit() {
+    let e = env();
+    for (written, expanded, placeholders, caveat, short) in [
         (
             "touch $0",
+            "touch 'one'",
             vec!["$0".into()],
             "Other values of $0 may still ask.",
+            "Other $0 values may ask.",
         ),
-        ("touch 'one'", vec![], "It may still ask next time."),
+        (
+            "touch $0 $1 $0",
+            "touch 'one' 'two' 'one'",
+            vec!["$0".into(), "$1".into()],
+            "Other values of $0, $1 may still ask.",
+            "Other $0, $1 values may ask.",
+        ),
+        (
+            "touch 'one'",
+            "touch 'one'",
+            vec![],
+            "It may still ask next time.",
+            "It may still ask next time.",
+        ),
     ] {
-        let (mut a, _rx) = app(&env());
-        let mut req = command("touch 'one'");
+        let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 60, 14);
+        let mut req = command(expanded);
         req.details.cause = ApprovalCause::Project;
         req.details.coverage = ApprovalCoverage::None;
         req.details.skill = Some(SkillCommand {
@@ -254,15 +270,21 @@ fn project_only_trust_without_a_general_allow_explains_the_limit() {
             lasts: false,
         });
         let (tx, _rx) = oneshot::channel();
-        a.on_request(req, tx);
-        let card = a.card().unwrap();
+        c.on_request(req, tx);
+        c.draw().unwrap();
+        let card = c.app.card().unwrap();
         assert_eq!(
             card.answers[0].text,
             format!("Yes, and approve this project's command until that file changes. {caveat}")
         );
-        assert!(card.answers[0].packed.ends_with(caveat));
+        let packed = format!("approve until file changes. {short}");
+        assert_eq!(card.answers[0].packed, packed);
+        let live = c.live_region();
+        assert!(live.contains(&format!("▌ y {packed}")), "{live}");
         assert!(!card.facts[0].1.to_string().contains("whatever"));
         assert!(!card.answers.iter().any(|a| a.key == "a"));
+        c.on_event(key(KeyCode::Esc));
+        c.quit().await;
     }
 }
 

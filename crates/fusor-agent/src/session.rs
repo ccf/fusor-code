@@ -3914,6 +3914,41 @@ mod tests {
         (deps, cfg)
     }
 
+    #[test]
+    fn an_existing_wrapped_grant_leaves_both_scopes_for_the_next_command() {
+        use crate::ApprovalCoverage;
+        use fusor_policy::GrantScope;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (mut deps, mut cfg) = fixture(&root);
+        deps.policy.unattended = false;
+        deps.task = Some(TaskId(1));
+        cfg.role = AgentRole::Sidekick;
+        deps.overlay
+            .add_exact("make lint", GrantScope::Task(TaskId(1)))
+            .unwrap();
+        let session = Session::new(deps, cfg).unwrap();
+        let (policy, allowed) = session.call_policies();
+        let call = ToolCall {
+            tool: "Bash",
+            input: &serde_json::json!({"command":"timeout 10 make lint && touch marker"}),
+            cwd: &root,
+        };
+        let Decision::Ask { reason, .. } = evaluate(&allowed, &call) else {
+            panic!("touch marker should ask")
+        };
+        let details = session.approval_details(&policy, &allowed, &call, &reason);
+        assert_eq!(
+            details.coverage,
+            ApprovalCoverage::Partial {
+                covered: vec!["make lint".into(), "touch".into()],
+                still_ask: vec![],
+            }
+        );
+        assert!(!details.session_only);
+        assert_eq!(session.overlay.grants().len(), 1);
+    }
+
     #[tokio::test]
     async fn preparing_leaves_history_untouched() {
         use crate::{FakeProvider, ScriptedTurn};

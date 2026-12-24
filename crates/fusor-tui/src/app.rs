@@ -804,7 +804,10 @@ impl App {
             match key.code {
                 KeyCode::Enter if !ctrl => self.grant(session),
                 KeyCode::Char('a' | 'A') if !ctrl && switch => self.grant(session),
-                KeyCode::Tab if switch => self.prompt = PromptInput::Lasting { session: !session },
+                KeyCode::Tab if switch => {
+                    self.prompt = PromptInput::Lasting { session: !session };
+                    self.approvals.hidden();
+                }
                 KeyCode::Esc => self.prompt = PromptInput::Choosing,
                 _ => {}
             }

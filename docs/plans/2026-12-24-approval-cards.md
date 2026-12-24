@@ -131,9 +131,10 @@ dependency only if needed.
    certain. This also applies in the refusal and scope views and on the
    compact card. In Why, keep the short name (`git push`, `make`) bold
    and underlined even for a single command.
-   Use the same name in Why and coverage unless the grant strips a
-   wrapper. Then label the covered command with the grant's exact words,
-   such as `make lint` for `timeout 10 make lint`. Keep subcommands
+   Use the same name in Why and coverage unless the grant drops a
+   wrapper, redirect or prefix assignment. Then label the covered command
+   with the grant's exact words, such as `make lint` for `timeout 10 make lint`
+   or `tee report.txt` for `tee report.txt < one.txt`. Keep subcommands
    such as `git lfs push` and skip global options so `git -C . push`
    reads as `git push`. If the policy identifies a Git push but a wrapper
    or executable path hides the Git command in the short name, use
@@ -147,7 +148,9 @@ dependency only if needed.
    `Enter sends it · Esc goes back`. For a sidekick, `a` opens
    `Stop asking about this command`, then `❯ in t1 only` and
    `everywhere in this session`, a blank row and
-   `Tab switches · Enter says yes · Esc goes back`. When only the session
+   `Tab switches · Enter says yes · Esc goes back`. A quick `a` then Enter
+   selects the task alone. After each Tab, ignore keys read before the
+   new choice is drawn, even if they arrive later. When only the session
    can benefit, say so in the full and packed answers. Show only
    `❯ everywhere in this session`, with Enter to confirm after the scope
    is drawn and Esc to go back. For the lead `a` answers immediately.
@@ -203,17 +206,22 @@ dependency only if needed.
    Never sample other argument values to predict a later decision.
    Judge the current expansion against the settings now in force,
    including reloads during the chat. Exclude task and session grants,
-   including those inherited from the lead.
+   including those inherited from the lead. A Bash rule from a settings
+   file passed by flag directly under `/` looks like an exact grant.
+   Exclude it too.
 
-   When the settings allow this expansion, use
+   Only for the lead, outside any task or takeover, when the settings
+   alone allow this expansion, use
    `y Yes, and don't ask again until that file changes`. With placeholders,
    use `y Yes, and don't ask again until that file changes. Other values of $0 may still ask.`
    Name each placeholder once in first-use order, including in the
-   packed answer. If the same command could ask again because it relies
-   on a temporary grant or a task role sets a mode, use
+   packed answer. For a task, a takeover or any reliance on temporary
+   permissions, use
    `Yes, and approve this project's command until that file changes.`
    Follow it with the same warning about named placeholders, or
-   `It may still ask next time.` for a literal command.
+   `It may still ask next time.` for a literal command. Keep the lifetime
+   and warning together in the packed answer, even at 60 columns and 14
+   rows, as in `y approve until file changes. Other $0, $1 values may ask.`
    No `a` for project approval alone. If policy also asks for any reason,
    Why gives both causes and `y` says `Yes, once` since the question can
    recur. Offer `a` where a lasting grant can help. When no
@@ -252,7 +260,8 @@ dependency only if needed.
    separately before and after the grant, including on lines longer
    than 32 parts. A matching rule alone cannot show that a question
    stops. Hide `a` if no question stops. Name parts only through 32.
-   Use unnamed coverage for a useful grant on a longer line.
+   Use unnamed coverage for a useful grant on a longer line only when
+   no rule needs to be named exactly.
 
    Split every line accepted by the trial with the same quote-aware
    splitter, with or without a role. Keep separators inside quoted
@@ -266,14 +275,17 @@ dependency only if needed.
    both checks to ordinary Bash calls and commands inside skills.
    Never change the real overlay.
 
-   Compare each exact rule with its part's words. If the grant strips
-   a wrapper, name the exact command it saves, even for a single
-   command or when all questions stop. If the written part still asks
-   or the answer cannot name what is saved, hide `a` for the whole line.
-   Name a covered part only if the grant changes it from not allowed
-   to allowed. Say “still asks”
+   If an allowed part stays allowed and its exact rule is already present
+   in this scope, it adds nothing. Compare the whole rule, including its
+   origin. Such a part cannot disqualify a grant for another part.
+
+   If a new rule drops a wrapper, redirect or prefix assignment, name
+   the exact command it saves, even for a single command or when all
+   questions stop. If that part stays allowed, still asks or cannot be
+   named, hide `a` for the whole line. Name a covered part only if the
+   grant changes it from asking to allowed. Say “still asks”
    only for a Denied class or a person's ask rule that also holds for the
-   lead. When the checks above show the grant can help but the card
+   lead. When no exact name is required and the grant can help but the card
    cannot name the parts with certainty, keep `a` and name no parts. Omit
    `a` for grants that add nothing or change nothing.
    The supervisor's acceptance question in
@@ -291,15 +303,15 @@ dependency only if needed.
    grant under the session mode and the role mode. A repeat stops asking
    only if both allow it. Compare the outcomes before and after the
    trial. Name parts only when both modes agree. When they disagree but
-   the grant helps, use unnamed coverage unless the grant strips a
-   wrapper, in which case hide `a`. Hide `a` when no question
+   the grant helps, use unnamed coverage unless a new rule needs an
+   exact name, in which case hide `a`. Hide `a` when no question
    would stop. Check even unnamed parts under both modes, respecting
    quoted separators. A session grant also reaches the lead without the
    task's role. Never omit a permission it would give the lead.
 
    Project approval can outlast the task and apply to the lead and
-   later tasks. Keep the settings-only check in ruling 7 and use the
-   cautious wording whenever this task's role sets a mode.
+   later tasks. Use the cautious wording in ruling 7 for every task.
+   Even without a role override, a task can still have an older mode.
 
 ## Files
 
@@ -393,6 +405,15 @@ smallest change that passes them and rerun the surrounding suite.
 - Repeat a partially granted line in the same task and check that only
   the session remains on offer. Check quoted pipes with and without
   wrappers, and a Bash ask rule reloaded before a project command runs.
+- With `make lint` already granted in t1, check both scopes for
+  `timeout 10 make lint && touch marker`. Repeat as the lead with a
+  session grant. Check a redirect alone and in a chain, and keep `a`
+  hidden when an unrelated quoted `&` prevents naming a required part.
+  Try `a`, Tab and Enter together and again across a redraw.
+- Check the project wording after a takeover ends and when a task's
+  mode differs from the lead's. Check that `touch $0` creates a file
+  in bypass mode, that refusing `git log` leaves its command unapproved
+  and that `cat $0` follows ask and deny rules for each argument.
 - Approve `sort $0` with a file name, then pass `--output=result.txt`.
   Check that policy asks again, the written command stays trusted and
   the log keeps the original reason and arguments. Check two placeholder

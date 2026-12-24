@@ -69,8 +69,8 @@ pub struct SkillCommand {
     pub placeholders: Vec<String>,
     /// This particular command needs project approval as well as a policy decision.
     pub project: bool,
-    /// The current expansion needs no policy approval under the settings
-    /// in force. Other values are always checked independently.
+    /// The lead's current settings suffice for this expansion without
+    /// temporary permissions. Other values are checked independently.
     pub lasts: bool,
 }
 
@@ -484,7 +484,13 @@ fn coverage(
         };
         (both(before, other), both(granted, next), agree)
     };
-    let same_words = |i: usize| grants[i].spec == Some(parts[i].argv.join(" "));
+    // An exact rule keeps only the words after stripping safe wrappers.
+    // It never restricts a future call to these redirects or assignments.
+    let unchanged = |i: usize| {
+        parts[i].redirects.is_empty()
+            && parts[i].assignments.is_empty()
+            && grants[i].spec == Some(parts[i].argv.join(" "))
+    };
     let mut named = parts.len() <= 32;
     let mut stripped = false;
     let mut covered = Vec::new();
@@ -499,13 +505,15 @@ fn coverage(
         named &= agree;
         match (before, granted) {
             (Decision::Ask { .. }, Decision::Allow) => {
-                stripped |= !same_words(index);
+                stripped |= !unchanged(index);
                 covered.push(index);
             }
-            // A stripped wrapper must appear in the answer as the exact
-            // command it grants, even if some other command stops asking.
-            _ if !same_words(index) => return Coverage::None,
-            (_, Decision::Ask { reason, .. }) => {
+            // Only a duplicate grant can safely drop part of an allowed
+            // command. Compare origins too, as settings can be reloaded.
+            (Decision::Allow, Decision::Allow)
+                if unchanged(index) || policy.allow.contains(&grants[index]) => {}
+            // A broader rule must be named among the commands we cover.
+            (_, Decision::Ask { reason, .. }) if unchanged(index) => {
                 let part = &parts[index];
                 // A task's limits may be absent for the lead and other tasks.
                 // Only these two reasons also survive widening to the session.
@@ -516,7 +524,6 @@ fn coverage(
                     );
                 still_ask.push(index);
             }
-            (Decision::Allow, Decision::Allow) => {}
             _ => return Coverage::None,
         }
     }
@@ -526,7 +533,7 @@ fn coverage(
     if named && parts.len() > 1 {
         let shown = super::command_parts(line);
         // A quoted separator can prevent underlining a part. If every
-        // question stops, the exact grant still names a stripped wrapper
+        // question stops, the exact grant still names the saved command
         // on a line split into one displayed command per policy part.
         named = shown.iter().all(|s| s.index.is_some())
             || (stripped && still_ask.is_empty() && shown.len() == parts.len());
@@ -543,7 +550,7 @@ fn coverage(
     } else {
         let names = parts.iter().map(short_name).collect::<Vec<_>>();
         let label = |i: usize| {
-            if !same_words(i)
+            if !unchanged(i)
                 && let Some(words) = &grants[i].spec
             {
                 words.clone()

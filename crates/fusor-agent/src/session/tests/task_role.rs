@@ -724,8 +724,8 @@ impl Approver for Yes {
 }
 
 #[tokio::test]
-async fn a_project_approval_cannot_promise_other_tasks_this_roles_mode() {
-    for (header, lasts) in [("", true), ("permissionMode: default", false)] {
+async fn a_tasks_project_approval_is_cautious_even_without_a_role_mode() {
+    for header in ["", "permissionMode: default"] {
         let temp = tempfile::tempdir().unwrap();
         let root = &repo(&temp);
         skill(root, "notes", "Run:\n!`pwd`");
@@ -739,7 +739,7 @@ async fn a_project_approval_cannot_promise_other_tasks_this_roles_mode() {
         assert_eq!(asks.len(), 1);
         let skill = asks[0].details.skill.as_ref().unwrap();
         assert!(skill.project);
-        assert_eq!(skill.lasts, lasts, "{header}");
+        assert!(!skill.lasts, "{header}");
     }
 }
 

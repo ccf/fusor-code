@@ -278,10 +278,13 @@ impl Session {
                 written: command.written.clone(),
                 placeholders: command.placeholders.clone(),
                 project: approve.is_some(),
-                // The project approval also applies to the lead and later tasks.
+                // A task can still have an older mode. A takeover's write
+                // roots are temporary. Neither speaks for the lead later.
                 lasts: approve.is_some()
                     && policy_reason.is_none()
-                    && self.task_role.as_ref().and_then(|r| r.mode).is_none()
+                    && self.cfg.role == AgentRole::Lead
+                    && self.task.is_none()
+                    && current.extra_write_roots.is_empty()
                     && would_last(current, call),
             });
         }

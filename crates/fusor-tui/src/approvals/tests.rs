@@ -1367,6 +1367,41 @@ fn a_grant_that_drops_a_wrapper_names_the_saved_command_through_confirmation() {
 }
 
 #[test]
+fn switching_scope_waits_for_the_new_choice_to_be_drawn() {
+    for session in [true, false] {
+        let (mut a, _rx) = crate::tests::app(&env());
+        let (tx, mut answer) = oneshot::channel();
+        a.on_request(sidekick("make", 1), tx);
+        a.frame_drawn();
+        press_card(&mut a, KeyCode::Char('a'));
+        if !session {
+            press_card(&mut a, KeyCode::Tab);
+            a.frame_drawn();
+        }
+        press_card(&mut a, KeyCode::Tab);
+        assert_eq!(a.prompt, PromptInput::Lasting { session });
+        press_card(&mut a, KeyCode::Enter);
+        assert!(answer.try_recv().is_err());
+        // An Enter read before the draw can also arrive just after it.
+        a.pause();
+        let read = Instant::now();
+        let lines = a.card().unwrap().layout(&a, 100, 20).lines;
+        let (selected, scope) = if session {
+            ("❯ everywhere in this session", GrantScope::Session)
+        } else {
+            ("❯ in t1 only", GrantScope::Task(TaskId(1)))
+        };
+        assert!(lines.iter().any(|l| l.to_string().contains(selected)));
+        a.frame_drawn();
+        a.on_key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), read);
+        assert!(answer.try_recv().is_err());
+        a.pause();
+        press_card(&mut a, KeyCode::Enter);
+        assert_eq!(answer.try_recv().unwrap(), yes_rule(scope));
+    }
+}
+
+#[test]
 fn a_task_that_already_has_the_grant_only_offers_the_session_with_confirmation() {
     let (mut a, _rx) = crate::tests::app(&env());
     let mut req = sidekick("touch free && touch guarded", 1);

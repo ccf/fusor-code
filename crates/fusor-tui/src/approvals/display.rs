@@ -146,24 +146,18 @@ fn project_yes(skill: &SkillCommand) -> Choice {
             choice(
                 "y",
                 format!("{yes}. It may still ask next time."),
-                "yes, approve until the file changes. It may still ask next time.",
+                "approve until file changes. It may still ask next time.",
             )
         };
     }
-    let warning = format!(
-        "Other values of {} may still ask.",
-        skill.placeholders.join(", ")
-    );
-    let short = if skill.lasts {
-        "yes until changed"
+    let names = skill.placeholders.join(", ");
+    let warning = format!("Other values of {names} may still ask.");
+    let packed = if skill.lasts {
+        format!("yes until changed. {warning}")
     } else {
-        "approve this text"
+        format!("approve until file changes. Other {names} values may ask.")
     };
-    choice(
-        "y",
-        format!("{yes}. {warning}"),
-        format!("{short}. {warning}"),
-    )
+    choice("y", format!("{yes}. {warning}"), packed)
 }
 
 fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
