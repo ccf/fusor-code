@@ -219,6 +219,7 @@ fn a_sidekick_prompt_does_not_split_the_leads_run() {
         a.frame_drawn();
         press(&mut a, key(KeyCode::Char(answer)));
         if answer == 'a' {
+            a.frame_drawn();
             press(&mut a, key(KeyCode::Enter));
         }
         run(&mut a, "Read", "b", "", false);

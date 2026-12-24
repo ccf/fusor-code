@@ -38,13 +38,12 @@ Entries are written for people who use Fusor or script against it.
 
 - When Fusor asks permission, a card shows who is asking, why and what each
   answer covers. For an edit, the file name and line counts head the diff
-  when a preview is available. Where `a` offers a lasting approval, the
-  card shows what it covers, including when the saved command leaves out
-  a wrapper or redirect. It names the commands that will still ask when
-  it can tell, and warns you when the effect is uncertain. For a sidekick,
-  choose the task or the whole session when both can benefit. After you
-  switch with <kbd>Tab</kbd>, <kbd>Enter</kbd> works only once the new
-  choice appears.
+  when a preview is available. A lasting approval (`a`) can stop some
+  questions even when others remain. The card names the commands when
+  it can and warns when rules leave out wrappers, redirects or prefix
+  assignments. For a sidekick, choose the task or the whole session when
+  both can benefit. <kbd>Enter</kbd> works once the whole selection is
+  visible. Keys pressed while switching scopes leave your draft alone.
 - **`n` now says no at once**, like <kbd>Esc</kbd>. To give a reason, press
   <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>.
 - `allowed-tools` in a skill now lets the tools it lists run without a question while

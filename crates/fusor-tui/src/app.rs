@@ -127,6 +127,8 @@ pub struct App {
     pub approvals: ApprovalQueue,
     /// How the person is answering the prompt on screen.
     pub prompt: PromptInput,
+    /// A scope can be confirmed only after its whole label reached the terminal.
+    scope_from: Option<Instant>,
     /// Esc must show the changed answer choices before they take keys.
     callers_changed_in_comment: bool,
     after_answer: AfterAnswer,
@@ -213,6 +215,7 @@ impl App {
             ending: false,
             approvals: ApprovalQueue::default(),
             prompt: PromptInput::default(),
+            scope_from: None,
             callers_changed_in_comment: false,
             after_answer: AfterAnswer::None,
             last_key: None,
@@ -408,6 +411,10 @@ impl App {
             return;
         }
         if self.guarded(read) && self.approvals.current().is_some() {
+            // Keys read while switching scopes never belong to the hidden draft.
+            if matches!(self.prompt, PromptInput::Lasting { .. }) {
+                return;
+            }
             // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
             if self.overlay_open() {
@@ -422,7 +429,7 @@ impl App {
             return;
         }
         if self.approvals.current().is_some() {
-            self.prompt_key(key, ctrl);
+            self.prompt_key(key, ctrl, read);
             return;
         }
         if self.overlay_open() {
@@ -734,6 +741,12 @@ impl App {
             self.after_answer = AfterAnswer::Drawn(Instant::now());
         }
         self.approvals.drawn();
+        if matches!(self.prompt, PromptInput::Lasting { .. }) && !self.approvals.scope_clipped.get()
+        {
+            self.scope_from.get_or_insert_with(Instant::now);
+        } else {
+            self.scope_from = None;
+        }
         let prompt = !self.approvals.is_empty();
         if let Some(dialog) = &mut self.quit_dialog {
             dialog.drawn = !prompt;
@@ -744,6 +757,7 @@ impl App {
     /// The window changed size or could not be drawn in: the questions that cost money or
     /// send code somewhere new are answered only after they are drawn again.
     pub fn disarm(&mut self) {
+        self.scope_from = None;
         self.plan_prompt.confirm_drawn = false;
         if let Some(warning) = &mut self.warning {
             warning.drawn = false;
@@ -771,7 +785,7 @@ impl App {
     }
 
     /// The first No is final. Tab starts a refusal with an optional reason.
-    fn prompt_key(&mut self, key: KeyEvent, ctrl: bool) {
+    fn prompt_key(&mut self, key: KeyEvent, ctrl: bool, read: Instant) {
         if let PromptInput::Comment(editor) = &mut self.prompt {
             match key.code {
                 KeyCode::Enter => {
@@ -801,11 +815,13 @@ impl App {
         }
         if let PromptInput::Lasting { session } = self.prompt {
             let switch = !self.approvals.session_only();
+            let confirm = !ctrl && self.scope_from.is_some_and(|from| read >= from);
             match key.code {
-                KeyCode::Enter if !ctrl => self.grant(session),
-                KeyCode::Char('a' | 'A') if !ctrl && switch => self.grant(session),
+                KeyCode::Enter if confirm => self.grant(session),
+                KeyCode::Char('a' | 'A') if confirm && switch => self.grant(session),
                 KeyCode::Tab if switch => {
                     self.prompt = PromptInput::Lasting { session: !session };
+                    self.scope_from = None;
                     self.approvals.hidden();
                 }
                 KeyCode::Esc => self.prompt = PromptInput::Choosing,
@@ -823,13 +839,10 @@ impl App {
                     if req.asker == fusor_agent::Asker::Lead {
                         self.grant(false);
                     } else {
+                        self.scope_from = None;
                         self.prompt = PromptInput::Lasting {
                             session: req.details.session_only,
                         };
-                        // Enter normally grants just this task. Show the wider scope first.
-                        if req.details.session_only {
-                            self.approvals.hidden();
-                        }
                     }
                 }
                 _ => {}
@@ -855,8 +868,9 @@ impl App {
                 (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
-            let note = match &req.details.coverage {
-                fusor_agent::ApprovalCoverage::Partial { covered, still_ask } => {
+            use fusor_agent::ApprovalCoverage::{Partial, Stripped, Unnamed};
+            let note = match crate::approvals::coverage(&req) {
+                Partial { covered, still_ask } => {
                     let mut note = format!(
                         "allowed, and not asked again{whom} for {}",
                         covered.join(", ")
@@ -866,9 +880,7 @@ impl App {
                     }
                     note
                 }
-                fusor_agent::ApprovalCoverage::Unnamed => {
-                    format!("allowed{whom} · some commands may still ask")
-                }
+                Unnamed | Stripped => format!("allowed{whom} · some commands may still ask"),
                 _ => format!("allowed, and not asked again{whom}"),
             };
             self.transcript.aside_note(&crate::shown_safely(&format!(

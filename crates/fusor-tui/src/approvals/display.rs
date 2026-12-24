@@ -161,78 +161,72 @@ fn project_yes(skill: &SkillCommand) -> Choice {
 }
 
 fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
+    use ApprovalCoverage::{Partial, Stripped, Unnamed};
     let lead = req.asker == Asker::Lead;
     let session = lead || req.details.session_only;
-    if req.details.coverage == ApprovalCoverage::Unnamed {
-        let (text, packed) = if session {
-            (
-                "Yes, and allow each command on this line from now on this session. Some may still ask.",
-                "yes, allow each all session. Some may still ask.",
-            )
-        } else {
-            (
-                "Yes, and allow each command on this line from now on. You choose where. Some may still ask.",
-                "yes, choose where for each. Some may still ask.",
-            )
-        };
-        let title = (!lead).then(|| "Allow each command on this line. Some may still ask.".into());
-        return (choice("a", text, packed), title);
-    }
-    let (which, still) = match &req.details.coverage {
-        ApprovalCoverage::Partial { covered, still_ask } => {
-            let which = if covered.len() == 1 {
-                format!("this {} command", covered[0])
+    let mut still = String::new();
+    let mut title = None;
+    let (which, packed) = match super::coverage(req) {
+        coverage @ (Unnamed | Stripped) => {
+            let (scope, brief) = if session {
+                (" this session.", "allow each this session.")
             } else {
-                format!("these commands ({})", covered.join(", "))
+                (". You choose where.", "choose where for all.")
             };
-            let still = match still_ask.as_slice() {
+            let warning = if *coverage == Stripped {
+                "Rules omit wrappers, redirects or assignments. Some may still ask."
+            } else {
+                "Some may still ask."
+            };
+            let text =
+                format!("Yes, and allow each command on this line from now on{scope} {warning}");
+            let packed = format!("{brief} {warning}");
+            title = (!lead).then(|| format!("Allow each command on this line. {warning}"));
+            return (choice("a", text, packed), title);
+        }
+        Partial { covered, still_ask } => {
+            let names = covered.join(", ");
+            let which = if covered.len() == 1 {
+                format!("this {names} command")
+            } else {
+                format!("these commands ({names})")
+            };
+            still = match still_ask.as_slice() {
                 [] => String::new(),
                 [one] => format!(" {one} still asks."),
                 many => format!(" {} still ask.", many.join(", ")),
             };
-            (which, still)
+            title = (!lead).then(|| format!("Stop asking about {which}.{still}"));
+            let packed = match (session, covered.len()) {
+                (false, _) => format!("yes, choose where for {names}"),
+                (true, 1) => format!("yes, and allow this {names} all session"),
+                (true, _) => format!("yes, allow {names} all session"),
+            };
+            (which, packed)
         }
-        ApprovalCoverage::All if req.details.multiple => {
-            ("each command on this line separately".into(), String::new())
-        }
-        _ => ("this command".into(), String::new()),
-    };
-    let packed = match (&req.details.coverage, session) {
-        (ApprovalCoverage::Partial { covered, .. }, true) => {
-            if covered.len() == 1 {
-                format!("yes, and allow this {} all session", covered[0])
+        _ => {
+            let which = if req.details.multiple {
+                title = (!lead).then(|| "Stop asking about each command, even separately".into());
+                "each command on this line separately"
             } else {
-                format!("yes, allow {} all session", covered.join(", "))
-            }
+                "this command"
+            };
+            let packed = match (session, req.details.multiple) {
+                (true, true) => "yes, allow each command all session",
+                (false, true) => "yes, choose where for all commands",
+                (true, false) => "yes, allow all session",
+                (false, false) => "yes, choose where",
+            };
+            (which.into(), packed.into())
         }
-        (ApprovalCoverage::Partial { covered, .. }, false) => {
-            format!("yes, choose where for {}", covered.join(", "))
-        }
-        (_, true) if req.details.multiple => "yes, allow each command all session".into(),
-        (_, false) if req.details.multiple => "yes, choose where for each command".into(),
-        (_, true) => "yes, allow all session".into(),
-        (_, false) => "yes, choose where".into(),
     };
     let scope = match (session, still.is_empty()) {
         (true, true) => " this session",
         (true, false) => " this session.",
         (false, _) => ". You choose where.",
     };
-    let title = if !lead && matches!(req.details.coverage, ApprovalCoverage::Partial { .. }) {
-        Some(format!("Stop asking about {which}.{still}"))
-    } else if !lead && req.details.multiple {
-        Some("Stop asking about each command, even separately".into())
-    } else {
-        None
-    };
-    (
-        choice(
-            "a",
-            format!("Yes, and stop asking about {which}{scope}{still}"),
-            packed,
-        ),
-        title,
-    )
+    let text = format!("Yes, and stop asking about {which}{scope}{still}");
+    (choice("a", text, packed), title)
 }
 
 impl App {
@@ -441,5 +435,57 @@ fn a_single_command_is_bold_but_only_its_name_in_why_is_underlined() {
             .find(|s| s.content == "make lint")
             .unwrap();
         assert_eq!(command.style.add_modifier, Modifier::BOLD);
+    }
+}
+
+#[test]
+fn unnamed_answers_describe_what_the_rules_leave_out() {
+    use fusor_agent::ApprovalDetails;
+    use fusor_policy::{PermissionMode, Policy, ToolCall, evaluate};
+    use fusor_protocol::Decision;
+
+    let e = crate::tests::env();
+    let policy = Policy::new(
+        PermissionMode::Default,
+        false,
+        &e.root,
+        &e.root,
+        &e.root.join(".fusor"),
+    );
+    for (command, omitted) in [
+        ("timeout 10 make && git push", "wrapper"),
+        ("tee report.txt 2>&1 && git push", "redirect"),
+        ("LANG=C make && git push", "assignment"),
+    ] {
+        let mut req = crate::panel::tests::sidekick_req(
+            &e.root,
+            "Bash",
+            serde_json::json!({"command":command}),
+        );
+        let call = ToolCall {
+            tool: "Bash",
+            input: &req.input,
+            cwd: &req.cwd,
+        };
+        let Decision::Ask { reason, .. } = evaluate(&policy, &call) else {
+            panic!("{command}")
+        };
+        req.details = ApprovalDetails::for_call(&policy, &call, &reason);
+        for session in [false, true] {
+            req.details.session_only = session;
+            let (answer, title) = grant(&req);
+            assert!(4 + answer.packed.len() <= 100, "{}", answer.packed);
+            for text in [&answer.text, &answer.packed, &title.unwrap()] {
+                assert!(
+                    text.contains("Some may still ask.") && text.contains(omitted),
+                    "{text}"
+                );
+                assert!(!text.contains("stop asking"), "{text}");
+            }
+            for text in [answer.text, answer.packed] {
+                assert_eq!(text.contains("session"), session, "{text}");
+                assert_eq!(text.contains("choose where"), !session, "{text}");
+            }
+        }
     }
 }

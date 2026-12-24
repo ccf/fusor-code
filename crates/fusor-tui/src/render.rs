@@ -256,6 +256,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let (status, border) = render_status(app, frame, reserved, controls, chat_rows);
     let mut available = area.height - status.height - 2 * border;
     if let Some(body) = prompt {
+        app.approvals.scope_clipped.set(body.scope_clipped);
         let top = render_bottom(
             frame,
             Rect {

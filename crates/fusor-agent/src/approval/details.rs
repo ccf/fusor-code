@@ -54,6 +54,8 @@ pub enum ApprovalCoverage {
     All,
     /// An exact grant may help, but its effect cannot be named reliably.
     Unnamed,
+    /// Unnamed, and a new rule omits a wrapper, redirect or assignment.
+    Stripped,
     Partial {
         covered: Vec<String>,
         still_ask: Vec<String>,
@@ -109,32 +111,23 @@ impl ApprovalDetails {
     /// `policy` is the snapshot that produced this ask, including the session's
     /// overlay and any permissions from skills in use.
     pub fn for_call(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::for_session(policy, policy, None, call, reason)
-    }
-
-    /// Temporary skill rules help explain today's decision, but will be
-    /// gone when the person relies on the lasting grant in a later request.
-    pub(crate) fn for_session(
-        policy: &Policy,
-        lasting: &Policy,
-        role: Option<PermissionMode>,
-        call: &ToolCall<'_>,
-        reason: &str,
-    ) -> Self {
-        Self::describe(policy, Some(lasting), role, call, reason)
+        Self::describe(policy, Some(policy), None, call, reason, None)
     }
 
     /// The supervisor can accept this command but has no grant path for it.
     pub fn acceptance(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::describe(policy, None, None, call, reason)
+        Self::describe(policy, None, None, call, reason, None)
     }
 
-    fn describe(
+    /// Only the current decision sees temporary skill rules. A lasting
+    /// grant is compared with the overlay's own rules in that same scope.
+    pub(crate) fn describe(
         policy: &Policy,
         lasting: Option<&Policy>,
         role: Option<PermissionMode>,
         call: &ToolCall<'_>,
         reason: &str,
+        scope: Option<(&PolicyOverlay, GrantScope)>,
     ) -> Self {
         let mut details = Self {
             home: policy.home.clone(),
@@ -188,7 +181,7 @@ impl ApprovalDetails {
                     })
                 }))
         {
-            details.coverage = coverage(lasting, role, call, line, &parts);
+            details.coverage = coverage(lasting, role, call, line, &parts, scope);
         }
         details
     }
@@ -444,6 +437,7 @@ fn coverage(
     call: &ToolCall<'_>,
     line: &str,
     parts: &[SimpleCommand],
+    scope: Option<(&PolicyOverlay, GrantScope)>,
 ) -> ApprovalCoverage {
     use ApprovalCoverage as Coverage;
     let trial = PolicyOverlay::new();
@@ -454,10 +448,15 @@ fn coverage(
     if written.len() != parts.len() || grants.len() != parts.len() {
         return Coverage::None;
     }
+    // An identical settings rule, even one from /, can disappear on reload.
+    let (existing, scope) = scope.map_or((Vec::new(), GrantScope::Session), |(overlay, scope)| {
+        (overlay.grants(), scope)
+    });
+    let held = |rule: &fusor_policy::Rule| existing.iter().any(|(r, s)| r == rule && *s == scope);
+    if grants.iter().all(held) {
+        return Coverage::None;
+    }
     let after = trial.apply(policy, None);
-    // A widened grant also goes to the lead, without the task's role.
-    // Keep both readings. Only promise a name if the two agree both
-    // before and after the grant.
     let role = role.map(|mode| {
         let before = Policy {
             mode,
@@ -466,104 +465,83 @@ fn coverage(
         let after = trial.apply(&before, None);
         (before, after)
     });
+    // A repeat must pass both modes. Only name commands if both readings agree.
     let check = |call: &ToolCall<'_>| {
-        let before = evaluate(policy, call);
-        let granted = evaluate(&after, call);
+        let pair = |p, q| (evaluate(p, call), evaluate(q, call));
+        let (before, granted) = pair(policy, &after);
         let Some((other, next)) = &role else {
             return (before, granted, true);
         };
-        let other = evaluate(other, call);
-        let next = evaluate(next, call);
+        let (other, next) = pair(other, next);
         let agree = before == other && granted == next;
-        let both = |a, b| {
-            if a == Decision::Allow || matches!(b, Decision::Deny { .. }) {
-                b
-            } else {
-                a
-            }
-        };
+        let both = |a, b| crate::session::strictest([a, b].into_iter());
         (both(before, other), both(granted, next), agree)
     };
-    // An exact rule keeps only the words after stripping safe wrappers.
-    // It never restricts a future call to these redirects or assignments.
-    let unchanged = |i: usize| {
-        parts[i].redirects.is_empty()
-            && parts[i].assignments.is_empty()
-            && grants[i].spec == Some(parts[i].argv.join(" "))
-    };
-    let mut named = parts.len() <= 32;
+    let mut named = parts.len() <= 32 && policy.extra_write_roots.is_empty();
+    let mut plain = true;
     let mut stripped = false;
+    let mut names = std::collections::HashSet::new();
     let mut covered = Vec::new();
     let mut still_ask = Vec::new();
-    for (index, &text) in written.iter().enumerate() {
-        let input = json!({"command":text});
+    for ((part, grant), text) in parts.iter().zip(grants).zip(written) {
         let single = ToolCall {
-            input: &input,
+            input: &json!({"command":text}),
             ..*call
         };
         let (before, granted, agree) = check(&single);
+        let changed = !part.redirects.is_empty()
+            || !part.assignments.is_empty()
+            || grant.spec != Some(part.argv.join(" "));
+        plain &= !changed;
+        let omits = changed && !held(&grant);
+        stripped |= omits;
         named &= agree;
+        let name = grant
+            .spec
+            .filter(|_| omits)
+            .unwrap_or_else(|| short_name(part));
+        names.insert(name.clone());
         match (before, granted) {
-            (Decision::Ask { .. }, Decision::Allow) => {
-                stripped |= !unchanged(index);
-                covered.push(index);
+            (Decision::Ask { .. }, Decision::Allow) => covered.push(name),
+            // A new stripped rule would be missing from the list of covered commands.
+            (Decision::Allow, Decision::Allow) => named &= !omits,
+            (_, Decision::Ask { reason, .. }) => {
+                // A task's path limits need not apply to the lead.
+                named &= matches!(
+                    command_cause(&after, part, &reason),
+                    Some(ApprovalCause::DeniedClass(_) | ApprovalCause::Rule(_))
+                );
+                still_ask.push(name);
             }
-            // Only a duplicate grant can safely drop part of an allowed
-            // command. Compare origins too, as settings can be reloaded.
-            (Decision::Allow, Decision::Allow)
-                if unchanged(index) || policy.allow.contains(&grants[index]) => {}
-            // A broader rule must be named among the commands we cover.
-            (_, Decision::Ask { reason, .. }) if unchanged(index) => {
-                let part = &parts[index];
-                // A task's limits may be absent for the lead and other tasks.
-                // Only these two reasons also survive widening to the session.
-                named = named
-                    && matches!(
-                        command_cause(&after, part, &reason),
-                        Some(ApprovalCause::DeniedClass(_) | ApprovalCause::Rule(_))
-                    );
-                still_ask.push(index);
-            }
-            _ => return Coverage::None,
+            _ => named = false,
         }
     }
     if covered.is_empty() {
         return Coverage::None;
     }
-    if named && parts.len() > 1 {
-        let shown = super::command_parts(line);
-        // A quoted separator can prevent underlining a part. If every
-        // question stops, the exact grant still names the saved command
-        // on a line split into one displayed command per policy part.
-        named = shown.iter().all(|s| s.index.is_some())
-            || (stripped && still_ask.is_empty() && shown.len() == parts.len());
-        if still_ask.is_empty() {
-            named &= matches!(check(call), (_, Decision::Allow, true));
-        }
-    }
-    if !named && stripped {
-        Coverage::None
-    } else if !named {
-        Coverage::Unnamed
-    } else if still_ask.is_empty() && !stripped {
-        Coverage::All
+    let unnamed = if stripped {
+        Coverage::Stripped
     } else {
-        let names = parts.iter().map(short_name).collect::<Vec<_>>();
-        let label = |i: usize| {
-            if !unchanged(i)
-                && let Some(words) = &grants[i].spec
-            {
-                words.clone()
-            } else if names.iter().filter(|s| **s == names[i]).count() == 1 {
-                names[i].clone()
-            } else {
-                written[i].to_owned()
-            }
-        };
-        Coverage::Partial {
-            covered: covered.into_iter().map(label).collect(),
-            still_ask: still_ask.into_iter().map(label).collect(),
-        }
+        Coverage::Unnamed
+    };
+    let all = still_ask.is_empty();
+    if !named || !plain && !all {
+        return unnamed;
+    }
+    let shown = super::command_parts(line);
+    if shown.len() != parts.len() || !stripped && shown.iter().any(|s| s.index.is_none()) {
+        return unnamed;
+    }
+    if all && parts.len() > 1 && !matches!(check(call), (_, Decision::Allow, true)) {
+        return unnamed;
+    }
+    if all && !stripped {
+        return Coverage::All;
+    }
+    if names.len() == parts.len() {
+        Coverage::Partial { covered, still_ask }
+    } else {
+        unnamed
     }
 }
 

@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
-use fusor_policy::{LEAD_TOOLS, PermissionMode, Policy, PolicyOverlay, ToolCall, evaluate};
+use fusor_policy::{
+    GrantScope, LEAD_TOOLS, PermissionMode, Policy, PolicyOverlay, ToolCall, evaluate,
+};
 use fusor_protocol::critic::{Call, Depth, LandingMark, Ran};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
@@ -2760,15 +2762,18 @@ impl Session {
         reason: &str,
     ) -> ApprovalDetails {
         let role = self.task_role.as_ref().and_then(|r| r.mode);
-        let describe = |p: &Policy| ApprovalDetails::for_session(allowed, p, role, call, reason);
-        if self.task.is_none() || call.tool != "Bash" {
-            return describe(policy);
-        }
+        let describe = |p: &Policy, scope| {
+            let grants = Some((self.overlay.as_ref(), scope));
+            ApprovalDetails::describe(allowed, Some(p), role, call, reason, grants)
+        };
+        let Some(task) = self.task.filter(|_| call.tool == "Bash") else {
+            return describe(policy, GrantScope::Session);
+        };
         let session = self.overlay.apply(&self.policy, None);
-        let mut details = describe(&session);
+        let mut details = describe(&session, GrantScope::Session);
         details.session_only = details.coverage != crate::ApprovalCoverage::None
             && session.allow != policy.allow
-            && describe(policy).coverage == crate::ApprovalCoverage::None;
+            && describe(policy, GrantScope::Task(task)).coverage == crate::ApprovalCoverage::None;
         details
     }
 
@@ -3518,7 +3523,7 @@ fn apply_search_approval(
 }
 
 /// Keep the first reason among equally strict decisions.
-fn strictest(decisions: impl Iterator<Item = Decision>) -> Decision {
+pub(crate) fn strictest(decisions: impl Iterator<Item = Decision>) -> Decision {
     let (mut person, mut reviewable) = (None, None);
     for d in decisions {
         let first = match d {

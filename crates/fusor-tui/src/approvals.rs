@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use fusor_agent::{Answer, Answered, ApprovalRequest, Asker};
+use fusor_agent::{Answer, Answered, ApprovalCoverage, ApprovalRequest, Asker};
 use fusor_policy::GrantScope;
 use fusor_protocol::journal::AnswerSource;
 use tokio::sync::oneshot;
@@ -54,6 +54,8 @@ pub enum QueueChange {
 #[derive(Default)]
 pub struct ApprovalQueue {
     items: VecDeque<Pending>,
+    /// The last rendering cut off part of the selected scope.
+    pub scope_clipped: std::cell::Cell<bool>,
     /// Prompts answered since the queue was last empty, for "2 of 5".
     answered: usize,
 }
@@ -268,11 +270,27 @@ fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
         && a.details == b.details
 }
 
+/// Redaction can make distinct names identical. Use the same fallback
+/// on the card and in the transcript, leaving the request untouched.
+pub fn coverage(req: &ApprovalRequest) -> &ApprovalCoverage {
+    use ApprovalCoverage::{Partial, Stripped, Unnamed};
+    let mut names = std::collections::HashSet::new();
+    if let Partial { covered, still_ask } = &req.details.coverage
+        && covered.iter().chain(still_ask).any(|s| !names.insert(s))
+    {
+        return if still_ask.is_empty() {
+            &Stripped
+        } else {
+            &Unnamed
+        };
+    }
+    &req.details.coverage
+}
+
 /// The scope "Yes, don't ask again" grants for `req`, or `None` where it is not offered: it is
 /// offered only for a `Bash` command, which the prompt shows in full (Ruling T10). The lead's
 /// grant lasts the session. A task defaults to its own scope when that can help.
 pub fn lasting_choice(req: &ApprovalRequest) -> Option<GrantScope> {
-    use fusor_agent::ApprovalCoverage;
     let details = &req.details;
     let useful = details.coverage != ApprovalCoverage::None;
     (req.tool == "Bash" && useful && !details.acceptance)

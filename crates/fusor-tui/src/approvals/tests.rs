@@ -1187,6 +1187,9 @@ fn an_incompatible_request_waits_behind_the_open_scope_choice() {
     assert_eq!(a.prompt, PromptInput::Lasting { session: false });
     assert!(lead.try_recv().is_err() && task.try_recv().is_err());
     press_card(&mut a, KeyCode::Enter);
+    assert!(lead.try_recv().is_err() && task.try_recv().is_err());
+    a.frame_drawn();
+    press_card(&mut a, KeyCode::Enter);
     assert_eq!(
         task.try_recv().unwrap(),
         yes_rule(GrantScope::Task(TaskId(1)))
@@ -1353,6 +1356,7 @@ fn a_grant_that_drops_a_wrapper_names_the_saved_command_through_confirmation() {
         text.contains("Stop asking about this make lint command") && !text.contains("still ask"),
         "{text}"
     );
+    a.frame_drawn();
     press_card(&mut a, KeyCode::Enter);
     assert_eq!(
         answer.try_recv().unwrap(),
@@ -1364,6 +1368,93 @@ fn a_grant_that_drops_a_wrapper_names_the_saved_command_through_confirmation() {
         note.contains("in t1 for make lint") && !note.contains("still ask"),
         "{note}"
     );
+}
+
+#[test]
+fn keys_read_before_the_scope_redraw_never_edit_the_draft() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    a.editor.set("abc");
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(sidekick("make", 1), tx);
+    a.frame_drawn();
+    press_card(&mut a, KeyCode::Char('a'));
+    a.frame_drawn();
+    press_card(&mut a, KeyCode::Tab);
+    press_card(&mut a, KeyCode::Backspace);
+    let read = Instant::now();
+    a.frame_drawn();
+    a.on_key_at(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), read);
+    a.pause();
+    press_card(&mut a, KeyCode::Esc);
+    press_card(&mut a, KeyCode::Esc);
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        Answer::No { comment: None }
+    );
+    assert_eq!(a.editor.text(), "abc");
+}
+
+#[tokio::test]
+async fn a_clipped_scope_cannot_be_confirmed_but_escape_still_works() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let (tx, mut answer) = oneshot::channel();
+    c.on_request(sidekick("make", 1), tx);
+    c.draw().unwrap();
+    c.term.backend_mut().resize(5, 3);
+    c.draw().unwrap();
+    for code in [KeyCode::Char('a'), KeyCode::Tab] {
+        c.on_event(key(code));
+        c.draw().unwrap();
+        let live = c.live_region();
+        assert!(
+            live.contains("▌ ❯") && !live.contains("in t1") && !live.contains("session"),
+            "{live}"
+        );
+        for confirm in [KeyCode::Enter, KeyCode::Char('a')] {
+            c.on_event(key(confirm));
+            assert!(answer.try_recv().is_err());
+        }
+    }
+    c.on_event(key(KeyCode::Esc));
+    assert_eq!(c.app.prompt, PromptInput::Choosing);
+    c.on_event(key(KeyCode::Esc));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        Answer::No { comment: None }
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_scope_must_be_fully_drawn_after_a_resize_to_accept_enter() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let (tx, mut answer) = oneshot::channel();
+    c.on_request(sidekick("make", 1), tx);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Char('a')));
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("❯ everywhere in this session"));
+    c.term.backend_mut().resize(16, 3);
+    c.draw().unwrap();
+    let live = c.live_region();
+    assert!(
+        live.contains("❯ everywhere") && !live.contains("session"),
+        "{live}"
+    );
+    c.on_event(key(KeyCode::Enter));
+    assert!(answer.try_recv().is_err());
+    let read = Instant::now();
+    c.term.backend_mut().resize(40, 3);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("❯ everywhere in this session"));
+    c.on_event_at(key(KeyCode::Enter), read);
+    assert!(answer.try_recv().is_err());
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(answer.try_recv().unwrap(), yes_rule(GrantScope::Session));
+    c.quit().await;
 }
 
 #[test]
@@ -1415,6 +1506,9 @@ fn a_task_that_already_has_the_grant_only_offers_the_session_with_confirmation()
     a.frame_drawn();
     press_card(&mut a, KeyCode::Char('a'));
     press_card(&mut a, KeyCode::Enter);
+    assert!(first.try_recv().is_err());
+    a.frame_drawn();
+    press_card(&mut a, KeyCode::Enter);
     assert_eq!(
         first.try_recv().unwrap(),
         yes_rule(GrantScope::Task(TaskId(1)))
@@ -1460,8 +1554,7 @@ fn a_task_that_already_has_the_grant_only_offers_the_session_with_confirmation()
     press_card(&mut a, KeyCode::Esc);
     assert_eq!(a.prompt, PromptInput::Choosing);
     press_card(&mut a, KeyCode::Char('a'));
-    // A quick a, Enter would normally select just this task. Show the
-    // wider scope before accepting confirmation.
+    // The wider scope must also be drawn before accepting confirmation.
     press_card(&mut a, KeyCode::Enter);
     assert!(second.try_recv().is_err());
     a.frame_drawn();
@@ -1646,5 +1739,28 @@ fn leaving_a_comment_after_callers_change_waits_for_draw_and_pause() {
                 yes_rule(GrantScope::Task(TaskId(1)))
             );
         }
+    }
+}
+
+#[test]
+fn names_that_read_alike_after_redaction_stay_off_the_card() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    let mut req = sidekick("first && second", 1);
+    req.details.coverage = fusor_agent::ApprovalCoverage::Partial {
+        covered: vec!["[redacted: test]".into()],
+        still_ask: vec!["[redacted: test]".into()],
+    };
+    let (tx, _answer) = oneshot::channel();
+    a.on_request(req, tx);
+    let card = a.card().unwrap();
+    for text in [
+        &card.answers[1].text,
+        &card.answers[1].packed,
+        &card.scope_title.unwrap(),
+    ] {
+        assert!(
+            text.contains("Some may still ask.") && !text.contains("redacted"),
+            "{text}"
+        );
     }
 }

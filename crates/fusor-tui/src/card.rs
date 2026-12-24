@@ -35,6 +35,8 @@ pub(crate) struct Layout {
     pub cursor: Option<(u16, u16)>,
     /// A compact card needs its full question in scrollback.
     pub fits: bool,
+    /// Part of the selected scope would be missing from the live card.
+    pub scope_clipped: bool,
 }
 
 struct Page {
@@ -436,6 +438,7 @@ impl Sections {
                     let notice = self.notice_rows.min(keep.saturating_sub(selection.len()));
                     self.facts.truncate(selection.end);
                     self.facts.drain(notice..selection.start);
+                    self.selection = Some(notice..self.facts.len());
                     self.facts.truncate(keep.max(1));
                 } else {
                     // Keep the beginning of a rejection notice and its
@@ -483,6 +486,7 @@ impl Sections {
     }
 
     fn join(self, outside: bool, inside: bool, fits: bool) -> Layout {
+        let scope_clipped = self.selection.is_some_and(|s| s.end > self.facts.len());
         let Self {
             page,
             title,
@@ -515,6 +519,7 @@ impl Sections {
             lines,
             cursor,
             fits,
+            scope_clipped,
         }
     }
 }

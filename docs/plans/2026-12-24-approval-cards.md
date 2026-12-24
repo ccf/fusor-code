@@ -131,10 +131,8 @@ dependency only if needed.
    certain. This also applies in the refusal and scope views and on the
    compact card. In Why, keep the short name (`git push`, `make`) bold
    and underlined even for a single command.
-   Use the same name in Why and coverage unless the grant drops a
-   wrapper, redirect or prefix assignment. Then label the covered command
-   with the grant's exact words, such as `make lint` for `timeout 10 make lint`
-   or `tee report.txt` for `tee report.txt < one.txt`. Keep subcommands
+   Use the same name in Why and named coverage, except for the exact
+   saved commands in ruling 8. Keep subcommands
    such as `git lfs push` and skip global options so `git -C . push`
    reads as `git push`. If the policy identifies a Git push but a wrapper
    or executable path hides the Git command in the short name, use
@@ -148,12 +146,14 @@ dependency only if needed.
    `Enter sends it · Esc goes back`. For a sidekick, `a` opens
    `Stop asking about this command`, then `❯ in t1 only` and
    `everywhere in this session`, a blank row and
-   `Tab switches · Enter says yes · Esc goes back`. A quick `a` then Enter
-   selects the task alone. After each Tab, ignore keys read before the
-   new choice is drawn, even if they arrive later. When only the session
-   can benefit, say so in the full and packed answers. Show only
-   `❯ everywhere in this session`, with Enter to confirm after the scope
-   is drawn and Esc to go back. For the lead `a` answers immediately.
+   `Tab switches · Enter says yes · Esc goes back`. After Tab, discard keys
+   read before the redraw, even if delivered later. Keep them out of the
+   draft. When only the session can benefit, say so in both answers and
+   show only `❯ everywhere in this session`. Enter or a second `a` can
+   confirm a scope only after the whole selected label has appeared in
+   the live card. This includes the first task selection and any resize.
+   A clipped label still permits Esc to go back. For the session alone,
+   only Enter confirms. For the lead `a` answers immediately.
    Shorten the comment label until the field has space for a two-column
    character and the cursor. Follow the editor's
    character position even within `ｶﾞ`.
@@ -183,10 +183,11 @@ dependency only if needed.
    `Yes, and stop asking about this command this session`, or for partial
    coverage, `Yes, and stop asking about this ./deploy.sh command this session. git push still asks.`
    For a sidekick with both scopes use `Yes, and stop asking about this command. You choose where.`
-   Name the covered part there too when partial. For unnamed coverage use
+   Apply ruling 8 in both scopes. For unnamed coverage use
    `Yes, and allow each command on this line from now on this session. Some may still ask.`
-   If both scopes help, let the person choose where. Keep the caveat
-   in the scope picker and the packed answers. Tab says `No, and say why`.
+   If both scopes help, let the person choose where. Keep the warning
+   about omitted words and the caveat in the scope picker and packed
+   answers. Tab says `No, and say why`.
 6. **File edits.** In chat put only `src/retry.rs  +2 -1` (bold path,
    green and red counts) and the diff. Omit the question and any note
    about the change being above. In the live card use
@@ -255,39 +256,40 @@ dependency only if needed.
    `Your rule Bash(make *) asks about make.`
 
    Count the parts first. Above 256, hide `a` and build no overlay.
-   Through 256, try `add_exact` on a throwaway `PolicyOverlay` before
-   deciding coverage. Hide `a` if the trial fails. Evaluate the parts
-   separately before and after the grant, including on lines longer
-   than 32 parts. A matching rule alone cannot show that a question
-   stops. Hide `a` if no question stops. Name parts only through 32.
-   Use unnamed coverage for a useful grant on a longer line only when
-   no rule needs to be named exactly.
+   Through 256, try `add_exact` on a throwaway `PolicyOverlay`. Hide `a`
+   if it fails. Split the accepted line outside quoted words, keeping
+   descriptor redirects intact. Check each part before and after the
+   trial, even above the 32-part limit for names. A match alone cannot
+   show that a question stops. Apply these rules to ordinary Bash calls
+   and commands inside skills. Never change the real overlay.
 
-   Split every line accepted by the trial with the same quote-aware
-   splitter, with or without a role. Keep separators inside quoted
-   words. If the pieces do not match the parsed parts, hide `a`.
+   A. Offer `a` if the trial stops at least one question in either scope.
+   Omit a scope that adds nothing or stops no question. Compare the
+   session against `overlay.apply(&policy, None)`, without task grants
+   or temporary skill rules. Check the task with its own grants too.
+   A rule already in this overlay with the same scope adds nothing,
+   whether its part asks or runs. Compare the whole rule and scope with
+   `overlay.grants()`. A settings rule can look identical, even down to
+   its origin, and still disappear on reload.
 
-   Compare against `overlay.apply(&policy, None)`, without temporary
-   skill permissions or task-only grants. A task's approval can widen
-   to the session and can outlive the skill. Check the task's own scope
-   with its existing grants too. If that scope adds nothing or stops no
-   question, offer only the session scope when it still helps. Apply
-   both checks to ordinary Bash calls and commands inside skills.
-   Never change the real overlay.
+   B. Name commands only when every part is identified on the displayed
+   line, the saved rules keep all wrappers, redirects and prefix assignments,
+   all names are distinct, both modes agree and no takeover folder gives
+   temporary rights. Name a covered part only for Ask → Allow. Say
+   “still asks” only for a Denied class or a person's ask rule that also
+   holds for the lead. Check the whole line before promising all questions
+   stop.
 
-   If an allowed part stays allowed and its exact rule is already present
-   in this scope, it adds nothing. Compare the whole rule, including its
-   origin. Such a part cannot disqualify a grant for another part.
+   C. For one command or a line where every question stops, the card
+   may name the exact saved command even when a rule drops words, such
+   as `make lint` for `timeout 10 make lint`. Include every newly saved
+   rule that differs from its part. Keep the limits on distinct names,
+   mode agreement and temporary rights.
 
-   If a new rule drops a wrapper, redirect or prefix assignment, name
-   the exact command it saves, even for a single command or when all
-   questions stop. If that part stays allowed, still asks or cannot be
-   named, hide `a` for the whole line. Name a covered part only if the
-   grant changes it from asking to allowed. Say “still asks”
-   only for a Denied class or a person's ask rule that also holds for the
-   lead. When no exact name is required and the grant can help but the card
-   cannot name the parts with certainty, keep `a` and name no parts. Omit
-   `a` for grants that add nothing or change nothing.
+   D. Otherwise keep the useful choice unnamed with `Some may still ask.`
+   When a new rule drops something, say so in full and packed answers
+   and in the picker, for example `Rules omit wrappers, redirects or assignments.`
+
    The supervisor's acceptance question in
    `admit.rs` treats it as a plain yes and must omit it. If any of this
    requires changing `fusor-policy`, stop and say exactly what requires it.
@@ -299,15 +301,10 @@ dependency only if needed.
    full scrubbed list of extra permissions offered by a skill, including
    on the copy written above a compact card.
 
-   For both ordinary Bash calls and commands inside skills, try the
-   grant under the session mode and the role mode. A repeat stops asking
-   only if both allow it. Compare the outcomes before and after the
-   trial. Name parts only when both modes agree. When they disagree but
-   the grant helps, use unnamed coverage unless a new rule needs an
-   exact name, in which case hide `a`. Hide `a` when no question
-   would stop. Check even unnamed parts under both modes, respecting
-   quoted separators. A session grant also reaches the lead without the
-   task's role. Never omit a permission it would give the lead.
+   For both Bash paths try the grant under the session and role modes.
+   A repeat stops asking only if both allow it. Compare both decisions
+   before and after the trial, even for unnamed parts. A session grant
+   also reaches the lead without the role.
 
    Project approval can outlast the task and apply to the lead and
    later tasks. Use the cautious wording in ruling 7 for every task.
@@ -407,13 +404,19 @@ smallest change that passes them and rerun the surrounding suite.
   wrappers, and a Bash ask rule reloaded before a project command runs.
 - With `make lint` already granted in t1, check both scopes for
   `timeout 10 make lint && touch marker`. Repeat as the lead with a
-  session grant. Check a redirect alone and in a chain, and keep `a`
-  hidden when an unrelated quoted `&` prevents naming a required part.
-  Try `a`, Tab and Enter together and again across a redraw.
+  session grant. Check a duplicate that still asks and a matching
+  `--settings /rules.json` rule removed on reload. Keep useful grants
+  unnamed for ambiguous names and partial coverage with a wrapper,
+  redirect (including `2>&1`), assignment or unrelated quoted `&`.
+  Try `a`, Tab and Enter together and across redraws. Check Backspace
+  leaves the draft intact, and at 5 columns and 3 rows check that a
+  clipped scope ignores confirmation but accepts Esc.
 - Check the project wording after a takeover ends and when a task's
-  mode differs from the lead's. Check that `touch $0` creates a file
-  in bypass mode, that refusing `git log` leaves its command unapproved
-  and that `cat $0` follows ask and deny rules for each argument.
+  mode differs from the lead's. Repeat a granted write after losing
+  the takeover folder. Check the lifetime with a missing placeholder.
+  Check that `touch $0` creates a file in bypass mode, that refusing
+  `git log` leaves its command unapproved and that `cat $0` follows ask
+  and deny rules for each argument.
 - Approve `sort $0` with a file name, then pass `--output=result.txt`.
   Check that policy asks again, the written command stays trusted and
   the log keeps the original reason and arguments. Check two placeholder

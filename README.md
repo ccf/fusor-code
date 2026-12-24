@@ -246,12 +246,18 @@ received a prompt, and `fusor --resume` lets you pick one.
 When a tool needs permission, read the card before answering. Press `y` to
 approve what it describes. **`n` or <kbd>Esc</kbd> refuses immediately.** To
 give a reason, press <kbd>Tab</kbd> instead, then <kbd>Enter</kbd> to send
-it or <kbd>Esc</kbd> to go back. Where `a` is offered, the card explains
-what it allows and warns if some commands may still ask. For a sidekick,
-`a` normally selects that task alone. Press <kbd>Tab</kbd> to switch
-between the task and the whole session. If only the session would benefit,
-Fusor shows just that choice. Press <kbd>Enter</kbd> to confirm the scope
-shown or <kbd>Esc</kbd> to go back.
+it or <kbd>Esc</kbd> to go back.
+
+Fusor offers `a` when a lasting approval can stop at least one question.
+The card warns if some commands may still ask. A rule can leave out a
+wrapper, redirect or prefix assignment. For example, approving
+`timeout 10 make lint` can also allow `make lint`.
+
+For a sidekick, `a` normally selects that task alone. Press <kbd>Tab</kbd>
+to switch between the task and the whole session. If only the session
+would benefit, Fusor shows just that choice. Press <kbd>Enter</kbd> once
+the whole selection is visible. If it is cut off, enlarge the terminal
+or press <kbd>Esc</kbd> to go back.
 
 ## Unattended runs
 

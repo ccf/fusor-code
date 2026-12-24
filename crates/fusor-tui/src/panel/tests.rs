@@ -2335,6 +2335,8 @@ async fn attended_landing_applies_while_the_lead_waits() {
     );
     assert!(shown.contains("make --version"), "{shown}");
     c.on_event(key(KeyCode::Char('a')));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("❯ in t1 only"));
     c.on_event(key(KeyCode::Enter));
     // Merged and landed while the lead waits at the end of its turn.
     c.pump_until(|c| {

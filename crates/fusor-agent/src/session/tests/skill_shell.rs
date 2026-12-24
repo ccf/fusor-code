@@ -40,12 +40,16 @@ fn asking(d: &mut SessionDeps) -> Asks {
 
 /// Answer every question with `answer` and return them.
 async fn answering(asks: &mut Asks, answer: Answer) -> Vec<ApprovalRequest> {
+    answering_then(asks, answer.clone(), answer).await
+}
+
+async fn answering_then(asks: &mut Asks, mut answer: Answer, next: Answer) -> Vec<ApprovalRequest> {
     let mut seen = Vec::new();
     while let Some((req, tx)) = asks.recv().await {
         seen.push(req);
         let source = AnswerSource::User;
-        let answer = answer.clone();
         tx.send(Answered { answer, source }).unwrap();
+        answer = next.clone();
     }
     seen
 }
@@ -1143,6 +1147,7 @@ async fn a_missing_position_stays_literal_and_is_named_on_the_card() {
     assert_eq!(req.input["command"], "echo 'one' $1");
     let skill = req.details.skill.as_ref().unwrap();
     assert_eq!(skill.placeholders, ["$0", "$1"]);
+    assert!(skill.lasts);
 }
 
 #[tokio::test]
@@ -1170,24 +1175,15 @@ async fn repeating_a_task_grant_offers_only_the_session_on_both_bash_paths() {
         assert!(!chat.session.accept_prompt("/notes", &cancel).await);
         chat.session.approver = Arc::new(crate::DenyAll);
     };
-    let respond = async {
-        let (first, tx) = asks.recv().await.unwrap();
-        tx.send(Answered {
-            answer: Answer::YesRule {
-                scope: GrantScope::Task(TaskId(1)),
-            },
-            source: AnswerSource::User,
-        })
-        .unwrap();
-        (
-            first,
-            answering(&mut asks, Answer::No { comment: None }).await,
-        )
+    let grant = Answer::YesRule {
+        scope: GrantScope::Task(TaskId(1)),
     };
-    let ((), (first, repeats)) = tokio::join!(run, respond);
+    let respond = answering_then(&mut asks, grant, Answer::No { comment: None });
+    let ((), seen) = tokio::join!(run, respond);
+    assert_eq!(seen.len(), 3);
+    let first = &seen[0];
     assert!(!first.details.session_only);
-    assert_eq!(repeats.len(), 2);
-    for req in repeats {
+    for req in &seen[1..] {
         assert_eq!(req.details.coverage, first.details.coverage);
         assert!(req.details.session_only);
     }
@@ -1278,33 +1274,56 @@ async fn a_literal_project_command_stops_asking_only_if_the_settings_allow_it() 
 
 #[tokio::test]
 async fn a_project_approval_cannot_count_on_a_takeover_folder() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = &repo(&temp);
-    let tasks = root.parent().unwrap().join("tasks");
-    let work = tasks.join("t1/work");
-    fs::create_dir_all(&work).unwrap();
-    command(root, "notes", "!`touch ../tasks/t1/work/marker`");
-    let mut asks = None;
-    let mut chat = Chat::with(root, 1, Script::default(), |d| {
-        allow(d, &["Bash(touch *)"]);
-        d.overlay.set_tasks_dir(Some(tasks));
-        d.overlay.set_write_roots(vec![work.clone()]);
-        asks = Some(asking(d));
-    });
-    let mut asks = asks.unwrap();
-    let run = async {
-        let cancel = CancellationToken::new();
-        assert!(chat.session.accept_prompt("/notes", &cancel).await);
-        assert!(work.join("marker").exists());
-        chat.session.overlay.set_write_roots(vec![]);
-        assert!(chat.session.accept_prompt("/notes", &cancel).await);
-        chat.session.approver = Arc::new(crate::DenyAll);
-    };
-    let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].details.cause, crate::ApprovalCause::Project);
-    assert!(!seen[1].details.skill.as_ref().unwrap().project);
-    assert!(!seen[0].details.skill.as_ref().unwrap().lasts);
+    use crate::{ApprovalCause, ApprovalCoverage};
+    use fusor_policy::GrantScope;
+    for allowed in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        let tasks = root.parent().unwrap().join("tasks");
+        let work = tasks.join("t1/work");
+        fs::create_dir_all(&work).unwrap();
+        command(root, "notes", "!`touch ../tasks/t1/work/marker`");
+        let mut asks = None;
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            if allowed {
+                allow(d, &["Bash(touch *)"]);
+            }
+            d.overlay.set_tasks_dir(Some(tasks));
+            d.overlay.set_write_roots(vec![work.clone()]);
+            asks = Some(asking(d));
+        });
+        let mut asks = asks.unwrap();
+        let run = async {
+            let cancel = CancellationToken::new();
+            assert!(chat.session.accept_prompt("/notes", &cancel).await);
+            assert!(work.join("marker").exists());
+            chat.session.overlay.set_write_roots(vec![]);
+            assert_eq!(chat.session.overlay.grants().len(), usize::from(!allowed));
+            assert!(chat.session.accept_prompt("/notes", &cancel).await);
+            chat.session.approver = Arc::new(crate::DenyAll);
+        };
+        let answer = if allowed {
+            Answer::Yes
+        } else {
+            Answer::YesRule {
+                scope: GrantScope::Session,
+            }
+        };
+        let ((), seen) = tokio::join!(run, answering_then(&mut asks, answer, Answer::Yes));
+        assert_eq!(seen.len(), 2);
+        assert!(!seen[1].details.skill.as_ref().unwrap().project);
+        assert_eq!(seen[1].details.coverage, ApprovalCoverage::None);
+        let first = &seen[0];
+        let skill = first.details.skill.as_ref().unwrap();
+        assert!(skill.project && !skill.lasts);
+        if allowed {
+            assert_eq!(first.details.cause, ApprovalCause::Project);
+            assert_eq!(first.details.coverage, ApprovalCoverage::None);
+        } else {
+            assert_eq!(first.details.cause, ApprovalCause::Uncovered);
+            assert_eq!(first.details.coverage, ApprovalCoverage::Unnamed);
+        }
+    }
 }
 
 #[tokio::test]

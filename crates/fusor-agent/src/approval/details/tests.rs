@@ -34,6 +34,122 @@ fn command(policy: &Policy, text: &str) -> ApprovalDetails {
     details(policy, "Bash", json!({"command": text}))
 }
 
+fn in_session(p: &Policy, overlay: &PolicyOverlay, text: &str) -> ApprovalCoverage {
+    let policy = overlay.apply(p, None);
+    let call = ToolCall {
+        tool: "Bash",
+        input: &json!({"command":text}),
+        cwd: &policy.project_root,
+    };
+    let Decision::Ask { reason, .. } = evaluate(&policy, &call) else {
+        panic!("expected question about {text}")
+    };
+    let grants = Some((overlay, GrantScope::Session));
+    ApprovalDetails::describe(&policy, Some(&policy), None, &call, &reason, grants).coverage
+}
+
+fn repeat(policy: &Policy, text: &str) -> Decision {
+    evaluate(
+        policy,
+        &ToolCall {
+            tool: "Bash",
+            input: &json!({"command":text}),
+            cwd: &policy.project_root,
+        },
+    )
+}
+
+#[test]
+fn a_matching_settings_rule_does_not_hide_a_new_unwrapped_grant() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::Flag,
+        base_dir: "/".into(),
+    };
+    p.allow
+        .push(parse_rule("Bash(make lint)", origin.clone()).unwrap());
+    p.ask
+        .push(parse_rule("Bash(touch guarded)", origin).unwrap());
+    let line = "timeout 10 make lint && touch marker && touch guarded";
+    let overlay = PolicyOverlay::new();
+    let card = in_session(&p, &overlay, line);
+    let saved = overlay.add_exact(line, GrantScope::Session).unwrap();
+    assert_eq!(saved[0], p.allow[0]);
+    p.allow.clear();
+    assert!(matches!(repeat(&p, "make lint"), Decision::Ask { .. }));
+    assert_eq!(
+        repeat(&overlay.apply(&p, None), "make lint"),
+        Decision::Allow
+    );
+    assert_eq!(card, ApprovalCoverage::Stripped);
+}
+
+#[test]
+fn a_redirect_on_an_already_granted_ask_keeps_the_new_grant() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.ask
+        .push(parse_rule("Bash(touch guarded)", origin).unwrap());
+    let overlay = PolicyOverlay::new();
+    overlay
+        .add_exact("touch guarded && mkdir first", GrantScope::Session)
+        .unwrap();
+    let line = "touch guarded > /dev/null && mkdir second";
+    let card = in_session(&p, &overlay, line);
+    overlay.add_exact(line, GrantScope::Session).unwrap();
+    assert_eq!(overlay.grants().len(), 3);
+    let after = overlay.apply(&p, None);
+    assert!(matches!(
+        repeat(&after, "touch guarded > /dev/null"),
+        Decision::Ask { .. }
+    ));
+    assert_eq!(repeat(&after, "mkdir second"), Decision::Allow);
+    assert_eq!(card, ApprovalCoverage::Unnamed);
+}
+
+#[test]
+fn a_descriptor_redirect_keeps_a_useful_partial_grant() {
+    let (_dir, p) = policy();
+    let line = "tee report.txt 2>&1 && git push";
+    let overlay = PolicyOverlay::new();
+    overlay.add_exact(line, GrantScope::Session).unwrap();
+    let after = overlay.apply(&p, None);
+    assert_eq!(repeat(&after, "tee report.txt 2>&1"), Decision::Allow);
+    assert!(matches!(repeat(&after, "git push"), Decision::Ask { .. }));
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Stripped);
+}
+
+#[test]
+fn a_wrapped_command_and_a_still_asking_command_cannot_both_be_named_make() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.ask.push(parse_rule("Bash(make test)", origin).unwrap());
+    assert_eq!(
+        command(&p, "make && make test").coverage,
+        ApprovalCoverage::Unnamed
+    );
+    // A second make can also be ambiguous when one part already runs.
+    p.allow
+        .push(parse_rule("Bash(make lint)", p.ask[0].origin.clone()).unwrap());
+    assert_eq!(
+        command(&p, "make lint && make && git push").coverage,
+        ApprovalCoverage::Unnamed
+    );
+    let line = "timeout 10 make && make test";
+    let overlay = PolicyOverlay::new();
+    overlay.add_exact(line, GrantScope::Session).unwrap();
+    let after = overlay.apply(&p, None);
+    assert_eq!(repeat(&after, "make"), Decision::Allow);
+    assert!(matches!(repeat(&after, "make test"), Decision::Ask { .. }));
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Stripped);
+}
+
 #[test]
 fn reasons_match_the_deciding_policy_and_pick_only_a_certain_part() {
     let (_dir, mut policy) = policy();
@@ -203,19 +319,12 @@ fn an_unlocated_command_keeps_a_useful_grant() {
     let grant = PolicyOverlay::new();
     grant.add_exact(line, GrantScope::Session).unwrap();
     let after = grant.apply(&p, None);
-    let run = |text| {
-        evaluate(
-            &after,
-            &ToolCall {
-                tool: "Bash",
-                input: &json!({"command":text}),
-                cwd: &p.project_root,
-            },
-        )
-    };
-    assert_eq!(run("make lint"), Decision::Allow);
-    assert!(matches!(run("make verify"), Decision::Ask { .. }));
-    assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
+    assert_eq!(repeat(&after, "make lint"), Decision::Allow);
+    assert!(matches!(
+        repeat(&after, "make verify"),
+        Decision::Ask { .. }
+    ));
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Stripped);
     assert_eq!(
         command(&p, "make lint; make verify").coverage,
         ApprovalCoverage::Unnamed
@@ -345,14 +454,8 @@ fn permission_for_an_unsplittable_line_does_not_claim_separate_checks() {
     let line = "LANG=C make lint; make verify";
     let grant = PolicyOverlay::new();
     grant.add_exact(line, GrantScope::Session).unwrap();
-    let input = json!({"command":line});
-    let call = ToolCall {
-        tool: "Bash",
-        input: &input,
-        cwd: &p.project_root,
-    };
-    assert_eq!(evaluate(&grant.apply(&p, None), &call), Decision::Allow);
-    assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
+    assert_eq!(repeat(&grant.apply(&p, None), line), Decision::Allow);
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Stripped);
     assert_eq!(
         command(&p, "make lint; make verify").coverage,
         ApprovalCoverage::Unnamed
@@ -385,14 +488,8 @@ fn no_grant_for_a_single_command_that_would_ask_again() {
     let line = "git fetch https://example.invalid/repo";
     let trial = PolicyOverlay::new();
     trial.add_exact(line, GrantScope::Session).unwrap();
-    let input = json!({"command":line});
-    let call = ToolCall {
-        tool: "Bash",
-        input: &input,
-        cwd: &p.project_root,
-    };
     assert!(matches!(
-        evaluate(&trial.apply(&p, None), &call),
+        repeat(&trial.apply(&p, None), line),
         Decision::Ask { .. }
     ));
     assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
@@ -441,12 +538,7 @@ fn a_quoted_separator_never_substitutes_a_guess_for_a_repeat() {
         let line = format!("echo 'a|b' && {tail}");
         let trial = PolicyOverlay::new();
         trial.add_exact(&line, GrantScope::Session).unwrap();
-        let call = ToolCall {
-            tool: "Bash",
-            input: &json!({"command":line}),
-            cwd: &p.project_root,
-        };
-        let repeat = evaluate(&trial.apply(&p, None), &call);
+        let repeat = repeat(&trial.apply(&p, None), &line);
         if expected == ApprovalCoverage::None {
             assert!(matches!(repeat, Decision::Ask { .. }));
         } else {
@@ -478,8 +570,8 @@ fn an_unnamed_role_grant_must_not_silently_strip_a_wrapper() {
             panic!("expected question about {line}")
         };
         let role = Some(PermissionMode::BypassPermissions);
-        let facts = ApprovalDetails::for_session(&p, &p, role, &call, &reason);
-        assert_eq!(facts.coverage, ApprovalCoverage::None, "{line}");
+        let facts = ApprovalDetails::describe(&p, Some(&p), role, &call, &reason, None);
+        assert_eq!(facts.coverage, ApprovalCoverage::Stripped, "{line}");
     }
 }
 
@@ -488,14 +580,21 @@ fn a_wrapped_command_already_granted_for_the_session_does_not_hide_a_new_grant()
     let (_dir, p) = policy();
     let overlay = PolicyOverlay::new();
     overlay.add_exact("make lint", GrantScope::Session).unwrap();
-    let policy = overlay.apply(&p, None);
     assert_eq!(
-        command(&policy, "timeout 10 make lint && touch marker").coverage,
+        in_session(&p, &overlay, "timeout 10 make lint && touch marker"),
         ApprovalCoverage::All
+    );
+    assert_eq!(
+        in_session(
+            &p,
+            &overlay,
+            "timeout 10 make lint && touch marker && git push"
+        ),
+        ApprovalCoverage::Unnamed
     );
     assert_eq!(overlay.grants().len(), 1);
     assert_eq!(
-        command(&policy, "timeout 10 make lint && git push").coverage,
+        in_session(&p, &overlay, "timeout 10 make lint && git push"),
         ApprovalCoverage::None
     );
 }
@@ -534,40 +633,31 @@ fn a_redirect_is_not_a_limit_on_the_saved_rule() {
     let rules = trial.add_exact(line, GrantScope::Session).unwrap();
     assert_eq!(rules[0].spec.as_deref(), Some("tee report.txt"));
     let after = trial.apply(&p, None);
-    let run = |text| {
-        evaluate(
-            &after,
-            &ToolCall {
-                tool: "Bash",
-                input: &json!({"command":text}),
-                cwd: &p.project_root,
-            },
-        )
-    };
-    assert_eq!(run("tee report.txt < two.txt"), Decision::Allow);
+    assert_eq!(repeat(&after, "tee report.txt < two.txt"), Decision::Allow);
     assert!(matches!(
-        run("tee audit.txt < one.txt"),
+        repeat(&after, "tee audit.txt < one.txt"),
         Decision::Ask { .. }
     ));
     // The second rule drops a redirect too, but its part still asks.
-    assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Stripped);
     assert_eq!(
         command(&p, "tee report.txt < one.txt && tee audit.txt").coverage,
-        ApprovalCoverage::Partial {
-            covered: vec!["tee report.txt".into()],
-            still_ask: vec!["tee audit.txt".into()],
-        }
+        ApprovalCoverage::Stripped
     );
     for line in [
         "tee report.txt < one.txt; touch marker",
         "echo 'a&b' && timeout 10 make lint && tee audit.txt",
     ] {
-        assert_eq!(command(&p, line).coverage, ApprovalCoverage::None, "{line}");
+        assert_eq!(
+            command(&p, line).coverage,
+            ApprovalCoverage::Stripped,
+            "{line}"
+        );
     }
 }
 
 #[test]
-fn a_wrapper_must_be_named_even_when_another_command_is_covered() {
+fn a_grant_warns_about_a_wrapper_it_cannot_name() {
     let (_dir, mut p) = policy();
     let origin = RuleOrigin {
         scope: Scope::User,
@@ -584,7 +674,7 @@ fn a_wrapper_must_be_named_even_when_another_command_is_covered() {
     ] {
         assert_eq!(
             command(&p, &line).coverage,
-            ApprovalCoverage::None,
+            ApprovalCoverage::Stripped,
             "{line}"
         );
     }
@@ -621,16 +711,10 @@ fn a_quoted_separator_keeps_a_useful_grant_and_names_stripped_wrappers() {
 }
 
 #[test]
-fn a_covered_wrapper_names_the_exact_grant() {
+fn a_covered_wrapper_names_the_exact_grant_only_when_all_questions_stop() {
     let (_dir, p) = policy();
     let line = "git push origin x && timeout 10 make lint";
-    assert_eq!(
-        command(&p, line).coverage,
-        ApprovalCoverage::Partial {
-            covered: vec!["make lint".into()],
-            still_ask: vec!["git push".into()],
-        }
-    );
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Stripped);
     assert_eq!(
         command(&p, "timeout 10 make lint").coverage,
         ApprovalCoverage::Partial {
@@ -669,21 +753,11 @@ fn a_grant_cannot_silently_allow_the_command_inside_a_wrapper_that_still_asks() 
         let rules = trial.add_exact(&line, GrantScope::Session).unwrap();
         assert_eq!(rules[0].spec.as_deref(), Some("make lint"), "{wrapper}");
         let after = trial.apply(&p, None);
-        let run = |text: &str| {
-            evaluate(
-                &after,
-                &ToolCall {
-                    tool: "Bash",
-                    input: &json!({"command":text}),
-                    cwd: &p.project_root,
-                },
-            )
-        };
-        assert_eq!(run("make lint"), Decision::Allow);
-        assert!(matches!(run(&wrapped), Decision::Ask { .. }));
+        assert_eq!(repeat(&after, "make lint"), Decision::Allow);
+        assert!(matches!(repeat(&after, &wrapped), Decision::Ask { .. }));
         assert_eq!(
             command(&p, &line).coverage,
-            ApprovalCoverage::None,
+            ApprovalCoverage::Stripped,
             "{line}"
         );
     }
@@ -714,7 +788,7 @@ fn an_unnamed_grant_also_checks_later_wrappers_that_still_ask() {
     ] {
         assert_eq!(
             command(&p, &line).coverage,
-            ApprovalCoverage::None,
+            ApprovalCoverage::Stripped,
             "{line}"
         );
     }
