@@ -22,8 +22,10 @@ pub(super) fn command(req: &ApprovalRequest) -> Vec<Line<'static>> {
         return vec![Line::from(shown_safely(&text))];
     }
     let mut rows = Vec::new();
-    for part in command_parts(&text) {
-        let underline = part.index.is_some() && part.index == req.details.part;
+    let parts = command_parts(&text);
+    let chained = parts.len() > 1;
+    for part in parts {
+        let underline = chained && part.index.is_some() && part.index == req.details.part;
         let mut source = part.text;
         if !rows.is_empty() {
             source = source.trim_start_matches(' ');
@@ -391,5 +393,51 @@ impl App {
         {
             self.transcript.prompt_card(card.full(self, width));
         }
+    }
+}
+
+#[test]
+fn a_single_command_is_bold_but_only_its_name_in_why_is_underlined() {
+    use crate::app::PromptInput;
+    use crate::panel::tests::sidekick_req;
+    use crate::tests::{app, env};
+
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    let mut req = sidekick_req(&e.root, "Bash", serde_json::json!({"command":"make lint"}));
+    req.details.part = Some(0);
+    req.details.name = "make".into();
+    req.details.cause = ApprovalCause::Uncovered;
+    let (tx, _answer) = tokio::sync::oneshot::channel();
+    a.on_request(req, tx);
+    let card = a.card().unwrap();
+    let why = &card
+        .facts
+        .iter()
+        .find(|(label, _)| *label == "Why")
+        .unwrap()
+        .1;
+    assert!(why.spans.iter().any(|s| {
+        s.content == "make"
+            && s.style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+    }));
+    for (prompt, room) in [
+        (PromptInput::Choosing, 30),
+        (PromptInput::Comment(Default::default()), 30),
+        (PromptInput::Lasting { session: false }, 30),
+        (PromptInput::Choosing, 4),
+    ] {
+        a.prompt = prompt;
+        let layout = card.layout(&a, 100, room);
+        assert_eq!(layout.fits, room == 30);
+        let command = layout
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|s| s.content == "make lint")
+            .unwrap();
+        assert_eq!(command.style.add_modifier, Modifier::BOLD);
     }
 }
