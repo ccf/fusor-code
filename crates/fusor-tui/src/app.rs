@@ -241,7 +241,7 @@ impl App {
         self.has_overlay() && !self.plan_prompt.in_front()
     }
 
-    fn has_overlay(&self) -> bool {
+    pub(crate) fn has_overlay(&self) -> bool {
         self.list_open() || self.warning.is_some()
     }
 
@@ -1311,6 +1311,17 @@ impl App {
         }
         let text = self.editor.message().to_owned();
         self.sendable(text)
+    }
+
+    /// Scan exactly what was typed before flattening pasted arguments for display.
+    pub(crate) fn command_row(&self, line: &str) -> Row {
+        let scanner = self
+            .scanner
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(Scanner::empty);
+        let text = scanner.redact(line).text.replace(['\n', '\r', '\t'], " ");
+        Row::new(Kind::Command, format!("› {}", crate::shown_safely(&text)))
     }
 
     fn sendable(&mut self, text: String) -> Option<String> {

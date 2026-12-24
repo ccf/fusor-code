@@ -36,6 +36,10 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Slash commands that write a report or note in chat now appear above it,
+  like `› /status`. Arguments appear on one line with secrets redacted.
+  For `/cost`, the command appears right away and the report follows when
+  ready. These rows stay out of the model's input and resumed chats.
 - The two status rows keep the current action and its keys on the left and
   the session cost on the right. The second row names the mode and sidekick.
   It shows pending lead changes when space allows. Keys dim while temporarily

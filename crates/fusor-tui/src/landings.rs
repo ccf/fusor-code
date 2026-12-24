@@ -219,6 +219,11 @@ impl LandingView {
         self.confirm.is_some()
     }
 
+    /// A running apply or revert replaces the question with a progress row.
+    pub(crate) fn offers_actions(&self) -> bool {
+        self.running.is_none() && self.current().is_some()
+    }
+
     /// Esc returns to the editor instead of interrupting the lead.
     pub(crate) fn owns_escape(&self) -> bool {
         self.running.is_none()
@@ -232,11 +237,7 @@ impl LandingView {
         let guarded = self
             .guard
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE);
-        self.owns_escape()
-            || (key.code == KeyCode::Tab
-                && !guarded
-                && self.running.is_none()
-                && self.current().is_some())
+        self.owns_escape() || (key.code == KeyCode::Tab && !guarded && self.offers_actions())
     }
 
     /// A key for the row. Returns whether it took it, and the lines it writes to the

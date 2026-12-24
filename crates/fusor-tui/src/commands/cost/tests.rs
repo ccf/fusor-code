@@ -139,11 +139,17 @@ async fn cost_fits_both_widths_in_a_short_window() {
             Ok(report)
         };
         let mut c = chat_sized(l, cols, 14);
+        c.app.transcript.aside_note("Done in 4s");
         c.send("/cost");
+        assert_eq!(c.committed(), ["  Done in 4s", "", "› /cost"]);
         c.app.finish_costs().await;
         c.draw().unwrap();
         let screen = c.committed();
         let mut expected = vec![
+            "  Done in 4s",
+            "",
+            "› /cost",
+            "",
             "  $0.42 so far in this session",
             "",
             "  Lead       Opus 5.5       $0.38",
@@ -154,13 +160,10 @@ async fn cost_fits_both_widths_in_a_short_window() {
             "  /stats has the tokens.",
         ];
         if cols == 60 {
-            expected[6] = "  Prices as of 11 November 2026. An answer that you";
-            expected.insert(7, "  interrupt is not counted.");
+            expected[10] = "  Prices as of 11 November 2026. An answer that you";
+            expected.insert(11, "  interrupt is not counted.");
         }
-        assert!(
-            screen.windows(expected.len()).any(|rows| rows == expected),
-            "{screen:#?}"
-        );
+        assert_eq!(screen, expected, "{cols}");
         c.quit().await;
     }
 }
@@ -181,7 +184,15 @@ async fn cost_uses_the_palette_and_keeps_every_word_down_to_one_cell() {
         app.background = background;
         let p = app.palette();
         app.transcript.take_pending();
-        show(app);
+        show(app, "/cost");
+        let echo = row_lines(&app.transcript.take_pending(), 100, app);
+        let sent = row_lines(&[Row::new(Kind::User, "› /cost")], 100, app);
+        assert!(
+            echo.last()
+                .unwrap()
+                .styled_graphemes(Style::new())
+                .eq(sent[0].styled_graphemes(Style::new()))
+        );
         app.finish_costs().await;
         let rows = app.transcript.take_pending();
         let lines = row_lines(&rows, 100, app);
@@ -482,6 +493,8 @@ async fn a_slow_cost_read_keeps_input_and_redraw_live_and_replies_once_to_its_ch
     c.send("start");
     provider.wait_for(0).await;
     c.send("/cost");
+    assert_eq!(c.committed(), ["› start", "", "› /cost"]);
+    c.send("/permissions");
     c.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
     c.type_str("still typing");
     c.draw().unwrap();
@@ -505,6 +518,10 @@ async fn a_slow_cost_read_keeps_input_and_redraw_live_and_replies_once_to_its_ch
         c.screen().matches("$0.19 so far in this session").count(),
         1
     );
+    let transcript = c.committed().join("\n");
+    assert_eq!(transcript.matches("› /cost").count(), 1);
+    assert!(transcript.contains("› /cost\n\n› /permissions\n\n  mode: default"));
+    assert!(transcript.find("  mode: default").unwrap() < transcript.find("  $0.19").unwrap());
     assert!(c.app.costs.is_empty());
     other.draw().unwrap();
     assert!(!other.screen().contains("$0.19"));

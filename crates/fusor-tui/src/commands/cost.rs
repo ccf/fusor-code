@@ -171,7 +171,7 @@ impl SessionCost {
     }
 }
 
-pub(super) fn show(app: &mut App) {
+pub(super) fn show(app: &mut App, line: &str) {
     let Some(ctl) = &app.ctl else {
         return super::no_session(app);
     };
@@ -182,6 +182,8 @@ pub(super) fn show(app: &mut App) {
     let current = choices(ctl);
     let at = Timestamp::now();
     let c = app.palette();
+    // The report arrives in a later block, possibly after other messages.
+    app.transcript.block([app.command_row(line)]);
     app.costs.spawn_blocking(move || {
         let prices = switch.prices();
         let report = read(&store, &id, prices, at)?;

@@ -338,20 +338,23 @@ pub fn run(app: &mut App, line: &str) {
     if name != "/permissions" || arg.is_empty() {
         app.notice = None;
     }
+    // A typed change can write a note, ask a question or just set a notice.
+    // Only put the command above output it actually wrote to the chat.
+    let start = app.transcript.pending_len();
     match name {
-        "/quit" | "/exit" => crate::quit::request(app, crate::quit::After::Quit),
+        "/quit" | "/exit" => return crate::quit::request(app, crate::quit::After::Quit),
         "/help" => help(app),
         "/model" => model(app, arg),
         "/effort" => effort(app, arg),
         "/permissions" => permissions(app, arg),
-        "/cost" => cost::show(app),
+        "/cost" => return cost::show(app, line),
         "/stats" => stats(app),
         "/status" => report::status(app),
         "/sidekick" if has_plan_hooks(app) => crate::plan_prompt::bring_back(app),
         "/land" => land(app),
         "/extensions" => extensions(app),
-        "/clear" => clear(app),
-        "/resume" => resume(app),
+        "/clear" => return clear(app),
+        "/resume" => return resume(app),
         "/compact" => app.transcript.aside_note(
             "/compact is not available in this build: the conversation compacts by itself \
              when its context nears the model's window",
@@ -363,6 +366,10 @@ pub fn run(app: &mut App, line: &str) {
         _ => {
             app.notice = Some(unknown(app, name));
         }
+    }
+    let landing_question = name == "/land" && app.landings.offers_actions();
+    if app.transcript.pending_len() > start && !app.has_overlay() && !landing_question {
+        app.transcript.prefix_command(start, app.command_row(line));
     }
 }
 

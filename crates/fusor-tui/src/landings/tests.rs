@@ -136,6 +136,7 @@ async fn held_landing_shows_a_prompt_row() {
     c.poll_tasks();
     c.draw().unwrap();
     assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    assert!(!has(&c.committed(), "› /land"));
     c.quit().await;
 }
 
@@ -416,6 +417,7 @@ async fn land_command_lists_every_landing() {
     ]);
     c.send("/land");
     let lines = c.committed();
+    assert!(!has(&lines, "› /land"));
     for want in [
         "landings (5):",
         "L1 (t1) landed",
@@ -590,6 +592,9 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
         Some((LandingId(1), fusor_supervisor::landing::Resolution::Apply))
     );
     assert!(c.app.editor.is_empty());
+    // While the apply runs, /land only lists results. There is no question.
+    c.send("/land");
+    assert!(has(&c.committed(), "› /land"));
     c.quit().await;
 }
 
@@ -929,6 +934,7 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
         assert_eq!(c.app.cleared, cmd == "/clear");
         assert_eq!(c.app.resume, cmd == "/resume");
         let lines = c.committed();
+        assert!(!has(&lines, &format!("› {cmd}")));
         assert!(
             has(
                 &lines,

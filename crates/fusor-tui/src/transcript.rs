@@ -16,6 +16,8 @@ use crate::tool_rows::{ToolRows, output_rows};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     User,
+    /// A local command, drawn like a sent message but kept on one line.
+    Command,
     Assistant,
     ToolOk,
     ToolErr,
@@ -411,6 +413,18 @@ impl Transcript {
 
     pub fn take_pending(&mut self) -> Vec<Row> {
         std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Keep the result's leading separator before the command. Unlike a user
+    /// message this must leave a streaming answer or quiet run open.
+    pub(crate) fn prefix_command(&mut self, start: usize, command: Row) {
+        let at = start + usize::from(self.pending[start].kind == Kind::Blank);
+        self.pending
+            .splice(at..at, [command, Row::new(Kind::Blank, "")]);
     }
 
     #[cfg(test)]

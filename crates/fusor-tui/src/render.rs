@@ -627,14 +627,22 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
             continue;
         }
         let line = match row.kind {
-            Kind::User => {
+            Kind::User | Kind::Command => {
                 let (mark, colour, body) = ("›", c.act, Style::new().add_modifier(Modifier::BOLD));
                 if let Some(text) = row.text.strip_prefix(mark) {
-                    Line::from(vec![
-                        Span::styled(mark, colour),
-                        Span::raw(" "),
-                        Span::styled(text.strip_prefix(' ').unwrap_or(text), body),
-                    ])
+                    let text = text.strip_prefix(' ').unwrap_or(text);
+                    let mark = Span::styled(mark, colour);
+                    if row.kind == Kind::Command && width <= 2 {
+                        out.push(Line::from(mark));
+                        continue;
+                    }
+                    let prefix = Line::from(vec![mark, Span::raw(" ")]);
+                    if row.kind == Kind::Command {
+                        let shown = crate::models::shorten(text, usize::from(width - 2));
+                        out.push(prefix + Span::styled(shown, body));
+                        continue;
+                    }
+                    prefix + Span::styled(text, body)
                 } else {
                     Line::styled(row.text.as_str(), body)
                 }

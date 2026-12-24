@@ -1144,6 +1144,7 @@ async fn permissions_command_switches_the_leads_mode() {
     let (overlay, policy) = (l.deps.overlay.clone(), l.deps.policy.clone());
     let mut c = chat(l);
     c.send("/permissions plan");
+    assert_eq!(c.committed(), ["› /permissions plan", "", "  mode: plan"]);
     assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
     assert!(c.live_region().contains("Plan mode"), "{}", c.screen());
     // The modes that skip asking come only from the command line (Ruling T11).
@@ -1158,6 +1159,7 @@ async fn permissions_command_switches_the_leads_mode() {
         c.app.notice
     );
     assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
+    assert_eq!(c.committed(), ["› /permissions plan", "", "  mode: plan"]);
     c.send("/permissions");
     assert!(c.screen().contains("mode: plan"), "{}", c.screen());
     c.quit().await;
@@ -1355,6 +1357,28 @@ async fn clear_starts_a_new_session() {
 }
 
 #[test]
+fn a_command_stays_on_one_row_without_finishing_the_leads_answer() {
+    let (mut a, mut rx) = app(Status::default());
+    a.on_live(LiveEvent::TextDelta("first\nstill".into()));
+    type_into(&mut a, "/compact  extra words here");
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(a.transcript.tail(), "still");
+    let rows = a.transcript.take_pending();
+    for (cols, command) in [
+        (100, "› /compact  extra words here"),
+        (18, "› /compact  extra…"),
+    ] {
+        let lines = crate::render::row_lines(&rows, cols, &a);
+        let lines: Vec<_> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(&lines[..4], ["● first", "", command, ""]);
+        assert!(lines[4].starts_with("  /compact is"));
+    }
+    a.on_live(LiveEvent::TextDelta(" typing\n".into()));
+    assert_eq!(texts(&a.transcript.take_pending()), ["", "  still typing"]);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn compact_and_sandbox_say_not_available() {
     let (mut a, mut rx) = app(Status::default());
     for (cmd, says) in [
@@ -1364,6 +1388,8 @@ fn compact_and_sandbox_say_not_available() {
         type_into(&mut a, cmd);
         key(&mut a, KeyCode::Enter);
         let rows = texts(&a.transcript.take_pending());
+        let start = usize::from(cmd == "/sandbox");
+        assert_eq!(&rows[start..start + 2], [format!("› {cmd}"), String::new()]);
         assert!(rows.iter().any(|r| r.contains("not available")), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains(says)), "{rows:?}");
         assert!(a.editor.is_empty());
@@ -1377,6 +1403,7 @@ fn compact_and_sandbox_say_not_available() {
         "{notice}"
     );
     assert!(rx.try_recv().is_err());
+    assert!(a.transcript.take_pending().is_empty());
     // `/help` lists every command.
     a.editor.take();
     type_into(&mut a, "/help");
@@ -1502,7 +1529,11 @@ async fn key_help_and_completion_are_unchanged() {
     type_into(a, "/help");
     key(a, KeyCode::Enter);
     let help = texts(&a.transcript.take_pending());
-    let mut expected = vec!["  commands:".to_owned()];
+    let mut expected = vec![
+        "› /help".to_owned(),
+        String::new(),
+        "  commands:".to_owned(),
+    ];
     expected.extend(old.map(|(name, what)| format!("    {name:<13} {what}")));
     expected.push(
         "  keys: Enter sends · Ctrl+J new line · Esc interrupts · Ctrl+C interrupts · Shift+Tab switches the mode · \
@@ -1553,7 +1584,12 @@ fn land_is_a_listed_command() {
     let said = texts(&a.transcript.take_pending());
     assert_eq!(
         said,
-        ["", "  delegation is off: this session has no landings"]
+        [
+            "",
+            "› /land",
+            "",
+            "  delegation is off: this session has no landings"
+        ]
     );
     assert_eq!(a.notice, None);
 }
@@ -1733,9 +1769,12 @@ async fn the_spend_text_says_metered_once_a_plan_turn_was_seen() {
         super::run(&mut c.app, "/cost");
         c.app.finish_costs().await;
         let rows = texts(&c.app.transcript.take_pending());
+        let mut result = rows.iter().skip_while(|row| row.is_empty());
+        assert_eq!(result.next().unwrap(), "› /cost");
+        assert_eq!(result.next().unwrap(), "");
         assert_eq!(
-            rows.iter().find(|r| !r.is_empty()).unwrap().trim(),
-            format!("{spend} so far in this session")
+            result.next().unwrap(),
+            &format!("  {spend} so far in this session")
         );
         super::run(&mut c.app, "/status");
         assert!(
@@ -1939,14 +1978,15 @@ async fn status_groups_align_and_survive_a_short_window() {
         l.first_run.sidekick_source = Some("--no-delegate".into());
         l.delegation_off = Some("--no-delegate".into());
         let mut c = crate::tests::chat_sized(l, width, 14);
+        c.app.transcript.aside_note("Done in 4s");
         c.send("/status");
         let screen = c.committed();
-        let start = screen
-            .iter()
-            .position(|s| s == "  Models")
-            .unwrap_or_else(|| panic!("{screen:#?}"));
         let id = format!("  Session        {}", c.id);
         let mut expected = vec![
+            "  Done in 4s",
+            "",
+            "› /status",
+            "",
             "  Models",
             "  Lead           Opus 5.5  medium effort",
             "                 Anthropic API key, set in ~/.fusor/settings.json",
@@ -1970,10 +2010,10 @@ async fn status_groups_align_and_survive_a_short_window() {
             "  Profile        generic@2/standard",
         ];
         if width == 60 {
-            expected[2] = "                 Anthropic API key, set in";
-            expected.insert(3, "                 ~/.fusor/settings.json");
+            expected[6] = "                 Anthropic API key, set in";
+            expected.insert(7, "                 ~/.fusor/settings.json");
         }
-        assert_eq!(&screen[start..start + expected.len()], expected, "{width}");
+        assert_eq!(screen, expected, "{width}");
         c.quit().await;
     }
 }
@@ -1997,6 +2037,7 @@ async fn status_wraps_notes_under_values_and_keeps_reasons_even_on_tiny_screens(
             .collect::<Vec<_>>()
     };
     let wide = report(100);
+    assert_eq!(&wide[..2], ["› /status", ""]);
     assert!(
         has(
             &wide,
@@ -2016,7 +2057,12 @@ async fn status_wraps_notes_under_values_and_keeps_reasons_even_on_tiny_screens(
     };
     for width in 1..=60 {
         let lines = report(width);
-        assert_eq!(contents(&lines), contents(&wide), "{width}");
+        assert!(lines[0].starts_with('›'), "{width}");
+        assert_eq!(lines[1], "", "{width}");
+        if width >= 9 {
+            assert_eq!(lines[0], "› /status");
+        }
+        assert_eq!(contents(&lines[2..]), contents(&wide[2..]), "{width}");
         assert!(
             lines
                 .iter()
@@ -2030,7 +2076,7 @@ async fn status_wraps_notes_under_values_and_keeps_reasons_even_on_tiny_screens(
 #[tokio::test]
 async fn status_uses_the_terminal_palette_for_headings_labels_values_and_notes() {
     use crate::palette::Background;
-    use ratatui::style::Modifier;
+    use ratatui::style::{Modifier, Style};
 
     let e = env();
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
@@ -2049,6 +2095,19 @@ async fn status_uses_the_terminal_palette_for_headings_labels_values_and_notes()
         super::run(app, "/status");
         let rows = app.transcript.take_pending();
         let lines = crate::render::row_lines(&rows, 60, app);
+        let sent = crate::render::row_lines(
+            &[Row::new(crate::transcript::Kind::User, "› /status")],
+            60,
+            app,
+        );
+        let first = lines.iter().position(|l| l.width() != 0).unwrap();
+        assert!(
+            lines[first]
+                .styled_graphemes(Style::new())
+                .eq(sent[0].styled_graphemes(Style::new()))
+        );
+        assert_eq!(lines[first + 1].width(), 0);
+        assert_eq!(lines[first + 2].to_string(), "  Models");
         for (name, col, style) in [
             ("Models", 2, palette.plain.add_modifier(Modifier::BOLD)),
             ("Lead", 2, palette.dim),

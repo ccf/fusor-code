@@ -34,6 +34,17 @@ permission, a request, an account, a charge or a stored record.
   and values and continuations at 17, counting from zero. Stack labels and
   values when the label column would take more than half the window. Keep the
   report in scrollback even when the window is short.
+- When a slash command writes a report or note in chat, show the submitted
+  line above it, as in `› /status` and `› /cost` in pictures 08a and 08b.
+  Use the sent message style and one blank row between blocks. Redact before
+  putting the arguments on one line. Shorten with an ellipsis at the current
+  width. Show /cost as soon as it is requested and append the result when it
+  arrives, even if other rows have appeared in between.
+- Leave out this row for screens, questions (including a held landing offered
+  by /land), notices outside the chat and commands that end the session.
+  Show /land when it only lists results. Keep the single message already
+  shown for a skill or project command. The row belongs only to the live
+  chat. Leave the lead's input, session records, replay and Up recall alone.
 - Models gives effort, payer and the setting shown at launch. Carry the resolved
   source through resume, changes and undo. Omit missing sources. Include a
   pending lead, the reason for disabled delegation and critic depth or the
@@ -101,6 +112,9 @@ roles, model changes, sub-cent amounts, partial prices, plan use, scouts and
 read failures. Delay a report across a switch. Lose one of two scouts on a
 step, damage a child log, and check cumulative checkpoints across steps.
 Check the gateway with credentials and IPv6. Preserve existing behavioural
-checks and the startup picture comparison. Update the terminal expectations
+checks and the startup picture comparison. Check command spacing and style,
+redaction before flattening, recall, replay and a report during a streaming
+answer. Check the /cost row before releasing a delayed read and the result
+after another command. Update the terminal expectations
 and compile those tests without running them. Check formatting, both offline
 lint configurations and the offline suites of every changed crate.

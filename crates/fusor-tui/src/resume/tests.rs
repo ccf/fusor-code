@@ -136,6 +136,47 @@ async fn replay_does_not_promise_hidden_output() {
 }
 
 #[tokio::test]
+async fn a_report_command_is_redacted_only_for_display_and_left_out_of_replay() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("PRIVATE", "orchard  moonlight");
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut c = chat(launch(&e, fake.clone(), Some(scanner)));
+    let typed = "/stats  orchard  moonlight\nmore\ttext\u{202e}";
+    let log = e.store.read_log(&c.id).unwrap();
+    c.app.on_paste(typed);
+    c.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    c.draw().unwrap();
+    let stats = format!("  stats for {}", c.id);
+    assert_eq!(
+        c.committed(),
+        [
+            "› /stats  [redacted: PRIVATE] more text?",
+            "",
+            &stats,
+            "  model  input  output"
+        ]
+    );
+    assert_eq!(e.store.read_log(&c.id).unwrap(), log);
+    assert!(e.store.read_journal(&c.id).unwrap().is_empty());
+    c.app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(c.app.editor.text(), typed);
+    c.app.editor.take();
+    c.send("hello");
+    c.idle().await;
+    assert_eq!(fake.requests().len(), 1);
+    assert!(!format!("{:?}", fake.requests()[0].messages).contains("/stats"));
+    let id = c.quit().await.id;
+    let mut c = chat(resumed(&e, &id, Arc::new(FakeProvider::default()), None));
+    c.draw().unwrap();
+    let replay = c.committed();
+    assert!(has(&replay, "› hello"));
+    assert!(!has(&replay, "/stats") && !has(&replay, &stats));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn replay_and_picker_redact_a_now_known_secret() {
     let e = env();
     // The old launch didn't know the value. Normalizing spaces before scanning

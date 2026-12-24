@@ -239,7 +239,9 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
     rig.send("/clear\r");
     rig.see("starting a new session");
     rig.see(READY);
-    assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches(LAST_LINE).count(), 1);
+    assert!(!history.contains("› /clear"), "{history}");
     assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
     rig.quit();
 }
@@ -782,6 +784,7 @@ fn the_picker_opens_and_closes_on_a_real_terminal() {
     assert_eq!(rig.trimmed_screen(), before);
     let history = rig.screen_with_history();
     assert!(!history.contains("Choose models"), "{history}");
+    assert!(!history.contains("› /model"), "{history}");
     assert_eq!(history.matches("hello").count(), 1, "{history}");
     assert_eq!(history.matches('─').count(), 200, "{history}");
     assert!(!rig.output.contains("\x1b[1;1r"), "{history}");
@@ -2143,11 +2146,16 @@ fn a_switch_without_delegation_is_restored_on_resume() {
     for mode in ["acceptEdits", "plan"] {
         rig.send(&format!("/permissions {mode}\r"));
         rig.see(&format!("mode: {mode}"));
+        let command = format!("› /permissions {mode}");
+        rig.assert_command(&command, &format!("  mode: {mode}"));
         rig.send("/resume\r");
         rig.see("Resume a session");
         rig.send("\r");
         rig.see(READY);
         rig.assert_restored(mode);
+        let history = rig.screen_with_history();
+        assert_eq!(history.matches(&command).count(), 1, "{history}");
+        assert!(!history.contains("› /resume"), "{history}");
     }
     rig.quit();
 }
@@ -2601,6 +2609,19 @@ fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
     rig.pane_shows("an empty draft", |pane| !pane.contains("› z"));
     // The live area is at the bottom again, under the end of the reply.
     assert_eq!(rig.pane(), before);
+    rig.quit();
+}
+
+#[test]
+fn status_and_cost_keep_their_command_in_scrollback() {
+    let mut rig = Rig::spawn(open_size(100, 14), false, vec![], false);
+    rig.status_report();
+    rig.send("/cost\r");
+    rig.wait_for("the cost report", |r| {
+        r.screen_with_history().contains("/stats has the tokens.")
+    });
+    rig.assert_command("› /status", "  Models");
+    rig.assert_command("› /cost", "  $0.00 so far in this session");
     rig.quit();
 }
 
@@ -3423,6 +3444,17 @@ impl Rig {
                         .is_some_and(|facts| facts.trim_start().starts_with(lead))
                 })
         });
+    }
+
+    fn assert_command(&self, command: &str, first: &str) {
+        let history = self.screen_with_history();
+        assert_eq!(history.matches(command).count(), 1, "{history}");
+        let rows: Vec<_> = history.lines().map(str::trim_end).collect();
+        assert!(
+            rows.windows(5)
+                .any(|w| !w[0].is_empty() && w[1..] == ["", command, "", first]),
+            "{history}"
+        );
     }
 
     /// Read only the new report. Its first group can be in scrollback by

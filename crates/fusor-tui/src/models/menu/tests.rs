@@ -450,6 +450,8 @@ async fn save_shows_the_models_in_use_then_writes_only_the_chosen_place() {
     c.send("/model fable");
     c.send("/model save");
     let said = c.committed().join("\n");
+    assert!(!said.contains("› /model save"), "{said}");
+    assert!(said.contains("› /model fable\n\n  model:"), "{said}");
     assert!(
         said.contains("Save for me · ~/.fusor/settings.json")
             && said.contains("Save for this repository · .fusor/settings.json"),
