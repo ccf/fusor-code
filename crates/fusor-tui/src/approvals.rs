@@ -166,6 +166,11 @@ impl ApprovalQueue {
         self.current().and_then(lasting_choice).is_some()
     }
 
+    /// The task already has the grant, so only the session can benefit.
+    pub fn session_only(&self) -> bool {
+        self.current().is_some_and(|r| r.details.session_only)
+    }
+
     /// Include each new notice in full even if an earlier copy of the
     /// question has already gone into scrollback.
     pub fn announce(&mut self, notice: Option<&str>) -> bool {
@@ -265,12 +270,13 @@ fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
 
 /// The scope "Yes, don't ask again" grants for `req`, or `None` where it is not offered: it is
 /// offered only for a `Bash` command, which the prompt shows in full (Ruling T10). The lead's
-/// grant lasts the session; a task's lasts that task, unless the person widens it.
+/// grant lasts the session. A task defaults to its own scope when that can help.
 pub fn lasting_choice(req: &ApprovalRequest) -> Option<GrantScope> {
     use fusor_agent::ApprovalCoverage;
     let details = &req.details;
     let useful = details.coverage != ApprovalCoverage::None;
-    (req.tool == "Bash" && useful && !details.acceptance).then(|| scope_for(&req.asker, false))
+    (req.tool == "Bash" && useful && !details.acceptance)
+        .then(|| scope_for(&req.asker, details.session_only))
 }
 
 /// The scope a lasting grant has for `asker`: the session for the lead, and for a task its

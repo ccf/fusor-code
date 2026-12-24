@@ -418,7 +418,89 @@ fn git_names_agree_between_why_and_coverage() {
 }
 
 #[test]
-fn a_quoted_separator_keeps_only_an_unnamed_grant_that_can_help() {
+fn a_quoted_separator_never_substitutes_a_guess_for_a_repeat() {
+    let (_dir, p) = policy();
+    for (tail, expected) in [
+        (
+            "timeout 10 make lint",
+            ApprovalCoverage::Partial {
+                covered: vec!["make lint".into()],
+                still_ask: vec![],
+            },
+        ),
+        ("git reflog", ApprovalCoverage::None),
+    ] {
+        let line = format!("echo 'a|b' && {tail}");
+        let trial = PolicyOverlay::new();
+        trial.add_exact(&line, GrantScope::Session).unwrap();
+        let call = ToolCall {
+            tool: "Bash",
+            input: &json!({"command":line}),
+            cwd: &p.project_root,
+        };
+        let repeat = evaluate(&trial.apply(&p, None), &call);
+        if expected == ApprovalCoverage::None {
+            assert!(matches!(repeat, Decision::Ask { .. }));
+        } else {
+            assert_eq!(repeat, Decision::Allow);
+        }
+        assert_eq!(command(&p, &line).coverage, expected, "{line}");
+    }
+}
+
+#[test]
+fn an_unnamed_role_grant_must_not_silently_strip_a_wrapper() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.ask
+        .push(parse_rule("Bash(touch guarded)", origin).unwrap());
+    for line in [
+        "timeout 10 make lint",
+        "touch guarded && timeout 10 make lint",
+    ] {
+        let call = ToolCall {
+            tool: "Bash",
+            input: &json!({"command":line}),
+            cwd: &p.project_root,
+        };
+        let Decision::Ask { reason, .. } = evaluate(&p, &call) else {
+            panic!("expected question about {line}")
+        };
+        let role = Some(PermissionMode::BypassPermissions);
+        let facts = ApprovalDetails::for_session(&p, &p, role, &call, &reason);
+        assert_eq!(facts.coverage, ApprovalCoverage::None, "{line}");
+    }
+}
+
+#[test]
+fn a_wrapper_must_be_named_even_when_another_command_is_covered() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.allow.push(parse_rule("Bash(pwd)", origin).unwrap());
+    for line in [
+        "timeout 10 make lint; touch marker".into(),
+        format!(
+            "{} && timeout 10 make lint",
+            ["touch marker"; 32].join(" && ")
+        ),
+        "timeout 10 pwd && touch marker".into(),
+    ] {
+        assert_eq!(
+            command(&p, &line).coverage,
+            ApprovalCoverage::None,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_quoted_separator_keeps_a_useful_grant_and_names_stripped_wrappers() {
     let (_dir, mut p) = policy();
     let check = |p: &Policy, tail: &str| {
         command(p, &format!("grep -E 'TODO|FIXME' README.md && {tail}")).coverage
@@ -427,7 +509,10 @@ fn a_quoted_separator_keeps_only_an_unnamed_grant_that_can_help() {
     assert_eq!(check(&p, "git push origin x"), ApprovalCoverage::None);
     assert_eq!(
         check(&p, "make lint && timeout 10 touch marker"),
-        ApprovalCoverage::None
+        ApprovalCoverage::Partial {
+            covered: vec!["make".into(), "touch marker".into()],
+            still_ask: vec![],
+        }
     );
     let origin = RuleOrigin {
         scope: Scope::User,
@@ -453,6 +538,13 @@ fn a_covered_wrapper_names_the_exact_grant() {
         ApprovalCoverage::Partial {
             covered: vec!["make lint".into()],
             still_ask: vec!["git push".into()],
+        }
+    );
+    assert_eq!(
+        command(&p, "timeout 10 make lint").coverage,
+        ApprovalCoverage::Partial {
+            covered: vec!["make lint".into()],
+            still_ask: vec![],
         }
     );
 }
@@ -511,7 +603,10 @@ fn an_unnamed_grant_also_checks_later_wrappers_that_still_ask() {
     let (_dir, mut p) = policy();
     assert_eq!(
         command(&p, "timeout 10 make lint && touch marker").coverage,
-        ApprovalCoverage::All
+        ApprovalCoverage::Partial {
+            covered: vec!["make lint".into(), "touch".into()],
+            still_ask: vec![],
+        }
     );
     let origin = RuleOrigin {
         scope: Scope::User,

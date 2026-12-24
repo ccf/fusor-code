@@ -337,6 +337,7 @@ impl Card {
                 answers = page.guide(&[("Enter", "sends it"), ("Esc", "goes back")]);
             }
             PromptInput::Lasting { session } => {
+                let fixed = app.approvals.session_only();
                 let (local, global) = self.scopes.clone().unwrap_or_else(|| {
                     let task = app
                         .approvals
@@ -350,6 +351,9 @@ impl Card {
                 });
                 facts.extend(page.rows(None, 2, self.scope_heading()));
                 for (label, chosen) in [(local, !*session), (global, *session)] {
+                    if fixed && !chosen {
+                        continue;
+                    }
                     let cursor = chosen.then(|| page.key("❯"));
                     let style = if chosen {
                         Style::new().add_modifier(Modifier::BOLD)
@@ -362,11 +366,12 @@ impl Card {
                         selection = Some(first..facts.len());
                     }
                 }
-                answers = page.guide(&[
+                let keys = [
                     ("Tab", "switches"),
                     ("Enter", "says yes"),
                     ("Esc", "goes back"),
-                ]);
+                ];
+                answers = page.guide(if fixed { &keys[1..] } else { &keys });
             }
             PromptInput::Choosing => {
                 for (name, value) in &self.facts {

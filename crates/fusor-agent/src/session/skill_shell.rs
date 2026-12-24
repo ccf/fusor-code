@@ -101,47 +101,15 @@ fn lists(rules: &[Rule], command: &str) -> bool {
     })
 }
 
-/// Only for describing a project approval. A literal command needs the
-/// settings to allow it. Other values must pass on read-only grounds.
-fn would_last(mut policy: Policy, command: &Command, call: ToolCall<'_>) -> bool {
-    if command.placeholders.is_empty() {
-        return evaluate(&policy, &call) == Decision::Allow;
-    }
-    // One alternate word cannot cover a list that can add an output file.
-    if command.placeholders.iter().any(|p| p == "$ARGUMENTS") {
-        return false;
-    }
-    let Some(other) = command.alternate.as_ref().filter(|s| *s != &command.run) else {
-        return false;
-    };
-    // An unjudged command matches every Bash ask or deny rule, even a
-    // wildcard tool name or a rule for a different value.
-    let any = fusor_policy::SimpleCommand {
-        unjudged: true,
-        ..Default::default()
-    };
-    if policy
-        .ask
-        .iter()
-        .any(|r| r.matches_command(&any, RuleKind::Ask))
-        || policy
-            .deny
-            .iter()
-            .any(|r| r.matches_command(&any, RuleKind::Deny))
-    {
-        return false;
-    }
-    policy.allow.retain(|r| r.tool != "Bash");
-    if policy.mode == PermissionMode::BypassPermissions {
-        policy.mode = PermissionMode::Default;
-    }
-    evaluate(
-        &policy,
-        &ToolCall {
-            input: &json!({"command":other}),
-            ..call
-        },
-    ) == Decision::Allow
+/// Check only this expansion against the current settings. Exact grants
+/// (including those inherited from the lead) expire with the session.
+fn would_last(mut policy: Policy, call: ToolCall<'_>) -> bool {
+    policy.allow.retain(|r| {
+        !(r.tool == "Bash"
+            && r.origin.scope == fusor_config::Scope::Flag
+            && r.origin.base_dir == Path::new("/"))
+    });
+    evaluate(&policy, &call) == Decision::Allow
 }
 
 /// The command as a refusal names it.
@@ -193,7 +161,7 @@ impl Session {
         if skills.text_only() {
             return Err(format!("{name} did not run, a query runs no commands"));
         }
-        let (_, mut policy) = self.call_policies();
+        let (current, mut policy) = self.call_policies();
         if let Some(setting) = skills.shared.catalog().shell_off(&*skills.shared.fs()) {
             return Err(format!("{name} did not run, {setting} turns this off"));
         }
@@ -290,11 +258,8 @@ impl Session {
         // Only the final check, just before asking, needs the presentation.
         // The earlier check in expansion merely rules out commands that cannot run.
         if let Some(details) = details {
-            let role_mode = self.task_role.as_ref().and_then(|r| r.mode);
             *details = if let Some(why) = policy_reason {
-                let session = self.overlay.apply(&self.policy, None);
-                let mut facts =
-                    ApprovalDetails::for_session(&policy, &session, role_mode, &call, why);
+                let mut facts = self.approval_details(&current, &policy, &call, why);
                 facts.policy_reason = Some(why.to_owned());
                 facts
             } else {
@@ -316,8 +281,8 @@ impl Session {
                 // The project approval also applies to the lead and later tasks.
                 lasts: approve.is_some()
                     && policy_reason.is_none()
-                    && role_mode.is_none()
-                    && would_last(self.policy.clone(), command, call),
+                    && self.task_role.as_ref().and_then(|r| r.mode).is_none()
+                    && would_last(current, call),
             });
         }
         let class = match decision {

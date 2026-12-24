@@ -382,7 +382,7 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
             "From .claude/commands/review.md",
             "As git log --oneline -5 $0",
             "Folder /",
-            "Yes, and don't ask again until that file changes, whatever $0 is",
+            "Yes, and don't ask again until that file changes. Other values of $0 may still ask.",
         ] {
             assert!(screen.contains(part), "{part}: {screen}");
         }
@@ -614,7 +614,7 @@ async fn invoke(c: &mut Chat<TestBackend>, message: &str, asks: bool) -> String 
 }
 
 #[tokio::test]
-async fn a_project_yes_covers_other_values_of_the_written_placeholders() {
+async fn a_project_yes_keeps_trust_but_warns_about_other_values() {
     let e = env();
     put(
         &e.base,
@@ -631,7 +631,7 @@ async fn a_project_yes_covers_other_values_of_the_written_placeholders() {
         "cat 'one'",
         "From .claude/skills/list/SKILL.md",
         "As cat $0",
-        "Yes, and don't ask again until that file changes, whatever $0 is",
+        "Yes, and don't ask again until that file changes. Other values of $0 may still ask.",
     ] {
         assert!(first.contains(text), "{text} missing in {first}");
     }
@@ -644,6 +644,60 @@ async fn a_project_yes_covers_other_values_of_the_written_placeholders() {
     let requests = fake.requests();
     assert_eq!(requests.len(), 2);
     assert!(format!("{:?}", requests[1].messages).contains("second value"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn sort_warns_about_other_values_before_an_output_option_asks_again() {
+    let e = env();
+    put(&e.base, "project/.claude/commands/order.md", "!`sort $0`");
+    put(&e.root, "one", "b\na\n");
+    let fake = Arc::new(FakeProvider::new(vec![end("sorted")]));
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
+    let first = invoke(&mut c, "/order one", true).await;
+    assert!(
+        first.contains(
+            "y Yes, and don't ask again until that file changes. Other values of $0 may still ask."
+        ),
+        "{first}"
+    );
+    press(&mut c, KeyCode::Char('y'));
+    c.idle().await;
+    let second = invoke(&mut c, "/order --output=result.txt", true).await;
+    assert!(
+        second.contains("y Yes, once") && !second.contains("new or changed"),
+        "{second}"
+    );
+    press(&mut c, KeyCode::Char('n'));
+    c.idle().await;
+    assert!(!e.root.join("result.txt").exists());
+    assert_eq!(fake.requests().len(), 1);
+    c.app.editor.take();
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_short_project_answer_names_both_placeholders_at_60_by_14() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/commands/order.md",
+        "!`sort $0 $1 $0`",
+    );
+    let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 60, 14);
+    let shown = invoke(&mut c, "/order one two", true).await;
+    let card = c.app.card().unwrap();
+    let warning = "Other values of $0, $1 may still ask.";
+    assert_eq!(
+        card.answers[0].text,
+        format!("Yes, and don't ask again until that file changes. {warning}")
+    );
+    assert!(card.answers[0].packed.contains(warning));
+    assert!(shown.contains(&card.answers[0].packed), "{shown}");
+    assert!(!shown.contains("whatever"));
+    press(&mut c, KeyCode::Char('n'));
+    c.idle().await;
+    c.app.editor.take();
     c.quit().await;
 }
 
@@ -732,7 +786,9 @@ async fn a_project_approval_cannot_silence_a_persons_ask_rule() {
             "{card}"
         );
         assert!(
-            card.contains("y Yes, once") && !card.contains("stop asking"),
+            card.contains("y Yes, once")
+                && !card.contains("stop asking")
+                && !card.contains("don't ask again"),
             "{card}"
         );
         press(&mut c, KeyCode::Char('a'));
@@ -762,7 +818,9 @@ async fn a_literal_project_command_asks_again_when_only_its_file_changes() {
             "{card}"
         );
         assert!(
-            !card.contains("whatever") && !card.contains("As cat") && !card.contains("stop asking"),
+            !card.contains("Other values")
+                && !card.contains("As cat")
+                && !card.contains("stop asking"),
             "{card}"
         );
         press(&mut c, KeyCode::Char('y'));

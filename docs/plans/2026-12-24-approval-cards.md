@@ -147,9 +147,12 @@ dependency only if needed.
    `Enter sends it · Esc goes back`. For a sidekick, `a` opens
    `Stop asking about this command`, then `❯ in t1 only` and
    `everywhere in this session`, a blank row and
-   `Tab switches · Enter says yes · Esc goes back`. For the lead it
-   answers immediately. Shorten the comment label until the field has
-   space for a two-column character and the cursor. Follow the editor's
+   `Tab switches · Enter says yes · Esc goes back`. When only the session
+   can benefit, say so in the full and packed answers. Show only
+   `❯ everywhere in this session`, with Enter to confirm after the scope
+   is drawn and Esc to go back. For the lead `a` answers immediately.
+   Shorten the comment label until the field has space for a two-column
+   character and the cursor. Follow the editor's
    character position even within `ｶﾞ`.
 
    Timestamp each key as its read returns. Events drained during a
@@ -176,11 +179,11 @@ dependency only if needed.
    `Yes, run the whole line once`. For the lead use `a` with
    `Yes, and stop asking about this command this session`, or for partial
    coverage, `Yes, and stop asking about this ./deploy.sh command this session. git push still asks.`
-   For a sidekick use `Yes, and stop asking about this command. You choose where.`
+   For a sidekick with both scopes use `Yes, and stop asking about this command. You choose where.`
    Name the covered part there too when partial. For unnamed coverage use
    `Yes, and allow each command on this line from now on this session. Some may still ask.`
-   A sidekick chooses where. Keep the caveat in the scope picker and the
-   packed answers. Tab says `No, and say why`.
+   If both scopes help, let the person choose where. Keep the caveat
+   in the scope picker and the packed answers. Tab says `No, and say why`.
 6. **File edits.** In chat put only `src/retry.rs  +2 -1` (bold path,
    green and red counts) and the diff. Omit the question and any note
    about the change being above. In the live card use
@@ -195,19 +198,22 @@ dependency only if needed.
    symlink removes the link itself. In doubt use the policy's sentence.
 7. **Project commands.** Why says `This command comes from this project, and it is new or changed. Its output becomes part of the skill.`
    From gives the file. As gives the command as written only if it differs
-   from what runs. Use `y Yes, and don't ask again until that file changes, whatever $0 is`.
-   Include the whatever clause only for placeholders in the written
-   command and name them. Require that no ask or deny rule covers Bash
-   and that an expansion with a different value in every placeholder
-   passes the read-only check. Judge what lasts from the settings alone,
-   without the session overlay. For the alternate expansion also remove
-   Bash allows and turn off permission bypass. Never run or save it.
-   For a placeholder that can expand to several words (`$ARGUMENTS`),
-   or if either check fails or cannot be made, use
-   `Yes, and approve this project's command until that file changes. Other values may still ask.`
-   For a command without placeholders check the actual command against
-   the settings alone. If it needs a temporary permission, end the
-   choice with `It may still ask next time.`
+   from what runs. Project approval covers the written command until
+   its file changes. Policy checks each actual expansion independently.
+   Never sample other argument values to predict a later decision.
+   Judge the current expansion against the settings now in force,
+   including reloads during the chat. Exclude task and session grants,
+   including those inherited from the lead.
+
+   When the settings allow this expansion, use
+   `y Yes, and don't ask again until that file changes`. With placeholders,
+   use `y Yes, and don't ask again until that file changes. Other values of $0 may still ask.`
+   Name each placeholder once in first-use order, including in the
+   packed answer. If the same command could ask again because it relies
+   on a temporary grant or a task role sets a mode, use
+   `Yes, and approve this project's command until that file changes.`
+   Follow it with the same warning about named placeholders, or
+   `It may still ask next time.` for a literal command.
    No `a` for project approval alone. If policy also asks for any reason,
    Why gives both causes and `y` says `Yes, once` since the question can
    recur. Offer `a` where a lasting grant can help. When no
@@ -248,22 +254,24 @@ dependency only if needed.
    stops. Hide `a` if no question stops. Name parts only through 32.
    Use unnamed coverage for a useful grant on a longer line.
 
-   Without a role mode, the text may not split to match the parsed
-   parts. In that case offer unnamed coverage only when every grant
-   matches its part's words and at least one part is neither read-only
-   nor in a Denied class and matches no ask or allow rule. Otherwise
-   hide `a`.
+   Split every line accepted by the trial with the same quote-aware
+   splitter, with or without a role. Keep separators inside quoted
+   words. If the pieces do not match the parsed parts, hide `a`.
 
    Compare against `overlay.apply(&policy, None)`, without temporary
    skill permissions or task-only grants. A task's approval can widen
-   to the session and can outlive the skill. Never change the real overlay.
+   to the session and can outlive the skill. Check the task's own scope
+   with its existing grants too. If that scope adds nothing or stops no
+   question, offer only the session scope when it still helps. Apply
+   both checks to ordinary Bash calls and commands inside skills.
+   Never change the real overlay.
 
-   For a line of several commands compare each exact rule with that
-   part's words. If a wrapper is stripped and the written part still
-   asks, hide `a` for the whole line. The grant could silently allow
-   the command inside the wrapper. Check this even after finding a
-   reason to use unnamed coverage. Name a covered part only if
-   the grant changes it from not allowed to allowed. Say “still asks”
+   Compare each exact rule with its part's words. If the grant strips
+   a wrapper, name the exact command it saves, even for a single
+   command or when all questions stop. If the written part still asks
+   or the answer cannot name what is saved, hide `a` for the whole line.
+   Name a covered part only if the grant changes it from not allowed
+   to allowed. Say “still asks”
    only for a Denied class or a person's ask rule that also holds for the
    lead. When the checks above show the grant can help but the card
    cannot name the parts with certainty, keep `a` and name no parts. Omit
@@ -283,7 +291,8 @@ dependency only if needed.
    grant under the session mode and the role mode. A repeat stops asking
    only if both allow it. Compare the outcomes before and after the
    trial. Name parts only when both modes agree. When they disagree but
-   the grant helps, use unnamed coverage. Hide `a` when no question
+   the grant helps, use unnamed coverage unless the grant strips a
+   wrapper, in which case hide `a`. Hide `a` when no question
    would stop. Check even unnamed parts under both modes, respecting
    quoted separators. A session grant also reaches the lead without the
    task's role. Never omit a permission it would give the lead.
@@ -376,11 +385,18 @@ smallest change that passes them and rerun the surrounding suite.
   on which only some questions stop and a skill with a long offer.
 - Check widened task grants, expired skill permissions, a semicolon
   list, both sides of the 32 and 256 part limits, a failed trial on a
-  long line, stripped wrappers, repeated fetches, alternate placeholder
-  values, temporary permissions, Bash exceptions and redaction
+  long line, stripped wrappers, repeated fetches, temporary permissions,
+  Bash exceptions and redaction
   of every display field. Exercise joins and withdrawals in both
   subviews, a delayed cursor reply, queued Enter, stale previews, long
   commands and diffs, a clipped notice and a resize with pending history.
+- Repeat a partially granted line in the same task and check that only
+  the session remains on offer. Check quoted pipes with and without
+  wrappers, and a Bash ask rule reloaded before a project command runs.
+- Approve `sort $0` with a file name, then pass `--output=result.txt`.
+  Check that policy asks again, the written command stays trusted and
+  the log keeps the original reason and arguments. Check two placeholder
+  names at 60 columns and 14 rows, a literal command and an ask rule.
 - Run formatting, workspace Clippy and test-rig Clippy with warnings
   denied, affected crate suites and the test-rig terminal suite on a
   machine with a terminal device. Check that the policy crate is unchanged.

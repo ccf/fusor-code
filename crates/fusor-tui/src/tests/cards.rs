@@ -233,7 +233,11 @@ fn unnamed_grants_keep_the_key_and_the_caveat_in_both_scopes() {
 #[test]
 fn project_only_trust_without_a_general_allow_explains_the_limit() {
     for (written, placeholders, caveat) in [
-        ("touch $0", vec!["$0".into()], "Other values may still ask."),
+        (
+            "touch $0",
+            vec!["$0".into()],
+            "Other values of $0 may still ask.",
+        ),
         ("touch 'one'", vec![], "It may still ask next time."),
     ] {
         let (mut a, _rx) = app(&env());

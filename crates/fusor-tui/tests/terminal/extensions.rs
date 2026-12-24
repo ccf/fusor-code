@@ -91,7 +91,7 @@ fn a_projects_shell_substitution_asks_once_and_fills_in_the_request() {
     rig.send("/look list.txt\r");
     rig.see("The look command wants to run a command");
     rig.see("cat 'list.txt'");
-    rig.see("Yes, and don't ask again until that file changes, whatever $0 is");
+    rig.see("Yes, and don't ask again until that file changes. Other values of $0 may still ask.");
     // The question takes keys once it is drawn and the person has paused.
     std::thread::sleep(Duration::from_millis(1200));
     rig.send("y");

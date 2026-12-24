@@ -770,6 +770,61 @@ async fn a_resumed_review_lists_the_commands_that_ran_before_the_message() {
 }
 
 #[tokio::test]
+async fn project_trust_in_sort_does_not_approve_every_option() {
+    use fusor_config::{ContentKind, TrustStore};
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let body = "!`sort $0`";
+    command(root, "notes", body);
+    put(root, "one", "z\na\n");
+    let (chat, first) = typed(root, "/notes one", &[]).await;
+    assert_eq!(first.len(), 1);
+    let req = &first[0];
+    assert_eq!(req.input, json!({"command":"sort 'one'"}));
+    assert_eq!(req.class, AskClass::Person);
+    assert_eq!(
+        req.reason,
+        "its output goes into the command notes, from .claude/commands/notes.md. \
+         This project's command is new or changed. Yes approves it until that file changes, \
+         with any values in `sort $0`"
+    );
+    let skill = req.details.skill.as_ref().unwrap();
+    assert!(skill.project && skill.lasts);
+    assert_eq!(skill.placeholders, ["$0"]);
+    {
+        let catalog = chat.session.skills.as_ref().unwrap().shared.catalog();
+        let file = catalog.typed("notes").unwrap().unwrap();
+        let paths = catalog.paths();
+        let trust = TrustStore::load(&paths.fusor_dir, &paths.home).unwrap();
+        let trusted = |text| {
+            let hash = catalog.shell_approval(file, body, text).unwrap();
+            trust.is_content_trusted(ContentKind::SkillCommand, &hash)
+        };
+        assert!(trusted("sort $0"));
+        assert!(!trusted("sort 'one'"));
+    }
+    let (other, next) = typed(root, "/notes --output=result.txt", &[]).await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        next[0].input,
+        json!({"command":"sort '--output=result.txt'"})
+    );
+    assert_eq!(
+        next[0].reason,
+        "its output goes into the command notes, from .claude/commands/notes.md. \
+         `sort --output=result.txt` is not read-only and no allow rule matches it"
+    );
+    assert_eq!(next[0].details.cause, crate::ApprovalCause::Uncovered);
+    assert!(!next[0].details.skill.as_ref().unwrap().project);
+    for (chat, req) in [(&chat, req), (&other, &next[0])] {
+        assert!(chat.session.overlay.grants().is_empty());
+        assert!(log(&chat.session).iter().any(|r| matches!(&r.event,
+            LogEvent::ToolCall { name, input, decision: Decision::Ask { reason, class }, .. }
+            if name == "Bash" && input == &req.input && reason == &req.reason && class == &req.class)));
+    }
+}
+
+#[tokio::test]
 async fn approval_details_distinguish_saved_project_text_from_a_policy_grant() {
     use crate::{ApprovalCause as Cause, ApprovalCoverage as Coverage};
     let temp = tempfile::tempdir().unwrap();
@@ -783,8 +838,8 @@ async fn approval_details_distinguish_saved_project_text_from_a_policy_grant() {
     let q = &asked[0];
     assert_eq!(q.details.cause, Cause::Project);
     let skill = q.details.skill.as_ref().unwrap();
-    // The allow rule covers this run, but the alternate value needs it too.
-    assert!(skill.project && !skill.lasts);
+    // The settings cover this expansion. The placeholders are shown separately.
+    assert!(skill.project && skill.lasts);
     assert_eq!(skill.name, "notes");
     assert_eq!(skill.kind, "command");
     assert_eq!(skill.file, ".claude/commands/notes.md");
@@ -871,17 +926,20 @@ async fn a_project_approval_and_a_policy_grant_have_different_reach() {
 }
 
 #[tokio::test]
-async fn an_exact_rule_cannot_promote_one_value_to_all_values() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = &repo(&temp);
-    command(root, "notes", "!`touch $0`");
-    let rules = &["Bash(touch one)"][..];
-    let (_, first) = typed(root, "/notes one", rules).await;
-    let (_, next) = typed(root, "/notes two", rules).await;
-    assert_eq!(first.len(), 1);
-    assert_eq!(next.len(), 1);
-    assert!(!next[0].details.skill.as_ref().unwrap().project);
-    assert!(!first[0].details.skill.as_ref().unwrap().lasts);
+async fn a_rule_for_one_value_does_not_approve_every_argument() {
+    for text in ["Bash(touch first)", "Bash(touch f*)"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        command(root, "notes", "!`touch $0`");
+        let (_, first) = typed(root, "/notes first", &[text]).await;
+        let (_, second) = typed(root, "/notes second", &[text]).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].details.cause, crate::ApprovalCause::Project);
+        assert_eq!(second[0].details.cause, crate::ApprovalCause::Uncovered);
+        assert!(first[0].details.skill.as_ref().unwrap().lasts);
+        assert!(!second[0].details.skill.as_ref().unwrap().project);
+    }
 }
 
 #[tokio::test]
@@ -1065,7 +1123,7 @@ async fn the_session_scrubs_every_detail_before_handing_over_the_question() {
 }
 
 #[tokio::test]
-async fn a_missing_position_does_not_count_as_another_value_in_the_probe() {
+async fn a_missing_position_stays_literal_and_is_named_on_the_card() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
     command(root, "notes", "!`echo $0 $1`");
@@ -1085,7 +1143,54 @@ async fn a_missing_position_does_not_count_as_another_value_in_the_probe() {
     assert_eq!(req.input["command"], "echo 'one' $1");
     let skill = req.details.skill.as_ref().unwrap();
     assert_eq!(skill.placeholders, ["$0", "$1"]);
-    assert!(!skill.lasts);
+}
+
+#[tokio::test]
+async fn repeating_a_task_grant_offers_only_the_session_on_both_bash_paths() {
+    use fusor_policy::GrantScope;
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let line = "touch free && touch guarded";
+    mine(root, "notes", &format!("!`{line}`"));
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.task = Some(TaskId(1));
+        d.policy.ask.push(rule(root, "Bash(touch guarded)"));
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        let cancel = CancellationToken::new();
+        for id in ["first", "again"] {
+            chat.session
+                .call_tool(id, "Bash", &json!({"command":line}), &cancel)
+                .await
+                .unwrap();
+        }
+        assert!(!chat.session.accept_prompt("/notes", &cancel).await);
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let respond = async {
+        let (first, tx) = asks.recv().await.unwrap();
+        tx.send(Answered {
+            answer: Answer::YesRule {
+                scope: GrantScope::Task(TaskId(1)),
+            },
+            source: AnswerSource::User,
+        })
+        .unwrap();
+        (
+            first,
+            answering(&mut asks, Answer::No { comment: None }).await,
+        )
+    };
+    let ((), (first, repeats)) = tokio::join!(run, respond);
+    assert!(!first.details.session_only);
+    assert_eq!(repeats.len(), 2);
+    for req in repeats {
+        assert_eq!(req.details.coverage, first.details.coverage);
+        assert!(req.details.session_only);
+    }
 }
 
 #[tokio::test]
@@ -1117,6 +1222,10 @@ async fn a_task_only_grant_is_still_offered_for_the_session() {
     let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::No { comment: None }));
     assert_eq!(asked.len(), 2);
     for req in asked {
+        assert!(
+            !req.details.session_only,
+            "mkdir still needs a grant in this task"
+        );
         assert_eq!(
             req.details.coverage,
             crate::ApprovalCoverage::Partial {
@@ -1129,58 +1238,117 @@ async fn a_task_only_grant_is_still_offered_for_the_session() {
 }
 
 #[tokio::test]
-async fn a_bash_ask_or_deny_can_pick_out_a_different_argument() {
-    for (text, deny, lasts) in [
-        ("Bash(cat two)", false, false),
-        ("Bash(cat two)", true, false),
-        ("B*(cat two)", false, false),
-        ("Read(sample)", true, true),
-    ] {
+async fn a_literal_project_command_stops_asking_only_if_the_settings_allow_it() {
+    for ask in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = &repo(&temp);
-        command(root, "notes", "!`cat $0`");
+        command(root, "notes", "!`sort one`");
         put(root, "one", "first");
         let mut asks = None;
-        let mut chat = Chat::with(root, 1, Script::default(), |d| {
-            let rules = if deny {
-                &mut d.policy.deny
-            } else {
-                &mut d.policy.ask
-            };
-            rules.push(rule(root, text));
+        let script = Script::default();
+        guard(&script.waits).push_back(vec![LeadEvent::human("/notes")]);
+        let mut chat = Chat::with(root, 2, script, |d| {
+            if ask {
+                d.policy.ask.push(rule(root, "Bash(sort one)"));
+            }
             asks = Some(asking(d));
         });
         let mut asks = asks.unwrap();
         let run = async {
-            chat.run("/notes one").await;
+            chat.run("/notes").await;
             chat.session.approver = Arc::new(crate::DenyAll);
         };
-        let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::Yes));
-        assert_eq!(asked.len(), 1);
-        let facts = &asked[0].details;
-        assert_eq!(facts.cause, crate::ApprovalCause::Project);
-        assert_eq!(
-            facts.skill.as_ref().unwrap().lasts,
-            lasts,
-            "{text}, deny={deny}"
-        );
+        let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+        assert_eq!(commands(&chat.session), ["sort one", "sort one"]);
+        assert_eq!(seen.len(), if ask { 2 } else { 1 });
+        let skill = seen[0].details.skill.as_ref().unwrap();
+        assert!(skill.project && skill.placeholders.is_empty());
+        assert_eq!(skill.lasts, !ask);
+        if ask {
+            for req in &seen {
+                assert_eq!(
+                    req.details.cause,
+                    crate::ApprovalCause::Rule("Bash(sort one)".into())
+                );
+            }
+            assert!(!seen[1].details.skill.as_ref().unwrap().project);
+        }
     }
 }
 
 #[tokio::test]
-async fn a_wildcard_that_matches_the_probe_cannot_promise_every_argument() {
+async fn a_reloaded_ask_rule_limits_the_project_approval_for_other_values() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
-    command(root, "notes", "!`touch $0`");
-    let rules = &["Bash(touch f*)"][..];
-    let (_, first) = typed(root, "/notes first", rules).await;
-    let (_, second) = typed(root, "/notes second", rules).await;
-    assert_eq!(first.len(), 1);
-    assert_eq!(second.len(), 1);
-    assert_eq!(first[0].details.cause, crate::ApprovalCause::Project);
-    assert_eq!(second[0].details.cause, crate::ApprovalCause::Uncovered);
-    assert!(!second[0].details.skill.as_ref().unwrap().project);
-    assert!(!first[0].details.skill.as_ref().unwrap().lasts);
+    command(root, "notes", "!`cat $0`");
+    put(root, "one", "first");
+    put(root, "two", "second");
+    let mut asks = None;
+    let script = Script::default();
+    guard(&script.waits).push_back(vec![LeadEvent::human("/notes two")]);
+    let mut chat = Chat::with(root, 2, script, |d| asks = Some(asking(d)));
+    let mut asks = asks.unwrap();
+    let mut updated = chat.session.policy.clone();
+    updated.ask.push(rule(root, "Bash(cat two)"));
+    chat.session.overlay.set_base(Some(updated));
+    let run = async {
+        chat.run("/notes one").await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].details.cause, crate::ApprovalCause::Project);
+    assert_eq!(
+        seen[1].details.cause,
+        crate::ApprovalCause::Rule("Bash(cat two)".into())
+    );
+    assert!(seen[0].details.skill.as_ref().unwrap().lasts);
+    assert!(!seen[1].details.skill.as_ref().unwrap().project);
+}
+
+#[tokio::test]
+async fn project_approval_counts_a_reloaded_allow_but_not_task_or_inherited_grants() {
+    use fusor_policy::GrantScope;
+    for source in ["settings", "task", "parent"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        command(root, "notes", "!`touch marker`");
+        let mut asks = None;
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            d.task = Some(TaskId(1));
+            asks = Some(asking(d));
+        });
+        let overlay = &chat.session.overlay;
+        let mut updated = chat.session.policy.clone();
+        match source {
+            "settings" => updated.allow.push(rule(root, "Bash(touch marker)")),
+            "task" => {
+                overlay
+                    .add_exact("touch marker", GrantScope::Task(TaskId(1)))
+                    .unwrap();
+            }
+            _ => {
+                let parent = Arc::new(PolicyOverlay::new());
+                parent
+                    .add_exact("touch marker", GrantScope::Session)
+                    .unwrap();
+                overlay.set_parent(Some(parent));
+            }
+        }
+        overlay.set_base(Some(updated));
+        let mut asks = asks.unwrap();
+        let run = async {
+            chat.run("/notes").await;
+            chat.session.approver = Arc::new(crate::DenyAll);
+        };
+        let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+        assert_eq!(seen[0].details.cause, crate::ApprovalCause::Project);
+        assert_eq!(
+            seen[0].details.skill.as_ref().unwrap().lasts,
+            source == "settings",
+            "{source}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1217,27 +1385,8 @@ async fn a_list_of_arguments_can_add_an_output_file() {
     let (_, second) = typed(root, "/notes one two", &[]).await;
     assert_eq!(first[0].details.cause, crate::ApprovalCause::Project);
     assert_eq!(second[0].details.cause, crate::ApprovalCause::Uncovered);
-    assert!(!first[0].details.skill.as_ref().unwrap().lasts);
-}
-
-#[tokio::test]
-async fn a_read_only_git_log_can_keep_the_placeholder_promise() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = &repo(&temp);
-    command(root, "notes", "!`git log --oneline --no-merges -20 $0`");
-    let mut asks = None;
-    let mut chat = Chat::with(root, 1, Script::default(), |d| asks = Some(asking(d)));
-    let mut asks = asks.unwrap();
-    let run = async {
-        let cancel = CancellationToken::new();
-        assert!(!chat.session.accept_prompt("/notes main", &cancel).await);
-        chat.session.approver = Arc::new(crate::DenyAll);
-    };
-    let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::No { comment: None }));
-    assert_eq!(asked.len(), 1);
-    let skill = asked[0].details.skill.as_ref().unwrap();
-    assert_eq!(skill.placeholders, ["$0"]);
-    assert!(skill.project && skill.lasts);
+    assert!(first[0].details.skill.as_ref().unwrap().lasts);
+    assert!(!second[0].details.skill.as_ref().unwrap().project);
 }
 
 #[tokio::test]
@@ -1268,24 +1417,4 @@ async fn a_temporary_permission_cannot_promise_another_literal_command() {
     assert_eq!(first[0].details.cause, crate::ApprovalCause::Project);
     assert_eq!(second[0].details.cause, crate::ApprovalCause::Uncovered);
     assert!(!first[0].details.skill.as_ref().unwrap().lasts);
-}
-
-#[tokio::test]
-async fn bypass_is_not_a_read_only_judgement_for_other_values() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = &repo(&temp);
-    command(root, "notes", "!`touch $0`");
-    let mut asks = None;
-    let mut chat = Chat::with(root, 1, Script::default(), |d| {
-        free(d);
-        asks = Some(asking(d));
-    });
-    let mut asks = asks.unwrap();
-    let run = async {
-        chat.run("/notes first").await;
-        chat.session.approver = Arc::new(crate::DenyAll);
-    };
-    let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::Yes));
-    assert!(root.join("first").exists());
-    assert!(!asked[0].details.skill.as_ref().unwrap().lasts);
 }

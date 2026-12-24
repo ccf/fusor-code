@@ -53,8 +53,6 @@ pub(crate) struct Command {
     pub run: String,
     /// References as written, in first-use order, for the project approval.
     pub placeholders: Vec<String>,
-    /// For a policy check only. Never executed, trusted or sent to the model.
-    pub alternate: Option<String>,
 }
 
 /// An expanded body in order. Nothing in it is read for placeholders again.
@@ -255,14 +253,11 @@ impl Values<'_> {
     /// is a literal word for each of its words. Nothing is evaluated here.
     fn command(&self, written: &str) -> Result<(Command, bool), String> {
         let (mut run, mut probe) = (String::new(), String::new());
-        let mut alternate = String::new();
         let mut count = 0;
         let mut lists = Vec::new();
         let mut placeholders = Vec::new();
-        let mut occurrences = 0;
         let mut seen = std::collections::BTreeSet::new();
         let mut remember = |key: &str| {
-            occurrences += 1;
             if seen.insert(key.to_owned()) {
                 placeholders.push(format!("${key}"));
             }
@@ -272,25 +267,19 @@ impl Values<'_> {
                 Value::Literal(text) => {
                     run.push_str(text);
                     probe.push_str(text);
-                    alternate.push_str(text);
                     return Ok(());
                 }
-                Value::One(word) => {
-                    run.push_str(&quoted(word));
-                    alternate.push_str(other(word));
-                }
+                Value::One(word) => run.push_str(&quoted(word)),
                 Value::Arguments => {
-                    let arguments = self.words()?;
-                    let words: Vec<_> = arguments.iter().map(|w| quoted(w)).collect();
+                    let words: Vec<_> = self.words()?.iter().map(|w| quoted(w)).collect();
                     run.push_str(&words.join(" "));
-                    alternate.push_str(other(arguments.first().map_or("", String::as_str)));
                     // Stands for any number of words, so two show where they would go.
                     lists.push(count);
                     probe.push_str(&quoted(&stand_in(count)));
                     probe.push(' ');
                     count += 1;
                 }
-                Value::Missing => alternate.push_str(other("")),
+                Value::Missing => {}
             }
             probe.push_str(&quoted(&stand_in(count)));
             count += 1;
@@ -317,23 +306,9 @@ impl Values<'_> {
                 written,
                 run,
                 placeholders,
-                // Each substituted value produced one stand-in, two for
-                // a list. A missing positional reference stayed literal.
-                alternate: (count == occurrences + lists.len())
-                    .then(|| alternate.trim().to_owned()),
             },
             used,
         ))
-    }
-}
-
-/// A different literal for each placeholder, solely to test whether a
-/// project's approval would also avoid a policy question on another run.
-fn other(word: &str) -> &'static str {
-    if word == "fusor_other" {
-        "'fusor_another'"
-    } else {
-        "'fusor_other'"
     }
 }
 

@@ -79,14 +79,6 @@ pub(super) fn folder(req: &ApprovalRequest) -> String {
     req.cwd.display().to_string()
 }
 
-fn whatever(skill: &SkillCommand) -> String {
-    match skill.placeholders.as_slice() {
-        [] => String::new(),
-        [one] => format!(", whatever {one} is"),
-        many => format!(", whatever the values of {}", many.join(", ")),
-    }
-}
-
 fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> {
     let details = &req.details;
     let mut why = Line::default();
@@ -141,22 +133,55 @@ fn choice(key: &'static str, text: impl Into<String>, packed: impl Into<String>)
     }
 }
 
+fn project_yes(skill: &SkillCommand) -> Choice {
+    let yes = if skill.lasts {
+        "Yes, and don't ask again until that file changes"
+    } else {
+        "Yes, and approve this project's command until that file changes"
+    };
+    if skill.placeholders.is_empty() {
+        return if skill.lasts {
+            choice("y", yes, yes)
+        } else {
+            choice(
+                "y",
+                format!("{yes}. It may still ask next time."),
+                "yes, approve until the file changes. It may still ask next time.",
+            )
+        };
+    }
+    let warning = format!(
+        "Other values of {} may still ask.",
+        skill.placeholders.join(", ")
+    );
+    let short = if skill.lasts {
+        "yes until changed"
+    } else {
+        "approve this text"
+    };
+    choice(
+        "y",
+        format!("{yes}. {warning}"),
+        format!("{short}. {warning}"),
+    )
+}
+
 fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
     let lead = req.asker == Asker::Lead;
+    let session = lead || req.details.session_only;
     if req.details.coverage == ApprovalCoverage::Unnamed {
-        let (text, packed, title) = if lead {
+        let (text, packed) = if session {
             (
                 "Yes, and allow each command on this line from now on this session. Some may still ask.",
                 "yes, allow each all session. Some may still ask.",
-                None,
             )
         } else {
             (
                 "Yes, and allow each command on this line from now on. You choose where. Some may still ask.",
                 "yes, choose where for each. Some may still ask.",
-                Some("Allow each command on this line. Some may still ask.".into()),
             )
         };
+        let title = (!lead).then(|| "Allow each command on this line. Some may still ask.".into());
         return (choice("a", text, packed), title);
     }
     let (which, still) = match &req.details.coverage {
@@ -166,15 +191,19 @@ fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
             } else {
                 format!("these commands ({})", covered.join(", "))
             };
-            let verb = if still_ask.len() == 1 { "asks" } else { "ask" };
-            (which, format!(" {} still {verb}.", still_ask.join(", ")))
+            let still = match still_ask.as_slice() {
+                [] => String::new(),
+                [one] => format!(" {one} still asks."),
+                many => format!(" {} still ask.", many.join(", ")),
+            };
+            (which, still)
         }
         ApprovalCoverage::All if req.details.multiple => {
             ("each command on this line separately".into(), String::new())
         }
         _ => ("this command".into(), String::new()),
     };
-    let packed = match (&req.details.coverage, lead) {
+    let packed = match (&req.details.coverage, session) {
         (ApprovalCoverage::Partial { covered, .. }, true) => {
             if covered.len() == 1 {
                 format!("yes, and allow this {} all session", covered[0])
@@ -190,12 +219,12 @@ fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
         (_, true) => "yes, allow all session".into(),
         (_, false) => "yes, choose where".into(),
     };
-    let scope = match (lead, still.is_empty()) {
+    let scope = match (session, still.is_empty()) {
         (true, true) => " this session",
         (true, false) => " this session.",
         (false, _) => ". You choose where.",
     };
-    let title = if !lead && !still.is_empty() {
+    let title = if !lead && matches!(req.details.coverage, ApprovalCoverage::Partial { .. }) {
         Some(format!("Stop asking about {which}.{still}"))
     } else if !lead && req.details.multiple {
         Some("Stop asking about each command, even separately".into())
@@ -297,7 +326,7 @@ impl App {
                 "Also",
                 Line::from(Span::raw(format!("This answer also applies to {other}."))),
             ));
-            if req.asker != Asker::Lead {
+            if req.asker != Asker::Lead && !details.session_only {
                 let mut tasks = std::collections::BTreeSet::new();
                 let mut lead = false;
                 for w in &p.waiters {
@@ -328,30 +357,9 @@ impl App {
                 "yes, approve this check",
             )
         } else if let Some(skill) = &details.skill
-            && skill.lasts
+            && details.cause == ApprovalCause::Project
         {
-            let text = format!(
-                "Yes, and don't ask again until that file changes{}",
-                whatever(skill)
-            );
-            choice("y", text.clone(), text)
-        } else if details.cause == ApprovalCause::Project {
-            let caveat = if details
-                .skill
-                .as_ref()
-                .is_some_and(|s| s.placeholders.is_empty())
-            {
-                "It may still ask next time."
-            } else {
-                "Other values may still ask."
-            };
-            choice(
-                "y",
-                format!(
-                    "Yes, and approve this project's command until that file changes. {caveat}"
-                ),
-                format!("yes, approve until the file changes. {caveat}"),
-            )
+            project_yes(skill)
         } else if let Some(file) = preview {
             let action = match file.verb {
                 "create" => "Yes, create this file",

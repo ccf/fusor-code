@@ -2750,6 +2750,28 @@ impl Session {
         (policy, allowed)
     }
 
+    /// The card describes everything a session grant covers. Only offer
+    /// the narrower scope if it can still help inside this task.
+    fn approval_details(
+        &self,
+        policy: &Policy,
+        allowed: &Policy,
+        call: &ToolCall<'_>,
+        reason: &str,
+    ) -> ApprovalDetails {
+        let role = self.task_role.as_ref().and_then(|r| r.mode);
+        let describe = |p: &Policy| ApprovalDetails::for_session(allowed, p, role, call, reason);
+        if self.task.is_none() || call.tool != "Bash" {
+            return describe(policy);
+        }
+        let session = self.overlay.apply(&self.policy, None);
+        let mut details = describe(&session);
+        details.session_only = details.coverage != crate::ApprovalCoverage::None
+            && session.allow != policy.allow
+            && describe(policy).coverage == crate::ApprovalCoverage::None;
+        details
+    }
+
     /// A skill's file read still uses Skill as its name in the role's list.
     fn decide(&self, policy: &Policy, name: &str, call: ToolCall<'_>) -> Decision {
         let tool = self.tools.get(name);
@@ -2891,16 +2913,7 @@ impl Session {
                         ..Default::default()
                     }
                 } else {
-                    // A session grant can also cover a part currently allowed
-                    // for this task alone.
-                    let session = self.task.map(|_| self.overlay.apply(&self.policy, None));
-                    ApprovalDetails::for_session(
-                        &allowed,
-                        session.as_ref().unwrap_or(&policy),
-                        self.task_role.as_ref().and_then(|r| r.mode),
-                        &call,
-                        reason,
-                    )
+                    self.approval_details(&policy, &allowed, &call, reason)
                 };
                 let Some(answered) = self
                     .ask_person(call, reason.clone(), *class, details, cancel)

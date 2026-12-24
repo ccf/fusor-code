@@ -268,7 +268,7 @@ fn a_file_card_keeps_only_the_summary_and_diff_above() {
 }
 
 #[test]
-fn the_project_skill_card_names_its_source_and_the_placeholders_a_yes_covers() {
+fn the_project_skill_card_names_its_source_and_warns_other_values_may_still_ask() {
     let home = Rig::home(false, vec![reply("first list"), reply("second list")]);
     let project = home.path().join("project");
     let dir = project.join(".claude/skills/changelog");
@@ -287,7 +287,7 @@ fn the_project_skill_card_names_its_source_and_the_placeholders_a_yes_covers() {
         "▌         the skill.",
         "▌ From    .claude/skills/changelog/SKILL.md",
         "▌ As      cat $0",
-        "▌ y    Yes, and don't ask again until that file changes, whatever $0 is",
+        "▌ y    Yes, and don't ask again until that file changes. Other values of $0 may still ask.",
     ] {
         assert!(screen.contains(text), "{text:?} in {screen}");
     }

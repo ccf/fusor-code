@@ -800,9 +800,11 @@ impl App {
             return;
         }
         if let PromptInput::Lasting { session } = self.prompt {
+            let switch = !self.approvals.session_only();
             match key.code {
-                KeyCode::Enter | KeyCode::Char('a' | 'A') if !ctrl => self.grant(session),
-                KeyCode::Tab => self.prompt = PromptInput::Lasting { session: !session },
+                KeyCode::Enter if !ctrl => self.grant(session),
+                KeyCode::Char('a' | 'A') if !ctrl && switch => self.grant(session),
+                KeyCode::Tab if switch => self.prompt = PromptInput::Lasting { session: !session },
                 KeyCode::Esc => self.prompt = PromptInput::Choosing,
                 _ => {}
             }
@@ -815,12 +817,16 @@ impl App {
             KeyCode::Char('y' | 'Y') => self.answer(Answer::Yes),
             KeyCode::Char('a' | 'A') => match self.approvals.current() {
                 Some(req) if self.approvals.offers_grant() => {
-                    // A task's choice of scope is the person's to make; the lead's is the
-                    // session.
                     if req.asker == fusor_agent::Asker::Lead {
                         self.grant(false);
                     } else {
-                        self.prompt = PromptInput::Lasting { session: false };
+                        self.prompt = PromptInput::Lasting {
+                            session: req.details.session_only,
+                        };
+                        // Enter normally grants just this task. Show the wider scope first.
+                        if req.details.session_only {
+                            self.approvals.hidden();
+                        }
                     }
                 }
                 _ => {}
@@ -847,11 +853,16 @@ impl App {
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
             let note = match &req.details.coverage {
-                fusor_agent::ApprovalCoverage::Partial { covered, still_ask } => format!(
-                    "allowed, and not asked again{whom} for {} · still asks for {}",
-                    covered.join(", "),
-                    still_ask.join(", ")
-                ),
+                fusor_agent::ApprovalCoverage::Partial { covered, still_ask } => {
+                    let mut note = format!(
+                        "allowed, and not asked again{whom} for {}",
+                        covered.join(", ")
+                    );
+                    if !still_ask.is_empty() {
+                        note.push_str(&format!(" · still asks for {}", still_ask.join(", ")));
+                    }
+                    note
+                }
                 fusor_agent::ApprovalCoverage::Unnamed => {
                     format!("allowed{whom} · some commands may still ask")
                 }
@@ -1370,6 +1381,11 @@ impl App {
                 PromptInput::Comment(_) => &[
                     ("", "Type why, Enter sends · Esc goes back"),
                     ("", "Enter sends · Esc back"),
+                    ("", "Esc back"),
+                ],
+                PromptInput::Lasting { .. } if self.approvals.session_only() => &[
+                    ("", "Enter allows for this session · Esc goes back"),
+                    ("", "Enter yes · Esc back"),
                     ("", "Esc back"),
                 ],
                 PromptInput::Lasting { .. } => &[

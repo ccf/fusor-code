@@ -1325,6 +1325,117 @@ fn press_card(app: &mut crate::app::App, code: KeyCode) {
 }
 
 #[test]
+fn a_grant_that_drops_a_wrapper_names_the_saved_command_through_confirmation() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    let mut req = sidekick("timeout 10 make lint", 1);
+    req.details.coverage = fusor_agent::ApprovalCoverage::Partial {
+        covered: vec!["make lint".into()],
+        still_ask: vec![],
+    };
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(req, tx);
+    a.frame_drawn();
+    let card = a.card().unwrap();
+    for text in [&card.answers[1].text, &card.answers[1].packed] {
+        assert!(
+            text.contains("make lint") && !text.contains("still ask"),
+            "{text}"
+        );
+    }
+    press_card(&mut a, KeyCode::Char('a'));
+    let scope = card.layout(&a, 100, 20);
+    let text = scope
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<String>();
+    assert!(
+        text.contains("Stop asking about this make lint command") && !text.contains("still ask"),
+        "{text}"
+    );
+    press_card(&mut a, KeyCode::Enter);
+    assert_eq!(
+        answer.try_recv().unwrap(),
+        yes_rule(GrantScope::Task(TaskId(1)))
+    );
+    let rows = a.transcript.take_pending();
+    let note = &rows.last().unwrap().text;
+    assert!(
+        note.contains("in t1 for make lint") && !note.contains("still ask"),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_task_that_already_has_the_grant_only_offers_the_session_with_confirmation() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    let mut req = sidekick("touch free && touch guarded", 1);
+    req.details.multiple = true;
+    req.details.coverage = fusor_agent::ApprovalCoverage::Partial {
+        covered: vec!["touch free".into()],
+        still_ask: vec!["touch guarded".into()],
+    };
+    let (tx, mut first) = oneshot::channel();
+    a.on_request(req.clone(), tx);
+    a.frame_drawn();
+    press_card(&mut a, KeyCode::Char('a'));
+    press_card(&mut a, KeyCode::Enter);
+    assert_eq!(
+        first.try_recv().unwrap(),
+        yes_rule(GrantScope::Task(TaskId(1)))
+    );
+
+    req.details.session_only = true;
+    let (tx, mut second) = oneshot::channel();
+    a.on_request(req, tx);
+    a.frame_drawn();
+    a.pause();
+    let card = a.card().unwrap();
+    for text in [&card.answers[1].text, &card.answers[1].packed] {
+        assert!(
+            text.contains("touch free")
+                && text.contains("session")
+                && !text.contains("choose where"),
+            "{text}"
+        );
+    }
+    assert!(card.answers[1].text.contains("touch guarded still asks."));
+    assert_eq!(
+        lasting_choice(a.approvals.current().unwrap()),
+        Some(GrantScope::Session)
+    );
+    press_card(&mut a, KeyCode::Char('a'));
+    a.frame_drawn();
+    press_card(&mut a, KeyCode::Tab);
+    press_card(&mut a, KeyCode::Char('a'));
+    assert!(second.try_recv().is_err());
+    let text = card
+        .layout(&a, 100, 20)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<String>();
+    assert!(
+        text.contains("❯ everywhere in this session")
+            && !text.contains("only")
+            && !text.contains("Tab"),
+        "{text}"
+    );
+    assert!(!a.status_rows(100)[0].contains("Tab"));
+    press_card(&mut a, KeyCode::Esc);
+    assert_eq!(a.prompt, PromptInput::Choosing);
+    press_card(&mut a, KeyCode::Char('a'));
+    // A quick a, Enter would normally select just this task. Show the
+    // wider scope before accepting confirmation.
+    press_card(&mut a, KeyCode::Enter);
+    assert!(second.try_recv().is_err());
+    a.frame_drawn();
+    a.pause();
+    press_card(&mut a, KeyCode::Enter);
+    assert_eq!(second.try_recv().unwrap(), yes_rule(GrantScope::Session));
+}
+
+#[test]
 fn different_coverage_cannot_join_or_silently_expose_a_grant() {
     let (mut a, _rx) = crate::tests::app(&env());
     let text = "git push origin retry-backoff && ./deploy.sh --env staging";

@@ -23,6 +23,8 @@ pub struct ApprovalDetails {
     /// A plain push with no option or deletion/force refspec.
     pub plain_push: bool,
     pub coverage: ApprovalCoverage,
+    /// A grant can help the session, but would change nothing for this task alone.
+    pub session_only: bool,
     pub skill: Option<SkillCommand>,
     /// A sidekick in the root of its own working copy.
     pub private_copy: bool,
@@ -67,8 +69,8 @@ pub struct SkillCommand {
     pub placeholders: Vec<String>,
     /// This particular command needs project approval as well as a policy decision.
     pub project: bool,
-    /// The project command needs no policy approval, including with an alternate
-    /// value in every placeholder.
+    /// The current expansion needs no policy approval under the settings
+    /// in force. Other values are always checked independently.
     pub lasts: bool,
 }
 
@@ -448,6 +450,10 @@ fn coverage(
     let Ok(grants) = trial.add_exact(line, GrantScope::Session) else {
         return Coverage::None;
     };
+    let written = quoted_parts(line);
+    if written.len() != parts.len() || grants.len() != parts.len() {
+        return Coverage::None;
+    }
     let after = trial.apply(policy, None);
     // A widened grant also goes to the lead, without the task's role.
     // Keep both readings. Only promise a name if the two agree both
@@ -478,52 +484,9 @@ fn coverage(
         };
         (both(before, other), both(granted, next), agree)
     };
-    if parts.len() == 1 {
-        return match check(call) {
-            (Decision::Ask { .. }, Decision::Allow, true) => Coverage::All,
-            (Decision::Ask { .. }, Decision::Allow, false) => Coverage::Unnamed,
-            _ => Coverage::None,
-        };
-    }
-
-    // add_exact accepted the narrow grammar. Its only separators are
-    // &&, ||, | and ;. A cut inside a quoted word gives extra pieces.
-    let mut written: Vec<_> = line
-        .split("&&")
-        .flat_map(|s| s.split([';', '|']))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if grants.len() != parts.len() {
-        return Coverage::None;
-    }
     let same_words = |i: usize| grants[i].spec == Some(parts[i].argv.join(" "));
-    if written.len() != parts.len() {
-        use RuleKind::{Allow, Ask};
-        // Without reliable slices, only offer matching words and name no parts.
-        if !(0..parts.len()).all(same_words) {
-            return Coverage::None;
-        }
-        if role.is_none() {
-            return if parts.iter().any(|p| {
-                !is_read_only(p)
-                    && denied_class(p).is_none()
-                    && !policy.ask.iter().any(|r| r.matches_command(p, Ask))
-                    && !policy.allow.iter().any(|r| r.matches_command(p, Allow))
-            }) {
-                Coverage::Unnamed
-            } else {
-                Coverage::None
-            };
-        }
-        // With a role, check even the unnamed parts under both modes.
-        written = quoted_parts(line);
-        if written.len() != parts.len() {
-            return Coverage::None;
-        }
-    }
-    let mut named =
-        parts.len() <= 32 && super::command_parts(line).iter().all(|s| s.index.is_some());
+    let mut named = parts.len() <= 32;
+    let mut stripped = false;
     let mut covered = Vec::new();
     let mut still_ask = Vec::new();
     for (index, &text) in written.iter().enumerate() {
@@ -535,14 +498,15 @@ fn coverage(
         let (before, granted, agree) = check(&single);
         named &= agree;
         match (before, granted) {
-            (Decision::Ask { .. }, Decision::Allow) => covered.push(index),
+            (Decision::Ask { .. }, Decision::Allow) => {
+                stripped |= !same_words(index);
+                covered.push(index);
+            }
+            // A stripped wrapper must appear in the answer as the exact
+            // command it grants, even if some other command stops asking.
+            _ if !same_words(index) => return Coverage::None,
             (_, Decision::Ask { reason, .. }) => {
-                // The wrapper can still ask while the grant silently
-                // permits the command inside it on its own.
                 let part = &parts[index];
-                if !same_words(index) {
-                    return Coverage::None;
-                }
                 // A task's limits may be absent for the lead and other tasks.
                 // Only these two reasons also survive widening to the session.
                 named = named
@@ -557,15 +521,25 @@ fn coverage(
         }
     }
     if covered.is_empty() {
+        return Coverage::None;
+    }
+    if named && parts.len() > 1 {
+        let shown = super::command_parts(line);
+        // A quoted separator can prevent underlining a part. If every
+        // question stops, the exact grant still names a stripped wrapper
+        // on a line split into one displayed command per policy part.
+        named = shown.iter().all(|s| s.index.is_some())
+            || (stripped && still_ask.is_empty() && shown.len() == parts.len());
+        if still_ask.is_empty() {
+            named &= matches!(check(call), (_, Decision::Allow, true));
+        }
+    }
+    if !named && stripped {
         Coverage::None
     } else if !named {
         Coverage::Unnamed
-    } else if still_ask.is_empty() {
-        if matches!(check(call), (_, Decision::Allow, true)) {
-            Coverage::All
-        } else {
-            Coverage::Unnamed
-        }
+    } else if still_ask.is_empty() && !stripped {
+        Coverage::All
     } else {
         let names = parts.iter().map(short_name).collect::<Vec<_>>();
         let label = |i: usize| {

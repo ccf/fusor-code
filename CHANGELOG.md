@@ -19,7 +19,8 @@ Entries are written for people who use Fusor or script against it.
   runs before anything is sent, as an ordinary `Bash` call with your permission
   rules. One from a project also needs your approval once and after each change to
   its file, unless the file's own `allowed-tools` covers it. The question shows
-  the file and warns when other argument values may need permission. If a
+  the file, names any placeholders such as `$0` and warns that different
+  values may need permission. Fusor checks each command before it runs. If a
   command is refused or fails, nothing is sent. Set `extensions.skillShell` to
   `false` to turn this off.
 - The lead can name skills and commands in a task's brief. The sidekick or scout
