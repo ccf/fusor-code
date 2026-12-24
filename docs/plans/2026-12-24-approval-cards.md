@@ -13,9 +13,10 @@ The approved pictures give the rows, styled runs and fills. These rulings win
 where they differ, in particular for `n`. Leave the status rows, task rows
 and start banner as they are apart from the shared styling and shortening.
 Keep `crates/fusor-policy` frozen. What it allows, asks or denies cannot
-change. Never skip, ignore or weaken a test. Update an existing expectation
-only where it pins wording or layout that changes here. Add a dependency
-only if needed.
+change. Keep the grants, project trust and journal entries unchanged too.
+Never skip, ignore or weaken a test. Update an existing expectation only
+where it pins wording, layout or a key transition changed here. Add a
+dependency only if needed.
 
 ### Part A
 
@@ -103,20 +104,26 @@ only if needed.
    Separate title, command, facts and answers with blank barred rows.
    Leave a blank unbarred row above and below. With several questions put
    a dim `1 of 3` at the right of the title. Omit it for one question.
-   Keep the bar, bold and underline without colour.
+   Keep the bar, bold and underline without colour. Measure each styled
+   grapheme as ratatui draws it throughout the card and its copy above.
+   Make controls and bidirectional marks harmless in all supplied text.
 2. **Height.** Ask for the needed rows through `wanted_height` as `/model`
    does. In a short window drop outside blanks, then inside blanks, then
    pack answers with one space after each key and a dim ` · ` between
    answers. Break only between answers, as in
    `y yes, once · a yes, and allow this ./deploy.sh all session · n no · Tab no, and why`.
    If still too tall, write the full card above and point to it from the
-   compact card as today.
+   compact card as today. Insert the complete rows in chunks, including
+   diffs and commands beyond 65,535 wrapped rows. Write one full copy
+   for one resize, including when it would coincide with a history replay.
+   When a notice does not fit, keep its beginning in view and include the
+   whole notice in a fresh copy above.
 3. **Command.** Break after top-level `&&` only where `split_commands`
    on both halves gives the same commands as on the whole. Otherwise
    keep the written command. Underline the part that caused the question
    and make its short name (`git push`, `make`) bold and underlined in Why.
-   Keep newlines as separate rows. Never send control characters to the
-   terminal.
+   Underline only a part located with certainty. Build the explanation
+   and the range of its name together. Keep newlines as separate rows.
 4. **Keys.** Keep the guard against answering before drawing or while
    typing, for every key. Like Esc, `n` refuses immediately. No marked No
    or Enter step. Show `n    No`, packed as `n no`. Tab hides facts and
@@ -125,7 +132,19 @@ only if needed.
    `Stop asking about this command`, then `❯ in t1 only` and
    `everywhere in this session`, a blank row and
    `Tab switches · Enter says yes · Esc goes back`. For the lead it
-   answers immediately.
+   answers immediately. Shorten the comment label until the field has
+   space for a two-column character and the cursor.
+
+   Judge each key by when it was read. During a viewport rebuild, use
+   the cursor drain from Part A to deliver queued input in order as
+   typing before the frame finished. A newly visible card with no typing
+   takes an answer immediately. After the last answer, ignore Enter read
+   before the next frame so it cannot send a hidden draft.
+
+   Join only equal tool, input, folder, reason and details. When a caller
+   joins or leaves, keep an open comment and its editing keys. Return
+   from the scope picker to the answers. Where keys change meaning,
+   wait for both a redraw and the usual pause before rearming them.
 5. **Command questions.** Use `The lead wants to run a command`,
    `The sidekick on t1 wants to run a command` or
    `The {name} skill wants to run a command`. A sidekick has a Task
@@ -138,7 +157,10 @@ only if needed.
    `Yes, and stop asking about this command this session`, or for partial
    coverage, `Yes, and stop asking about this ./deploy.sh command this session. git push still asks.`
    For a sidekick use `Yes, and stop asking about this command. You choose where.`
-   Name the covered part there too when partial. Tab says `No, and say why`.
+   Name the covered part there too when partial. For unnamed coverage use
+   `Yes, and allow each command on this line from now on this session. Some may still ask.`
+   A sidekick chooses where. Keep the caveat in the scope picker and the
+   packed answers. Tab says `No, and say why`.
 6. **File edits.** In chat put only `src/retry.rs  +2 -1` (bold path,
    green and red counts) and the diff. Omit the question and any note
    about the change being above. In the live card use
@@ -146,21 +168,34 @@ only if needed.
    `It edits a file in your folder. The change is above.`, Folder,
    `y Yes, make this change`, n and Tab. No `a`. Give the true cause
    for protected paths, paths outside the folder and other cases. Adapt
-   the wording for new files and `apply_patch`.
+   the wording for new files and `apply_patch`. Take the preview at the
+   first draw, after any cursor wait. Omit counts for an unavailable
+   preview. Say “in your folder” only when the changed entry is inside
+   it. For deletion resolve the parent directory because deleting a
+   symlink removes the link itself. In doubt use the policy's sentence.
 7. **Project commands.** Why says `This command comes from this project, and it is new or changed. Its output becomes part of the skill.`
    From gives the file. As gives the command as written only if it differs
    from what runs. Use `y Yes, and don't ask again until that file changes, whatever $0 is`.
    Include the whatever clause only for placeholders in the written
-   command and name them. No `a`. If policy also asks for any reason,
+   command and name them. Check that policy also allows an expansion
+   with a different value in every placeholder. Never run or save that
+   expansion. If that check fails or cannot be made, use
+   `Yes, and approve this project's command until that file changes. Other values may still ask.`
+   No `a` for project approval alone. If policy also asks for any reason,
    Why gives both causes and `y` says `Yes, once` since the question can
-   recur. Offer `a` only if it really stops the policy's part. When no
+   recur. Offer `a` where a lasting grant can help. When no
    project approval is needed, use the ordinary command question under
    the skill's title. Use “command” in place of “skill” for a command file.
 8. **Reason and coverage.** Keep `ApprovalRequest.reason` unchanged for
    the reviewer, logs and headless output. Add structured data for cause,
    responsible command part and class, the skill's name, kind, file,
    written command and whether yes lasts, and the coverage of a lasting
-   yes (nothing, all, or which parts it covers and which still ask).
+   yes (nothing, all, named partial or unnamed). Keep these details
+   informational. They may describe or hide a lasting choice but never
+   decide whether to ask or grant. Redact all display strings together
+   with the session scanner at the handoff to the approver. Cover the rule,
+   command name, both lists of parts, skill name, file, written command,
+   placeholders and policy reason for ordinary calls and skills alike.
 
    Derive it in `fusor-agent` with public policy functions and the exact
    policy that made the decision, including skill rules and overlay. Use
@@ -168,16 +203,27 @@ only if needed.
    and `policy.allow`. Cross-check against the policy reason. On disagreement
    or an unknown class use the policy's own sentence. Never attribute a
    cause it did not give. Give every class returned by `denied_class` one
-   plain sentence. The supplied `git push` example adds a second sentence
-   to explain the effect. The examples are
+   plain sentence. Use the specific push sentence only for plain pushes
+   without options or refspecs starting with `:` or `+`. Otherwise say
+   `git push always asks first. It can change a remote.` The examples are
    `git push always asks first. It sends your commits to a remote.`,
    `No rule of yours covers make, so Fusor asks you.` and
    `Your rule Bash(make *) asks about make.`
 
-   Try `add_exact` on a throwaway `PolicyOverlay`, apply it to a copy of
-   the policy and `evaluate` again. For partial coverage evaluate each
-   part alone too. Never change the real overlay. Offer `a` only for a
-   caller that adds the grant. The supervisor's acceptance question in
+   Count the parts before any trial. Above 32, use unnamed coverage and
+   build no overlay. Otherwise try `add_exact` on a throwaway
+   `PolicyOverlay` and `evaluate` again. Compare against the policy with
+   existing grants but without temporary skill permissions, since the
+   grant outlives them. Never change the real overlay.
+
+   Test each part alone before promising what it does separately, even
+   when the trial allows the whole line. Name a covered part only if
+   the grant changes it from not allowed to allowed. Say “still asks”
+   only for a Denied class or a person's ask rule that also holds for the
+   lead. When the grant can help but a part cannot be located or another
+   cause leaves the outcome uncertain, keep `a` and name no parts. Omit
+   `a` only when it adds nothing or changes nothing.
+   The supervisor's acceptance question in
    `admit.rs` treats it as a plain yes and must omit it. If any of this
    requires changing `fusor-policy`, stop and say exactly what requires it.
    Merge questions in `queue.rs` and other tools keep their content and
@@ -261,6 +307,11 @@ smallest change that passes them and rerun the surrounding suite.
   placeholders, combined causes, edits, merges and other tools. Verify
   each promise against what actually asks again and compare reviewer,
   log and headless reasons byte for byte.
+- Check widened task grants, expired skill permissions, a semicolon
+  list, more than 32 parts, alternate placeholder values and redaction
+  of every display field. Exercise joins and withdrawals in both
+  subviews, a delayed cursor reply, queued Enter, stale previews, long
+  commands and diffs, a clipped notice and a resize with pending history.
 - Run formatting, workspace Clippy and test-rig Clippy with warnings
   denied, affected crate suites and the test-rig terminal suite on a
   machine with a terminal device. Check that the policy crate is unchanged.

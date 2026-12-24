@@ -1,8 +1,9 @@
 //! The real terminal shared by the chat, session picker and launch questions.
 
+use std::collections::VecDeque;
 use std::io::{self, Stdout, Write};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -23,9 +24,14 @@ pub(super) type Screen<'a> = Terminal<Tty<'a>>;
 pub(super) struct Cursor {
     reports: OnceLock<Range<Instant>>,
     // Filled by the probe, drained by the first viewport and taken by
-    // the first reader. Subsequent cursor queries leave input alone.
+    // the first reader. Later queries drain through the active reader.
     pub(super) startup: Mutex<Option<crate::cursor::Reports>>,
-    outstanding: AtomicU8,
+    // A viewport rebuild and the reader share crossterm's queue. Hold
+    // the same lock for poll/read pairs and pass drained input to the
+    // reader ahead of its next poll. Turn zero means nobody is reading.
+    pub(super) reading: Mutex<VecDeque<crate::Stamped>>,
+    pub(super) active: AtomicU64,
+    pub(super) outstanding: AtomicU8,
 }
 
 impl Cursor {
@@ -144,7 +150,7 @@ impl Backend for Tty<'_> {
                             self.cursor.answered();
                         }
                         self.cursor
-                            .drain(true, || crate::background::read_event(Duration::ZERO));
+                            .drain(true, || crate::background::read_event(Duration::ZERO))?;
                         let pos = pos.into();
                         self.last_move = Some(pos);
                         self.still = true;
@@ -159,9 +165,11 @@ impl Backend for Tty<'_> {
                     Err(e) => return Err(e),
                 }
             }
-            self.cursor
-                .drain(false, || crate::background::read_event(Duration::ZERO));
         }
+        // If a previous draw failed to acquire the reader after the retry,
+        // finish its drain before a fallback frame can arm a question.
+        self.cursor
+            .drain(false, || crate::background::read_event(Duration::ZERO))?;
         // A remake just moved to the old area's top. At launch we may have
         // no such anchor. Move to the assumed position before ratatui appends
         // lines, so the space it makes and the rows it paints agree.

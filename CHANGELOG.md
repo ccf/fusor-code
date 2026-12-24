@@ -19,9 +19,9 @@ Entries are written for people who use Fusor or script against it.
   runs before anything is sent, as an ordinary `Bash` call with your permission
   rules. One from a project also needs your approval once and after each change to
   its file, unless the file's own `allowed-tools` covers it. The question shows
-  the file and which arguments you can change without asking again. If a command
-  is refused or fails, nothing is sent. Set `extensions.skillShell` to `false` to
-  turn this off.
+  the file and warns when other argument values may need permission. If a
+  command is refused or fails, nothing is sent. Set `extensions.skillShell` to
+  `false` to turn this off.
 - The lead can name skills and commands in a task's brief. The sidekick or scout
   sees a short list of those and of the skills whose `paths` match the brief's files,
   and loads one when it needs it, with the same permission rules and questions.
@@ -36,8 +36,9 @@ Entries are written for people who use Fusor or script against it.
 
 - When Fusor asks permission, a card shows who is asking, why and what each
   answer covers. For an edit, the file name and line counts head the diff
-  above it. For a command, `a` appears only when it can stop a later question.
-  If part of the line will still ask, the card names it.
+  when a preview is available. For a command, `a` offers a lasting approval.
+  The card names the commands that will still ask when it can tell, and
+  warns you when the effect is uncertain.
 - **`n` now says no at once**, like <kbd>Esc</kbd>. To give a reason, press
   <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>.
 - `allowed-tools` in a skill now lets the tools it lists run without a question while

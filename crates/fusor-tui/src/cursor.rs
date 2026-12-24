@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::time::{Duration, Instant};
 
@@ -18,13 +19,13 @@ const HOLD: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(super) struct Reports {
     pub background: bool,
-    replay: VecDeque<io::Result<Event>>,
+    replay: VecDeque<crate::Timed>,
     partial: Option<Partial>,
 }
 
 struct Partial {
     // Once ]11; is certain, only a possible Escape before ST can be replayed.
-    keys: Vec<KeyEvent>,
+    keys: Vec<(Instant, KeyEvent)>,
     timer: Pin<Box<Sleep>>,
     state: State,
 }
@@ -44,7 +45,7 @@ enum Step {
 }
 
 impl Partial {
-    fn advance(&mut self, key: KeyEvent, cursor_owed: bool) -> Step {
+    fn advance(&mut self, read: Instant, key: KeyEvent, cursor_owed: bool) -> Step {
         use KeyCode::{Char, Esc};
         use KeyModifiers as M;
         if key.kind != KeyEventKind::Press {
@@ -107,13 +108,13 @@ impl Partial {
                 _ => return Step::Mismatch,
             },
         }
-        self.keys.push(key);
+        self.keys.push((read, key));
         Step::More
     }
 }
 
 impl Reports {
-    pub(super) fn pop(&mut self) -> Option<io::Result<Event>> {
+    pub(super) fn pop(&mut self) -> Option<crate::Timed> {
         self.replay.pop_front()
     }
 
@@ -125,7 +126,7 @@ impl Reports {
     pub(super) fn release(&mut self) {
         if let Some(p) = self.partial.take() {
             self.replay
-                .extend(p.keys.into_iter().map(|k| Ok(Event::Key(k))));
+                .extend(p.keys.into_iter().map(|(at, k)| (at, Ok(Event::Key(k)))));
         }
     }
 
@@ -144,14 +145,14 @@ impl Reports {
     ) -> Option<Background> {
         // SIGWINCH isn't part of the input byte stream and never waits.
         if matches!(next, Ok(Event::Resize(..))) {
-            self.replay.push_back(next);
+            self.replay.push_back((read, next));
             return None;
         }
         let cursor_owed = cursor.awaiting(read);
         if let Some(p) = &mut self.partial {
             let step = match next {
                 Ok(Event::Key(k)) if read <= p.timer.deadline().into_std() => {
-                    p.advance(k, cursor_owed)
+                    p.advance(read, k, cursor_owed)
                 }
                 _ => Step::Mismatch,
             };
@@ -192,14 +193,14 @@ impl Reports {
             };
             if let Some(state) = state {
                 self.partial = Some(Partial {
-                    keys: vec![key],
+                    keys: vec![(read, key)],
                     timer: Box::pin(tokio::time::sleep_until((read + HOLD).into())),
                     state,
                 });
                 return None;
             }
         }
-        self.replay.push_back(next);
+        self.replay.push_back((read, next));
         None
     }
 }
@@ -212,26 +213,48 @@ impl Cursor {
         &self,
         answered: bool,
         mut read: impl FnMut() -> io::Result<Option<Event>>,
-    ) {
+    ) -> io::Result<()> {
         let mut startup = self.startup.lock().unwrap();
-        let Some(reports) = startup.as_mut() else {
-            return;
+        // During a rebuild the reader may already have older keys in its
+        // channel. Pass this batch through it in order, with the time here.
+        let turn = self.active.load(Ordering::Acquire);
+        let mut queue = if startup.is_some() {
+            None
+        } else if turn != 0 {
+            Some(crate::ask::lock_reader(&self.reading, crate::READER_WAIT)?)
+        } else {
+            return Ok(());
         };
         let now = Instant::now();
-        while let Some(next) = read().transpose() {
-            // Without a new byte a timeout must not extend the old hold.
-            if matches!(next, Ok(Event::Key(_)))
-                && let Some(p) = &mut reports.partial
-            {
-                p.timer.as_mut().reset((now + HOLD).into());
-            }
+        // A zero-time poll can stop on a private cursor event. Allow one
+        // such miss for each spare reply after a retry.
+        let mut spare = self.outstanding.load(Ordering::Relaxed);
+        loop {
+            let next = match read().transpose() {
+                Some(event) => event,
+                None if spare > 0 => {
+                    spare -= 1;
+                    continue;
+                }
+                None => break,
+            };
             let failed = next.is_err();
-            reports.push(self, now, next);
+            if let Some(reports) = startup.as_mut() {
+                // Without a new byte a timeout must not extend the old hold.
+                if matches!(next, Ok(Event::Key(_)))
+                    && let Some(p) = &mut reports.partial
+                {
+                    p.timer.as_mut().reset((now + HOLD).into());
+                }
+                reports.push(self, now, next);
+            } else if let Some(queue) = &mut queue {
+                queue.push_back((turn, now, next));
+            }
             if failed {
                 break;
             }
         }
-        if answered {
+        if answered && let Some(reports) = startup.as_mut() {
             reports.background = false;
             match reports.partial.as_mut().map(|p| &mut p.state) {
                 Some(State::Escape {
@@ -242,5 +265,6 @@ impl Cursor {
                 _ => reports.release(),
             }
         }
+        Ok(())
     }
 }

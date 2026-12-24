@@ -148,6 +148,34 @@ fn resizing_a_question_reflows_the_card_and_keeps_its_answer() {
 }
 
 #[test]
+fn typing_during_the_card_cursor_query_cannot_grant_permission() {
+    let mut rig = Rig::spawn(open_size(100, 30), false, ask(), false);
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig.output.clear();
+    rig.send("make it\r");
+    // The cursor query is inside a synchronized frame. Wait for the
+    // query itself, then for its retry, longer than the typing pause.
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !rig.output.contains("\x1b[6n") {
+        rig.read(deadline).unwrap();
+    }
+    rig.send("a");
+    rig.wait_for_input_consumed();
+    while rig.output.matches("\x1b[6n").count() < 2 {
+        rig.read(deadline).unwrap();
+    }
+    answer_first_cursor(&mut rig);
+    rig.see("keys active in a moment");
+    rig.see(WAITING);
+    rig.send("n");
+    rig.see("finished the tool");
+    rig.see("› a");
+    assert!(!rig.project.join("made.txt").exists());
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
 fn n_and_escape_each_refuse_without_enter() {
     for key in ["n", "\x1b"] {
         let mut rig = Rig::start(100, false, ask());

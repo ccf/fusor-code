@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -392,6 +393,9 @@ impl Chat<TestBackend> {
     /// Quits, parking what is live when the quit dialog asks (Ruling T13), and runs the chat
     /// to its end.
     pub(crate) async fn quit(mut self) -> Ended {
+        if self.app.approval_enter_blocked(Instant::now()) {
+            self.draw().unwrap();
+        }
         self.send("/quit");
         if self.app.quit_dialog.is_some() {
             self.on_event(Event::Key(KeyEvent::new(
@@ -2733,7 +2737,7 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
     };
     let events = input.events();
     std::thread::scope(|scope| {
-        let _stuck = events.reading.lock().unwrap();
+        let _stuck = events.cursor.reading.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         scope.spawn(move || {
             let start = Instant::now();
@@ -2751,6 +2755,7 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
     });
 }
 
+mod cards;
 mod cursor;
 
 #[tokio::test]
@@ -2774,7 +2779,7 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
             matches!(first.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('a'))
         );
     }
-    assert!(input.paused.load(Ordering::Acquire));
+    assert_eq!(input.cursor.active.load(Ordering::Acquire), 0);
     // A key the reader had already read lands after the next chat has started.
     let mut second = input.events();
     tx.send(key(1, 'd')).await.unwrap();

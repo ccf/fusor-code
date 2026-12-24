@@ -37,7 +37,7 @@ mod words;
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -381,27 +381,24 @@ pub struct ChatEnd {
 #[derive(Default)]
 pub struct Input {
     events: Option<mpsc::Receiver<Stamped>>,
-    paused: Arc<AtomicBool>,
-    reading: Arc<Mutex<()>>,
     /// All screens share crossterm's queue, including any outstanding cursor replies.
     cursor: Arc<tty::Cursor>,
     /// Carries both typed-ahead input and a possible split reply into the first turn.
     reports: cursor::Reports,
     /// Which reader's turn it is. Each chat or picker takes the next number, and an
     /// event read during an earlier turn is dropped, not handed to the next reader.
-    turn: Arc<AtomicU64>,
+    turn: u64,
 }
 
 /// The turn and time an input event was read, before it waited in the queue.
 type Stamped = (u64, Instant, std::io::Result<Event>);
+type Timed = (Instant, std::io::Result<Event>);
 
 /// A chat or picker's turn to read. Dropping it also covers a picker
 /// interrupted by a signal, before the terminal returns to cooked mode.
 struct Events<'a> {
     rx: &'a mut mpsc::Receiver<Stamped>,
     turn: u64,
-    paused: &'a AtomicBool,
-    reading: &'a Mutex<()>,
     hangup: tokio::time::Interval,
     cursor: &'a tty::Cursor,
     reports: &'a mut cursor::Reports,
@@ -414,7 +411,15 @@ impl Stream for Events<'_> {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let events = self.get_mut();
+        self.get_mut()
+            .poll_timed(cx)
+            .map(|opt| opt.map(|(_, event)| event))
+    }
+}
+
+impl Events<'_> {
+    fn poll_timed(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Timed>> {
+        let events = self;
         // A malformed sequence can strand crossterm inside poll. A hangup
         // must still reach the chat or picker even if the reader can't send.
         // Poll through to Pending to register the next wakeup on an idle tty.
@@ -462,13 +467,13 @@ const STILL: Duration = Duration::from_millis(300);
 impl Drop for Events<'_> {
     fn drop(&mut self) {
         self.reports.end_turn();
-        self.paused.store(true, Ordering::Release);
+        self.cursor.active.store(0, Ordering::Release);
         // Wait out a read that passed the pause check. A malformed sequence
         // can block crossterm indefinitely, so quit must be able to give up. The
         // bound also ends the wait for a reader that is only slow (descheduled, or
         // behind crossterm's own lock): it may then still read what is typed next.
         let start = Instant::now();
-        while let Err(TryLockError::WouldBlock) = self.reading.try_lock() {
+        while let Err(TryLockError::WouldBlock) = self.cursor.reading.try_lock() {
             if start.elapsed() >= READER_WAIT {
                 break;
             }
@@ -482,13 +487,12 @@ impl Input {
         if let Some(reports) = self.cursor.startup.lock().unwrap().take() {
             self.reports = reports;
         }
-        let turn = self.turn.fetch_add(1, Ordering::AcqRel) + 1;
-        self.paused.store(false, Ordering::Release);
+        self.turn += 1;
+        let turn = self.turn;
+        self.cursor.active.store(turn, Ordering::Release);
         let rx = self.events.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel(64);
-            let paused = self.paused.clone();
-            let reading = self.reading.clone();
-            let turns = self.turn.clone();
+            let cursor = self.cursor.clone();
             // Crossterm's poll itself reads bytes. Don't leave it waiting for
             // the next key across a pause. An input sequence crossterm can't
             // parse can leave the reader blocked inside a read. If the chat
@@ -505,7 +509,7 @@ impl Input {
                     .ok()
                     .and_then(|ms| ms.parse().ok());
                 while !tx.is_closed() {
-                    if paused.load(Ordering::Acquire) {
+                    if cursor.active.load(Ordering::Acquire) == 0 {
                         std::thread::sleep(IDLE);
                         continue;
                     }
@@ -514,13 +518,13 @@ impl Input {
                     if fusor_tools::poll_input(&stdin, wait).is_err() {
                         break;
                     }
-                    let guard = reading.lock().unwrap();
-                    if paused.load(Ordering::Acquire) || tx.is_closed() {
-                        continue;
-                    }
+                    let mut guard = cursor.reading.lock().unwrap();
                     // Stamp before reading: an event read in one turn and sent
                     // after the next has started still belongs to the old one.
-                    let turn = turns.load(Ordering::Acquire);
+                    let turn = cursor.active.load(Ordering::Acquire);
+                    if turn == 0 || tx.is_closed() {
+                        continue;
+                    }
                     #[cfg(all(feature = "test-rig", debug_assertions))]
                     if let Some(ms) = stall {
                         std::thread::sleep(Duration::from_millis(ms));
@@ -530,14 +534,19 @@ impl Input {
                     wait = IDLE;
                     let mut failed = false;
                     for _ in 0..1024 {
-                        let next = match event::poll(Duration::ZERO) {
-                            Ok(false) => break,
-                            Ok(true) => event::read(),
-                            Err(e) => Err(e),
+                        let next = if let Some(earlier) = guard.pop_front() {
+                            earlier
+                        } else {
+                            // A frame can finish while a read is in progress.
+                            let read = Instant::now();
+                            let Some(event) = background::read_event(Duration::ZERO).transpose()
+                            else {
+                                break;
+                            };
+                            (turn, read, event)
                         };
                         wait = Duration::ZERO;
-                        failed = next.is_err();
-                        let next = (turn, Instant::now(), next);
+                        failed = next.2.is_err();
                         // Deliver in order before another poll can stall. With the
                         // channel full, stop reading: the event is sent once the lock
                         // is released, so a later read that blocks cannot strand it.
@@ -572,8 +581,6 @@ impl Input {
             turn,
             cursor: &self.cursor,
             reports: &mut self.reports,
-            paused: &self.paused,
-            reading: &self.reading,
             hangup,
         }
     }
@@ -643,7 +650,10 @@ pub async fn run(
         }
     };
     pending.show(chat.id, &mut chat.app);
-    let ended = chat.run_loop(input.events()).await;
+    let mut events = input.events();
+    let ended = chat
+        .run_loop(futures::stream::poll_fn(move |cx| events.poll_timed(cx)))
+        .await;
     leave(false);
     #[cfg(all(feature = "test-rig", debug_assertions))]
     if ended.cleared {
@@ -1235,7 +1245,12 @@ impl<B: Backend + Clone> Chat<B> {
         }
     }
 
+    #[cfg(test)]
     fn on_event(&mut self, ev: Event) {
+        self.on_event_at(ev, Instant::now());
+    }
+
+    fn on_event_at(&mut self, ev: Event, read: Instant) {
         self.finish_banner();
         match ev {
             Event::Key(k) => {
@@ -1252,7 +1267,7 @@ impl<B: Backend + Clone> Chat<B> {
                 {
                     self.drain_before_prompt(Self::on_live);
                 }
-                self.app.on_key(k);
+                self.app.on_key_at(k, read);
                 // A second Ctrl+C while the run ends after Park: the tasks are cancelled
                 // instead, and the merge queue the end waits on empties (Ruling T13).
                 if self.app.take_cancel_asked()
@@ -1267,7 +1282,7 @@ impl<B: Backend + Clone> Chat<B> {
                     d.start(r);
                 }
             }
-            Event::Paste(text) => self.app.on_paste(&text),
+            Event::Paste(text) => self.app.on_paste_at(&text, read),
             Event::Resize(cols, rows) => {
                 self.size_changed(ratatui::layout::Size::new(cols, rows));
                 self.app.disarm();
@@ -1464,7 +1479,7 @@ impl<B: Backend + Clone> Chat<B> {
             let cut = || {
                 row_lines(&self.recent, size.width, &self.app)
                     .iter()
-                    .any(|line| line.width() > usize::from(narrowest))
+                    .any(|line| words::line_width(line) > usize::from(narrowest))
             };
             if (!self.recent.is_empty() && (old.width != size.width || cut()))
                 || self.replay_at.is_some()
@@ -1488,8 +1503,11 @@ impl<B: Backend + Clone> Chat<B> {
         }
         let area = self.term.get_frame().area();
         if self.app.approvals.current().is_some() {
-            self.app
-                .announce_prompt(area.width, !prompt_fits(&self.app, area));
+            if render::can_draw(area) {
+                self.app.prepare_preview();
+                self.app
+                    .announce_prompt(area.width, !prompt_fits(&self.app, area));
+            }
         } else {
             models::announce(&mut self.app, area);
         }
@@ -1533,24 +1551,35 @@ impl<B: Backend + Clone> Chat<B> {
                 self.app.transcript.after_banner();
             }
         }
-        let start = if self.replay_due() {
+        let pending = self.app.transcript.take_pending();
+        // A new full card cannot wait for a resize replay. Bring that
+        // replay forward so it cannot print the same question a second time.
+        let card = pending
+            .iter()
+            .any(|row| row.kind == transcript::Kind::Prompt);
+        let start = if self.replay_due() || (card && self.replay_at.is_some()) {
             self.replay_at = None;
             0
         } else {
             self.recent.len()
         };
-        self.recent.extend(self.app.transcript.take_pending());
+        self.recent.extend(pending);
         if start < self.recent.len() {
             let lines = row_lines(&self.recent[start..], width, &self.app);
             resume::retain_tail(&mut self.recent);
+            let io = |e: B::Error| std::io::Error::other(e.to_string());
             if full_height {
-                scroll_lines(&mut self.term, &lines)
+                scroll_lines(&mut self.term, &lines).map_err(io)?;
             } else {
-                let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-                self.term
-                    .insert_before(height, |buf| draw_lines(&lines, buf))
+                // Each insertion has a u16 height and allocates a cell for
+                // every column of every row. Bound both, even on a wide tty.
+                let batch = (usize::from(u16::MAX) / usize::from(width.max(1))).max(1);
+                for rows in lines.chunks(batch) {
+                    self.term
+                        .insert_before(rows.len() as u16, |buf| draw_lines(rows, buf))
+                        .map_err(io)?;
+                }
             }
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
             self.park()?;
         }
         Ok(())
@@ -1571,7 +1600,7 @@ impl<B: Backend + Clone> Chat<B> {
     /// second, until the session ends.
     async fn run_loop<S>(mut self, mut events: S) -> Ended
     where
-        S: Stream<Item = std::io::Result<Event>> + Unpin,
+        S: Stream<Item = Timed> + Unpin,
     {
         let mut tick = tokio::time::interval(Duration::from_millis(1000 / 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1592,9 +1621,9 @@ impl<B: Backend + Clone> Chat<B> {
             sync_pulse(&mut pulse, &mut self.app, tokio::time::Instant::now());
             tokio::select! {
                 ev = events.next(), if keys_open => match ev {
-                    Some(Ok(ev)) => { self.on_event(ev); dirty = true; }
+                    Some((read, Ok(ev))) => { self.on_event_at(ev, read); dirty = true; }
                     // The terminal is gone: nobody can type, so the session ends.
-                    Some(Err(_)) | None => { keys_open = false; self.cancel.cancel(); }
+                    Some((_, Err(_))) | None => { keys_open = false; self.cancel.cancel(); }
                 },
                 Some(ev) = self.live.recv() => {
                     self.on_live(ev);

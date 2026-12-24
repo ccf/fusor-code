@@ -163,3 +163,190 @@ fn file_causes_respect_links_and_the_policy_reason() {
     assert_eq!(edit("link/outside"), ApprovalCause::Outside);
     assert_eq!(edit("a is a protected path"), ApprovalCause::Edit);
 }
+
+#[test]
+fn a_worker_cannot_promise_its_path_limit_applies_to_the_lead() {
+    let (_dir, lead) = policy();
+    let mut worker = lead.clone();
+    worker.worker = Some(fusor_policy::WorkerLimits {
+        task_dir: worker.project_root.clone(),
+        never_write: vec![],
+        toolchain_dirs: vec![],
+    });
+    let outside = "cargo test --manifest-path /tmp/demo/Cargo.toml";
+    let line = format!("cargo test && {outside}");
+    let grant = PolicyOverlay::new();
+    grant.add_exact(&line, GrantScope::Session).unwrap();
+    let input = json!({"command":outside});
+    let call = ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: &lead.project_root,
+    };
+    assert_eq!(evaluate(&grant.apply(&lead, None), &call), Decision::Allow);
+    assert!(matches!(
+        evaluate(&grant.apply(&worker, None), &call),
+        Decision::Ask { .. }
+    ));
+    assert_eq!(command(&worker, &line).coverage, ApprovalCoverage::Unnamed);
+}
+
+#[test]
+fn an_unlocated_command_keeps_a_useful_grant() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.ask.push(parse_rule("Bash(make verify)", origin).unwrap());
+    let line = "LANG=C make lint; make verify";
+    let grant = PolicyOverlay::new();
+    grant.add_exact(line, GrantScope::Session).unwrap();
+    let after = grant.apply(&p, None);
+    let run = |text| {
+        evaluate(
+            &after,
+            &ToolCall {
+                tool: "Bash",
+                input: &json!({"command":text}),
+                cwd: &p.project_root,
+            },
+        )
+    };
+    assert_eq!(run("make lint"), Decision::Allow);
+    assert!(matches!(run("make verify"), Decision::Ask { .. }));
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Unnamed);
+}
+
+#[test]
+fn long_lists_use_unnamed_coverage_before_building_a_trial_overlay() {
+    let (_dir, p) = policy();
+    let make = |n| {
+        (0..n)
+            .map(|i| format!("make {i:04}"))
+            .collect::<Vec<_>>()
+            .join(" && ")
+    };
+    assert_eq!(command(&p, &make(32)).coverage, ApprovalCoverage::All);
+    assert_eq!(command(&p, &make(33)).coverage, ApprovalCoverage::Unnamed);
+}
+
+#[test]
+fn deletion_checks_the_directory_holding_the_entry() {
+    let (_dir, p) = policy();
+    let target = p.project_root.join("notes.txt");
+    std::fs::write(&target, "keep").unwrap();
+    let outside = p.home.join("alias");
+    std::os::unix::fs::symlink(&target, &outside).unwrap();
+    let classify = |name: &str| {
+        let reason = format!("Edit changes {}", p.project_root.join(name).display());
+        let input = json!({"type":"delete_file","path":name});
+        ApprovalDetails::for_call(
+            &p,
+            &ToolCall {
+                tool: "apply_patch",
+                input: &input,
+                cwd: &p.project_root,
+            },
+            &reason,
+        )
+        .cause
+    };
+    assert_eq!(classify("../alias"), ApprovalCause::Outside);
+    std::os::unix::fs::symlink(&outside, p.project_root.join("local")).unwrap();
+    assert_eq!(classify("local"), ApprovalCause::Edit);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+}
+
+#[test]
+fn only_a_plain_push_says_it_sends_commits() {
+    let (_dir, p) = policy();
+    for line in [
+        "git push --delete origin obsolete",
+        "git push --dry-run origin main",
+        "git push origin :old",
+        "git push origin +a:b",
+    ] {
+        let got = command(&p, line);
+        assert_eq!(
+            got.explanation(""),
+            "git push always asks first. It can change a remote.",
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn the_command_range_is_built_with_the_sentence() {
+    let (_dir, p) = policy();
+    let details = command(&p, "EDITOR=vi F");
+    let (sentence, range) = details.explanation_with_name("original");
+    let range = range.unwrap();
+    assert_eq!(&sentence[range.clone()], "F");
+    assert_eq!(&sentence[..range.start], "Fusor asks first because this ");
+}
+
+#[test]
+fn a_global_git_option_is_not_a_plain_push() {
+    let (_dir, p) = policy();
+    let got = command(&p, "git -C . push origin main");
+    assert_eq!(
+        got.explanation(""),
+        "git push always asks first. It can change a remote."
+    );
+}
+
+#[test]
+fn a_quoted_program_name_is_not_a_git_subcommand() {
+    let (_dir, p) = policy();
+    assert!(!command(&p, "'git push'").plain_push);
+}
+
+#[test]
+fn an_exact_rule_that_never_matches_cannot_offer_a_grant_on_its_own() {
+    let (_dir, mut p) = policy();
+    let origin = RuleOrigin {
+        scope: Scope::User,
+        base_dir: p.project_root.clone(),
+    };
+    p.allow
+        .push(parse_rule("Bash(touch marker)", origin).unwrap());
+    for line in [
+        "git reflog",
+        "git reflog expire --all",
+        "git reflog expire --all && touch marker",
+        "git push && git reflog expire --all",
+        "git reflog expire --all; git push",
+    ] {
+        let trial = PolicyOverlay::new();
+        let rules = trial.add_exact(line, GrantScope::Session).unwrap();
+        let parts = split_commands(line).unwrap();
+        let reflog = parts.iter().find(|p| p.argv[1] == "reflog").unwrap();
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.matches_command(reflog, RuleKind::Allow))
+        );
+        assert_eq!(command(&p, line).coverage, ApprovalCoverage::None, "{line}");
+    }
+    assert_eq!(
+        command(&p, "git reflog expire --all && make").coverage,
+        ApprovalCoverage::Unnamed
+    );
+}
+
+#[test]
+fn permission_for_an_unsplittable_line_does_not_claim_separate_checks() {
+    let (_dir, p) = policy();
+    let line = "LANG=C make lint; make verify";
+    let grant = PolicyOverlay::new();
+    grant.add_exact(line, GrantScope::Session).unwrap();
+    let input = json!({"command":line});
+    let call = ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: &p.project_root,
+    };
+    assert_eq!(evaluate(&grant.apply(&p, None), &call), Decision::Allow);
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::Unnamed);
+}

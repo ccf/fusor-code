@@ -571,8 +571,12 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         }
         let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
-            if row.kind == Kind::Prompt && line.width() <= usize::from(width) {
-                out.push(line.clone());
+            if row.kind == Kind::Prompt {
+                if words::line_width(line) <= usize::from(width) {
+                    out.push(line.clone());
+                } else {
+                    out.extend(words::wrap_line(line, width));
+                }
                 continue;
             }
             if matches!(row.kind, Kind::ToolOk | Kind::ToolErr) {

@@ -487,13 +487,8 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
     rig.send("/clear\r");
     rig.wait_for_exit(2);
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
-    // The trust question came up once, before the approvals and not after them.
-    for answer in [
-        "Yes, trust this folder (remembered)",
-        "Yes, for this session only",
-    ] {
-        assert_eq!(rig.output.matches(answer).count(), 1, "{}", rig.output);
-    }
+    // The trust question came up once. The approvals also have answers with "Yes,".
+    assert_eq!(rig.output.matches("(remembered)").count(), 1);
     assert!(!project.join("made.txt").exists());
 }
 

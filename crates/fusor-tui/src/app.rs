@@ -16,7 +16,9 @@ use fusor_secrets::Scanner;
 use ratatui::style::Color;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::approvals::{ApprovalQueue, PAUSE, quiet_long_enough, scope_for, subject, typing};
+use crate::approvals::{
+    ApprovalQueue, PAUSE, QueueChange, quiet_long_enough, scope_for, subject, typing,
+};
 use crate::banner;
 use crate::chat_inbox::{Steering, UserInput};
 use crate::commands::{self, Controls};
@@ -40,6 +42,14 @@ pub enum PromptInput {
     /// A task's "don't ask again" is chosen: Enter sends it, Tab switches its scope between
     /// the task and every task of the session (`session`, Ruling T10).
     Lasting { session: bool },
+}
+
+/// An Enter typed behind the last card cannot submit the hidden draft,
+/// even if its delivery waits until after the next draw.
+enum AfterAnswer {
+    None,
+    WaitingForFrame,
+    Drawn(Instant),
 }
 
 /// The chat's state.
@@ -117,6 +127,7 @@ pub struct App {
     pub approvals: ApprovalQueue,
     /// How the person is answering the prompt on screen.
     pub prompt: PromptInput,
+    after_answer: AfterAnswer,
     /// When the person last pressed a key.
     last_key: Option<Instant>,
     /// Set when a prompt appears while the person types: until they pause for [`PAUSE`]
@@ -200,6 +211,7 @@ impl App {
             ending: false,
             approvals: ApprovalQueue::default(),
             prompt: PromptInput::default(),
+            after_answer: AfterAnswer::None,
             last_key: None,
             guard: None,
             keys_back: None,
@@ -338,11 +350,19 @@ impl App {
         ));
     }
 
+    #[cfg(test)]
     pub fn on_key(&mut self, key: KeyEvent) {
+        self.on_key_at(key, Instant::now());
+    }
+
+    pub(crate) fn on_key_at(&mut self, key: KeyEvent, read: Instant) {
         if key.kind == KeyEventKind::Release {
             return;
         }
         let now = Instant::now();
+        if key.code == KeyCode::Enter && self.approval_enter_blocked(read) {
+            return;
+        }
         // Read before this key counts as one.
         let quiet = !self.answers_wait(now);
         self.last_key = Some(now);
@@ -384,7 +404,7 @@ impl App {
             self.interrupt();
             return;
         }
-        if self.guarded(now) && self.approvals.current().is_some() {
+        if self.guarded(read) && self.approvals.current().is_some() {
             // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
             if self.overlay_open() {
@@ -627,31 +647,46 @@ impl App {
     /// prompt appears and the person has not typed for a while; one that appears while they
     /// type waits for them to pause.
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
-        if self.approvals.push(req, waiter) {
-            self.prompt_shown(Instant::now());
-        } else if self.approvals.unread() && matches!(self.prompt, PromptInput::Lasting { .. }) {
-            // A joined caller may change the offered scopes or remove the grant.
-            self.prompt = PromptInput::Choosing;
+        match self.approvals.push(req, waiter) {
+            QueueChange::Front => self.prompt_shown(Instant::now()),
+            QueueChange::Callers => self.callers_changed(),
+            _ => {}
         }
     }
 
-    /// Withdraws the prompts nobody waits on any more. Returns whether anything changed on
-    /// screen. Another prompt in place of the one on screen starts afresh.
-    pub fn withdraw(&mut self) -> bool {
-        let w = self.approvals.prune();
-        if w.on_screen {
+    /// A key may now answer different callers or grant a different scope.
+    /// The refusal field still owns exactly the same editing keys.
+    fn callers_changed(&mut self) {
+        if matches!(self.prompt, PromptInput::Lasting { .. })
+            || self.prompt == PromptInput::Choosing && !self.approvals.unread()
+        {
+            self.approvals.hidden();
             self.prompt = PromptInput::Choosing;
-            self.guard = None;
-            // A key on its way to the prompt must not answer a warning under it.
-            self.keys_back = Some(Instant::now());
-            if self.approvals.current().is_some() {
+            self.guard = Some(Instant::now());
+        }
+    }
+
+    /// Withdraws the prompts nobody waits on any more. Another prompt in
+    /// place of the one on screen starts afresh.
+    pub fn withdraw(&mut self) -> bool {
+        match self.approvals.prune() {
+            QueueChange::None => return false,
+            QueueChange::Behind => {}
+            QueueChange::Callers => self.callers_changed(),
+            QueueChange::Front => {
+                self.prompt = PromptInput::Choosing;
+                self.guard = None;
+                // A key on its way to the prompt must not answer a warning under it.
                 let now = Instant::now();
-                self.prompt_shown(now);
-                // Nor the prompt that takes its place, however long ago the last key was.
-                self.guard = Some(now);
+                self.keys_back = Some(now);
+                if self.approvals.current().is_some() {
+                    self.prompt_shown(now);
+                    // Nor the prompt that takes its place, however long ago the last key was.
+                    self.guard = Some(now);
+                }
             }
         }
-        w.any
+        true
     }
 
     /// Lets the prompt on screen take its answer keys once the person has paused for
@@ -659,6 +694,7 @@ impl App {
     pub fn lift_guard(&mut self, now: Instant) -> bool {
         match self.guard {
             Some(t) if now.saturating_duration_since(t) >= PAUSE => {
+                self.approvals.delay_until(t + PAUSE);
                 self.guard = None;
                 true
             }
@@ -668,8 +704,8 @@ impl App {
 
     /// Whether the oldest prompt takes no answer yet: it is still to be drawn, or waits for
     /// the person to pause.
-    fn guarded(&self, now: Instant) -> bool {
-        self.approvals.unread() || self.pausing(now)
+    fn guarded(&self, read: Instant) -> bool {
+        self.approvals.too_early(read) || self.pausing(read)
     }
 
     pub(crate) fn pausing(&self, now: Instant) -> bool {
@@ -677,8 +713,19 @@ impl App {
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE)
     }
 
+    pub(crate) fn approval_enter_blocked(&self, read: Instant) -> bool {
+        match self.after_answer {
+            AfterAnswer::None => false,
+            AfterAnswer::WaitingForFrame => true,
+            AfterAnswer::Drawn(at) => read < at,
+        }
+    }
+
     /// The frame just drawn reached the terminal: the question it shows can be answered.
     pub fn frame_drawn(&mut self) {
+        if matches!(self.after_answer, AfterAnswer::WaitingForFrame) {
+            self.after_answer = AfterAnswer::Drawn(Instant::now());
+        }
         self.approvals.drawn();
         let prompt = !self.approvals.is_empty();
         if let Some(dialog) = &mut self.quit_dialog {
@@ -703,7 +750,6 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
-        self.prepare_preview();
         // A key for the plan row can already be on its way to this prompt.
         if self.plan_prompt.in_front() || typing(self.last_key, now) {
             self.guard = Some(now);
@@ -795,6 +841,9 @@ impl App {
                     covered.join(", "),
                     still_ask.join(", ")
                 ),
+                fusor_agent::ApprovalCoverage::Unnamed => {
+                    format!("allowed{whom} · some commands may still ask")
+                }
                 _ => format!("allowed, and not asked again{whom}"),
             };
             self.transcript.aside_note(&crate::shown_safely(&format!(
@@ -803,9 +852,7 @@ impl App {
                 first_line(&subject(&req))
             )));
         }
-        if self.approvals.current().is_some() {
-            self.prompt_shown(Instant::now());
-        }
+        self.answered_prompt();
     }
 
     /// Answers the prompt on screen, and notes the answer under it in the transcript.
@@ -825,21 +872,31 @@ impl App {
                 first_line(&subject(&req))
             )));
         }
-        // The next prompt starts afresh: a held or repeated key answers nothing unread.
-        if self.approvals.current().is_some() {
+        self.answered_prompt();
+    }
+
+    fn answered_prompt(&mut self) {
+        if self.approvals.is_empty() {
+            self.after_answer = AfterAnswer::WaitingForFrame;
+        } else {
             self.prompt_shown(Instant::now());
         }
     }
 
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
     /// Into a prompt's comment it goes on one line.
+    #[cfg(test)]
     pub fn on_paste(&mut self, text: &str) {
+        self.on_paste_at(text, Instant::now());
+    }
+
+    pub(crate) fn on_paste_at(&mut self, text: &str, read: Instant) {
         self.plan_prompt.leave_front();
         self.landings.clear_focus();
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
         let now = Instant::now();
         self.last_key = Some(now);
-        if self.guarded(now) {
+        if self.guarded(read) {
             self.guard = Some(now);
         }
         if self.overlay_open() && !matches!(self.prompt, PromptInput::Comment(_)) {

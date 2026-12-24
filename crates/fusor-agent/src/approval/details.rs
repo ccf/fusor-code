@@ -1,6 +1,7 @@
 //! Facts for the person reading an approval. The decision, any grant and the log
 //! are independent of these facts.
 
+use std::ops::Range;
 use std::path::PathBuf;
 
 use fusor_policy::{
@@ -8,6 +9,7 @@ use fusor_policy::{
     is_read_only, resolve_links, split_commands,
 };
 use fusor_protocol::Decision;
+use fusor_secrets::Scanner;
 use serde_json::json;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -18,6 +20,8 @@ pub struct ApprovalDetails {
     /// The short name of the command responsible for the question.
     pub name: String,
     pub multiple: bool,
+    /// A plain push with no option or deletion/force refspec.
+    pub plain_push: bool,
     pub coverage: ApprovalCoverage,
     pub skill: Option<SkillCommand>,
     /// A sidekick in the root of its own working copy.
@@ -46,6 +50,8 @@ pub enum ApprovalCoverage {
     #[default]
     None,
     All,
+    /// An exact grant may help, but its effect cannot be named reliably.
+    Unnamed,
     Partial {
         covered: Vec<String>,
         still_ask: Vec<String>,
@@ -61,27 +67,78 @@ pub struct SkillCommand {
     pub placeholders: Vec<String>,
     /// This particular command needs project approval as well as a policy decision.
     pub project: bool,
-    /// Whether an ordinary yes would avoid a second question.
+    /// The project command needs no policy approval, including with an alternate
+    /// value in every placeholder.
     pub lasts: bool,
 }
 
 impl ApprovalDetails {
+    /// Only these display fields are scrubbed here. The reviewer and journal
+    /// continue to receive their original reason, exactly as before.
+    pub(crate) fn redact(&mut self, scanner: &Scanner, reason: &str) {
+        let clean = |s: &mut String| *s = scanner.redact(s).text;
+        if let ApprovalCause::Rule(rule) = &mut self.cause {
+            clean(rule);
+        }
+        clean(&mut self.name);
+        if let Some(home) = self.home.to_str() {
+            self.home = scanner.redact(home).text.into();
+        }
+        if let ApprovalCoverage::Partial { covered, still_ask } = &mut self.coverage {
+            for name in covered.iter_mut().chain(still_ask) {
+                clean(name);
+            }
+        }
+        if let Some(skill) = &mut self.skill {
+            clean(&mut skill.name);
+            clean(&mut skill.file);
+            clean(&mut skill.written);
+            for placeholder in &mut skill.placeholders {
+                clean(placeholder);
+            }
+        }
+        if let Some(why) = &mut self.policy_reason {
+            *why = crate::tag_escaped(&scanner.redact(why).text);
+        } else if self.cause == ApprovalCause::Fallback {
+            let redacted = scanner.redact(reason);
+            if !redacted.hits.is_empty() {
+                self.policy_reason = Some(redacted.text);
+            }
+        }
+    }
+
     /// `policy` is the snapshot that produced this ask, including the session's
     /// overlay and any permissions from skills in use.
     pub fn for_call(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::describe(policy, call, reason, false)
+        Self::for_session(policy, policy, call, reason)
+    }
+
+    /// Temporary skill rules help explain today's decision, but will be
+    /// gone when the person relies on the lasting grant in a later request.
+    pub(crate) fn for_session(
+        policy: &Policy,
+        lasting: &Policy,
+        call: &ToolCall<'_>,
+        reason: &str,
+    ) -> Self {
+        Self::describe(policy, Some(lasting), call, reason)
     }
 
     /// The supervisor can accept this command but has no grant path for it.
     pub fn acceptance(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> Self {
-        Self::describe(policy, call, reason, true)
+        Self::describe(policy, None, call, reason)
     }
 
-    fn describe(policy: &Policy, call: &ToolCall<'_>, reason: &str, acceptance: bool) -> Self {
+    fn describe(
+        policy: &Policy,
+        lasting: Option<&Policy>,
+        call: &ToolCall<'_>,
+        reason: &str,
+    ) -> Self {
         let mut details = Self {
             home: policy.home.clone(),
             private_copy: policy.worker.is_some() && call.cwd == policy.project_root,
-            acceptance,
+            acceptance: lasting.is_none(),
             ..Self::default()
         };
         if call.tool != "Bash" {
@@ -101,45 +158,91 @@ impl ApprovalDetails {
             .filter_map(|(i, c)| command_cause(policy, c, reason).map(|cause| (i, cause)));
         if let Some((i, cause)) = matches.next() {
             details.cause = cause;
-            details.name = short_name(&parts[i]);
+            let push = details.cause == ApprovalCause::DeniedClass("git push");
+            details.name = if push {
+                "git push".into()
+            } else {
+                short_name(&parts[i])
+            };
             // The policy can print the same words for several commands, in
             // particular when it has shortened them. Do not guess a location.
             if matches.next().is_none() {
                 details.part = Some(i);
+                let part = &parts[i];
+                details.plain_push = push
+                    && !part.non_literal
+                    && matches!(&part.argv[..], [git, op, args @ ..] if git == "git" && op == "push"
+                        && args.iter().all(|word| !word.starts_with(['-', ':', '+'])));
             }
         }
-        if !acceptance
-            && (details.cause != ApprovalCause::Fallback
-                || matches!(evaluate(policy, call), Decision::Ask { reason: actual, .. } if actual == reason))
-        {
-            details.coverage = coverage(policy, call, line, &parts);
+        if let Some(lasting) = lasting {
+            // add_exact deduplicates each rule against all the earlier ones.
+            // Do not even build a trial overlay for a long command list.
+            if parts.len() > 32 {
+                details.coverage = ApprovalCoverage::Unnamed;
+            } else if details.cause != ApprovalCause::Fallback
+                || matches!(evaluate(policy, call), Decision::Ask { reason: actual, .. } if actual == reason)
+            {
+                details.coverage = coverage(lasting, call, line, &parts);
+            }
         }
         details
     }
 
     /// Only the policy portion. Project approval is explained beside the file.
     pub fn explanation(&self, reason: &str) -> String {
-        let fallback = self.policy_reason.as_deref().unwrap_or(reason);
-        let name = &self.name;
-        let why = match &self.cause {
-            ApprovalCause::DeniedClass(class) => {
-                class_sentence(class, name).unwrap_or_else(|| fallback.to_owned())
-            }
-            ApprovalCause::Rule(rule) => format!("Your rule {rule} asks about {name}."),
-            ApprovalCause::Uncovered => {
-                format!("No rule of yours covers {name}, so Fusor asks you.")
-            }
-            ApprovalCause::Edit => "It edits a file in your folder.".into(),
-            ApprovalCause::Protected => "It changes a protected path.".into(),
-            ApprovalCause::Outside => "It changes a file outside your folder.".into(),
-            ApprovalCause::Project => String::new(),
-            ApprovalCause::Fallback => return fallback.to_owned(),
+        self.explanation_with_name(reason).0
+    }
+
+    /// The byte range is recorded as the sentence is built. The same text
+    /// can appear in a rule, in "Fusor", or elsewhere in the sentence.
+    pub fn explanation_with_name(&self, reason: &str) -> (String, Option<Range<usize>>) {
+        let fallback = || {
+            (
+                self.policy_reason.as_deref().unwrap_or(reason).to_owned(),
+                None,
+            )
         };
-        if self.acceptance {
-            format!("This checks a delegated task. {why}")
+        let mut why = if self.acceptance {
+            String::from("This checks a delegated task. ")
         } else {
-            why
+            String::new()
+        };
+        let mut range = None;
+        let mut named = |before: &str, after: &str| {
+            why.push_str(before);
+            let start = why.len();
+            why.push_str(&self.name);
+            range = Some(start..why.len());
+            why.push_str(after);
+        };
+        match &self.cause {
+            ApprovalCause::DeniedClass("git push") => named(
+                "",
+                if self.plain_push {
+                    " always asks first. It sends your commits to a remote."
+                } else {
+                    " always asks first. It can change a remote."
+                },
+            ),
+            ApprovalCause::DeniedClass(class) => {
+                let Some(effect) = class_effect(class) else {
+                    return fallback();
+                };
+                named(
+                    "Fusor asks first because this ",
+                    &format!(" command {effect}."),
+                );
+            }
+            ApprovalCause::Rule(rule) => named(&format!("Your rule {rule} asks about "), "."),
+            ApprovalCause::Uncovered => named("No rule of yours covers ", ", so Fusor asks you."),
+            ApprovalCause::Edit => why.push_str("It edits a file in your folder."),
+            ApprovalCause::Protected => why.push_str("It changes a protected path."),
+            ApprovalCause::Outside => why.push_str("It changes a file outside your folder."),
+            ApprovalCause::Project => {}
+            ApprovalCause::Fallback => return fallback(),
         }
+        (why, range)
     }
 }
 
@@ -166,10 +269,21 @@ fn file_cause(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> ApprovalCau
         return ApprovalCause::Outside;
     }
     // Match the whole message: text in a file name can look like a policy reason.
-    if reason == format!("{tool} changes {}", path.display())
-        && let (Some(actual), Some(root)) =
-            (resolve_links(&path), resolve_links(&policy.project_root))
-    {
+    if reason == format!("{tool} changes {}", path.display()) {
+        // Deleting a link removes its directory entry, not its target.
+        let changed = if call.tool == "apply_patch" && call.input["type"] == "delete_file" {
+            let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
+                return ApprovalCause::Fallback;
+            };
+            parent
+        } else {
+            &path
+        };
+        let (Some(actual), Some(root)) =
+            (resolve_links(changed), resolve_links(&policy.project_root))
+        else {
+            return ApprovalCause::Fallback;
+        };
         return if actual.starts_with(root) {
             ApprovalCause::Edit
         } else {
@@ -210,7 +324,7 @@ fn command_cause(policy: &Policy, c: &SimpleCommand, reason: &str) -> Option<App
     let denied = denied_class(c);
     if let Some(class) = denied
         && why == format!("is in the Denied class ({class})")
-        && class_sentence(class, "").is_some()
+        && class_effect(class).is_some()
     {
         return Some(ApprovalCause::DeniedClass(class));
     }
@@ -236,12 +350,9 @@ fn command_cause(policy: &Policy, c: &SimpleCommand, reason: &str) -> Option<App
     .then_some(ApprovalCause::Uncovered)
 }
 
-fn class_sentence(class: &str, name: &str) -> Option<String> {
-    let effect = match class {
-        "git push" if name == "git push" => {
-            return Some("git push always asks first. It sends your commits to a remote.".into());
-        }
-        "git push" => "can send commits to a remote",
+fn class_effect(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "git push" => "can change a remote",
         "force operation" => "can discard work or history",
         "deploy tool" => "can publish code or change a deployment",
         "a Denied-class tool among more words than are judged" => {
@@ -269,10 +380,7 @@ fn class_sentence(class: &str, name: &str) -> Option<String> {
             "can type commands into another terminal"
         }
         _ => return None,
-    };
-    Some(format!(
-        "Fusor asks first because this {name} command {effect}."
-    ))
+    })
 }
 
 /// A fresh overlay on the already effective policy simulates the actual grant.
@@ -285,38 +393,38 @@ fn coverage(
 ) -> ApprovalCoverage {
     use ApprovalCoverage as Coverage;
     let trial = PolicyOverlay::new();
-    if trial.add_exact(line, GrantScope::Session).is_err() {
+    let Ok(grants) = trial.add_exact(line, GrantScope::Session) else {
+        return Coverage::None;
+    };
+    // Even an exact allow can be ineligible to match (git reflog, for
+    // instance). Only a new, matching permission could help on a repeat.
+    if !parts.iter().any(|part| {
+        let allowed = |r: &fusor_policy::Rule| r.matches_command(part, RuleKind::Allow);
+        grants.iter().any(allowed)
+            && !is_read_only(part)
+            && denied_class(part).is_none()
+            && !policy
+                .ask
+                .iter()
+                .any(|r| r.matches_command(part, RuleKind::Ask))
+            && !policy.allow.iter().any(allowed)
+    }) {
         return Coverage::None;
     }
+
+    // The full choice explicitly promises each command separately.
+    // Check those calls even if the whole line would be allowed.
     let after = trial.apply(policy, None);
-    if evaluate(&after, call) == Decision::Allow {
-        return Coverage::All;
-    }
-    // Bound the extra evaluations for long lists. Offer no partial promise
-    // when it cannot be checked for every part.
-    if !(2..=32).contains(&parts.len()) {
-        return Coverage::None;
-    }
     let source = super::command_parts(line);
     let mut covered = Vec::new();
     let mut still_ask = Vec::new();
     let names = parts.iter().map(short_name).collect::<Vec<_>>();
     for (index, part) in parts.iter().enumerate() {
-        let text = if let Some(p) = source.iter().find(|p| p.index == Some(index)) {
-            p.text.trim().to_owned()
-        } else {
-            // add_exact succeeded, so each word is literal. For lists other
-            // than && require that the words alone parse to the same command.
-            let text = part.argv.join(" ");
-            if !part.assignments.is_empty()
-                || !part.redirects.is_empty()
-                || !split_commands(&text)
-                    .is_ok_and(|parsed| parsed.len() == 1 && parsed[0].argv == part.argv)
-            {
-                return Coverage::None;
-            }
-            text
+        let Some(slice) = source.iter().find(|p| p.index == Some(index)) else {
+            // Do not reconstruct a command from argv.
+            return Coverage::Unnamed;
         };
+        let text = slice.text.trim().to_owned();
         let input = json!({"command":text});
         let single = ToolCall {
             input: &input,
@@ -329,13 +437,29 @@ fn coverage(
         };
         match (evaluate(policy, &single), evaluate(&after, &single)) {
             (Decision::Ask { .. }, Decision::Allow) => covered.push(name.clone()),
-            (_, Decision::Ask { .. }) => still_ask.push(name.clone()),
+            (_, Decision::Ask { reason, .. }) => {
+                // A task's limits may be absent for the lead and other tasks.
+                // Only these two reasons also survive widening to the session.
+                if !matches!(
+                    command_cause(&after, part, &reason),
+                    Some(ApprovalCause::DeniedClass(_) | ApprovalCause::Rule(_))
+                ) {
+                    return Coverage::Unnamed;
+                }
+                still_ask.push(name.clone());
+            }
             (Decision::Allow, Decision::Allow) => {}
-            _ => return Coverage::None,
+            _ => return Coverage::Unnamed,
         }
     }
-    if covered.is_empty() || still_ask.is_empty() {
+    if covered.is_empty() {
         Coverage::None
+    } else if still_ask.is_empty() {
+        if evaluate(&after, call) == Decision::Allow {
+            Coverage::All
+        } else {
+            Coverage::Unnamed
+        }
     } else {
         Coverage::Partial { covered, still_ask }
     }

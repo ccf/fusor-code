@@ -150,7 +150,8 @@ impl Session {
         if skills.text_only() {
             return Err(format!("{name} did not run, a query runs no commands"));
         }
-        let mut policy = self.with_skill_rules(self.overlay.apply(&self.policy, self.task));
+        let lasting = self.overlay.apply(&self.policy, self.task);
+        let mut policy = self.with_skill_rules(lasting.clone());
         let catalog = skills.shared.catalog();
         if let Some(setting) = catalog.shell_off(&*skills.shared.fs()) {
             return Err(format!("{name} did not run, {setting} turns this off"));
@@ -247,10 +248,9 @@ impl Session {
         // Only the final check, just before asking, needs the presentation.
         // The earlier check in expansion merely rules out commands that cannot run.
         if let Some(details) = details {
-            let clean = |s: &str| self.scanner.redact(s).text;
             *details = if let Some(why) = policy_reason {
-                let mut facts = ApprovalDetails::for_call(&policy, &call, why);
-                facts.policy_reason = Some(tag_escaped(&clean(why)));
+                let mut facts = ApprovalDetails::for_session(&policy, &lasting, &call, why);
+                facts.policy_reason = Some(why.to_owned());
                 facts
             } else {
                 ApprovalDetails {
@@ -261,14 +261,28 @@ impl Session {
                     ..Default::default()
                 }
             };
+            let other_values_allowed = || {
+                command.alternate.as_ref().is_some_and(|other| {
+                    other != &command.run
+                        && evaluate(
+                            &lasting,
+                            &ToolCall {
+                                input: &json!({"command":other}),
+                                ..call
+                            },
+                        ) == Decision::Allow
+                })
+            };
             details.skill = Some(SkillCommand {
-                name: clean(&skill.name),
+                name: skill.name.clone(),
                 kind,
-                file: clean(&source.to_string()),
-                written: clean(&command.written),
+                file: source.to_string(),
+                written: command.written.clone(),
                 placeholders: command.placeholders.clone(),
                 project: approve.is_some(),
-                lasts: approve.is_some() && policy_reason.is_none(),
+                lasts: approve.is_some()
+                    && policy_reason.is_none()
+                    && (command.placeholders.is_empty() || other_values_allowed()),
             });
         }
         let class = match decision {

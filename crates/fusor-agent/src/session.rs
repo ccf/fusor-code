@@ -2815,7 +2815,7 @@ impl Session {
                         ..Default::default()
                     }
                 } else {
-                    ApprovalDetails::for_call(&allowed, &call, reason)
+                    ApprovalDetails::for_session(&allowed, &policy, &call, reason)
                 };
                 let Some(answered) = self
                     .ask_person(call, reason.clone(), *class, details, cancel)
@@ -2873,7 +2873,8 @@ impl Session {
             reason,
             asker: self.asker(),
             class,
-        };
+        }
+        .with_redacted_details(&self.scanner);
         let approver = self.approver.clone();
         let answered = tokio::select! {
             biased;

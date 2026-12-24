@@ -88,7 +88,7 @@ fn whatever(skill: &SkillCommand) -> String {
 fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> {
     let details = &req.details;
     let mut why = Line::default();
-    let mut policy = details.explanation(&req.reason);
+    let (mut policy, name) = details.explanation_with_name(&req.reason);
     if details.acceptance {
         why.push_span("Fusor may run this check more than once in fresh copies. ");
     }
@@ -96,13 +96,10 @@ fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> 
         && skill.project
     {
         why.push_span(format!("This command comes from this project, and it is new or changed. Its output becomes part of the {}.", skill.kind));
-        if skill.lasts {
+        if details.cause == ApprovalCause::Project {
             return why;
         }
-        why.push_span(format!(
-            " Yes approves the project command until that file changes{}. ",
-            whatever(skill)
-        ));
+        why.push_span(" Yes approves the project command until that file changes. ");
     }
     if let Some(file) = preview {
         if details.cause == ApprovalCause::Edit {
@@ -121,31 +118,13 @@ fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> 
             " The preview is unavailable."
         });
     }
-    let name = &details.name;
-    // Locate the name by its place in the sentence. A plain search may
-    // underline a word in the rule or a letter in "asks" instead.
-    let at = match &details.cause {
-        ApprovalCause::Rule(_) => policy
-            .strip_suffix('.')
-            .and_then(|s| s.strip_suffix(name))
-            .map(str::len),
-        ApprovalCause::Uncovered => policy.find("covers ").map(|i| i + "covers ".len()),
-        ApprovalCause::DeniedClass(_) if policy.starts_with(name) => Some(0),
-        ApprovalCause::DeniedClass(_) => policy
-            .find("because this ")
-            .map(|i| i + "because this ".len()),
-        _ => None,
-    };
-    if !name.is_empty()
-        && let Some((before, rest)) = at.map(|i| policy.split_at(i))
-        && let Some(after) = rest.strip_prefix(name)
-    {
-        why.push_span(before.to_owned());
+    if let Some(range) = name {
+        why.push_span(policy[..range.start].to_owned());
         why.push_span(Span::styled(
-            name.clone(),
+            policy[range.clone()].to_owned(),
             Modifier::BOLD | Modifier::UNDERLINED,
         ));
-        why.push_span(after.to_owned());
+        why.push_span(policy[range.end..].to_owned());
     } else {
         why.push_span(policy);
     }
@@ -162,6 +141,22 @@ fn choice(key: &'static str, text: impl Into<String>, packed: impl Into<String>)
 
 fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
     let lead = req.asker == Asker::Lead;
+    if req.details.coverage == ApprovalCoverage::Unnamed {
+        let (text, packed, title) = if lead {
+            (
+                "Yes, and allow each command on this line from now on this session. Some may still ask.",
+                "yes, allow each all session. Some may still ask.",
+                None,
+            )
+        } else {
+            (
+                "Yes, and allow each command on this line from now on. You choose where. Some may still ask.",
+                "yes, choose where for each. Some may still ask.",
+                Some("Allow each command on this line. Some may still ask.".into()),
+            )
+        };
+        return (choice("a", text, packed), title);
+    }
     let (which, still) = match &req.details.coverage {
         ApprovalCoverage::Partial { covered, still_ask } => {
             let which = if covered.len() == 1 {
@@ -234,6 +229,17 @@ impl App {
             command: p.command.clone(),
             ..Card::default()
         };
+        // Sizing the viewport can itself wait for a cursor reply. Estimate
+        // the title here and read the file only once that wait is over.
+        let pending = diff::Preview {
+            verb: "change",
+            available: true,
+            rows: Vec::new(),
+        };
+        let preview = p
+            .preview
+            .as_ref()
+            .or_else(|| diff::has_diff(&req.tool).then_some(&pending));
         let who = match &req.asker {
             Asker::Lead => "The lead".to_owned(),
             Asker::Sidekick { task, model } => {
@@ -252,7 +258,7 @@ impl App {
             }
             Asker::Runtime { .. } => "Fusor".into(),
         };
-        card.title = if let Some(file) = &p.preview {
+        card.title = if let Some(file) = preview {
             format!("{who} wants to {} {}", file.verb, subject(req))
         } else if let Some(skill) = &details.skill {
             format!("The {} {} wants to run a command", skill.name, skill.kind)
@@ -261,7 +267,7 @@ impl App {
         } else {
             format!("Allow {}? · {}", req.tool, asker_label(&req.asker))
         };
-        card.facts.push(("Why", why(req, p.preview.as_ref())));
+        card.facts.push(("Why", why(req, preview)));
         if let Some(skill) = &details.skill {
             card.facts
                 .push(("From", Line::from(Span::raw(skill.file.clone()))));
@@ -327,7 +333,13 @@ impl App {
                 whatever(skill)
             );
             choice("y", text.clone(), text)
-        } else if let Some(file) = &p.preview {
+        } else if details.cause == ApprovalCause::Project {
+            choice(
+                "y",
+                "Yes, and approve this project's command until that file changes. Other values may still ask.",
+                "yes, approve until the file changes. Other values may still ask.",
+            )
+        } else if let Some(file) = preview {
             let action = match file.verb {
                 "create" => "Yes, create this file",
                 "delete" => "Yes, delete this file",
@@ -356,13 +368,14 @@ impl App {
     /// An edit's preview appears once. A later resize may independently
     /// require the complete question to be written above the short form.
     pub(crate) fn announce_prompt(&mut self, width: u16, overflow: bool) {
+        self.prepare_preview();
         if let Some(p) = self.approvals.items.front_mut()
             && let Some(file) = &mut p.preview
         {
             self.transcript.block(std::mem::take(&mut file.rows));
         }
         if overflow
-            && self.approvals.announce()
+            && self.approvals.announce(self.notice.as_deref())
             && let Some(card) = self.card()
         {
             self.transcript.prompt_card(card.full(self, width));

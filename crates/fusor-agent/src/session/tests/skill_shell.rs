@@ -868,3 +868,218 @@ async fn a_project_approval_and_a_policy_grant_have_different_reach() {
         assert!(!last.details.skill.as_ref().unwrap().project);
     }
 }
+
+#[tokio::test]
+async fn an_exact_rule_cannot_promote_one_value_to_all_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "notes", "!`touch $0`");
+    let rules = &["Bash(touch one)"][..];
+    let (_, first) = typed(root, "/notes one", rules).await;
+    let (_, next) = typed(root, "/notes two", rules).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(next.len(), 1);
+    assert!(!next[0].details.skill.as_ref().unwrap().project);
+    assert!(!first[0].details.skill.as_ref().unwrap().lasts);
+}
+
+#[tokio::test]
+async fn redacting_a_rule_in_the_reason_also_redacts_why() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    mine(root, "notes", "!`touch $0`");
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.scanner.as_ref().unwrap().learn("DEMO_TOKEN", "touch one");
+        d.policy.ask.push(rule(root, "Bash(touch one)"));
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        chat.run("/notes one").await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+    let req = &asked[0];
+    assert!(!req.reason.contains("touch one"));
+    assert!(!req.details.explanation(&req.reason).contains("touch one"));
+}
+
+#[tokio::test]
+async fn redacting_written_text_also_redacts_the_placeholder_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(
+        root,
+        "notes",
+        "---\narguments: samplevalue123\n---\n!`touch $samplevalue123`",
+    );
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.scanner
+            .as_ref()
+            .unwrap()
+            .learn("DEMO_TOKEN", "samplevalue123");
+        allow(d, &["Bash(touch *)"]);
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        chat.run("/notes one").await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+    let req = &asked[0];
+    assert!(!req.reason.contains("samplevalue123"));
+    let skill = req.details.skill.as_ref().unwrap();
+    assert!(!skill.written.contains("samplevalue123"));
+    assert_eq!(skill.placeholders.len(), 1);
+    assert!(!skill.placeholders[0].contains("samplevalue123"));
+}
+
+#[tokio::test]
+async fn active_skill_rules_do_not_mask_the_scope_of_a_session_grant() {
+    use crate::ApprovalCoverage as Coverage;
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    skill(
+        root,
+        "notes",
+        "---\nallowed-tools: Bash(touch *)\n---\nCheck everything.",
+    );
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.policy.ask.push(rule(root, "Bash(make verify)"));
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        let cancel = CancellationToken::new();
+        assert!(chat.session.accept_prompt("/notes", &cancel).await);
+        let command = json!({"command":"touch marker && mkdir output && make verify"});
+        chat.session
+            .call_tool("first", "Bash", &command, &cancel)
+            .await
+            .unwrap();
+        assert!(chat.session.accept_prompt("next", &cancel).await);
+        for (id, cmd) in [
+            ("a", "touch marker"),
+            ("b", "mkdir output"),
+            ("c", "make verify"),
+        ] {
+            chat.session
+                .call_tool(id, "Bash", &json!({"command": cmd}), &cancel)
+                .await
+                .unwrap();
+        }
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let answer = Answer::YesRule {
+        scope: fusor_policy::GrantScope::Session,
+    };
+    let ((), asked) = tokio::join!(run, answering(&mut asks, answer));
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[0].details.coverage,
+        Coverage::Partial {
+            covered: vec!["touch".into(), "mkdir".into()],
+            still_ask: vec!["make".into()],
+        }
+    );
+    assert_eq!(asked[1].input["command"], "make verify");
+}
+
+#[tokio::test]
+async fn the_session_scrubs_every_detail_before_handing_over_the_question() {
+    use crate::{ApprovalCause, ApprovalCoverage, SkillCommand};
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let mut asks = None;
+    let chat = Chat::with(root, 1, Script::default(), |d| {
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let details = ApprovalDetails {
+        cause: ApprovalCause::Rule(PRIVATE.into()),
+        name: PRIVATE.into(),
+        coverage: ApprovalCoverage::Partial {
+            covered: vec![PRIVATE.into()],
+            still_ask: vec![PRIVATE.into()],
+        },
+        skill: Some(SkillCommand {
+            name: PRIVATE.into(),
+            kind: "command",
+            file: PRIVATE.into(),
+            written: PRIVATE.into(),
+            placeholders: vec![PRIVATE.into()],
+            project: true,
+            lasts: false,
+        }),
+        policy_reason: Some(PRIVATE.into()),
+        home: PRIVATE.into(),
+        ..Default::default()
+    };
+    let input = json!({"command":"make"});
+    let call = ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: root,
+    };
+    let cancel = CancellationToken::new();
+    let run = chat
+        .session
+        .ask_person(call, "original".into(), AskClass::Person, details, &cancel);
+    let answer = async {
+        let (req, tx) = asks.recv().await.unwrap();
+        tx.send(Answered {
+            answer: Answer::No { comment: None },
+            source: AnswerSource::User,
+        })
+        .unwrap();
+        req
+    };
+    let (_, req) = tokio::join!(run, answer);
+    assert_eq!(req.reason, "original");
+    let redacted = chat.session.scanner.redact(PRIVATE).text;
+    let facts = req.details;
+    assert!(!format!("{facts:?}").contains(PRIVATE));
+    assert_eq!(facts.cause, ApprovalCause::Rule(redacted.clone()));
+    assert_eq!(facts.name, redacted);
+    assert_eq!(facts.policy_reason.as_ref(), Some(&redacted));
+    assert_eq!(
+        facts.coverage,
+        ApprovalCoverage::Partial {
+            covered: vec![redacted.clone()],
+            still_ask: vec![redacted.clone()]
+        }
+    );
+    let skill = facts.skill.unwrap();
+    assert_eq!(skill.name, redacted);
+    assert_eq!(skill.file, redacted);
+    assert_eq!(skill.written, redacted);
+    assert_eq!(skill.placeholders, [redacted]);
+}
+
+#[tokio::test]
+async fn a_missing_position_does_not_count_as_another_value_in_the_probe() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "notes", "!`echo $0 $1`");
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        free(d);
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        chat.run("/notes one").await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+    let req = &asked[0];
+    assert_eq!(req.details.cause, crate::ApprovalCause::Project);
+    assert_eq!(req.input["command"], "echo 'one' $1");
+    let skill = req.details.skill.as_ref().unwrap();
+    assert_eq!(skill.placeholders, ["$0", "$1"]);
+    assert!(!skill.lasts);
+}

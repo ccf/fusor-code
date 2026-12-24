@@ -129,7 +129,7 @@ pub fn for_call(
     }
 }
 
-/// A snapshot taken once as the question comes to the front. Counts
+/// A snapshot taken once as the question is first drawn. Counts
 /// cover the whole diff, even when the preview itself reaches its cap.
 pub struct Preview {
     pub verb: &'static str,
@@ -154,7 +154,10 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
         return Preview {
             verb,
             available: false,
-            rows: vec![Row::new(Kind::Output, crate::shown_safely(&row.text))],
+            rows: vec![Row::styled(
+                Kind::Prompt,
+                Line::styled(crate::shown_safely(&row.text), c.muted()),
+            )],
         };
     }
     let Some((path, mut lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
@@ -167,23 +170,27 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
     for line in &mut lines {
         line.text = crate::ask::shown_code(&line.text);
     }
-    let count = |change| lines.iter().filter(|l| l.change == change).count();
-    let header = Line::from(vec![
+    let mut header = Line::from(vec![
         Span::raw("  "),
         Span::styled(crate::shown_safely(&path), ratatui::style::Modifier::BOLD),
-        Span::raw("  "),
-        Span::styled(
+    ]);
+    // An unreadable or oversized deletion has no original text. The empty
+    // diff then tells us nothing about how many lines will be removed.
+    if !lines.is_empty() {
+        let count = |change| lines.iter().filter(|l| l.change == change).count();
+        header.push_span("  ");
+        header.push_span(Span::styled(
             format!("+{}", count(Change::Added)),
             colours(Change::Added, c.background).0,
-        ),
-        Span::raw(" "),
-        Span::styled(
+        ));
+        header.push_span(" ");
+        header.push_span(Span::styled(
             format!("-{}", count(Change::Removed)),
             colours(Change::Removed, c.background).0,
-        ),
-    ]);
+        ));
+    }
     let (mut shown, rest) = rows(&path, &lines, c);
-    shown.insert(0, Row::styled(Kind::Output, header));
+    shown.insert(0, Row::styled(Kind::Prompt, header));
     if !rest.is_empty() {
         shown.push(Row::new(
             Kind::Output,
@@ -788,6 +795,28 @@ mod tests {
             asker: fusor_agent::Asker::Lead,
             class: fusor_protocol::AskClass::Person,
         }
+    }
+
+    #[test]
+    fn an_unavailable_deletion_preview_never_reports_zero_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("large.txt"))
+            .unwrap()
+            .set_len(fusor_tools::MAX_FILE_BYTES + 1)
+            .unwrap();
+        let req = request(
+            "apply_patch",
+            json!({"type":"delete_file","path":"large.txt"}),
+            dir.path(),
+        );
+        let preview = for_request(&req, &Palette::default());
+        assert_eq!(preview.verb, "delete");
+        assert!(!preview.available);
+        assert_eq!(texts(&preview.rows), ["  large.txt"]);
+        std::fs::write(dir.path().join("large.txt"), "first\nsecond\n").unwrap();
+        let preview = for_request(&req, &Palette::default());
+        assert!(preview.available);
+        assert_eq!(texts(&preview.rows)[0], "  large.txt  +0 -2");
     }
 
     #[test]

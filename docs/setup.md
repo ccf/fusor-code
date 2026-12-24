@@ -235,9 +235,11 @@ A command that the file's own
 question. Any other command from the project's files also needs your approval the
 first time and whenever its file changes. The card shows the command, its folder
 and the file it comes from. When the command includes placeholders, you also see
-it as written. For example, approving `git log --oneline -5 $0` covers other
-values of `$0` until that file changes. If a script the command runs changes,
-that alone does not renew the question.
+it as written. For example, project approval for `git log --oneline -5 $0`
+covers other values of `$0` until that file changes. Fusor still checks
+each expanded command against your permission rules, so a different value
+can lead to another question. Changing a script the command runs leaves
+the project approval in place.
 
 If your permission rules also require a question, the card gives both reasons.
 Pressing `y` approves the project's command and lets it run this time. Your

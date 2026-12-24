@@ -579,7 +579,7 @@ impl Drop for Leave {
 
 // Events::drop bounds its wait for the reader. Wait as long here, and never race a
 // previous reader that is still in a read.
-fn lock_reader(reading: &Mutex<()>, wait: Duration) -> io::Result<MutexGuard<'_, ()>> {
+pub(super) fn lock_reader<T>(reading: &Mutex<T>, wait: Duration) -> io::Result<MutexGuard<'_, T>> {
     let start = Instant::now();
     loop {
         match reading.try_lock() {
@@ -595,7 +595,7 @@ fn lock_reader(reading: &Mutex<()>, wait: Duration) -> io::Result<MutexGuard<'_,
 // The cursor query that places an inline viewport can itself consume waiting bytes.
 // Drain before the query, with no buffered read-ahead into a later cooked prompt.
 fn drain(input: &Input) -> io::Result<()> {
-    let _guard = lock_reader(&input.reading, crate::READER_WAIT)?;
+    let _guard = lock_reader(&input.cursor.reading, crate::READER_WAIT)?;
     let stdin = io::stdin();
     let mut fd = std::fs::File::from(stdin.as_fd().try_clone_to_owned()?);
     while fusor_tools::poll_input(&stdin, Duration::ZERO)? {

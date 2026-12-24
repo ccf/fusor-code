@@ -22,10 +22,12 @@ struct Pending {
     folder: String,
     command: Vec<ratatui::text::Line<'static>>,
     preview: Option<crate::diff::Preview>,
-    /// Whether the prompt was written above the live region in full, because it did not fit.
-    announced: bool,
-    /// Whether a frame with the prompt reached the terminal.
-    drawn: bool,
+    /// The notice included in the last complete copy above the live
+    /// region. Empty for no notice, absent until the first copy.
+    announced: Option<String>,
+    /// Earliest read time for an answer, once these choices reached
+    /// the terminal and any typing pause elapsed.
+    accept_from: Option<Instant>,
 }
 
 impl Pending {
@@ -36,17 +38,18 @@ impl Pending {
     }
 }
 
-/// What [`ApprovalQueue::prune`] withdrew.
+/// What changed on the queue. A question with a different set of
+/// callers keeps its text and any refusal the person is typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Withdrawn {
-    /// Whether any asker was dropped.
-    pub any: bool,
-    /// Whether the prompt on screen was withdrawn, so another (or none) is on screen now.
-    pub on_screen: bool,
+pub enum QueueChange {
+    Front,
+    Callers,
+    Behind,
+    None,
 }
 
 /// The pending approval requests, oldest first. A request equal to a pending one (same tool,
-/// input, working directory and reason) joins it, and one answer goes to every asker that waits on
+/// input, working directory, reason and details) joins it. One answer goes to every asker waiting on
 /// it. A request nobody waits on any more is withdrawn.
 #[derive(Default)]
 pub struct ApprovalQueue {
@@ -56,57 +59,63 @@ pub struct ApprovalQueue {
 }
 
 impl ApprovalQueue {
-    /// Queues `req`, whose answer goes back through `waiter`. Returns whether it is a new
-    /// prompt on screen, which happens only when the queue was empty.
-    pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> bool {
-        if let Some(p) = self.items.iter_mut().find(|p| same(p.request(), &req)) {
+    /// Queues `req`, whose answer goes back through `waiter`.
+    pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> QueueChange {
+        if let Some((i, p)) = self
+            .items
+            .iter_mut()
+            .enumerate()
+            .find(|(_, p)| same(p.request(), &req))
+        {
             p.waiters.push(Waiter { req, tx: waiter });
-            // The answer now covers another caller. The old card and
-            // any copy of it in scrollback no longer say enough.
-            p.announced = false;
-            p.drawn = false;
-            return false;
+            p.announced = None;
+            return if i == 0 {
+                QueueChange::Callers
+            } else {
+                QueueChange::Behind
+            };
         }
         self.items.push_back(Pending {
             folder: display::folder(&req),
             command: display::command(&req),
             preview: None,
             waiters: vec![Waiter { req, tx: waiter }],
-            announced: false,
-            drawn: false,
+            announced: None,
+            accept_from: None,
         });
-        self.items.len() == 1
+        if self.items.len() == 1 {
+            QueueChange::Front
+        } else {
+            QueueChange::Behind
+        }
     }
 
     /// Drops every asker that stopped waiting, and every prompt left with none.
-    pub fn prune(&mut self) -> Withdrawn {
-        let before = self.waiting();
-        let on_screen = self
-            .items
-            .front()
-            .is_some_and(|p| p.waiters[0].tx.is_closed());
-        self.items.retain_mut(|p| {
-            let changed = p.waiters[0].tx.is_closed();
+    pub fn prune(&mut self) -> QueueChange {
+        let mut change = QueueChange::None;
+        for (index, p) in self.items.iter_mut().enumerate() {
             let count = p.waiters.len();
             p.waiters.retain(|w| !w.tx.is_closed());
-            let Some(first) = p.waiters.first() else {
-                return false;
-            };
-            if changed {
-                p.drawn = false;
-                p.command = display::command(&first.req);
+            if p.waiters.len() == count {
+                continue;
+            }
+            if change == QueueChange::None {
+                change = if index != 0 {
+                    QueueChange::Behind
+                } else if p.waiters.is_empty() {
+                    QueueChange::Front
+                } else {
+                    QueueChange::Callers
+                };
+            }
+            p.announced = None;
+            if let Some(first) = p.waiters.first() {
                 p.folder = display::folder(&first.req);
             }
-            if p.waiters.len() != count {
-                p.announced = false;
-            }
-            true
-        });
-        self.settle();
-        Withdrawn {
-            any: before != self.waiting(),
-            on_screen,
         }
+        self.items.retain(|p| !p.waiters.is_empty());
+        self.settle();
+        change
     }
 
     /// The prompt on screen: the oldest.
@@ -152,45 +161,55 @@ impl ApprovalQueue {
         first
     }
 
-    /// A single key answers every joined request. Never offer a lasting
-    /// answer on the strength of only one of their policies.
+    /// Only callers with identical details can share an answer.
     pub fn offers_grant(&self) -> bool {
-        self.items.front().is_some_and(|p| {
-            p.waiters.iter().all(|w| {
-                lasting_choice(&w.req).is_some()
-                    && w.req.details.coverage == p.request().details.coverage
-            })
-        })
+        self.current().and_then(lasting_choice).is_some()
     }
 
-    /// Marks the prompt on screen as written in full above the live region. Returns whether
-    /// it had not been yet.
-    pub fn announce(&mut self) -> bool {
-        match self.items.front_mut() {
-            Some(p) if !p.announced => {
-                p.announced = true;
-                true
-            }
-            _ => false,
+    /// Include each new notice in full even if an earlier copy of the
+    /// question has already gone into scrollback.
+    pub fn announce(&mut self, notice: Option<&str>) -> bool {
+        let Some(p) = self.items.front_mut() else {
+            return false;
+        };
+        if let Some(previous) = &p.announced
+            && notice.is_none_or(|text| text == previous)
+        {
+            return false;
         }
+        p.announced = Some(notice.unwrap_or_default().to_owned());
+        true
     }
 
     /// The frame just drawn showed the prompt on screen.
     pub fn drawn(&mut self) {
         if let Some(p) = self.items.front_mut() {
-            p.drawn = true;
+            p.accept_from.get_or_insert_with(Instant::now);
         }
     }
 
     pub fn hidden(&mut self) {
         if let Some(p) = self.items.front_mut() {
-            p.drawn = false;
+            p.accept_from = None;
         }
     }
 
     /// Whether the oldest prompt is still to be drawn: nobody has read what it asks.
     pub fn unread(&self) -> bool {
-        self.items.front().is_some_and(|p| !p.drawn)
+        self.items.front().is_some_and(|p| p.accept_from.is_none())
+    }
+
+    /// A key already read during the pause may still be in the channel.
+    pub fn delay_until(&mut self, at: Instant) {
+        if let Some(from) = self.items.front_mut().and_then(|p| p.accept_from.as_mut()) {
+            *from = (*from).max(at);
+        }
+    }
+
+    pub fn too_early(&self, read: Instant) -> bool {
+        self.items
+            .front()
+            .is_some_and(|p| p.accept_from.is_none_or(|from| read < from))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -198,6 +217,7 @@ impl ApprovalQueue {
     }
 
     /// The askers waiting, joined ones included.
+    #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.items.iter().map(|p| p.waiters.len()).sum()
     }
@@ -236,7 +256,11 @@ pub fn quiet_long_enough(last_key: Option<Instant>, now: Instant) -> bool {
 fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
     // A live scout can be asking about exactly the same path or command as
     // the lead. Keep the scout's reason and identity visible in its own ask.
-    a.tool == b.tool && a.input == b.input && a.cwd == b.cwd && a.reason == b.reason
+    a.tool == b.tool
+        && a.input == b.input
+        && a.cwd == b.cwd
+        && a.reason == b.reason
+        && a.details == b.details
 }
 
 /// The scope "Yes, don't ask again" grants for `req`, or `None` where it is not offered: it is
@@ -245,12 +269,7 @@ fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
 pub fn lasting_choice(req: &ApprovalRequest) -> Option<GrantScope> {
     use fusor_agent::ApprovalCoverage;
     let details = &req.details;
-    let project = details.skill.as_ref().is_some_and(|s| s.project);
-    let useful = match details.coverage {
-        ApprovalCoverage::None => false,
-        ApprovalCoverage::All => true,
-        ApprovalCoverage::Partial { .. } => !project,
-    };
+    let useful = details.coverage != ApprovalCoverage::None;
     (req.tool == "Bash" && useful && !details.acceptance).then(|| scope_for(&req.asker, false))
 }
 

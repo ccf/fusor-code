@@ -1,13 +1,14 @@
 //! The rows an approval needs, from the full question down to its scrollback pointer.
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::app::{App, PromptInput};
 use crate::editor::Editor;
-use crate::markdown::wrap_line;
 use crate::palette::Palette;
 use crate::shown_safely;
+use crate::words::{line_width, width as cells, wrap_line};
 
 type Rows = Vec<Line<'static>>;
 
@@ -56,23 +57,29 @@ impl Page {
         let mut rows = Vec::new();
         let mut label = label;
         let mut column = column;
-        if column + 2 > self.width {
-            if let Some(prefix) = label.take() {
-                rows.extend(self.rows(None, 2, Line::from(prefix)));
-            }
-            column = 2;
-        }
         for span in &mut value.spans {
             span.content = shown_safely(&span.content).into();
         }
-        for line in wrap_line(&value, self.width - column, 0) {
+        let widest = value
+            .styled_graphemes(Style::new())
+            .map(|g| g.symbol.cell_width())
+            .max()
+            .unwrap_or_default()
+            .max(2);
+        if self.width.saturating_sub(column) < widest {
+            if let Some(prefix) = label.take() {
+                rows.extend(self.rows(None, 2, Line::from(prefix)));
+            }
+            column = self.width.saturating_sub(widest).clamp(1, 2);
+        }
+        for line in wrap_line(&value, self.width - column) {
             let mut row = self.bar();
             if let Some(prefix) = label.take() {
                 row.push_span(" ");
                 row.push_span(prefix);
             }
             if !line.spans.is_empty() {
-                row.push_span(" ".repeat(usize::from(column).saturating_sub(row.width())));
+                row.push_span(" ".repeat(usize::from(column).saturating_sub(line_width(&row))));
                 row.spans.extend(line.spans);
             }
             rows.push(row);
@@ -86,7 +93,7 @@ impl Page {
             .map(|(at, count)| Span::styled(format!("{at} of {count}"), self.c.dim));
         // A long title wraps before the count, even in the compact card.
         let width = mark.as_ref().map_or(self.width, |s| {
-            self.width.saturating_sub(s.width() as u16 + 1)
+            self.width.saturating_sub(cells(&s.content) as u16 + 1)
         });
         let header = Page {
             width: if width >= 4 { width } else { self.width },
@@ -96,7 +103,10 @@ impl Page {
         let mut title = header.rows(None, 2, Line::from(value));
         if let Some(mark) = mark {
             if width >= 4 {
-                crate::models::right(&mut title[0], mark, usize::from(self.width));
+                let gap = usize::from(self.width)
+                    .saturating_sub(line_width(&title[0]) + cells(&mark.content));
+                title[0].push_span(" ".repeat(gap));
+                title[0].push_span(mark);
             } else {
                 title.extend(self.rows(None, 2, Line::from(mark)));
             }
@@ -125,15 +135,15 @@ impl Page {
         for choice in answers {
             let key = self.key(choice.key);
             let text = Span::raw(format!(" {}", shown_safely(&choice.packed)));
-            let len = key.width() + text.width();
+            let len = cells(&key.content) + cells(&text.content);
             if 2 + len > width {
                 return None;
             }
-            if row.width() > 1 && row.width() + 3 + len > width {
+            if row.spans.len() > 1 && line_width(&row) + 3 + len > width {
                 lines.push(row);
                 row = self.bar();
             }
-            if row.width() > 1 {
+            if row.spans.len() > 1 {
                 row.push_span(Span::styled(" · ", self.c.dim));
             } else {
                 row.push_span(" ");
@@ -141,7 +151,7 @@ impl Page {
             row.push_span(key);
             row.push_span(text);
         }
-        if row.width() > 1 {
+        if row.spans.len() > 1 {
             lines.push(row);
         }
         Some(lines)
@@ -155,8 +165,8 @@ impl Page {
             let mut row = self.bar();
             for choice in choices {
                 let key = self.key(choice.key);
-                let sep = if row.width() == 1 { " " } else { gap };
-                if gap == " " && row.width() + 1 + key.width() > width {
+                let sep = if row.spans.len() == 1 { " " } else { gap };
+                if gap == " " && line_width(&row) + 1 + cells(&key.content) > width {
                     break;
                 }
                 row.push_span(Span::styled(sep, self.c.dim));
@@ -165,7 +175,7 @@ impl Page {
                     row.push_span(format!(" {}", shown_safely(&choice.packed)));
                 }
             }
-            if row.width() <= width {
+            if line_width(&row) <= width {
                 return row;
             }
         }
@@ -173,15 +183,49 @@ impl Page {
     }
 
     fn comment(&self, editor: &Editor) -> (Line<'static>, u16) {
-        let label = ["No, because: ", "No: ", ""]
+        let text = Span::raw(shown_safely(editor.text()));
+        let glyphs: Vec<_> = text
+            .styled_graphemes(Style::new())
+            .map(|g| (g.symbol, usize::from(g.symbol.cell_width())))
+            .collect();
+        let width = usize::from(self.width);
+        // Reserve a complete glyph and the cursor, shortening the label
+        // before sacrificing any of that room.
+        let widest = glyphs.iter().map(|g| g.1).max().unwrap_or_default().max(2);
+        let margin = width.saturating_sub(widest + 1).clamp(1, 2);
+        let label = ["No, because: ", "No: "]
             .into_iter()
-            .find(|s| s.len() + 4 <= usize::from(self.width))
+            .find(|s| margin + cells(s) + widest < width)
             .unwrap_or("");
-        let start = 2 + label.len();
-        let text: Vec<_> = shown_safely(editor.text()).chars().collect();
-        let (field, before) = crate::render::scrolled(&text, editor.cursor(), self.width, start);
+        let start = margin + cells(label);
+        let room = width - start;
+
+        // The editor counts characters. Scroll only across whole graphemes.
+        let mut cursor = 0;
+        let mut chars = 0;
+        while chars < editor.cursor() {
+            chars += glyphs[cursor].0.chars().count();
+            cursor += 1;
+        }
+        let mut first = cursor;
+        let mut before = 0;
+        while first > 0 && before + glyphs[first - 1].1 < room {
+            first -= 1;
+            before += glyphs[first].1;
+        }
+        let mut field = String::new();
+        let mut used = 0;
+        for (symbol, size) in &glyphs[first..] {
+            used += size;
+            if used > room {
+                break;
+            }
+            field.push_str(symbol);
+        }
         let mut row = self.bar();
-        row.push_span(" ");
+        if margin == 2 {
+            row.push_span(" ");
+        }
         row.push_span(Span::styled(label, Modifier::BOLD));
         row.push_span(field);
         (row, (start + before) as u16)
@@ -195,6 +239,8 @@ struct Sections {
     title: Rows,
     command: Rows,
     facts: Rows,
+    /// A notice, when present, starts the facts section.
+    notice_rows: usize,
     answers: Rows,
     caret: Option<u16>,
     selection: Option<std::ops::Range<usize>>,
@@ -273,6 +319,7 @@ impl Card {
         if let Some(notice) = &app.notice {
             facts.extend(page.rows(None, 2, Line::from(Span::styled(notice.clone(), c.err))));
         }
+        let notice_rows = facts.len();
         let mut answers = Vec::new();
         let mut caret = None;
         let mut selection = None;
@@ -334,6 +381,7 @@ impl Card {
             title,
             command,
             facts,
+            notice_rows,
             answers,
             caret,
             selection,
@@ -366,24 +414,31 @@ impl Sections {
         if self.caret.is_some() || self.selection.is_some() {
             if self.facts.len() > keep {
                 if let Some(selection) = &self.selection {
-                    self.facts = self.facts[selection.clone()].to_vec();
+                    let notice = self.notice_rows.min(keep.saturating_sub(selection.len()));
+                    self.facts.truncate(selection.end);
+                    self.facts.drain(notice..selection.start);
                     self.facts.truncate(keep.max(1));
                 } else {
-                    // Any error message precedes the field.
+                    // Keep the beginning of a rejection notice and its
+                    // last row, the field. The whole notice is above.
                     self.facts
-                        .drain(..self.facts.len().saturating_sub(keep.max(1)));
+                        .drain(keep.saturating_sub(1)..self.facts.len() - 1);
                 }
             }
             self.answers.truncate(keep.saturating_sub(self.facts.len()));
         } else {
-            self.facts.clear();
             let subject = (self.title.len() + self.command.len()).min(2);
-            if self.answers.len() > keep.saturating_sub(subject) {
+            if self.answers.len() > keep.saturating_sub(subject + usize::from(self.notice_rows > 0))
+            {
                 self.answers.clear();
                 if keep > 0 {
                     self.answers.push(page.keys(choices));
                 }
             }
+            self.facts.truncate(
+                self.notice_rows
+                    .min(keep.saturating_sub(self.answers.len())),
+            );
         }
         let controls = self.facts.len() + self.answers.len();
         let subject = room.saturating_sub(controls + 1);
@@ -397,7 +452,7 @@ impl Sections {
         if controls < room {
             let pointer = ["(shown in full above)", "(see above)", "above", "↑"]
                 .into_iter()
-                .find(|s| 2 + s.chars().count() <= width)
+                .find(|s| 2 + cells(s) <= width)
                 .unwrap_or("↑");
             self.command
                 .extend(page.rows(None, 2, Line::styled(pointer, page.c.muted())));
@@ -477,6 +532,186 @@ mod tests {
             ].into_iter().map(|(key, text, packed)| Choice { key, text: text.into(), packed: packed.into() }).collect(),
             ..Card::default()
         }
+    }
+
+    #[test]
+    fn a_command_ending_in_a_wide_grapheme_run_keeps_its_last_letter() {
+        use ratatui::widgets::{Paragraph, Widget};
+
+        let (a, _rx) = app(&env());
+        let mut card = question();
+        let command = "git push origin ｶﾞabcdefghijklmnopqZ";
+        card.command = vec![Line::from(command.bold().underlined())];
+        let layout = card.layout(&a, 40, 24);
+        assert!(layout.fits);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 24));
+        Paragraph::new(layout.lines).render(buf.area, &mut buf);
+        let drawn = crate::tests::rows(&buf);
+        let parts: Vec<_> = drawn[3..]
+            .iter()
+            .map_while(|s| s.strip_prefix("▌   "))
+            .collect();
+        assert_eq!(
+            parts.join(" "),
+            "git push origin ｶﾞ  abcdefghijklmnopqZ",
+            "{drawn:?}"
+        );
+        let z = buf.content().iter().find(|c| c.symbol() == "Z").unwrap();
+        assert!(z.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn card_titles_facts_packed_answers_and_scope_names_use_drawn_cells() {
+        let page = Page {
+            width: 20,
+            c: Palette::default(),
+        };
+        let cells = |line: &Line<'_>| {
+            line.spans
+                .iter()
+                .map(|s| crate::words::width(&s.content))
+                .sum::<usize>()
+        };
+        let title = page.title("aｶﾞ", Some((1, 2)));
+        assert_eq!(cells(&title[0]), 20);
+        assert!(title[0].to_string().ends_with("1 of 2"));
+        let mut c = question();
+        c.answers[0].packed = "ｶﾞabcdefghijklmn".into();
+        assert!(page.packed(&c.answers[..1]).is_none());
+        assert!(cells(&page.keys(&c.answers)) <= 20);
+        let (mut a, _rx) = app(&env());
+        let text = "ｶﾞabcdefghZ";
+        c.facts.push(("From", Line::from(text)));
+        c.answers[0].text = text.repeat(4);
+        c.scopes = Some((text.repeat(2), "other".into()));
+        for prompt in [
+            PromptInput::Choosing,
+            PromptInput::Lasting { session: false },
+        ] {
+            a.prompt = prompt;
+            for width in 4..=30 {
+                for line in c.layout(&a, width, usize::MAX).lines {
+                    assert!(cells(&line) <= usize::from(width), "width {width}: {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_refusal_label_leaves_room_for_a_wide_character_and_its_cursor() {
+        let (mut a, _rx) = app(&env());
+        let mut editor = Editor::default();
+        editor.set("語");
+        a.prompt = PromptInput::Comment(editor);
+        for width in 5..=18 {
+            let layout = question().layout(&a, width, 40);
+            let (x, y) = layout.cursor.unwrap();
+            let field = layout.lines[usize::from(y)].to_string();
+            assert!(field.ends_with('語'), "{width}: {field}");
+            assert_eq!(usize::from(x), crate::words::width(&field));
+            assert!(x < width);
+            assert_eq!(field.contains("No, because:"), width >= 18);
+        }
+    }
+
+    #[test]
+    fn the_refusal_cursor_scrolls_whole_graphemes_by_drawn_cells() {
+        let page = Page {
+            width: 18,
+            c: Palette::default(),
+        };
+        let mut editor = Editor::default();
+        editor.set("Xｶﾞ");
+        let (field, x) = page.comment(&editor);
+        assert!(field.to_string().ends_with("ｶﾞ"));
+        assert_eq!(usize::from(x), crate::words::width(&field.to_string()));
+        assert!(x < page.width);
+    }
+
+    #[test]
+    fn a_long_notice_keeps_its_first_words_beside_each_kind_of_control() {
+        let (mut a, _rx) = app(&env());
+        a.notice = Some(format!("not sent: {}", "message ".repeat(30)));
+        let mut card = question();
+        card.scopes = Some(("in t1 only".into(), "everywhere in this session".into()));
+        for (view, active) in [
+            (PromptInput::Choosing, "▌ y"),
+            (PromptInput::Comment(Editor::default()), "No, because:"),
+            (PromptInput::Lasting { session: false }, "❯ in t1 only"),
+        ] {
+            a.prompt = view;
+            let layout = card.layout(&a, 20, 4);
+            assert!(!layout.fits);
+            assert!(layout.lines.len() <= 4);
+            let text = layout
+                .lines
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("not sent:") && text.contains(active),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_compact_rejected_comment_keeps_its_first_words_and_writes_the_full_reason_once() {
+        use crate::tests::{chat_sized, launch};
+        use crossterm::event::{Event, KeyCode};
+        use std::sync::Arc;
+        let e = env();
+        let secret = ["fake-known-", "value-3b9f01aa"].concat();
+        let scanner = Arc::new(fusor_secrets::Scanner::new(
+            fusor_secrets::KnownSecrets::from_env(
+                &std::collections::BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), secret.clone())]),
+                &[],
+            ),
+        ));
+        let l = launch(
+            &e,
+            Arc::new(fusor_agent::FakeProvider::default()),
+            Some(scanner),
+        );
+        let mut c = chat_sized(l, 20, 6);
+        let (tx, mut answer) = tokio::sync::oneshot::channel();
+        c.app.on_request(
+            fusor_agent::ApprovalRequest {
+                tool: "Bash".into(),
+                input: serde_json::json!({"command":"make"}),
+                cwd: "/repo".into(),
+                reason: "check".into(),
+                details: Default::default(),
+                asker: fusor_agent::Asker::Lead,
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        c.draw().unwrap();
+        assert!(c.live_region().contains("above"));
+        c.app.pause();
+        c.on_event(Event::Key(KeyCode::Tab.into()));
+        c.on_event(Event::Paste(secret.clone()));
+        c.on_event(Event::Key(KeyCode::Enter.into()));
+        c.draw().unwrap();
+        c.draw().unwrap();
+        assert!(answer.try_recv().is_err());
+        let live = c.live_region();
+        let history = c.committed().join("\n");
+        assert!(live.contains("not sent: it holds"), "{live}\n{history}");
+        let joined = history
+            .replace('▌', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = "not sent: it holds the value of MY_SECRET_TOKEN, a secret; remove the value and send it again";
+        assert_eq!(joined.matches(expected).count(), 1, "{history}");
+        assert_eq!(history.matches("MY_SECRET_TOKEN").count(), 1, "{history}");
+        assert!(!history.contains(&secret));
+        c.on_event(Event::Key(KeyCode::Esc.into()));
+        c.on_event(Event::Key(KeyCode::Esc.into()));
+        c.quit().await;
     }
 
     #[test]

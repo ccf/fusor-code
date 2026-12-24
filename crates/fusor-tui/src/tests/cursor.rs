@@ -416,7 +416,7 @@ async fn a_background_reply_that_starts_in_time_can_finish_across_the_filter_bou
 
 fn cursor_reply(input: &Input, events: Vec<Event>) {
     let mut queue = events.into_iter();
-    input.cursor.drain(true, || Ok(queue.next()));
+    input.cursor.drain(true, || Ok(queue.next())).unwrap();
     assert!(
         queue.next().is_none(),
         "the cursor left input for the next screen"
@@ -664,7 +664,7 @@ async fn a_split_cursor_after_fallback_also_ends_the_osc_wait() {
     let now = Instant::now();
     probe(&mut input, now, vec![]);
     input.cursor.retry(now, now);
-    input.cursor.drain(false, || Ok(None));
+    input.cursor.drain(false, || Ok(None)).unwrap();
     send(&tx, now, keys("\x1b[1;2R"));
     let typed = osc("rgb:f/0/f", bell());
     send(&tx, now, typed.clone());
@@ -698,7 +698,7 @@ async fn a_split_cursor_report_can_interrupt_an_unterminated_colour() {
     let start = Instant::now();
     probe(&mut input, start, vec![]);
     input.cursor.retry(start, start);
-    input.cursor.drain(false, || Ok(None));
+    input.cursor.drain(false, || Ok(None)).unwrap();
     send(&tx, start, keys("\x1b]11;rgb:0/\x1b[1;3Rnext\x1b[2;5R"));
     drop(tx);
     let got: Vec<_> = reader(&mut input).map(Result::unwrap).collect().await;
@@ -713,7 +713,7 @@ async fn a_cursor_timeout_without_new_bytes_does_not_renew_the_body() {
         probe(&mut input, start, vec![(10, keys("\x1b]11;rgb:0/"))]);
         input.cursor.retry(start, start + Duration::from_secs(2));
         let mut queued = resize.then_some(Event::Resize(100, 30));
-        input.cursor.drain(false, || Ok(queued.take()));
+        input.cursor.drain(false, || Ok(queued.take())).unwrap();
         send(&tx, Instant::now(), keys("face"));
         drop(tx);
         let got: Vec<_> = reader(&mut input).map(Result::unwrap).collect().await;

@@ -36,6 +36,15 @@ pub struct ApprovalRequest {
     pub class: AskClass,
 }
 
+impl ApprovalRequest {
+    /// Scrub presentation fields when handing a question to the approver.
+    /// Preserve the call and the original reason for the reviewer and log.
+    pub fn with_redacted_details(mut self, scanner: &fusor_secrets::Scanner) -> Self {
+        self.details.redact(scanner, &self.reason);
+        self
+    }
+}
+
 /// Who is asking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asker {

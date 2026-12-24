@@ -333,9 +333,13 @@ fn approval_hint_only_appears_for_a_task_taking_answer_keys() {
     let _lead = ask(&mut app, lead);
     assert!(!hint(&app), "only the lead is asking");
     let joined = ask(&mut app, task());
+    assert!(!hint(&app), "the joined answer waits for a pause");
+    app.pause();
     assert!(hint(&app), "a task joined the same prompt");
     drop(joined);
     app.withdraw();
+    app.frame_drawn();
+    app.pause();
     assert!(!hint(&app), "the task stopped waiting");
     key(&mut app, KeyCode::Esc);
 
