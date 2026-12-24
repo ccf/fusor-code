@@ -103,6 +103,30 @@ async fn one_cell_for_the_name_marks_an_extension_too_narrow_to_show() {
 }
 
 #[test]
+fn a_narrow_extension_row_keeps_the_type_and_a_shortened_status() {
+    let entry = Entry {
+        kind: Kind::Command,
+        name: "review".into(),
+        description: String::new(),
+        tools: String::new(),
+        source: "review.md".into(),
+        scope: Some(Scope::User),
+        state: State::Overridden("other.md".into()),
+        reach: None,
+    };
+    let view = View {
+        entries: vec![entry],
+        ..Default::default()
+    };
+    let rows = Screen::default().lines(&view, (21, 14), Style::new());
+    let selected = rows
+        .iter()
+        .find(|row| row.to_string().starts_with('❯'))
+        .unwrap();
+    assert_eq!(selected.to_string(), "❯ …  commandoverridd…");
+}
+
+#[test]
 fn path_tail_survives_the_final_fit() {
     for (path, width, expected) in [
         ("prefix/لاX", 5, "…/لاX"),

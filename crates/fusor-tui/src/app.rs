@@ -127,6 +127,8 @@ pub struct App {
     pub approvals: ApprovalQueue,
     /// How the person is answering the prompt on screen.
     pub prompt: PromptInput,
+    /// Esc must show the changed answer choices before they take keys.
+    callers_changed_in_comment: bool,
     after_answer: AfterAnswer,
     /// When the person last pressed a key.
     last_key: Option<Instant>,
@@ -211,6 +213,7 @@ impl App {
             ending: false,
             approvals: ApprovalQueue::default(),
             prompt: PromptInput::default(),
+            callers_changed_in_comment: false,
             after_answer: AfterAnswer::None,
             last_key: None,
             guard: None,
@@ -657,13 +660,17 @@ impl App {
     /// A key may now answer different callers or grant a different scope.
     /// The refusal field still owns exactly the same editing keys.
     fn callers_changed(&mut self) {
-        if matches!(self.prompt, PromptInput::Lasting { .. })
-            || self.prompt == PromptInput::Choosing && !self.approvals.unread()
-        {
-            self.approvals.hidden();
-            self.prompt = PromptInput::Choosing;
-            self.guard = Some(Instant::now());
+        match self.prompt {
+            PromptInput::Comment(_) => self.callers_changed_in_comment = true,
+            PromptInput::Choosing if self.approvals.unread() => {}
+            _ => self.show_changed_choices(),
         }
+    }
+
+    fn show_changed_choices(&mut self) {
+        self.approvals.hidden();
+        self.prompt = PromptInput::Choosing;
+        self.guard = Some(Instant::now());
     }
 
     /// Withdraws the prompts nobody waits on any more. Another prompt in
@@ -778,6 +785,7 @@ impl App {
                     let comment = (!comment.is_empty()).then_some(comment);
                     self.answer(Answer::No { comment });
                 }
+                KeyCode::Esc if self.callers_changed_in_comment => self.show_changed_choices(),
                 KeyCode::Esc => self.prompt = PromptInput::Choosing,
                 KeyCode::Char('u') if ctrl => editor.clear_to_start(),
                 KeyCode::Char(c) if !ctrl => editor.insert(c),
@@ -817,7 +825,10 @@ impl App {
                 }
                 _ => {}
             },
-            KeyCode::Tab => self.prompt = PromptInput::Comment(Editor::default()),
+            KeyCode::Tab => {
+                self.callers_changed_in_comment = false;
+                self.prompt = PromptInput::Comment(Editor::default());
+            }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => self.answer(Answer::No { comment: None }),
             _ => {}
         }

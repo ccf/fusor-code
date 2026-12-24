@@ -518,6 +518,69 @@ async fn a_screen_handoff_cannot_consume_the_next_screens_typing() {
 }
 
 #[tokio::test]
+async fn a_confirmed_colour_body_survives_a_screen_handoff_after_cursor_timeout() {
+    for split in ["\x1b]11;", "\x1b]11;rgb:0/", "\x1b]11;rgb:0/0/0\x1b"] {
+        let (mut input, tx) = input();
+        let now = Instant::now();
+        probe(&mut input, now, vec![]);
+        input.cursor.retry(now, now);
+        input.cursor.drain(false, || Ok(None)).unwrap();
+        send(&tx, now, keys(split));
+        assert!(reader(&mut input).next().now_or_never().is_none());
+        let rest = &"\x1b]11;rgb:0/0/0\x1b\\face"[split.len()..];
+        for event in keys(rest) {
+            tx.try_send((2, now, Ok(event))).unwrap();
+        }
+        drop(tx);
+        let got: Vec<_> = reader(&mut input).map(Result::unwrap).collect().await;
+        assert_eq!(got, keys("face"), "{split:?}");
+    }
+}
+
+#[test]
+fn a_read_that_finishes_after_the_frame_is_stamped_after_it() {
+    let mut frame = Instant::now();
+    let (turn, at, event) = read_stamped(1, |_| {
+        // A partial input sequence can block even a zero-time poll.
+        std::thread::sleep(Duration::from_millis(1));
+        frame = Instant::now();
+        Ok(Some(key(KeyCode::Char('y'))))
+    })
+    .unwrap();
+    assert_eq!(turn, 1);
+    assert_eq!(event.unwrap(), key(KeyCode::Char('y')));
+    assert!(at >= frame);
+}
+
+#[tokio::test]
+async fn an_old_screens_terminator_or_escape_cannot_change_the_next_screens_keys() {
+    for terminated in [true, false] {
+        let (mut input, tx) = input();
+        let now = Instant::now();
+        probe(&mut input, now, vec![]);
+        input.cursor.retry(now, now);
+        input.cursor.drain(false, || Ok(None)).unwrap();
+        send(&tx, now, keys("\x1b]11;rgb:0/0/0"));
+        if !terminated {
+            send(&tx, now, keys("\x1b"));
+        }
+        let mut first = reader(&mut input);
+        assert!(first.next().now_or_never().is_none());
+        if terminated {
+            // Read by the thread, but still in the old turn's channel.
+            send(&tx, now, vec![bell()]);
+        }
+        drop(first);
+        for event in keys("face") {
+            tx.try_send((2, now, Ok(event))).unwrap();
+        }
+        drop(tx);
+        let got: Vec<_> = reader(&mut input).map(Result::unwrap).collect().await;
+        assert_eq!(got, keys("face"), "terminated={terminated}");
+    }
+}
+
+#[tokio::test]
 async fn a_real_escape_before_the_late_osc_is_delivered_once() {
     for mut report in [osc("rgb:0/0/0", bell()), keys("\x1b]11;rgb:0/0/0\x1b\\")] {
         let (mut input, tx) = input();

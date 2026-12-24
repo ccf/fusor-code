@@ -52,8 +52,10 @@ dependency only if needed.
    start after `HOLD`. Once `]11;` matches, never replay that prefix. Only
    consume a possible colour body. Return the first impossible key,
    including Ctrl+C, Enter or an Escape that does not begin ST. End an
-   unfinished body after 500 ms without another byte. A resize passes
-   through immediately. Keep the person's Escape, Alt+], pastes and
+   unfinished body after 500 ms without another byte. During cursor
+   fallback carry a confirmed colour body and its deadline across a
+   change of screen so the next reader consumes the tail. A resize
+   passes through immediately. Keep the person's Escape, Alt+], pastes and
    cursor reports working even when both reports are due.
 
    Never change descriptor flags shared with the shell and stdout.
@@ -90,7 +92,8 @@ dependency only if needed.
    Keep the duration or unfinished suffix when a tool name has just one
    cell left. A mark alone in a name field keeps the field separator.
    A model or extension whose name has no room borrows a cell of the
-   gap for its mark. A cut task id already marks the omitted title.
+   gap for its mark. Keep the extension type and status at 21 columns.
+   A cut task id already marks the omitted title.
    Measure a path's tail and its final fit the same way so a leading
    mark never forces a second cut.
 
@@ -113,8 +116,9 @@ dependency only if needed.
    answers. Break only between answers, as in
    `y yes, once · a yes, and allow this ./deploy.sh all session · n no · Tab no, and why`.
    If still too tall, write the full card above and point to it from the
-   compact card as today. Insert the complete rows in chunks, including
-   diffs and commands beyond 65,535 wrapped rows. Write one full copy
+   compact card as today. Use the first nonblank command row there so
+   indentation alone never takes its place. Insert the complete rows in
+   chunks, including diffs and commands beyond 65,535 wrapped rows. Write one full copy
    for one resize, including when it would coincide with a history replay.
    When a notice does not fit, keep its beginning in view and include the
    whole notice in a fresh copy above.
@@ -122,8 +126,11 @@ dependency only if needed.
    on both halves gives the same commands as on the whole. Otherwise
    keep the written command. Underline the part that caused the question
    and make its short name (`git push`, `make`) bold and underlined in Why.
-   Underline only a part located with certainty. Build the explanation
-   and the range of its name together. Keep newlines as separate rows.
+   Give the same command name in Why and in coverage. Keep subcommands
+   such as `git lfs push` and skip global options so `git -C . push`
+   reads as `git push`. Underline only a part located with certainty.
+   Build the explanation and the range of its name together. Keep
+   newlines as separate rows.
 4. **Keys.** Keep the guard against answering before drawing or while
    typing, for every key. Like Esc, `n` refuses immediately. No marked No
    or Enter step. Show `n    No`, packed as `n no`. Tab hides facts and
@@ -133,17 +140,21 @@ dependency only if needed.
    `everywhere in this session`, a blank row and
    `Tab switches · Enter says yes · Esc goes back`. For the lead it
    answers immediately. Shorten the comment label until the field has
-   space for a two-column character and the cursor.
+   space for a two-column character and the cursor. Follow the editor's
+   character position even within `ｶﾞ`.
 
-   Judge each key by when it was read. During a viewport rebuild, use
+   Timestamp each key as its read returns. Events drained during a
+   cursor query keep the drain's timestamp. During a viewport rebuild, use
    the cursor drain from Part A to deliver queued input in order as
    typing before the frame finished. A newly visible card with no typing
    takes an answer immediately. After the last answer, ignore Enter read
    before the next frame so it cannot send a hidden draft.
 
    Join only equal tool, input, folder, reason and details. When a caller
-   joins or leaves, keep an open comment and its editing keys. Return
-   from the scope picker to the answers. Where keys change meaning,
+   joins or leaves, keep an open comment and its editing keys. On Esc
+   from that comment, redraw the new choices and require the usual
+   pause before accepting an answer. Return from the scope picker to
+   the answers. Where keys change meaning,
    wait for both a redraw and the usual pause before rearming them.
 5. **Command questions.** Use `The lead wants to run a command`,
    `The sidekick on t1 wants to run a command` or
@@ -178,8 +189,9 @@ dependency only if needed.
    from what runs. Use `y Yes, and don't ask again until that file changes, whatever $0 is`.
    Include the whatever clause only for placeholders in the written
    command and name them. Check that policy also allows an expansion
-   with a different value in every placeholder. Never run or save that
-   expansion. If that check fails or cannot be made, use
+   with a different value in every placeholder and that no ask or deny
+   rule applies to Bash. Never run or save that expansion. If either
+   check fails or cannot be made, use
    `Yes, and approve this project's command until that file changes. Other values may still ask.`
    No `a` for project approval alone. If policy also asks for any reason,
    Why gives both causes and `y` says `Yes, once` since the question can
@@ -196,6 +208,8 @@ dependency only if needed.
    with the session scanner at the handoff to the approver. Cover the rule,
    command name, both lists of parts, skill name, file, written command,
    placeholders and policy reason for ordinary calls and skills alike.
+   Keep the supervisor's live scout label on the redacted explanation.
+   Leave `home` intact. It is the path prefix used to shorten Folder.
 
    Derive it in `fusor-agent` with public policy functions and the exact
    policy that made the decision, including skill rules and overlay. Use
@@ -210,11 +224,15 @@ dependency only if needed.
    `No rule of yours covers make, so Fusor asks you.` and
    `Your rule Bash(make *) asks about make.`
 
-   Count the parts before any trial. Above 32, use unnamed coverage and
-   build no overlay. Otherwise try `add_exact` on a throwaway
-   `PolicyOverlay` and `evaluate` again. Compare against the policy with
-   existing grants but without temporary skill permissions, since the
-   grant outlives them. Never change the real overlay.
+   Count the parts first. Above 256, hide `a` and build no overlay.
+   Through 256, try `add_exact` on a throwaway `PolicyOverlay` before
+   deciding coverage. Hide `a` if the trial fails or if a single
+   command still asks after the grant. Name parts only through 32.
+   Use unnamed coverage for a useful grant on a longer line.
+
+   Compare against `overlay.apply(&policy, None)`, without temporary
+   skill permissions or task-only grants. A task's approval can widen
+   to the session and can outlive the skill. Never change the real overlay.
 
    Test each part alone before promising what it does separately, even
    when the trial allows the whole line. Name a covered part only if
@@ -222,7 +240,7 @@ dependency only if needed.
    only for a Denied class or a person's ask rule that also holds for the
    lead. When the grant can help but a part cannot be located or another
    cause leaves the outcome uncertain, keep `a` and name no parts. Omit
-   `a` only when it adds nothing or changes nothing.
+   `a` for grants that add nothing or change nothing.
    The supervisor's acceptance question in
    `admit.rs` treats it as a plain yes and must omit it. If any of this
    requires changing `fusor-policy`, stop and say exactly what requires it.
@@ -239,8 +257,8 @@ dependency only if needed.
   and every other use of DIM or `.dim()`. Follow shortening through
   `models.rs`, `models/board.rs`, `models/menu.rs` and `extensions.rs`.
 - Part B uses `fusor-agent/src/approval.rs`, `session.rs` and
-  `session/skill_shell.rs`, `fusor-supervisor/src/admit.rs` and `queue.rs`,
-  and the TUI's approvals, app, panel, render and transcript code.
+  `session/skill_shell.rs`, `fusor-supervisor/src/admit.rs`, `approvals.rs`
+  and `queue.rs`, and the TUI's approvals, app, panel, render and transcript code.
 - Both parts have unit tests beside the code and real terminal cases in
   `crates/fusor-tui/tests/terminal.rs`. Extend related entries under
   Unreleased in `CHANGELOG.md` in the file's own voice as each part lands.
@@ -308,7 +326,8 @@ smallest change that passes them and rerun the surrounding suite.
   each promise against what actually asks again and compare reviewer,
   log and headless reasons byte for byte.
 - Check widened task grants, expired skill permissions, a semicolon
-  list, more than 32 parts, alternate placeholder values and redaction
+  list, both sides of the 32 and 256 part limits, a failed trial on a
+  long line, alternate placeholder values, Bash exceptions and redaction
   of every display field. Exercise joins and withdrawals in both
   subviews, a delayed cursor reply, queued Enter, stale previews, long
   commands and diffs, a clipped notice and a resize with pending history.

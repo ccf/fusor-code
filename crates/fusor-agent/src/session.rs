@@ -2815,7 +2815,15 @@ impl Session {
                         ..Default::default()
                     }
                 } else {
-                    ApprovalDetails::for_session(&allowed, &policy, &call, reason)
+                    // A session grant can also cover a part currently allowed
+                    // for this task alone.
+                    let session = self.task.map(|_| self.overlay.apply(&self.policy, None));
+                    ApprovalDetails::for_session(
+                        &allowed,
+                        session.as_ref().unwrap_or(&policy),
+                        &call,
+                        reason,
+                    )
                 };
                 let Some(answered) = self
                     .ask_person(call, reason.clone(), *class, details, cancel)

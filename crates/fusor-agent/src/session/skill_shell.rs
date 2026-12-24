@@ -150,8 +150,7 @@ impl Session {
         if skills.text_only() {
             return Err(format!("{name} did not run, a query runs no commands"));
         }
-        let lasting = self.overlay.apply(&self.policy, self.task);
-        let mut policy = self.with_skill_rules(lasting.clone());
+        let mut policy = self.with_skill_rules(self.overlay.apply(&self.policy, self.task));
         let catalog = skills.shared.catalog();
         if let Some(setting) = catalog.shell_off(&*skills.shared.fs()) {
             return Err(format!("{name} did not run, {setting} turns this off"));
@@ -248,6 +247,7 @@ impl Session {
         // Only the final check, just before asking, needs the presentation.
         // The earlier check in expansion merely rules out commands that cannot run.
         if let Some(details) = details {
+            let lasting = self.overlay.apply(&self.policy, None);
             *details = if let Some(why) = policy_reason {
                 let mut facts = ApprovalDetails::for_session(&policy, &lasting, &call, why);
                 facts.policy_reason = Some(why.to_owned());
@@ -262,6 +262,23 @@ impl Session {
                 }
             };
             let other_values_allowed = || {
+                // An unjudged command matches every Bash ask or deny rule,
+                // even a wildcard tool name or a rule for a different value.
+                let any = fusor_policy::SimpleCommand {
+                    unjudged: true,
+                    ..Default::default()
+                };
+                if lasting
+                    .ask
+                    .iter()
+                    .any(|r| r.matches_command(&any, RuleKind::Ask))
+                    || lasting
+                        .deny
+                        .iter()
+                        .any(|r| r.matches_command(&any, RuleKind::Deny))
+                {
+                    return false;
+                }
                 command.alternate.as_ref().is_some_and(|other| {
                     other != &command.run
                         && evaluate(

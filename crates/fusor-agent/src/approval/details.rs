@@ -81,9 +81,6 @@ impl ApprovalDetails {
             clean(rule);
         }
         clean(&mut self.name);
-        if let Some(home) = self.home.to_str() {
-            self.home = scanner.redact(home).text.into();
-        }
         if let ApprovalCoverage::Partial { covered, still_ask } = &mut self.coverage {
             for name in covered.iter_mut().chain(still_ask) {
                 clean(name);
@@ -159,11 +156,7 @@ impl ApprovalDetails {
         if let Some((i, cause)) = matches.next() {
             details.cause = cause;
             let push = details.cause == ApprovalCause::DeniedClass("git push");
-            details.name = if push {
-                "git push".into()
-            } else {
-                short_name(&parts[i])
-            };
+            details.name = short_name(&parts[i]);
             // The policy can print the same words for several commands, in
             // particular when it has shortened them. Do not guess a location.
             if matches.next().is_none() {
@@ -175,16 +168,14 @@ impl ApprovalDetails {
                         && args.iter().all(|word| !word.starts_with(['-', ':', '+'])));
             }
         }
-        if let Some(lasting) = lasting {
-            // add_exact deduplicates each rule against all the earlier ones.
-            // Do not even build a trial overlay for a long command list.
-            if parts.len() > 32 {
-                details.coverage = ApprovalCoverage::Unnamed;
-            } else if details.cause != ApprovalCause::Fallback
-                || matches!(evaluate(policy, call), Decision::Ask { reason: actual, .. } if actual == reason)
-            {
-                details.coverage = coverage(lasting, call, line, &parts);
-            }
+        // add_exact deduplicates against earlier rules, so bound the trial
+        // independently of the shorter limit for naming individual parts.
+        if let Some(lasting) = lasting
+            && parts.len() <= 256
+            && (details.cause != ApprovalCause::Fallback
+                || matches!(evaluate(policy, call), Decision::Ask { reason: actual, .. } if actual == reason))
+        {
+            details.coverage = coverage(lasting, call, line, &parts);
         }
         details
     }
@@ -295,7 +286,28 @@ fn file_cause(policy: &Policy, call: &ToolCall<'_>, reason: &str) -> ApprovalCau
 
 fn short_name(c: &SimpleCommand) -> String {
     match &c.argv[..] {
-        [tool, op, ..] if tool == "git" && !op.starts_with('-') => format!("{tool} {op}"),
+        [tool, args @ ..] if tool == "git" => {
+            // For display only. Skip global flags and their separate values
+            // so neither a directory nor the class label names the command.
+            let mut words = args.iter();
+            while let Some(word) = words.next() {
+                match word.as_str() {
+                    "-C" | "-c" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace"
+                    | "--super-prefix" | "--attr-source" | "--list-cmds" => {
+                        words.next();
+                    }
+                    flag if flag.starts_with('-') => {}
+                    "lfs" | "subtree" | "p4" | "svn" => {
+                        if let Some(action) = words.find(|s| !s.starts_with('-')) {
+                            return format!("git {word} {action}");
+                        }
+                        return format!("git {word}");
+                    }
+                    _ => return format!("git {word}"),
+                }
+            }
+            tool.clone()
+        }
         [tool, ..] => tool.clone(),
         [] => c
             .assignments
@@ -398,9 +410,9 @@ fn coverage(
     };
     // Even an exact allow can be ineligible to match (git reflog, for
     // instance). Only a new, matching permission could help on a repeat.
-    if !parts.iter().any(|part| {
+    if !parts.iter().zip(grants).any(|(part, grant)| {
         let allowed = |r: &fusor_policy::Rule| r.matches_command(part, RuleKind::Allow);
-        grants.iter().any(allowed)
+        allowed(&grant)
             && !is_read_only(part)
             && denied_class(part).is_none()
             && !policy
@@ -412,9 +424,20 @@ fn coverage(
         return Coverage::None;
     }
 
+    if parts.len() > 32 {
+        return Coverage::Unnamed;
+    }
+    let after = trial.apply(policy, None);
+    if parts.len() == 1 {
+        return if evaluate(&after, call) == Decision::Allow {
+            Coverage::All
+        } else {
+            Coverage::None
+        };
+    }
+
     // The full choice explicitly promises each command separately.
     // Check those calls even if the whole line would be allowed.
-    let after = trial.apply(policy, None);
     let source = super::command_parts(line);
     let mut covered = Vec::new();
     let mut still_ask = Vec::new();

@@ -12,7 +12,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::palette::Palette;
 
 use crate::app::App;
-use crate::models::{MAX_WIDTH, PICKER_CAP, counted, fit, limit_rows, right, shorten_name, words};
+use crate::models::{
+    MAX_WIDTH, PICKER_CAP, counted, fit, limit_rows, right, shorten, shorten_name, words,
+};
 
 /// What a chat does to turn a name on or off for this person, in their settings file.
 pub type SwitchExtension = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
@@ -211,7 +213,9 @@ impl Screen {
                 Span::raw(format!(" {name}{}  ", " ".repeat(pad))),
                 Span::raw(e.kind.name()).style(Palette::DIM),
             ]);
-            right(&mut line, Span::raw(label(e)), width);
+            // Fit the status separately so a long label cannot hide the type.
+            let status = shorten(label(e), width.saturating_sub(line.width()));
+            right(&mut line, Span::raw(status), width);
             rows.push(if e.state == State::On {
                 line
             } else {

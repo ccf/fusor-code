@@ -1041,7 +1041,10 @@ async fn the_session_scrubs_every_detail_before_handing_over_the_question() {
     let (_, req) = tokio::join!(run, answer);
     assert_eq!(req.reason, "original");
     let redacted = chat.session.scanner.redact(PRIVATE).text;
-    let facts = req.details;
+    // Home is a path prefix for shortening Folder and is never displayed itself.
+    let mut facts = req.details;
+    assert_eq!(facts.home, Path::new(PRIVATE));
+    facts.home.clear();
     assert!(!format!("{facts:?}").contains(PRIVATE));
     assert_eq!(facts.cause, ApprovalCause::Rule(redacted.clone()));
     assert_eq!(facts.name, redacted);
@@ -1082,4 +1085,83 @@ async fn a_missing_position_does_not_count_as_another_value_in_the_probe() {
     let skill = req.details.skill.as_ref().unwrap();
     assert_eq!(skill.placeholders, ["$0", "$1"]);
     assert!(!skill.lasts);
+}
+
+#[tokio::test]
+async fn a_task_only_grant_is_still_offered_for_the_session() {
+    use fusor_policy::GrantScope;
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let line = "touch marker && mkdir output && make verify";
+    mine(root, "notes", &format!("!`{line}`"));
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.task = Some(TaskId(1));
+        d.overlay
+            .add_exact("touch marker", GrantScope::Task(TaskId(1)))
+            .unwrap();
+        d.policy.ask.push(rule(root, "Bash(make verify)"));
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        let cancel = CancellationToken::new();
+        chat.session
+            .call_tool("ask", "Bash", &json!({"command":line}), &cancel)
+            .await
+            .unwrap();
+        assert!(!chat.session.accept_prompt("/notes", &cancel).await);
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::No { comment: None }));
+    assert_eq!(asked.len(), 2);
+    for req in asked {
+        assert_eq!(
+            req.details.coverage,
+            crate::ApprovalCoverage::Partial {
+                covered: vec!["touch".into(), "mkdir".into()],
+                still_ask: vec!["make".into()],
+            }
+        );
+    }
+    assert_eq!(chat.session.overlay.grants().len(), 1);
+}
+
+#[tokio::test]
+async fn a_bash_ask_or_deny_can_pick_out_a_different_argument() {
+    for (text, deny, lasts) in [
+        ("Bash(touch two)", false, false),
+        ("Bash(touch two)", true, false),
+        ("B*(touch two)", false, false),
+        ("Read(sample)", true, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        command(root, "notes", "!`touch $0`");
+        let mut asks = None;
+        let mut chat = Chat::with(root, 1, Script::default(), |d| {
+            allow(d, &["Bash(touch *)"]);
+            let rules = if deny {
+                &mut d.policy.deny
+            } else {
+                &mut d.policy.ask
+            };
+            rules.push(rule(root, text));
+            asks = Some(asking(d));
+        });
+        let mut asks = asks.unwrap();
+        let run = async {
+            chat.run("/notes one").await;
+            chat.session.approver = Arc::new(crate::DenyAll);
+        };
+        let ((), asked) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+        assert_eq!(asked.len(), 1);
+        let facts = &asked[0].details;
+        assert_eq!(facts.cause, crate::ApprovalCause::Project);
+        assert_eq!(
+            facts.skill.as_ref().unwrap().lasts,
+            lasts,
+            "{text}, deny={deny}"
+        );
+    }
 }

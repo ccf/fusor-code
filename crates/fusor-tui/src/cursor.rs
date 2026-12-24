@@ -34,7 +34,7 @@ enum State {
     Escape { cursor: bool, background: bool },
     Cursor { column: bool, digits: u8 },
     Osc(&'static str),
-    Body(String),
+    Body { text: String, escaped: bool },
 }
 
 enum Step {
@@ -82,27 +82,30 @@ impl Partial {
                 };
                 if next.is_empty() {
                     self.keys.clear();
-                    self.state = State::Body(String::new());
+                    self.state = State::Body {
+                        text: String::new(),
+                        escaped: false,
+                    };
                     return Step::More;
                 }
                 *rest = next;
             }
             // The only held key inside a body is a possible ST's Escape.
             // It may instead introduce a split cursor reply after a retry.
-            State::Body(body) => match (self.keys.is_empty(), k) {
-                (true, (Char('g'), M::CONTROL) | (Char('\\'), M::ALT))
-                | (false, (Char('\\'), M::NONE)) => {
-                    return Step::Colour(crate::background::parse(body).unwrap_or_default());
+            State::Body { text, escaped } => match (*escaped, k) {
+                (false, (Char('g'), M::CONTROL) | (Char('\\'), M::ALT))
+                | (true, (Char('\\'), M::NONE)) => {
+                    return Step::Colour(crate::background::parse(text).unwrap_or_default());
                 }
-                (false, (Char('['), M::NONE)) if cursor_owed => {
+                (true, (Char('['), M::NONE)) if cursor_owed => {
                     self.state = State::Cursor {
                         column: false,
                         digits: 0,
                     };
                 }
-                (true, (Esc, M::NONE)) => {}
-                (true, (Char(ch), M::NONE | M::SHIFT)) if crate::background::accepts(body, ch) => {
-                    body.push(ch);
+                (false, (Esc, M::NONE)) => *escaped = true,
+                (false, (Char(ch), M::NONE | M::SHIFT)) if crate::background::accepts(text, ch) => {
+                    text.push(ch);
                     return Step::More;
                 }
                 _ => return Step::Mismatch,
@@ -120,7 +123,12 @@ impl Reports {
 
     pub(super) fn end_turn(&mut self) {
         self.replay.clear();
-        self.partial = None;
+        // Keep a confirmed body, including a split ST, but never replay
+        // the previous screen's Escape if the next byte isn't a backslash.
+        match &mut self.partial {
+            Some(p) if matches!(p.state, State::Body { .. }) => p.keys.clear(),
+            _ => self.partial = None,
+        }
     }
 
     pub(super) fn release(&mut self) {
@@ -158,7 +166,7 @@ impl Reports {
             };
             match step {
                 Step::More => {
-                    if matches!(p.state, State::Body(_)) {
+                    if matches!(p.state, State::Body { .. }) {
                         self.background = false;
                         p.timer.as_mut().reset((read + HOLD).into());
                     }

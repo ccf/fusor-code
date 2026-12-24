@@ -162,10 +162,13 @@ async fn calls_follow_new_rules_mode_and_brief_without_acquiring_worker_limits()
         }
         Ok(p)
     });
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("DEMO_TOKEN", "ask rule Report");
     let h = H::try_new(
         repo,
         Opts {
             reload_policy: Some(reload),
+            scanner: Some(scanner.clone()),
             ..Opts::default()
         },
     )
@@ -211,6 +214,12 @@ async fn calls_follow_new_rules_mode_and_brief_without_acquiring_worker_limits()
     assert_eq!(asks[0].tool, "Report");
     assert!(asks[0].reason.contains("Live scout"));
     assert_eq!(asks[0].cwd, h.repo.user);
+    let req = &asks[0];
+    assert!(req.reason.contains("ask rule Report"), "{}", req.reason);
+    assert_eq!(
+        req.details.explanation(&req.reason),
+        scanner.redact(&req.reason).text
+    );
     let p = h.sup.task_policy_for_tests(TaskId(1)).unwrap();
     assert!(p.worker.is_none());
     assert_eq!(p.project_root, h.repo.user);

@@ -213,6 +213,12 @@ impl Page {
             first -= 1;
             before += glyphs[first].1;
         }
+        // Scroll by glyph, but the editor can stop inside one, as in ｶﾞ.
+        if first < cursor && chars > editor.cursor() {
+            let (glyph, size) = glyphs[cursor - 1];
+            let prefix = glyph.chars().count() - (chars - editor.cursor());
+            before = before - size + cells(&glyph.chars().take(prefix).collect::<String>());
+        }
         let mut field = String::new();
         let mut used = 0;
         for (symbol, size) in &glyphs[first..] {
@@ -411,6 +417,14 @@ impl Sections {
         let page = &self.page;
         let width = usize::from(page.width);
         let keep = room.saturating_sub(1);
+        // The full card preserves indentation. Its one-row reminder starts
+        // where there is command text beyond the bar.
+        self.command.retain(|row| {
+            row.spans
+                .iter()
+                .skip(1)
+                .any(|s| !s.content.trim().is_empty())
+        });
         if self.caret.is_some() || self.selection.is_some() {
             if self.facts.len() > keep {
                 if let Some(selection) = &self.selection {
@@ -907,6 +921,38 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn a_compact_card_shows_the_first_word_past_blank_command_rows() {
+        let (a, _rx) = app(&env());
+        let mut card = question();
+        for prefix in [vec![], vec![Line::default(), Line::raw("   ")]] {
+            card.command = prefix;
+            card.command
+                .push(Line::raw(format!("{}make lint", " ".repeat(36))));
+            let layout = card.layout(&a, 40, 4);
+            assert!(!layout.fits);
+            assert_eq!(layout.lines[1].to_string(), "▌   make lint");
+            let full = card.full(&a, 40);
+            assert!(full[3].to_string().trim_end() == "▌");
+        }
+    }
+
+    #[test]
+    fn the_refusal_cursor_moves_between_the_halfwidth_letter_and_its_mark() {
+        let page = Page {
+            width: 40,
+            c: Palette::default(),
+        };
+        let mut editor = Editor::default();
+        editor.set("ｶﾞ");
+        for prefix in ["ｶﾞ", "ｶ", ""] {
+            let (line, x) = page.comment(&editor);
+            assert_eq!(line.to_string(), "▌ No, because: ｶﾞ");
+            assert_eq!(usize::from(x), cells("▌ No, because: ") + cells(prefix));
+            editor.left();
+        }
+    }
+
     #[test]
     fn compact_saves_a_row_for_the_command_and_never_shortens_a_lasting_yes_to_once() {
         let (a, _rx) = app(&env());

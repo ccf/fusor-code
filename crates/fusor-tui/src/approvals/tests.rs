@@ -1459,3 +1459,46 @@ fn enter_after_the_last_answer_cannot_submit_an_unseen_draft() {
         );
     }
 }
+
+#[test]
+fn leaving_a_comment_after_callers_change_waits_for_draw_and_pause() {
+    for departure in [false, true] {
+        let (mut a, _rx) = crate::tests::app(&env());
+        let (first, mut lead) = oneshot::channel();
+        let (second, mut worker) = oneshot::channel();
+        a.on_request(cmd("make"), first);
+        if departure {
+            a.on_request(sidekick("make", 1), second);
+            a.frame_drawn();
+            press_card(&mut a, KeyCode::Tab);
+            worker.close();
+            assert!(a.withdraw());
+        } else {
+            a.frame_drawn();
+            press_card(&mut a, KeyCode::Tab);
+            a.on_request(sidekick("make", 1), second);
+        }
+        // A frame showing the comment still hides the changed answer choices.
+        press_card(&mut a, KeyCode::Char('x'));
+        a.frame_drawn();
+        a.pause();
+        press_card(&mut a, KeyCode::Esc);
+        assert_eq!(a.prompt, PromptInput::Choosing);
+        assert!(a.pausing(Instant::now()));
+        a.pause();
+        press_card(&mut a, KeyCode::Char('a'));
+        assert!(lead.try_recv().is_err() && worker.try_recv().is_err());
+        a.frame_drawn();
+        press_card(&mut a, KeyCode::Char('y'));
+        assert!(lead.try_recv().is_err() && worker.try_recv().is_err());
+        a.pause();
+        press_card(&mut a, KeyCode::Char('a'));
+        assert_eq!(lead.try_recv().unwrap(), yes_rule(GrantScope::Session));
+        if !departure {
+            assert_eq!(
+                worker.try_recv().unwrap(),
+                yes_rule(GrantScope::Task(TaskId(1)))
+            );
+        }
+    }
+}

@@ -183,7 +183,11 @@ impl Supervisor {
                 return nobody_can_answer();
             };
             if t.scout() {
-                req.reason = format!("Live scout {id} in {}. {}", req.cwd.display(), req.reason);
+                let prefix = format!("Live scout {id} in {}. ", req.cwd.display());
+                req.reason.insert_str(0, &prefix);
+                if let Some(why) = &mut req.details.policy_reason {
+                    why.insert_str(0, &self.scanner.redact(&prefix).text);
+                }
             }
             t.asks_pending += 1;
             let (step, to_user) = (t.step, t.user_channel);

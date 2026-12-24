@@ -394,6 +394,14 @@ pub struct Input {
 type Stamped = (u64, Instant, std::io::Result<Event>);
 type Timed = (Instant, std::io::Result<Event>);
 
+fn read_stamped(
+    turn: u64,
+    read: impl FnOnce(Duration) -> std::io::Result<Option<Event>>,
+) -> Option<Stamped> {
+    let event = read(Duration::ZERO).transpose()?;
+    Some((turn, Instant::now(), event))
+}
+
 /// A chat or picker's turn to read. Dropping it also covers a picker
 /// interrupted by a signal, before the terminal returns to cooked mode.
 struct Events<'a> {
@@ -433,11 +441,14 @@ impl Events<'_> {
                 return std::task::Poll::Ready(Some(event));
             }
             match events.rx.poll_recv(cx) {
-                // Typed for a chat that has ended: a line queued behind `/clear` must
-                // not be sent to the new lead, nor pick a session in the picker.
-                std::task::Poll::Ready(Some((turn, _, Ok(_)))) if turn != events.turn => {}
-                std::task::Poll::Ready(Some((_, read, next))) => {
+                std::task::Poll::Ready(Some((turn, read, next))) => {
+                    // An old turn can still finish a confirmed reply. Discard
+                    // its typing even when it was queued behind `/clear`.
+                    let old = turn != events.turn && next.is_ok();
                     events.reports.push(events.cursor, read, next);
+                    if old {
+                        events.reports.end_turn();
+                    }
                 }
                 std::task::Poll::Ready(None) => {
                     events.reports.release();
@@ -519,7 +530,7 @@ impl Input {
                         break;
                     }
                     let mut guard = cursor.reading.lock().unwrap();
-                    // Stamp before reading: an event read in one turn and sent
+                    // Capture the turn before reading: an event read in one turn and sent
                     // after the next has started still belongs to the old one.
                     let turn = cursor.active.load(Ordering::Acquire);
                     if turn == 0 || tx.is_closed() {
@@ -534,16 +545,11 @@ impl Input {
                     wait = IDLE;
                     let mut failed = false;
                     for _ in 0..1024 {
-                        let next = if let Some(earlier) = guard.pop_front() {
-                            earlier
-                        } else {
-                            // A frame can finish while a read is in progress.
-                            let read = Instant::now();
-                            let Some(event) = background::read_event(Duration::ZERO).transpose()
-                            else {
-                                break;
-                            };
-                            (turn, read, event)
+                        let Some(next) = guard
+                            .pop_front()
+                            .or_else(|| read_stamped(turn, background::read_event))
+                        else {
+                            break;
                         };
                         wait = Duration::ZERO;
                         failed = next.2.is_err();

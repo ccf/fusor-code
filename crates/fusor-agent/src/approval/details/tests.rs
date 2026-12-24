@@ -219,7 +219,7 @@ fn an_unlocated_command_keeps_a_useful_grant() {
 }
 
 #[test]
-fn long_lists_use_unnamed_coverage_before_building_a_trial_overlay() {
+fn long_lists_use_unnamed_coverage_above_the_naming_limit() {
     let (_dir, p) = policy();
     let make = |n| {
         (0..n)
@@ -349,4 +349,70 @@ fn permission_for_an_unsplittable_line_does_not_claim_separate_checks() {
     };
     assert_eq!(evaluate(&grant.apply(&p, None), &call), Decision::Allow);
     assert_eq!(command(&p, line).coverage, ApprovalCoverage::Unnamed);
+}
+
+#[test]
+fn long_grants_are_tried_only_through_256_parts() {
+    let (_dir, p) = policy();
+    let line = |n: usize| vec!["make check"; n].join(" && ");
+    assert_eq!(command(&p, &line(256)).coverage, ApprovalCoverage::Unnamed);
+    assert_eq!(command(&p, &line(257)).coverage, ApprovalCoverage::None);
+}
+
+#[test]
+fn an_inexact_grant_is_not_offered_for_a_long_line() {
+    let (_dir, p) = policy();
+    let line = format!("{} && make $target", ["make check"; 32].join(" && "));
+    assert!(
+        PolicyOverlay::new()
+            .add_exact(&line, GrantScope::Session)
+            .is_err()
+    );
+    assert_eq!(command(&p, &line).coverage, ApprovalCoverage::None);
+}
+
+#[test]
+fn no_grant_for_a_single_command_that_would_ask_again() {
+    let (_dir, p) = policy();
+    let line = "git fetch https://example.invalid/repo";
+    let trial = PolicyOverlay::new();
+    trial.add_exact(line, GrantScope::Session).unwrap();
+    let input = json!({"command":line});
+    let call = ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: &p.project_root,
+    };
+    assert!(matches!(
+        evaluate(&trial.apply(&p, None), &call),
+        Decision::Ask { .. }
+    ));
+    assert_eq!(command(&p, line).coverage, ApprovalCoverage::None);
+}
+
+#[test]
+fn git_names_agree_between_why_and_coverage() {
+    let (_dir, p) = policy();
+    for (first, name) in [
+        ("git lfs push origin main", "git lfs push"),
+        ("git -C . push origin main", "git push"),
+        (
+            "git subtree push --prefix a origin main",
+            "git subtree push",
+        ),
+        ("git send-pack origin main", "git send-pack"),
+    ] {
+        let got = command(&p, &format!("{first} && make lint"));
+        assert_eq!(got.name, name, "{first}");
+        let (why, range) = got.explanation_with_name("");
+        assert_eq!(&why[range.unwrap()], name, "{first}");
+        assert_eq!(
+            got.coverage,
+            ApprovalCoverage::Partial {
+                covered: vec!["make".into()],
+                still_ask: vec![name.into()],
+            },
+            "{first}"
+        );
+    }
 }
