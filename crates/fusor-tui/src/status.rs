@@ -225,6 +225,7 @@ impl App {
             self.colour_enabled,
             self.true_colour,
             self.light_background,
+            self.background,
             self.spark.1,
         )
     }

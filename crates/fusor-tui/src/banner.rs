@@ -235,7 +235,7 @@ fn frame(t: Option<f64>, width: u16, version: &str, directory: &str) -> Vec<Line
         (
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
             Style::new(),
-            Style::new().add_modifier(Modifier::DIM),
+            crate::palette::Palette::terminal().muted(),
         )
     };
     lines.push(Line::from(vec![

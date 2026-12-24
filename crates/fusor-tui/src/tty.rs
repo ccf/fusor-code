@@ -61,7 +61,8 @@ pub(super) struct Tty<'a> {
 }
 
 impl Input {
-    pub(super) fn backend<'a>(&self, out: &'a Stdout) -> Tty<'a> {
+    pub(super) fn backend<'a>(&mut self, out: &'a Stdout) -> Tty<'a> {
+        self.query_background(out);
         Tty {
             inner: CrosstermBackend::new(out),
             cursor: self.cursor.clone(),

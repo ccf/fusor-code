@@ -353,7 +353,7 @@ fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
     let width = usize::from(width);
     let t = &r.task;
     let style = if t.state.is_terminal() {
-        c.plain.add_modifier(Modifier::DIM)
+        c.muted()
     } else if t.state.awaits_lead()
         || matches!(t.state, TaskState::Parked | TaskState::Waiting)
         || t.paused.is_some()

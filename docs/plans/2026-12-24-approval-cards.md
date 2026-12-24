@@ -1,0 +1,230 @@
+# Approval cards and the terminal background
+
+## Goal
+
+Make the chat readable on dark and light terminals from its first frame.
+When Fusor needs a decision, show what would happen, why it asks and exactly
+what each answer allows. Part A covers the terminal, diffs and shortened text.
+Part B changes the questions.
+
+## Rulings
+
+The approved pictures give the rows, styled runs and fills. These rulings win
+where they differ, in particular for `n`. Leave the status rows, task rows
+and start banner as they are apart from the shared styling and shortening.
+Keep `crates/fusor-policy` frozen. What it allows, asks or denies cannot
+change. Never skip, ignore or weaken a test. Update an existing expectation
+only where it pins wording or layout that changes here. Add a dependency
+only if needed.
+
+### Part A
+
+1. **Ask once.** In raw mode, before the first frame of whichever comes first,
+   chat or the first model screen, and before both the reader thread and
+   first cursor query, write OSC 11 (`ESC ] 11 ; ? BEL`, or ST). Wait at most
+   200 ms, once per process. Skip this with colours off, either stdin or
+   stdout off a terminal, a false `ask::can_ask(TERM)` or `TERM=linux`.
+   Read only with crossterm's `event::poll` and `event::read` on that same
+   thread. Keep every other event in order for the first reader through
+   `Input`, just as if its thread had read it.
+
+   Check the installed crossterm 0.29 source. It has no OSC parser. Expect
+   `Alt+]` or Esc then `]`, followed by `11;rgb:hhhh/hhhh/hhhh`, then Ctrl+G,
+   `Alt+\` or Esc then `\`. Accept one to four hex digits per channel and
+   `rgba:` too. Extend `cursor.rs`'s `Reports` to filter split and late
+   replies for a bounded time while owed, as for cursor reports. Give back
+   an ambiguous start (Esc, `]`, `1`) after `HOLD`. Once `]11;` matches,
+   never replay it. Swallow through the terminator with a length bound.
+   Drop late answers without recolouring. Keep the person's Escape, Alt+],
+   pastes and cursor reports working even when both reports are due.
+
+   Use relative luminance for Dark or Light. An answer overrides `COLORFGBG`.
+   Without an answer the background is Unknown. Keep the existing light
+   accents if `COLORFGBG` suggests light, otherwise use dark accents.
+   Unknown always uses the terminal's own dim and has no tints.
+2. **Dim.** With true colour and a known background use grey `#8b949e` on
+   dark or `#59636e` on light without the DIM modifier. Elsewhere keep
+   `Modifier::DIM` and preserve the colours-off behaviour. Route all dim
+   text through `Palette`, including rows kept before drawing.
+3. **Diffs.** Remove the `└` corner. Start the right-aligned dim number
+   field at column 2. Follow it with one space, a green `+`, red `-` or
+   blank context sign, then the code immediately. Removed code is all red.
+   Highlight added and context code. Wrap under the first code cell.
+   Only true colour with a known background gets tints. Use `#12281d`
+   for additions and `#331a1d` for removals on dark, `#dafbe1` and
+   `#ffebe9` on light. Tint from the number through one cell past the
+   longest drawn line of that diff, at most the window width, with one
+   common edge. Leave context untinted. Follow the 03b edit at 100 columns
+   and its 60-column and light variants.
+4. **Shortening.** In `models::shorten`, `models::fit` and `tool_rows::fit`,
+   end shortened text with one `…` at a word end, no preceding space.
+   Cut inside a word only when the first word cannot fit. Measure by
+   grapheme, keep span styles and check callers that supply a mark too.
+
+### Part B
+
+1. **Card.** Follow the 03a command, 03b edit, 03c project command, 03d
+   sidekick and follow-up views. On every row put a `▌` in `need` at
+   column 0. Title bold in `need` at 2, command bold at 4, dim labels
+   (Task, Why, From, As, Folder) at 2 with values and their continuations
+   at 10. Answer keys bold in `act` at 2, text and continuations at 7.
+   Separate title, command, facts and answers with blank barred rows.
+   Leave a blank unbarred row above and below. With several questions put
+   a dim `1 of 3` at the right of the title. Omit it for one question.
+   Keep the bar, bold and underline without colour.
+2. **Height.** Ask for the needed rows through `wanted_height` as `/model`
+   does. In a short window drop outside blanks, then inside blanks, then
+   pack answers with one space after each key and a dim ` · ` between
+   answers. Break only between answers, as in
+   `y yes, once · a yes, and allow this ./deploy.sh all session · n no · Tab no, and why`.
+   If still too tall, write the full card above and point to it from the
+   compact card as today.
+3. **Command.** Break after top-level `&&` only where `split_commands`
+   on both halves gives the same commands as on the whole. Otherwise
+   keep the written command. Underline the part that caused the question
+   and make its short name (`git push`, `make`) bold and underlined in Why.
+   Keep newlines as separate rows. Never send control characters to the
+   terminal.
+4. **Keys.** Keep the guard against answering before drawing or while
+   typing, for every key. Like Esc, `n` refuses immediately. No marked No
+   or Enter step. Show `n    No`, packed as `n no`. Tab hides facts and
+   answers and shows bold `No, because: ` with the field, a blank row and
+   `Enter sends it · Esc goes back`. For a sidekick, `a` opens
+   `Stop asking about this command`, then `❯ in t1 only` and
+   `everywhere in this session`, a blank row and
+   `Tab switches · Enter says yes · Esc goes back`. For the lead it
+   answers immediately.
+5. **Command questions.** Use `The lead wants to run a command`,
+   `The sidekick on t1 wants to run a command` or
+   `The {name} skill wants to run a command`. A sidekick has a Task
+   row with bold `t1` then ` · model · title`, taking the title from
+   the panel's tasks when known. Shorten home in Folder (`~/src/orbit`),
+   or say `Fusor's private copy for t1` in its own task folder.
+
+   Offer `y` as `Yes, once` or, for several parts,
+   `Yes, run the whole line once`. For the lead use `a` with
+   `Yes, and stop asking about this command this session`, or for partial
+   coverage, `Yes, and stop asking about this ./deploy.sh command this session. git push still asks.`
+   For a sidekick use `Yes, and stop asking about this command. You choose where.`
+   Name the covered part there too when partial. Tab says `No, and say why`.
+6. **File edits.** In chat put only `src/retry.rs  +2 -1` (bold path,
+   green and red counts) and the diff. Omit the question and any note
+   about the change being above. In the live card use
+   `The lead wants to change src/retry.rs`, Why
+   `It edits a file in your folder. The change is above.`, Folder,
+   `y Yes, make this change`, n and Tab. No `a`. Give the true cause
+   for protected paths, paths outside the folder and other cases. Adapt
+   the wording for new files and `apply_patch`.
+7. **Project commands.** Why says `This command comes from this project, and it is new or changed. Its output becomes part of the skill.`
+   From gives the file. As gives the command as written only if it differs
+   from what runs. Use `y Yes, and don't ask again until that file changes, whatever $0 is`.
+   Include the whatever clause only for placeholders in the written
+   command and name them. No `a`. If policy also asks for any reason,
+   Why gives both causes and `y` says `Yes, once` since the question can
+   recur. Offer `a` only if it really stops the policy's part. When no
+   project approval is needed, use the ordinary command question under
+   the skill's title. Use “command” in place of “skill” for a command file.
+8. **Reason and coverage.** Keep `ApprovalRequest.reason` unchanged for
+   the reviewer, logs and headless output. Add structured data for cause,
+   responsible command part and class, the skill's name, kind, file,
+   written command and whether yes lasts, and the coverage of a lasting
+   yes (nothing, all, or which parts it covers and which still ask).
+
+   Derive it in `fusor-agent` with public policy functions and the exact
+   policy that made the decision, including skill rules and overlay. Use
+   `split_commands`, `denied_class`, matches in `policy.ask`, `is_read_only`
+   and `policy.allow`. Cross-check against the policy reason. On disagreement
+   or an unknown class use the policy's own sentence. Never attribute a
+   cause it did not give. Give every class returned by `denied_class` one
+   plain sentence. The supplied `git push` example adds a second sentence
+   to explain the effect. The examples are
+   `git push always asks first. It sends your commits to a remote.`,
+   `No rule of yours covers make, so Fusor asks you.` and
+   `Your rule Bash(make *) asks about make.`
+
+   Try `add_exact` on a throwaway `PolicyOverlay`, apply it to a copy of
+   the policy and `evaluate` again. For partial coverage evaluate each
+   part alone too. Never change the real overlay. Offer `a` only for a
+   caller that adds the grant. The supervisor's acceptance question in
+   `admit.rs` treats it as a plain yes and must omit it. If any of this
+   requires changing `fusor-policy`, stop and say exactly what requires it.
+   Merge questions in `queue.rs` and other tools keep their content and
+   answers in the new form. Their redesign is separate work.
+
+## Files
+
+- Part A in `crates/fusor-tui/src` uses `lib.rs`, `tty.rs`, `background.rs`,
+  `cursor.rs`, `ask.rs`, `models/first.rs` and `app.rs` for startup and
+  input. Use the existing `rustix` dependency's `fs` feature in the
+  crate's `Cargo.toml` to save and restore the input descriptor flags.
+- Check `palette.rs`, `render.rs`, `status.rs`, `diff.rs`, `tool_rows.rs`,
+  `panel.rs`, `markdown.rs`, `banner.rs`, `highlight.rs`, `transcript.rs`
+  and every other use of DIM or `.dim()`. Follow shortening through
+  `models.rs`, `models/board.rs`, `models/menu.rs` and `extensions.rs`.
+- Part B uses `fusor-agent/src/approval.rs`, `session.rs` and
+  `session/skill_shell.rs`, `fusor-supervisor/src/admit.rs` and `queue.rs`,
+  and the TUI's approvals, app, panel, render and transcript code.
+- Both parts have unit tests beside the code and real terminal cases in
+  `crates/fusor-tui/tests/terminal.rs`. Extend related entries under
+  Unreleased in `CHANGELOG.md` in the file's own voice as each part lands.
+
+## Work in order
+
+For each step write the failing tests first, see them fail, make the
+smallest change that passes them and rerun the surrounding suite.
+
+### Part A
+
+1. Pin crossterm key sequences, split points, expiry, replay order and
+   cursor interleaving. Extend `Reports` and test parsing and luminance.
+2. Test the clock, skip conditions, both first screens and handoff to
+   `Input` with scripted events and a real terminal. Add the once-only
+   probe and carry its result and remaining input into the first reader.
+   Test incomplete input and restoration of both blocking and nonblocking
+   descriptors. Keep a partial key from blocking inside crossterm's poll.
+3. Pin accent precedence, both greys and all fallbacks on stored and
+   freshly drawn rows. Construct the palette before building styled rows
+   and route every dim site through it.
+4. Assert diff columns, wraps, highlighting and filled cells at both widths
+   and in all colour modes. Lay out the code before measuring the common
+   right edge and filling changed rows.
+5. Test short widths, styled words across spans, wide and joined graphemes
+   and callers that already elide. Share the cutting rule, check callers
+   and update the changelog.
+
+### Part B
+
+1. Pin the original reason and decision for each class, rule, fallback
+   and project cause. Add structured facts at the decision site. Test
+   coverage with unchanged overlays, partial commands, both supervisor
+   paths and grants that cannot last before wiring the callers.
+2. Test top-level and quoted separators, ambiguous splits, newlines and
+   controls. Build the safe command rows and corresponding Why emphasis.
+3. Pin each role's title, facts, project variants and true choices, then
+   build them from the facts. Test file edits in history and live before
+   separating the diff from the question.
+4. Test barred rows, columns, wraps, counts, no colour and every stage of
+   height reduction. Implement full and compact cards for all questions.
+5. Test every key before and after drawing and during typing. Implement
+   immediate refusal, comment and scope views, then exercise the real
+   terminal paths and update the changelog.
+
+## Acceptance tests
+
+- In unit and terminal tests answer dark and light, use BEL and ST, split
+  after Esc, inside the prefix and inside the body, withhold the answer
+  and send it late. Check the 200 ms limit, one query before cursor
+  traffic, no leaked keys or late recolouring and ordered typing before
+  and during the wait. Check Escape, Alt+], paste and cursor reports.
+- Compare 100 and 60 columns, known dark and light, unknown with and
+  without a hint, 16 colours and colours off. Check exact dim and diff
+  cells, hanging wraps and a single word-end ellipsis.
+- For Part B exercise single and queued questions at both widths and
+  14 rows, then smaller. Check packed and overflow views, immediate No,
+  both subviews, lead and sidekick grants, project files with and without
+  placeholders, combined causes, edits, merges and other tools. Verify
+  each promise against what actually asks again and compare reviewer,
+  log and headless reasons byte for byte.
+- Run formatting, workspace Clippy and test-rig Clippy with warnings
+  denied, affected crate suites and the test-rig terminal suite on a
+  machine with a terminal device. Check that the policy crate is unchanged.

@@ -19,9 +19,6 @@ use crate::highlight::Highlighter;
 use crate::palette::{Code, Palette};
 use crate::words;
 
-/// Fence lines, link targets and table rules.
-const DIM: Style = Style::new().add_modifier(Modifier::DIM);
-
 /// One block of markdown being rendered as it streams.
 #[derive(Debug, Default)]
 pub struct Markdown {
@@ -73,13 +70,13 @@ impl Markdown {
         if let Some(f) = &mut self.fence {
             if closes(f, src) {
                 self.fence = None;
-                out.push(styled(src.to_owned(), DIM));
+                out.push(styled(src.to_owned(), self.colours.muted()));
             } else {
                 out.push(code_line(&mut f.hl, src));
             }
         } else if let Some(f) = opens(src, self.colours.code) {
             self.fence = Some(f);
-            out.push(styled(src.to_owned(), DIM));
+            out.push(styled(src.to_owned(), self.colours.muted()));
         } else if src.contains('|') && kind(src) == Block::Paragraph {
             // It may be a table's header: the next line says.
             self.held.push(src.to_owned());
@@ -121,7 +118,7 @@ impl Markdown {
                 // Plain until it is complete, since the highlighter's state moves on with
                 // each line it is given.
                 Some(f) if !closes(f, tail) => Line::raw(tail.to_owned()),
-                Some(_) => styled(tail.to_owned(), DIM),
+                Some(_) => styled(tail.to_owned(), self.colours.muted()),
                 None if self.table => Line::raw(tail.to_owned()),
                 None => block_line(tail, &self.colours),
             });
@@ -261,7 +258,7 @@ fn kind(src: &str) -> Block<'_> {
 fn block_line(src: &str, c: &Palette) -> Line<'static> {
     match kind(src) {
         Block::Blank => Line::default(),
-        Block::Rule => styled("─".repeat(24), DIM),
+        Block::Rule => styled("─".repeat(24), c.muted()),
         Block::Heading {
             level,
             marker,
@@ -279,7 +276,7 @@ fn block_line(src: &str, c: &Palette) -> Line<'static> {
             Line::from(spans)
         }
         Block::Quote { depth, text } => {
-            let mut spans = vec![Span::styled("│ ".repeat(depth), DIM)];
+            let mut spans = vec![Span::styled("│ ".repeat(depth), c.muted())];
             spans.extend(inline(text, Style::new().add_modifier(Modifier::ITALIC), c));
             Line::from(spans)
         }
@@ -349,7 +346,7 @@ fn inline(text: &str, base: Style, c: &Palette) -> Vec<Span<'static>> {
                             &mut spans,
                             &mut shown,
                             &format!(" ({url})"),
-                            base.patch(DIM),
+                            base.patch(c.muted()),
                         );
                     }
                 }
@@ -472,7 +469,7 @@ fn table(lines: &[String], colours: &Palette) -> Vec<Line<'static>> {
                 .unwrap_or(0)
         })
         .collect();
-    let sep = Span::styled(" │ ", DIM);
+    let sep = Span::styled(" │ ", colours.muted());
     let mut out = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let mut spans = Vec::new();
@@ -490,7 +487,7 @@ fn table(lines: &[String], colours: &Palette) -> Vec<Line<'static>> {
         out.push(Line::from(spans));
         if i == 0 {
             let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
-            out.push(styled(rule.join("─┼─"), DIM));
+            out.push(styled(rule.join("─┼─"), colours.muted()));
         }
     }
     out
@@ -555,7 +552,13 @@ mod tests {
     use ratatui::style::Color;
 
     fn dark() -> Markdown {
-        Markdown::new(Palette::new(true, true, false, Color::Reset))
+        Markdown::new(Palette::new(
+            true,
+            true,
+            false,
+            Default::default(),
+            Color::Reset,
+        ))
     }
 
     fn plain(l: &Line<'_>) -> String {

@@ -2,13 +2,14 @@
 //! from its old and new strings, a `Write` against the file before the call, and an
 //! `apply_patch` from its V4A diff.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
-use unicode_width::UnicodeWidthStr;
 
-use crate::highlight::{Highlighter, Span};
-use crate::palette::Palette;
+use crate::highlight::Highlighter;
+use crate::markdown::{trim_end, wrap_line};
+use crate::palette::{Background, Palette};
 use crate::transcript::{Kind, Row};
 
 /// The most diff lines shown before approving a change. Finished calls use the
@@ -217,6 +218,28 @@ fn rows(path: &str, lines: &[DiffLine], c: &Palette) -> (Vec<Row>, Vec<Row>) {
     (shown, rest)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gutter {
+    pub first: bool,
+    tint: Option<Color>,
+}
+
+/// The sign's foreground and the row's tint. The terminal's own red and
+/// green are the fallback when the background is unknown.
+fn colours(change: Change, background: Background) -> (Style, Option<Color>) {
+    use Color::Rgb;
+    let (ink, tint) = match (change, background) {
+        (Change::Added, Background::Dark) => (Rgb(63, 185, 80), Some(Rgb(18, 40, 29))),
+        (Change::Removed, Background::Dark) => (Rgb(255, 123, 114), Some(Rgb(51, 26, 29))),
+        (Change::Added, Background::Light) => (Rgb(17, 99, 41), Some(Rgb(218, 251, 225))),
+        (Change::Removed, Background::Light) => (Rgb(207, 34, 46), Some(Rgb(255, 235, 233))),
+        (Change::Added, Background::Unknown) => (Color::Green, None),
+        (Change::Removed, Background::Unknown) => (Color::Red, None),
+        _ => return (Style::new(), None),
+    };
+    (Style::new().fg(ink), tint)
+}
+
 /// A line number when known, a `+` or `-` gutter, and code highlighted by file extension.
 pub fn all_rows(path: &str, lines: &[DiffLine], c: &Palette) -> Vec<Row> {
     let width = lines
@@ -225,7 +248,7 @@ pub fn all_rows(path: &str, lines: &[DiffLine], c: &Palette) -> Vec<Row> {
         .max()
         .map_or(0, |n| n.to_string().len());
     let mut hl = Highlighter::for_path(path, c.code);
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = c.muted();
     lines
         .iter()
         .enumerate()
@@ -235,49 +258,232 @@ pub fn all_rows(path: &str, lines: &[DiffLine], c: &Palette) -> Vec<Row> {
                 _ => l.new,
             }
             .map_or_else(|| " ".repeat(width), |n| format!("{n:>width$}"));
-            let indent = if i == 0 { "  └ " } else { "    " };
+            let (ink, tint) = colours(l.change, c.background);
             let space = if width > 0 { " " } else { "" };
-            let mut spans: Vec<Span> = vec![(dim, format!("{indent}{num}{space}"))];
+            let mut line = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(format!("{num}{space}"), dim),
+            ]);
             match l.change {
-                Change::Gap => spans.push((dim, "⋮".into())),
+                Change::Gap => line.push_span(Span::styled("⋮", dim)),
                 Change::Removed => {
-                    let red = Style::new().fg(Color::Red);
-                    spans.push((red, "-".into()));
-                    spans.push((red, l.text.clone()));
+                    line.push_span(Span::styled("-", ink));
+                    line.push_span(Span::styled(l.text.clone(), ink));
                 }
-                Change::Added => {
-                    spans.push((Style::new().fg(Color::Green), "+".into()));
-                    spans.extend(hl.line(&l.text));
-                }
-                Change::Context => {
-                    spans.push((Style::default(), " ".into()));
-                    spans.extend(hl.line(&l.text));
+                Change::Added | Change::Context => {
+                    let sign = if l.change == Change::Added { "+" } else { " " };
+                    line.push_span(Span::styled(sign, ink));
+                    for (style, text) in hl.line(&l.text) {
+                        line.push_span(Span::styled(text, style));
+                    }
                 }
             }
-            let spans: Vec<ratatui::text::Span<'static>> = spans
-                .into_iter()
-                .map(|(style, text)| ratatui::text::Span::styled(text, style))
-                .collect();
-            let mut line = ratatui::text::Line::from(spans);
-            crate::markdown::trim_end(&mut line);
-            // A wrapped line goes on under its code, past the numbers and the sign.
-            let code = l.text.chars().take_while(|c| *c == ' ').count();
+            trim_end(&mut line);
             Row {
-                hang: Some(indent.width() + width + space.len() + 1 + code),
+                diff: Some(Gutter {
+                    first: i == 0,
+                    tint,
+                }),
                 ..Row::styled(Kind::Output, line)
             }
         })
         .collect()
 }
 
+/// Wrap the code in the space after the gutter. Even when the gutter
+/// takes more than half the window, the code still lines up.
+fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+    let [margin, number, sign, code @ ..] = line.spans.as_slice() else {
+        // Blank context may have only a number.
+        return wrap_line(line, width, 0);
+    };
+    let column = margin.width() + number.width() + sign.width();
+    if column >= usize::from(width) {
+        if usize::from(width) <= margin.width() {
+            return wrap_line(line, width, 0);
+        }
+        // The gutter itself wraps. Only the left margin can be kept.
+        let inner = Line::from(line.spans[1..].to_vec());
+        let mut lines = wrap_line(&inner, width - margin.width() as u16, 0);
+        for row in &mut lines {
+            row.spans.insert(0, margin.clone());
+        }
+        return lines;
+    }
+    let mut lines = wrap_line(&Line::from(code.to_vec()), width - column as u16, 0);
+    for (i, row) in lines.iter_mut().enumerate() {
+        if i == 0 {
+            row.spans
+                .splice(..0, [margin.clone(), number.clone(), sign.clone()]);
+        } else {
+            row.spans.splice(
+                ..0,
+                [
+                    margin.clone(),
+                    Span::raw(" ".repeat(column - margin.width())),
+                ],
+            );
+        }
+    }
+    lines
+}
+
+/// The longest drawn line sets the tint's right edge for this diff,
+/// including its context, excluding any rows the preview left out.
+pub fn drawn(rows: &[Row], width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut fills = Vec::new();
+    for row in rows {
+        if let (Some(line), Some(gutter)) = (&row.line, row.diff) {
+            let start = lines.len();
+            lines.extend(wrap(line, width));
+            if let Some(tint) = gutter.tint {
+                fills.push((start..lines.len(), tint));
+            }
+        }
+    }
+    if !fills.is_empty() && width > 2 {
+        let longest = lines.iter().map(Line::width).max().unwrap_or(0);
+        let edge = (longest + 1).min(usize::from(width));
+        for (range, tint) in fills {
+            for line in &mut lines[range] {
+                let pad = edge.saturating_sub(line.width());
+                if pad > 0 {
+                    line.push_span(" ".repeat(pad));
+                }
+                for span in line.spans.iter_mut().skip(1) {
+                    span.style.bg = Some(tint);
+                }
+            }
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Modifier;
     use serde_json::json;
 
     use super::*;
+    use crate::app::App;
+    use crate::render::{draw_lines, row_lines};
 
     fn texts(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|r| r.text.clone()).collect()
+    }
+
+    fn draw(rows: &[Row], width: u16, app: &App) -> Buffer {
+        let lines = row_lines(rows, width, app);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, lines.len() as u16));
+        draw_lines(&lines, &mut buf);
+        buf
+    }
+
+    #[test]
+    fn diff_colours_cover_the_number_sign_code_and_padding() {
+        let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+        let before = format!("{}        if ready {{\n        Some(x)\n", "a\n".repeat(13));
+        let after = before.replace("Some(x)", "let wait = self.base * 2u32.pow(attempt - 1);");
+        let changes = unified(&before, &after);
+        for (background, grey, green, red, added, removed) in [
+            (
+                Background::Dark,
+                Color::Rgb(139, 148, 158),
+                Color::Rgb(63, 185, 80),
+                Color::Rgb(255, 123, 114),
+                Color::Rgb(18, 40, 29),
+                Color::Rgb(51, 26, 29),
+            ),
+            (
+                Background::Light,
+                Color::Rgb(89, 99, 110),
+                Color::Rgb(17, 99, 41),
+                Color::Rgb(207, 34, 46),
+                Color::Rgb(218, 251, 225),
+                Color::Rgb(255, 235, 233),
+            ),
+        ] {
+            app.set_colours(true, true, background == Background::Light);
+            app.background = background;
+            let rows = all_rows("retry.rs", &changes, &app.palette());
+            for width in [100, 60] {
+                let buf = draw(&rows, width, &app);
+                assert_eq!(buf.area.height, 5);
+                assert_eq!(buf[(2, 3)].symbol(), "1");
+                assert_eq!(buf[(3, 3)].symbol(), "5");
+                assert_eq!(buf[(2, 3)].fg, grey);
+                assert!(!buf[(2, 3)].modifier.contains(Modifier::DIM));
+                for x in 5..21 {
+                    assert_eq!(buf[(x, 3)].fg, red);
+                }
+                assert_eq!(buf[(5, 4)].fg, green);
+                // Highlight keywords on both context and added lines.
+                for y in [2, 4] {
+                    assert!(matches!(buf[(14, y)].fg, Color::Rgb(..)));
+                }
+                for x in 0..width {
+                    let inside = (2..60).contains(&x);
+                    assert_eq!(buf[(x, 2)].bg, Color::Reset);
+                    assert_eq!(buf[(x, 3)].bg, if inside { removed } else { Color::Reset });
+                    assert_eq!(buf[(x, 4)].bg, if inside { added } else { Color::Reset });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tint_follows_drawn_width_for_each_diff_after_wrapping() {
+        let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+        app.set_colours(true, true, false);
+        app.background = Background::Dark;
+        let make = |old, new| all_rows("x", &unified(old, new), &app.palette());
+        let mut rows = make("abcd efgh\n", "x\n");
+        rows.extend(make("界界界\n", "界界界\ny\n"));
+        let buf = draw(&rows, 13, &app);
+        assert_eq!(buf.area.height, 5);
+        // The wrapped lines end at column 8. In the next diff context is widest.
+        for (y, edge) in [(0, 10), (1, 10), (2, 10), (4, 12)] {
+            for x in 0..13 {
+                assert_eq!(buf[(x, y)].bg != Color::Reset, (2..edge).contains(&x));
+            }
+        }
+        assert_eq!(buf[(5, 1)].symbol(), "e");
+        let buf = draw(&rows, 14, &app);
+        assert_eq!(buf.area.height, 4);
+        assert_ne!(buf[(13, 1)].bg, Color::Reset);
+        assert_eq!(buf[(12, 3)].bg, Color::Reset);
+        // Even when the gutter no longer fits, keep the margin clear.
+        for width in 1..=5 {
+            let buf = draw(&rows[..1], width, &app);
+            for y in 0..buf.area.height {
+                for x in 0..width {
+                    assert_eq!(buf[(x, y)].bg != Color::Reset, x >= 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_tint_without_both_true_colour_and_a_known_background() {
+        let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+        for (enabled, rgb, background) in [
+            (true, true, Background::Unknown),
+            (true, false, Background::Light),
+            (false, true, Background::Dark),
+        ] {
+            app.set_colours(enabled, rgb, true);
+            app.background = background;
+            let rows = all_rows("x", &unified("a\n", "b\n"), &app.palette());
+            let buf = draw(&rows, 60, &app);
+            assert!(buf.content().iter().all(|cell| cell.bg == Color::Reset));
+            assert!(buf[(2, 0)].modifier.contains(Modifier::DIM));
+            if !enabled {
+                assert!(buf.content().iter().all(|cell| cell.fg == Color::Reset));
+            }
+        }
     }
 
     #[test]
@@ -291,22 +497,15 @@ mod tests {
         assert_eq!(
             texts(&shown),
             [
-                "  └ 2  b",
-                "    3  c",
-                "    4  d",
-                "    5 -e",
-                "    5 +E",
-                "    6 +E2",
-                "    7  f",
-                "    8  g",
-                "    9  h",
+                "  2  b", "  3  c", "  4  d", "  5 -e", "  5 +E", "  6 +E2", "  7  f", "  8  g",
+                "  9  h",
             ]
         );
         // Without the file, the strings alone, numbered from 1.
         let (_, lines) = for_call("Edit", &input, None).unwrap();
         assert_eq!(
             texts(&rows("x.txt", &lines, &crate::palette::Palette::default()).0),
-            ["  └ 1 -e", "    1 +E", "    2 +E2"]
+            ["  1 -e", "  1 +E", "  2 +E2"]
         );
     }
 
@@ -325,10 +524,14 @@ mod tests {
         .iter()
         .map(ToString::to_string)
         .collect();
-        assert_eq!(
-            drawn[drawn.len() - 2..],
-            ["    10 +let one =", "        two;"]
+        assert_eq!(drawn[drawn.len() - 2..], ["  10 +let one =", "      two;"]);
+        // Even when fewer than half the columns are left for code.
+        let drawn = crate::render::row_lines(
+            &all_rows(&path, &lines, &crate::palette::Palette::default()),
+            10,
+            &app,
         );
+        assert_eq!(drawn.last().unwrap().to_string(), "      two;");
     }
 
     #[test]
@@ -338,7 +541,7 @@ mod tests {
         assert!(lines.iter().all(|l| l.change == Change::Added));
         assert_eq!(
             texts(&rows("new.txt", &lines, &crate::palette::Palette::default()).0),
-            ["  └ 1 +one", "    2 +two"]
+            ["  1 +one", "  2 +two"]
         );
     }
 
@@ -358,14 +561,14 @@ mod tests {
         assert_eq!(path, "a.py");
         assert_eq!(
             texts(&rows(&path, &lines, &crate::palette::Palette::default()).0),
-            ["  └ 1 +x = 1", "    2 +y = 2"]
+            ["  1 +x = 1", "  2 +y = 2"]
         );
         let update =
             json!({"type": "update_file", "path": "a.py", "diff": "@@\n x = 1\n-y = 2\n+y = 3\n"});
         let (_, lines) = for_call("apply_patch", &update, Some("x = 1\ny = 2\n")).unwrap();
         assert_eq!(
             texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
-            ["  └  x = 1", "    -y = 2", "    +y = 3"]
+            ["   x = 1", "  -y = 2", "  +y = 3"]
         );
     }
 
@@ -376,13 +579,13 @@ mod tests {
         let (_, lines) = for_call("apply_patch", &create, None).unwrap();
         assert_eq!(
             texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
-            ["  └ 1 +x = 1"]
+            ["  1 +x = 1"]
         );
         let update = json!({"type": "update_file", "path": "a.py", "diff": "@@\n-y = 2\n+y = 3\n*** End of File\n"});
         let (_, lines) = for_call("apply_patch", &update, Some("y = 2\n")).unwrap();
         assert_eq!(
             texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
-            ["  └ -y = 2", "    +y = 3"]
+            ["  -y = 2", "  +y = 3"]
         );
     }
 
@@ -395,7 +598,7 @@ mod tests {
         let (_, lines) = for_call("Edit", &input, Some(before)).unwrap();
         assert_eq!(
             texts(&rows("x.txt", &lines, &crate::palette::Palette::default()).0),
-            ["  └ 1  a", "    2 -b", "    2 +B", "    3  c"]
+            ["  1  a", "  2 -b", "  2 +B", "  3  c"]
         );
     }
 

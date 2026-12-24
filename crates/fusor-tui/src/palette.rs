@@ -8,12 +8,23 @@
 //! A colour is never the only sign: each of these also has its mark or its word.
 
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+
+use crate::{background, banner};
 
 const SKY: Color = Color::Rgb(59, 157, 255);
 const ORANGE: Color = Color::Rgb(255, 154, 60);
 // Contrast on white: 7.29:1 and 6.90:1 respectively.
 const DEEP_BLUE: Color = Color::Rgb(0, 85, 170);
 const DARK_AMBER: Color = Color::Rgb(140, 72, 0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Background {
+    #[default]
+    Unknown,
+    Dark,
+    Light,
+}
 
 /// The colours of the syntax highlighter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,21 +47,72 @@ pub(crate) struct Palette {
     pub plain: Style,
     pub spark: Style,
     pub code: Code,
+    /// Only a measured true-colour background can take a tint.
+    pub background: Background,
 }
 
 impl Palette {
-    pub fn new(enabled: bool, true_colour: bool, light: bool, spark: Color) -> Self {
+    pub const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+
+    /// Text that remains dim even with colours off. Labels in `dim` go plain then.
+    pub fn muted(&self) -> Style {
+        match self.background {
+            Background::Unknown => Self::DIM,
+            Background::Dark => Style::new().fg(Color::Rgb(139, 148, 158)),
+            Background::Light => Style::new().fg(Color::Rgb(89, 99, 110)),
+        }
+    }
+
+    /// Stored rows and picker layouts can outlive the palette that built them.
+    /// Resolve dim markers on both whole lines and individual spans at draw time.
+    pub fn resolve(&self, mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+        let Some(grey) = self.muted().fg else {
+            return lines;
+        };
+        for line in &mut lines {
+            for style in
+                std::iter::once(&mut line.style).chain(line.spans.iter_mut().map(|s| &mut s.style))
+            {
+                if style.add_modifier.contains(Modifier::DIM) {
+                    style.add_modifier.remove(Modifier::DIM);
+                    style.fg = Some(grey);
+                }
+            }
+        }
+        lines
+    }
+
+    pub fn terminal() -> Self {
+        Self::new(
+            banner::colour_enabled(),
+            banner::true_colour(),
+            banner::light_background(),
+            background::current(),
+            Color::Reset,
+        )
+    }
+
+    pub fn new(
+        enabled: bool,
+        true_colour: bool,
+        hint: bool,
+        background: Background,
+        spark: Color,
+    ) -> Self {
         if !enabled {
             return Self::default();
         }
         let style = |rgb, ansi| Style::new().fg(if true_colour { rgb } else { ansi });
-        // Like the banner, the colours assume a dark background when the terminal does not
-        // report one. ANSI hues depend on its theme, and it has no orange.
-        Self {
+        let light = match background {
+            Background::Light => true,
+            Background::Dark => false,
+            Background::Unknown => hint,
+        };
+        let mut colours = Self {
             need: style(if light { DARK_AMBER } else { ORANGE }, Color::Yellow),
             act: style(if light { DEEP_BLUE } else { SKY }, Color::Blue),
             err: Style::new().fg(Color::Red),
-            dim: Style::new().add_modifier(Modifier::DIM),
+            dim: Self::DIM,
             plain: Style::new(),
             // Sun yellow cannot be read on white, and ANSI yellow stands for orange.
             spark: if true_colour && !light {
@@ -58,11 +120,18 @@ impl Palette {
             } else {
                 Style::new()
             },
+            background: if true_colour {
+                background
+            } else {
+                Background::Unknown
+            },
             code: match (true_colour, light) {
                 (false, _) => Code::Plain,
                 (true, false) => Code::Dark,
                 (true, true) => Code::Light,
             },
-        }
+        };
+        colours.dim = colours.muted();
+        colours
     }
 }

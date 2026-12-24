@@ -51,7 +51,7 @@ const SIDEKICK: &str = "claude-haiku-5-5";
 // ---- the panel on its own ----
 
 fn colours() -> Palette {
-    Palette::new(true, true, false, Color::Reset)
+    Palette::new(true, true, false, Default::default(), Color::Reset)
 }
 
 fn query_record(seq: u64, entry: JournalEntry) -> JournalRecord {
@@ -630,7 +630,13 @@ fn the_session_list_uses_status_colours_and_dims_ended_rows() {
         app.colour_enabled = enabled;
         app.true_colour = true_colour;
         app.light_background = light;
-        let colours = crate::palette::Palette::new(enabled, true_colour, light, app.spark.1);
+        let colours = crate::palette::Palette::new(
+            enabled,
+            true_colour,
+            light,
+            Default::default(),
+            app.spark.1,
+        );
         let mut term = ratatui::Terminal::new(TestBackend::new(120, 24)).unwrap();
         term.draw(|frame| crate::render(&app, frame)).unwrap();
         let buf = term.backend().buffer();
@@ -2594,7 +2600,7 @@ fn task_notes_and_a_sidekick_prompt_leave_the_lead_s_line_whole() {
     let before = |s: &str| rows[..at].iter().any(|(t, _)| t.contains(s));
     assert!(before("  merged · t1"), "{rows:#?}");
     assert!(before("asks to run Edit"), "{rows:#?}");
-    assert!(before("    1 +new"), "{rows:#?}");
+    assert!(rows[..at].iter().any(|(t, _)| t == "  1 +new"), "{rows:#?}");
 }
 
 /// A sidekick's prompt for an `Edit` or an `apply_patch` shows the diff the lead's would,

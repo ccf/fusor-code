@@ -36,8 +36,8 @@ pub struct Row {
     pub text: String,
     /// Styled pieces for markdown, tool headers and diffs. `text` is their plain text.
     pub line: Option<Line<'static>>,
-    /// Where wrapped rows start, for a row whose marker the text alone does not show.
-    pub hang: Option<usize>,
+    /// Diff rows share a right edge, measured after wrapping at the current width.
+    pub diff: Option<crate::diff::Gutter>,
 }
 
 impl Row {
@@ -48,7 +48,7 @@ impl Row {
             kind,
             text,
             line: None,
-            hang: None,
+            diff: None,
         }
     }
 
@@ -62,7 +62,7 @@ impl Row {
             kind,
             text: line.to_string(),
             line: Some(line),
-            hang: None,
+            diff: None,
         }
     }
 }

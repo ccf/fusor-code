@@ -11,6 +11,7 @@ use fusor_provider::catalogue::{self, MODELS, Tier};
 use fusor_provider::models::same_model;
 use fusor_provider::pricing::{ModelPrice, PriceTable};
 use ratatui::Frame;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -20,9 +21,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::CriticRole;
 use crate::app::App;
-use crate::banner;
 use crate::commands::{self, Change, Controls, Picks, change_time, payer};
 use crate::effort::{effort_change, scale};
+use crate::palette::Palette;
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 use crate::sidekick::{SidekickPick, SidekickTo, tasks_text};
 
@@ -564,57 +565,74 @@ fn separated(n: u64) -> String {
 }
 
 pub(crate) fn shorten(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut room = width.saturating_sub(1);
-    let span = Span::raw(text);
-    for grapheme in span.styled_graphemes(Style::new()) {
-        let w = grapheme.symbol.width();
-        if w > room {
-            break;
-        }
-        out.push_str(grapheme.symbol);
-        room -= w;
-    }
-    out.push('…');
-    out
+    fit(Line::from(Span::raw(text)), width).to_string()
 }
 
-/// `shorten` for a line of spans, which keep their styles.
-pub(crate) fn fit(line: Line<'static>, width: usize) -> Line<'static> {
-    if line.width() <= width {
-        return line;
-    }
-    let mut room = width.saturating_sub(1);
-    let mut spans = Vec::new();
-    let mut last = "";
-    for span in &line.spans {
-        let mut text = String::new();
-        for grapheme in span.styled_graphemes(Style::new()) {
-            let w = grapheme.symbol.width();
-            if w > room {
-                // A name already cut to nothing is not marked twice.
-                if last != "…" {
-                    text.push('…');
-                }
-                spans.push(Span::styled(text, span.style));
-                return Line { spans, ..line };
+/// The last span and how many of its graphemes to keep if the line needs a mark.
+/// A change of style can fall inside a word. Reserve one cell for the mark, but
+/// only use it once the line actually runs over.
+fn cut_at(line: &Line<'_>, width: usize) -> Option<(usize, usize)> {
+    let mut used = 0;
+    let mut end = None;
+    let mut word = None;
+    for (i, span) in line.spans.iter().enumerate() {
+        for (n, g) in span.styled_graphemes(Style::new()).enumerate() {
+            let space = g.symbol.trim().is_empty();
+            if space && used < width {
+                word = end;
             }
-            text.push_str(grapheme.symbol);
-            last = grapheme.symbol;
-            room -= w;
+            used += usize::from(g.symbol.cell_width());
+            if used > width {
+                // Cut inside the first word only if no whole word fits.
+                return Some(word.or(end).unwrap_or_default());
+            }
+            if used < width && !space && g.symbol != "…" {
+                end = Some((i, n + 1));
+            }
         }
-        spans.push(Span::styled(text, span.style));
     }
-    Line { spans, ..line }
+    None
+}
+
+/// Keep the line's style and give the mark the style of the last word shown.
+pub(crate) fn fit(mut line: Line<'_>, width: usize) -> Line<'_> {
+    if width == 0 {
+        line.spans.clear();
+    } else if let Some((i, keep)) = cut_at(&line, width) {
+        line.spans.truncate(i + 1);
+        let last = &mut line.spans[i];
+        let mut text: String = last
+            .styled_graphemes(Style::new())
+            .take(keep)
+            .map(|g| g.symbol)
+            .collect();
+        text.push('…');
+        last.content = text.into();
+    }
+    line
+}
+
+/// A caller hid more text even if this part would fit on its own.
+pub(crate) fn marked(text: &str, width: usize) -> String {
+    let text = text.trim_end_matches(|c: char| c.is_whitespace() || c == '…');
+    shorten(&format!("{text}…"), width)
+}
+
+/// Mark the last visible word when one or more rows of detail are hidden.
+pub(crate) fn limit_rows(mut rows: Vec<String>, most: usize, width: usize) -> Vec<String> {
+    if rows.len() > most {
+        rows.truncate(most);
+        if let Some(last) = rows.last_mut() {
+            *last = marked(last, width);
+        }
+    }
+    rows
 }
 
 /// The title's count keeps a space before it, or is left out.
 pub(crate) fn counted(title: &mut Line<'static>, count: String, width: usize) {
     if title.width() + 1 + count.width() <= width {
-        right(title, Span::raw(count).dim(), width);
+        right(title, Span::raw(count).style(Palette::DIM), width);
     }
 }
 
@@ -899,7 +917,7 @@ fn row_lines(name: RowName, text: &str, width: u16) -> Vec<Line<'static>> {
     };
     let line = |text| match name {
         RowName::Title => Line::from(text).bold(),
-        RowName::Subtitle => Line::from(text).dim(),
+        RowName::Subtitle => Line::from(text).style(Palette::DIM),
         _ => Line::from(text),
     };
     rows.into_iter().map(line).collect()
@@ -1173,7 +1191,11 @@ fn layout(parts: &[Part], width: u16, height: u16) -> WarningLayout {
     let mut lines: Vec<_> = rows
         .flat_map(|(name, text)| row_lines(*name, text, width))
         .collect();
-    let dim = |text: &str| wrap(text, width).into_iter().map(|s| Line::from(s).dim());
+    let dim = |text: &str| {
+        wrap(text, width)
+            .into_iter()
+            .map(|s| Line::from(s).style(Palette::DIM))
+    };
     let (answer, keep) = answer_row(parts);
     let mut answers: Vec<_> = dim(&answer).collect();
     let mut wait: Vec<_> = dim(&format!("keys active in a moment · {keep}")).collect();
@@ -1352,11 +1374,12 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     // Once for the whole draw, so the columns and the question agree.
     let waiting = ctl.waiting();
     let height = height.min(area.height);
+    let colours = app.palette();
     let panel = app.panel.lines(
         area.width,
         area.height - height,
         std::time::SystemTime::now(),
-        &app.palette(),
+        &colours,
     );
     draw_lines(&panel, frame.buffer_mut());
     let rect = Rect {
@@ -1365,6 +1388,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         height,
         ..area
     };
+    let mut draw = |lines| Paragraph::new(colours.resolve(lines)).render(rect, frame.buffer_mut());
     if let Some(warning) = &app.warning {
         let waits = !warning.drawn || app.answers_wait(std::time::Instant::now());
         let mut lead = warning.lead_facts(ctl, waiting);
@@ -1379,18 +1403,18 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
                 .shown
                 .set(Some(lead.estimate.map(|est| est.dollars)));
         }
-        Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
+        draw(layout.lines);
         return;
     }
-    let style = app.palette().act;
+    let style = colours.act;
     if let Some(menu) = &app.menu {
         let lines = menu.lines((rect.width, rect.height), style);
-        Paragraph::new(lines).render(rect, frame.buffer_mut());
+        draw(lines);
         return;
     }
     if let (Some(screen), Some(shared)) = (&app.extensions, &ctl.extensions) {
         let lines = screen.lines(&shared.view(), (rect.width, rect.height), style);
-        Paragraph::new(lines).render(rect, frame.buffer_mut());
+        draw(lines);
         return;
     }
     let Some(board) = &app.picker else { return };
@@ -1398,7 +1422,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     let size = (usize::from(rect.width), usize::from(rect.height));
     let scale = scale(ctl, app.has_answered);
     let lines = board.lines(&columns, &scale, vec![], size, style);
-    Paragraph::new(lines).render(rect, frame.buffer_mut());
+    draw(lines);
 }
 
 #[cfg(test)]

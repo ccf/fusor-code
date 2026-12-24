@@ -93,10 +93,7 @@ fn render_status(
             && rows.len() + reserved + controls + chat + 1 < height
             && notice.width() + 2 <= usize::from(area.width)
         {
-            rows.push(Line::styled(
-                format!("  {notice}"),
-                Style::new().add_modifier(Modifier::DIM),
-            ));
+            rows.push(Line::styled(format!("  {notice}"), c.muted()));
         }
     }
     let height = u16::try_from(rows.len()).unwrap_or(1);
@@ -325,7 +322,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
     }
     // The commands that complete what is typed, nearest the editor.
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = c.muted();
     let whole = popup.len() + count.min(2) <= popup_room;
     let used = if whole { popup.len() } else { packed.len() };
     if !whole {
@@ -362,10 +359,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     if app.quit_dialog.is_none() && app.files.open() {
         let files = &app.files;
         if files.waiting() {
-            lines.push(Line::styled(
-                "Finding files…",
-                Style::new().add_modifier(Modifier::DIM),
-            ));
+            lines.push(Line::styled("Finding files…", c.muted()));
         }
         // Keep the selected path in view even on a three-line draft.
         let room = usize::from(content.height).min(FILE_ROWS);
@@ -393,7 +387,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     if border > 0 {
         let mut block = Block::new().borders(Borders::TOP | Borders::BOTTOM);
         if app.colour_enabled {
-            block = block.border_style(Style::new().add_modifier(Modifier::DIM));
+            block = block.border_style(c.muted());
         }
         frame.render_widget(
             block,
@@ -522,17 +516,9 @@ fn prompt_body(app: &App, area: Rect) -> Option<PromptBody> {
         &mut out,
     );
     indented(&format!("why: {}", req.reason), Style::new(), &mut out);
-    indented(
-        &format!("in: {}", req.cwd.display()),
-        Style::new().add_modifier(Modifier::DIM),
-        &mut out,
-    );
+    indented(&format!("in: {}", req.cwd.display()), c.muted(), &mut out);
     if crate::diff::has_diff(&req.tool) {
-        indented(
-            "the change is shown above",
-            Style::new().add_modifier(Modifier::DIM),
-            &mut out,
-        );
+        indented("the change is shown above", c.muted(), &mut out);
     }
     let notice = notice_lines(app, width);
     let height = usize::from(area.height);
@@ -704,7 +690,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
         lines.truncate(if area.height >= compact { 2 } else { 1 });
         lines.push(Line::styled(
             "  (shown in full above)",
-            Style::new().add_modifier(Modifier::DIM),
+            app.palette().muted(),
         ));
     }
     lines.extend(notice);
@@ -733,22 +719,23 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
 pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
     let c = app.palette();
     let mut out = Vec::new();
-    for row in rows {
+    for block in rows.chunk_by(|a, b| a.diff.is_some() && b.diff.is_some_and(|d| !d.first)) {
+        let row = &block[0];
+        if row.diff.is_some() {
+            out.extend(crate::diff::drawn(block, width));
+            continue;
+        }
         let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
             if matches!(row.kind, Kind::ToolOk | Kind::ToolErr) {
                 out.push(tool_rows::fit(line, width));
                 continue;
             }
-            out.extend(wrap_line(
-                line,
-                width,
-                row.hang.unwrap_or_else(|| lead(line).max(indent)),
-            ));
+            out.extend(wrap_line(line, width, lead(line).max(indent)));
             continue;
         }
         if row.kind == Kind::Under {
-            let dim = Style::new().add_modifier(Modifier::DIM);
+            let dim = c.muted();
             let rows = crate::models::words(&row.text, usize::from(width.saturating_sub(2)));
             out.extend(rows.iter().map(|r| Line::styled(format!("  {r}"), dim)));
             continue;
@@ -770,9 +757,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                     Line::styled(row.text.as_str(), body)
                 }
             }
-            Kind::Note | Kind::Output => {
-                Line::styled(row.text.as_str(), Style::new().add_modifier(Modifier::DIM))
-            }
+            Kind::Note | Kind::Output => Line::styled(row.text.as_str(), c.muted()),
             _ => Line::raw(row.text.as_str()),
         };
         out.extend(wrap_line(&line, width, lead(&line).max(indent)));
@@ -785,7 +770,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
             }
         }
     }
-    out
+    c.resolve(out)
 }
 
 /// The columns before the first word of `line`.

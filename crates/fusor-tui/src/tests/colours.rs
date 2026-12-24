@@ -331,3 +331,83 @@ fn code_in_a_sentence_keeps_its_backticks() {
         ["● run `cargo test` or ``a ` b``"]
     );
 }
+
+#[test]
+fn a_reported_background_sets_the_accents_and_all_dim_text() {
+    use crate::palette::Background;
+    for (background, scheme, grey) in [
+        (Background::Dark, LIGHT, Color::Rgb(139, 148, 158)),
+        (Background::Light, DARK, Color::Rgb(89, 99, 110)),
+    ] {
+        let mut a = app_in(scheme);
+        a.background = background;
+        a.set_colours(true, true, scheme.light);
+        let accent = if scheme.light { DARK.blue } else { LIGHT.blue };
+        assert_eq!(a.palette().act.fg, Some(accent));
+        assert_eq!(a.palette().dim.fg, Some(grey));
+        assert_eq!(a.palette().muted().fg, Some(grey));
+        a.on_live(delta(ANSWER));
+        a.on_live(LiveEvent::BlockDone);
+        a.on_live(call("r", "Bash", json!({"command": "pwd"})));
+        a.on_live(result("r", "some output", false));
+        let history = committed(&mut a, 100);
+        let muted = drawn_in(&history, grey);
+        for text in ["(https://example.com)", "│", "```rust", "some output"] {
+            assert!(
+                muted.iter().any(|s| s.contains(text)),
+                "{text} in {muted:?}"
+            );
+        }
+        assert!(muted.iter().any(|s| s.starts_with('·')));
+        a.update_notice = Some("update available".to_owned());
+        for buf in [&history, &live(&a, 100)] {
+            assert!(!drawn_in(buf, grey).is_empty());
+            assert!(
+                buf.content
+                    .iter()
+                    .all(|cell| !cell.modifier.contains(Modifier::DIM))
+            );
+        }
+    }
+}
+
+#[test]
+fn dim_and_tints_need_both_true_colour_and_an_answer() {
+    use crate::palette::Background;
+    for (scheme, background) in [
+        (LIGHT, Background::Unknown),
+        (DARK, Background::Unknown),
+        (SIXTEEN, Background::Dark),
+        (NO_COLOR, Background::Light),
+    ] {
+        let mut a = app_in(scheme);
+        a.background = background;
+        let c = a.palette();
+        assert_eq!(c.act.fg.unwrap_or(Color::Reset), scheme.blue);
+        assert_eq!(c.background, Background::Unknown);
+        assert_eq!(c.dim.add_modifier.contains(Modifier::DIM), scheme.enabled);
+        assert_eq!(c.dim.fg, None);
+        assert!(c.muted().add_modifier.contains(Modifier::DIM));
+    }
+}
+
+#[test]
+fn dim_rows_queued_before_the_background_was_known_use_the_drawn_palette() {
+    use crate::palette::Background;
+    let mut a = app_in(DARK);
+    a.on_live(delta("see [the docs](https://example.com)\n"));
+    a.on_live(LiveEvent::BlockDone);
+    a.on_live(call("r", "Bash", json!({"command": "pwd"})));
+    a.on_live(result("r", "result", false));
+    a.background = Background::Light;
+    let history = committed(&mut a, 100);
+    let grey = drawn_in(&history, Color::Rgb(89, 99, 110));
+    assert!(grey.iter().any(|s| s.contains("(https://example.com)")));
+    assert!(grey.iter().any(|s| s.starts_with('·')));
+    assert!(
+        history
+            .content()
+            .iter()
+            .all(|cell| !cell.modifier.contains(Modifier::DIM))
+    );
+}

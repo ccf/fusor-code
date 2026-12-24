@@ -25,7 +25,7 @@ use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::models;
-use crate::palette::Palette;
+use crate::palette::{Background, Palette};
 use crate::plan_prompt;
 use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
@@ -64,6 +64,7 @@ pub struct App {
     pub true_colour: bool,
     pub colour_enabled: bool,
     pub light_background: bool,
+    pub background: Background,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
     steer: Arc<Steering>,
@@ -162,7 +163,8 @@ impl App {
             banner::light_background(),
         );
         let spark = banner::spark(Duration::ZERO);
-        let colours = Palette::new(enabled, true_colour, light, spark.1);
+        let background = crate::background::current();
+        let colours = Palette::new(enabled, true_colour, light, background, spark.1);
         Self {
             transcript: Transcript::new(colours),
             tools: ToolRows::new(colours),
@@ -175,6 +177,7 @@ impl App {
             true_colour,
             colour_enabled: enabled,
             light_background: light,
+            background,
             steer,
             interrupt,
             interrupting: false,

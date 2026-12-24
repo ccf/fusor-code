@@ -9,8 +9,10 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::palette::Palette;
+
 use super::menu::words;
-use super::{counted, fit, shorten};
+use super::{counted, fit, limit_rows, shorten};
 
 /// From here every column shows its prices.
 const EVERY_PRICE: usize = 90;
@@ -532,7 +534,7 @@ impl Board {
         let scaled = on_scale || kept || frame + 2 + detail.len() <= height;
         let frame = frame + usize::from(scaled);
         let most = height.saturating_sub(frame + LEAST_ROWS).max(1);
-        let detail = cut(detail, height.saturating_sub(frame + 1).max(1), width);
+        let detail = limit_rows(detail, height.saturating_sub(frame + 1).max(1), width);
         let reserved = longest.min(most).max(detail.len());
         let all = columns
             .iter()
@@ -560,7 +562,7 @@ impl Board {
             // A lead that policy fixes cannot be typed either.
             let open = self.focus == Focus::Column(Role::Lead)
                 && columns[focus].rows.iter().any(|r| r.usable);
-            lines.push(Line::from(self.host.subtitle(open, width)).dim());
+            lines.push(Line::from(self.host.subtitle(open, width)).style(Palette::DIM));
         }
         if blanks > 0 {
             lines.push(Line::default());
@@ -571,7 +573,11 @@ impl Board {
             if widths[i] > 0 {
                 let text = Span::raw(format!("{:<1$}", role.title(), widths[i]));
                 let bold = i == focus && !on_scale;
-                heading.push_span(if bold { text.bold() } else { text.dim() });
+                heading.push_span(if bold {
+                    text.bold()
+                } else {
+                    text.style(Palette::DIM)
+                });
             }
         }
         lines.push(heading);
@@ -600,7 +606,7 @@ impl Board {
                 .filter(|r| **r != self.column)
                 .map(|r| format!("{} {}", r.title(), columns[*r as usize].marked()));
             let picks = picks.collect::<Vec<_>>().join(" · ");
-            lines.push(Line::from(shorten(&picks, width)).dim());
+            lines.push(Line::from(shorten(&picks, width)).style(Palette::DIM));
         }
         if blanks > 1 {
             lines.push(Line::default());
@@ -617,7 +623,7 @@ impl Board {
             let enters = changed || self.enters(row);
             self.footer(row.usable, enters, width)
         };
-        lines.push(Line::from(footer).dim());
+        lines.push(Line::from(footer).style(Palette::DIM));
         // Never cut silently: a line that does not fit ends in `…`.
         lines.into_iter().map(|line| fit(line, width)).collect()
     }
@@ -668,7 +674,11 @@ impl Board {
         let values = stop.is_none().then(|| scale.values());
         let label = |text: &'static str| {
             let text = Span::raw(text);
-            let text = if on_scale { text.bold() } else { text.dim() };
+            let text = if on_scale {
+                text.bold()
+            } else {
+                text.style(Palette::DIM)
+            };
             let cursor = if on_scale {
                 Span::styled("❯", style)
             } else {
@@ -678,13 +688,17 @@ impl Board {
         };
         let plain = |text: String| {
             let text = Span::raw(text);
-            if scale.usable { text } else { text.dim() }
+            if scale.usable {
+                text
+            } else {
+                text.style(Palette::DIM)
+            }
         };
         let stops = SCALES.map(|(name, gap)| {
             let mut spans = label(name);
             for (i, at) in STOPS.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::raw(gap).dim());
+                    spans.push(Span::raw(gap).style(Palette::DIM));
                 }
                 spans.push(if Some(*at) == stop {
                     plain(format!("[{}]", at.as_str())).bold()
@@ -717,17 +731,6 @@ fn window(at: usize, rows: usize, shown: usize) -> usize {
     (at + 1)
         .saturating_sub(shown)
         .min(rows.saturating_sub(shown))
-}
-
-/// At most `most` rows, saying so when some go.
-fn cut(mut rows: Vec<String>, most: usize, width: usize) -> Vec<String> {
-    if rows.len() > most {
-        rows.truncate(most);
-        if let Some(last) = rows.last_mut() {
-            *last = shorten(&format!("{last}…"), width);
-        }
-    }
-    rows
 }
 
 /// The first form that fits, or a word that always does.
@@ -797,11 +800,7 @@ impl Grid {
     }
 
     fn push(&self, line: &mut Line<'static>, row: &Row, marked: bool, cursor: Option<Style>) {
-        let style = if row.dim {
-            Style::new().dim()
-        } else {
-            Style::new()
-        };
+        let style = if row.dim { Palette::DIM } else { Style::new() };
         line.push_span(match cursor {
             Some(style) => Span::styled("❯", style),
             None => Span::raw(" "),

@@ -28,6 +28,42 @@ use crate::{Chat, TuiLaunch};
 
 const TITLE: &str = "Choose models · List rates in USD per million tokens, input/output";
 
+#[test]
+fn plain_and_styled_text_stop_at_the_same_word_end() {
+    use ratatui::text::Line;
+
+    for (text, width, expected) in [
+        ("choose one model", 9, "choose…"),
+        ("choose one model", 11, "choose one…"),
+        ("choose    one", 9, "choose…"),
+        ("  choose one", 7, "  choo…"),
+        ("choose… again", 9, "choose…"),
+        ("choose one", 10, "choose one"),
+        ("longword", 1, "…"),
+        ("longword", 0, ""),
+        ("e\u{301}👩‍💻abc", 4, "e\u{301}👩‍💻…"),
+        ("e\u{301}👩‍💻abc", 3, "e\u{301}…"),
+        ("لالا", 3, "لا…"),
+    ] {
+        assert_eq!(super::shorten(text, width), expected, "{text:?} at {width}");
+        let line = super::fit(Line::from(text), width);
+        assert_eq!(line.to_string(), expected, "{text:?} at {width}");
+    }
+}
+
+#[test]
+fn a_word_end_can_cross_styles_or_fall_in_an_earlier_span() {
+    use ratatui::style::Stylize;
+    use ratatui::text::Line;
+
+    let line = Line::from(vec!["one t".bold(), "wo".blue(), " three".red()]).italic();
+    assert_eq!(
+        super::fit(line.clone(), 10),
+        Line::from(vec!["one t".bold(), "wo…".blue()]).italic()
+    );
+    assert_eq!(super::fit(line, 6), Line::from("one…".bold()).italic());
+}
+
 fn model(provider: ProviderId, id: &str) -> ModelRef {
     ModelRef {
         provider,

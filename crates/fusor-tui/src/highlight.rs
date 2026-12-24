@@ -149,7 +149,7 @@ fn on_white(mut rgb: [u8; 3]) -> [u8; 3] {
 const READABLE: f64 = 5.0;
 
 /// WCAG's relative luminance.
-fn luminance(rgb: [u8; 3]) -> f64 {
+pub(super) fn luminance(rgb: [u8; 3]) -> f64 {
     let [r, g, b] = rgb.map(|v| {
         let v = f64::from(v) / 255.0;
         if v <= 0.04045 {

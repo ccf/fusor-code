@@ -429,6 +429,155 @@ fn a_live_scout_asks_in_place_and_shows_its_checked_evidence_with_or_without_git
     }
 }
 
+const BACKGROUND_QUERY: &str = "\x1b]11;?";
+const DARK_REPLY: &str = "\x1b]11;rgb:1212/1A1A/0000\x07";
+const LIGHT_REPLY: &str = "\x1b]11;rgba:f/ee/FFF/ffff\x1b\\";
+const ON_DARK: vt100::Color = vt100::Color::Rgb(59, 157, 255);
+const ON_LIGHT: vt100::Color = vt100::Color::Rgb(0, 85, 170);
+const DARK_GREY: vt100::Color = vt100::Color::Rgb(139, 148, 158);
+const LIGHT_GREY: vt100::Color = vt100::Color::Rgb(89, 99, 110);
+
+// Stop before the first cursor query so the test can answer OSC 11 itself.
+fn background_query(args: &[&str], fgbg: &str, before: &str) -> Rig {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.args(args);
+    let mut env = vec![
+        ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ("COLORFGBG", fgbg),
+    ];
+    if !before.is_empty() {
+        env.push(("FUSOR_RIG_HOLD_SCREEN", "before background query"));
+    }
+    let mut rig = Rig::spawn_command(open(100), None, home, project, cmd, &env);
+    if !before.is_empty() {
+        rig.see("[rig before background query]");
+        rig.send(before);
+    }
+    rig.wait_for("the background query", |r| {
+        r.output.contains("\x1b]11;?\x07") || r.output.contains("\x1b]11;?\x1b\\")
+    });
+    assert!(!rig.output.contains("\x1b[6n"));
+    assert!(rig.parser.callbacks().first_frame.is_none());
+    rig
+}
+
+fn assert_chat_colours(rig: &Rig, accent: vt100::Color, grey: Option<vt100::Color>) {
+    let screen = rig.parser.screen();
+    let (editor, _) = screen.cursor_position();
+    let prompt = screen.cell(editor, 0).unwrap();
+    assert_eq!(prompt.contents(), "›");
+    assert_eq!(prompt.fgcolor(), accent);
+    let rule = screen.cell(editor + 1, 0).unwrap();
+    assert_eq!(rule.contents(), "─");
+    assert_eq!(rule.fgcolor(), grey.unwrap_or(vt100::Color::Default));
+    assert_eq!(rule.dim(), grey.is_none());
+    assert_eq!(rig.output.matches(BACKGROUND_QUERY).count(), 1);
+}
+
+#[test]
+fn the_background_answer_overrides_colorfgbg_with_either_terminator() {
+    for (hint, answer, accent, grey) in [
+        ("0;15", DARK_REPLY, ON_DARK, DARK_GREY),
+        ("15;0", LIGHT_REPLY, ON_LIGHT, LIGHT_GREY),
+    ] {
+        let mut rig = background_query(&CHAT, hint, "");
+        // Force separate reads at Escape, the first digit and midway
+        // through the colour without sleeping through the 200 ms wait.
+        for chunk in [&answer[..1], &answer[1..3], &answer[3..12]] {
+            rig.send(chunk);
+            rig.wait_for_input_consumed();
+        }
+        rig.send(&answer[12..]);
+        rig.see(READY);
+        assert_chat_colours(&rig, accent, Some(grey));
+        rig.quit();
+    }
+}
+
+#[test]
+fn the_model_screen_and_first_chat_share_one_background_answer() {
+    let mut rig = background_query(&["--trust"], "15;0", "");
+    rig.send(LIGHT_REPLY);
+    rig.see("Enter save · s just once");
+    assert_eq!(rig.foreground("❯✓ Opus 5.5"), Some(ON_LIGHT));
+    rig.send("\r");
+    rig.see(READY);
+    assert_chat_colours(&rig, ON_LIGHT, Some(LIGHT_GREY));
+    rig.quit();
+}
+
+#[test]
+fn keys_before_during_and_after_the_background_wait_arrive_in_order() {
+    let mut rig = background_query(&CHAT, "0;15", "before");
+    rig.send(&format!(
+        " during\x1b[200~ paste\x1b[201~{DARK_REPLY} after"
+    ));
+    rig.see("› before during paste after");
+    assert_chat_colours(&rig, ON_DARK, Some(DARK_GREY));
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
+fn a_silent_terminal_uses_the_hint_and_a_late_background_reply_changes_nothing() {
+    let mut rig = background_query(&CHAT, "0;15", "");
+    rig.see(READY);
+    assert_chat_colours(&rig, ON_LIGHT, None);
+    rig.send(&format!("before{DARK_REPLY}after"));
+    rig.see("› beforeafter");
+    assert_chat_colours(&rig, ON_LIGHT, None);
+    assert!(!rig.screen_with_history().contains("11;rgb:"));
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
+fn a_split_background_reply_cannot_leak_across_the_end_of_the_wait() {
+    // The cursor query marks the timeout without a race against a sleep. Split
+    // just after Escape, inside the prefix, inside the body and inside ST.
+    for split in [1, 3, 12, LIGHT_REPLY.len() - 1] {
+        let mut rig = background_query(&CHAT, "15;0", "");
+        let (head, tail) = LIGHT_REPLY.split_at(split);
+        rig.send(&format!("before{head}"));
+        rig.wait_for("the cursor query", |r| r.output.contains("\x1b[6n"));
+        rig.send(&format!("{tail}after"));
+        rig.see("› beforeafter");
+        assert_chat_colours(&rig, ON_DARK, None);
+        assert!(!rig.screen_with_history().contains("11;rgba:"));
+        rig.send("\x15");
+        rig.quit();
+    }
+}
+
+#[test]
+fn an_unparsable_key_cannot_strand_the_background_query() {
+    let mut rig = background_query(&CHAT, "15;0", "");
+    // Crossterm discards this CSI and tries to read again in the same poll.
+    rig.send("\x1b[999z");
+    rig.see(READY);
+    assert_chat_colours(&rig, ON_DARK, None);
+    rig.quit();
+}
+
+#[test]
+fn the_background_query_is_skipped_without_colour_or_terminal_support() {
+    for env in [("NO_COLOR", "1"), ("TERM", "dumb"), ("TERM", "linux")] {
+        let mut rig = Rig::launch(
+            open(100),
+            false,
+            Rig::home(false, vec![]),
+            &[],
+            None,
+            &[env],
+        );
+        assert!(!rig.output.contains(BACKGROUND_QUERY), "{env:?}");
+        rig.quit();
+    }
+}
+
 #[test]
 fn only_the_last_colorfgbg_field_selects_light_background_accents() {
     for (fgbg, act) in [

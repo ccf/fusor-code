@@ -13,6 +13,14 @@ use crate::models::{PICKER_CAP, PICKER_FLOOR};
 use crate::tests::{Env, TestRoles, chat_sized, end, env, go_to, launch, pick, rows};
 use crate::{Chat, TuiLaunch};
 
+#[test]
+fn omitted_detail_rows_mark_the_last_word_end_once() {
+    let rows = vec!["one two".into(), "three".into()];
+    assert_eq!(super::limit_rows(rows, 1, 7), ["one…"]);
+    let rows = vec!["one…".into(), "three".into()];
+    assert_eq!(super::limit_rows(rows, 1, 9), ["one…"]);
+}
+
 const NO_KEY: (&str, &str, &str) = (
     "gpt-6.2-sol",
     "no key",

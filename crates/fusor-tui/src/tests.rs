@@ -2468,7 +2468,7 @@ async fn write_diff_uses_the_file_before_the_call() {
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert_eq!(
         rows[at + 1..at + 4],
-        ["  └ 1  keep", "    2 -old", "    2 +new"],
+        ["  1  keep", "  2 -old", "  2 +new"],
         "{rows:#?}"
     );
 }
@@ -2504,11 +2504,11 @@ async fn edit_prompt_shows_the_diff() {
     assert!(has(&above, "asks to run Edit"), "{}", c.screen());
     let at = above
         .iter()
-        .position(|l| l == "  └ 1  fn a() {}")
+        .position(|l| l == "  1  fn a() {}")
         .unwrap_or_else(|| panic!("{}", c.screen()));
     assert_eq!(
         above[at..at + 3],
-        ["  └ 1  fn a() {}", "    2 -fn b() {}", "    2 +fn c() {}"],
+        ["  1  fn a() {}", "  2 -fn b() {}", "  2 +fn c() {}"],
         "{}",
         c.screen()
     );

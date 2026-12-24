@@ -38,8 +38,8 @@ impl Menu {
         let index = self.cursor;
         let usable = offers[index].lines.is_ok();
         // Explanations wrap. The list scrolls before any of one is lost.
-        let mut detail = words(&detail(&offers[index]), width);
-        detail.truncate(MAX_DETAIL.min(height.saturating_sub(FRAME + 1)).max(1));
+        let most = MAX_DETAIL.min(height.saturating_sub(FRAME + 1)).max(1);
+        let detail = limit_rows(words(&detail(&offers[index]), width), most, width);
         let roomy = offers.len() + detail.len() + FRAME + 3 <= height;
         let capacity = height.saturating_sub(FRAME + detail.len()).max(1);
         let first = (index + 1).saturating_sub(capacity);
@@ -49,7 +49,10 @@ impl Menu {
             let count = format!("{}-{last} of {}", first + 1, offers.len());
             counted(&mut heading, count, width);
         }
-        let mut lines = vec![heading, Line::from("New sessions start with them.").dim()];
+        let mut lines = vec![
+            heading,
+            Line::from("New sessions start with them.").style(Palette::DIM),
+        ];
         if roomy {
             lines.push(Line::default());
         }
@@ -72,7 +75,7 @@ impl Menu {
             lines.push(if offer.lines.is_ok() {
                 line
             } else {
-                line.dim()
+                line.style(Palette::DIM)
             });
         }
         if roomy {
@@ -92,7 +95,7 @@ impl Menu {
         .into_iter()
         .find(|text| text.width() <= width)
         .unwrap_or_else(|| "esc".to_owned());
-        lines.push(Line::from(footer).dim());
+        lines.push(Line::from(footer).style(Palette::DIM));
         lines.into_iter().map(|line| fit(line, width)).collect()
     }
 }

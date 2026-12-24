@@ -8,8 +8,10 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::palette::Palette;
+
 use crate::app::App;
-use crate::models::{MAX_WIDTH, PICKER_CAP, counted, fit, right, shorten, words};
+use crate::models::{MAX_WIDTH, PICKER_CAP, counted, fit, limit_rows, right, shorten, words};
 
 /// What a chat does to turn a name on or off for this person, in their settings file.
 pub type SwitchExtension = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
@@ -98,13 +100,7 @@ fn cut(text: &str, width: usize, most: usize) -> Vec<String> {
     if text.is_empty() || most == 0 {
         return Vec::new();
     }
-    let mut rows = words(text, width);
-    if rows.len() > most {
-        rows.truncate(most);
-        let last = rows.pop().unwrap_or_default();
-        rows.push(shorten(&format!("{last} …"), width));
-    }
-    rows
+    limit_rows(words(text, width), most, width)
 }
 
 /// A path in one row. Its end tells more than its start.
@@ -184,7 +180,7 @@ impl Screen {
             .min(width.saturating_sub(kind + LABEL + 6));
         for (i, e) in entries.iter().enumerate() {
             if i == 0 || group(entries[i - 1]) != group(e) {
-                rows.push(Line::from(group(e).1).dim());
+                rows.push(Line::from(group(e).1).style(Palette::DIM));
             }
             let mark = if i == index {
                 cursor_row = rows.len();
@@ -199,13 +195,13 @@ impl Screen {
             let mut line = Line::from(vec![
                 mark,
                 Span::raw(format!(" {name}{}  ", " ".repeat(pad))),
-                Span::raw(e.kind.name()).dim(),
+                Span::raw(e.kind.name()).style(Palette::DIM),
             ]);
             right(&mut line, Span::raw(label(e)), width);
             rows.push(if e.state == State::On {
                 line
             } else {
-                line.dim()
+                line.style(Palette::DIM)
             });
         }
         let capacity = height.saturating_sub(FRAME + about.len()).max(1);
@@ -244,7 +240,7 @@ impl Screen {
         .into_iter()
         .find(|text| text.width() <= width)
         .unwrap_or_else(|| "esc".to_owned());
-        lines.push(Line::from(footer).dim());
+        lines.push(Line::from(footer).style(Palette::DIM));
         lines.into_iter().map(|line| fit(line, width)).collect()
     }
 }

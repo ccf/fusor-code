@@ -17,6 +17,12 @@ use super::*;
 use crate::tests::{Env, chat_sized, end, env, has, launch};
 use crate::{Chat, TuiLaunch};
 
+#[test]
+fn omitted_details_mark_the_word_end_without_a_space() {
+    assert_eq!(cut("one two three", 9, 1), ["one two…"]);
+    assert_eq!(cut("one… another", 8, 1), ["one…"]);
+}
+
 fn put(base: &Path, path: &str, text: &str) {
     let path = base.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();

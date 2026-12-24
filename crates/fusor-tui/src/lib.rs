@@ -6,6 +6,7 @@
 mod app;
 mod approvals;
 pub mod ask;
+mod background;
 mod banner;
 mod chat_inbox;
 mod commands;
@@ -383,6 +384,8 @@ pub struct Input {
     reading: Arc<Mutex<()>>,
     /// All screens share crossterm's queue, including any outstanding cursor replies.
     cursor: Arc<tty::Cursor>,
+    /// Carries both typed-ahead input and a possible split reply into the first turn.
+    reports: cursor::Reports,
     /// Which reader's turn it is. Each chat or picker takes the next number, and an
     /// event read during an earlier turn is dropped, not handed to the next reader.
     turn: Arc<AtomicU64>,
@@ -400,7 +403,7 @@ struct Events<'a> {
     reading: &'a Mutex<()>,
     hangup: tokio::time::Interval,
     cursor: &'a tty::Cursor,
-    reports: cursor::Reports,
+    reports: &'a mut cursor::Reports,
 }
 
 impl Stream for Events<'_> {
@@ -428,9 +431,7 @@ impl Stream for Events<'_> {
                 // not be sent to the new lead, nor pick a session in the picker.
                 std::task::Poll::Ready(Some((turn, _, Ok(_)))) if turn != events.turn => {}
                 std::task::Poll::Ready(Some((_, read, next))) => {
-                    if let Some(event) = events.reports.push(events.cursor, read, next) {
-                        return std::task::Poll::Ready(Some(event));
-                    }
+                    events.reports.push(events.cursor, read, next);
                 }
                 std::task::Poll::Ready(None) => {
                     events.reports.release();
@@ -459,6 +460,7 @@ const STILL: Duration = Duration::from_millis(300);
 
 impl Drop for Events<'_> {
     fn drop(&mut self) {
+        self.reports.end_turn();
         self.paused.store(true, Ordering::Release);
         // Wait out a read that passed the pause check. A malformed sequence
         // can block crossterm indefinitely, so quit must be able to give up. The
@@ -565,7 +567,7 @@ impl Input {
             rx,
             turn,
             cursor: &self.cursor,
-            reports: cursor::Reports::default(),
+            reports: &mut self.reports,
             paused: &self.paused,
             reading: &self.reading,
             hangup,
@@ -674,6 +676,7 @@ impl Modes {
     /// this. Crossterm is not told: when it takes raw mode to be off, its cursor query turns
     /// it on for as long as the terminal takes to answer, and it knows nothing of the lock.
     pub fn restore_to_end(&mut self) {
+        background::restore();
         if let Some(found) = self.0.take() {
             let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &found);
             close_screen(true);
@@ -720,6 +723,7 @@ pub(crate) fn enter() -> std::io::Result<()> {
 
 pub(crate) fn leave(newline: bool) {
     let mut modes = modes();
+    background::restore();
     if modes.0.take().is_some() && !in_background() {
         let _ = crossterm::terminal::disable_raw_mode();
         // Free before the writes: a terminal that takes no output must not keep a second
