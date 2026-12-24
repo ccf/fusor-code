@@ -4,7 +4,8 @@ Part 4 of [extensions on demand](../specs/2026-12-20-extensions.md) lets the lea
 task in a role from a Claude Code [subagent][agents] file. It builds on
 [lead skills](2026-12-21-extensions-skills.md), [chat](2026-12-23-extensions-chat.md) and
 [skills for sidekicks and scouts](2026-12-23-extensions-sidekicks.md). Plugins, servers and
-hooks come later. The code was read at `3ee6691b`.
+hooks come later. The code was read at `3ee6691b`, and again at `29dbd96f` for the change to
+`allowed-tools` in PR 300.
 
 `crates/fusor-policy` stays frozen. Nothing below needs a change there.
 
@@ -72,17 +73,22 @@ hooks come later. The code was read at `3ee6691b`.
 
 ### Tools
 
-- The role's list is checked at each call, after which come the limits of any skill in use.
-  Both apply, and a skill cannot lift the role's. The role's hold for the whole attempt.
+- The role's list is checked at each call, whatever a skill in use allows. The role's `tools`
+  is a limit and grants nothing, unlike the `allowed-tools` of a skill. It holds for the whole
+  attempt.
+- A skill's `allowed-tools` still lets a call run without a question in a role, as an allow
+  rule in settings does. It cannot bring back a tool that the role leaves out, for the
+  skill's own commands either, or allow an edit in `plan`. A skill's `disallowed-tools` still
+  blocks.
 - `Report` always works. So does `ReadStored`, which only reads the task's own cut output,
   unless the role excludes it. A role with `skills` can use `Skill`. If a role excludes
   `Skill` and the brief names some, the start is refused.
 - `apply_patch` counts as `Write` when it creates a file and as `Edit` when it updates or
   deletes one. A list with `Edit` alone therefore updates files and creates none.
-- **This needs a fix.** `call_tool` in `agent/session.rs` checks the patch under its own name
-  too, so a skill with `allowed-tools: Write Edit` blocks every patch today. I confirmed it
-  with a temporary test. Roles must not inherit this, or an OpenAI sidekick could not edit
-  in any role with a `tools` list.
+- `restrict_skill` in `agent/session/skills.rs` checks a patch as those calls and also under
+  its own name. That is right for exclusions, so `disallowedTools: apply_patch` works. A
+  role's `tools` must be checked only against those calls, or an OpenAI sidekick could not
+  edit in a role that lists `Write` and `Edit`.
 - A sidekick has no tool to delegate with, whatever its role says. A made-up call is denied.
 
 ### Modes
@@ -127,18 +133,16 @@ hooks come later. The code was read at `3ee6691b`.
   sidekick. That choice holds for the session and its resumes. Roles found later are told in
   history with a hint, as skills are. A session without roles sends the same bytes as today.
 
-## Before this starts
+## What `allowed-tools` changed
 
-Work on `allowed-tools` for skills is under way elsewhere. On 2026-12-23 it was not on `main`
-or in an open pull request. This plan does not include it. It matters in two ways:
+PR 300 landed on 2026-12-23, so nothing blocks these steps now. A skill's `allowed-tools` used
+to be a limit. Now it adds allow rules while the skill is in use. For roles this means:
 
-- Steps 1 and 3 use the name parser in `config/skills/header.rs` and `Limits` in
-  `agent/session/skills.rs`, which that work is likely to change. Start step 3 after it lands.
-  Steps 1 and 2 can go first if its author agrees on the parser.
-- If `allowed-tools` comes to mean "allowed without asking", as in Claude Code, a role's
-  `tools` must not follow. It stays a limit and grants nothing.
-
-If that work already fixes the patch check, step 3 only adds the tests for roles.
+- `Limits` is gone. `Active` in `agent/session/skills.rs` holds a skill's allow rules and
+  exclusions, and none of it limits a session to a list. Step 3 adds that for roles.
+- `config/skills/header.rs` has two parsers. `rules` keeps a pattern such as `Bash(git *)` in
+  one piece, and `names` refuses the whole field. Step 1 splits `tools` and `disallowedTools`
+  with `rules`, then judges each entry as described under Files.
 
 ## Steps
 
@@ -149,7 +153,7 @@ works. Paths are short: `config/roles.rs` is `crates/fusor-config/src/roles.rs`.
 
 `config/roles.rs` and `config/roles/header.rs`: `RoleCatalog`, with `Role` holding name,
 source, scope, description, version, limits, mode, model, effort, turns, skills and
-isolation. Share the YAML, link and trust helpers with `skills.rs` rather than copy them.
+isolation. Share the YAML, list, link and trust helpers with `skills.rs`, not copies of them.
 Add `agents.<name>.enabled` to the personal settings and to the keys that a repository may
 not set in `config/settings.rs`. `fusor config` and its JSON list roles.
 
@@ -173,14 +177,19 @@ it yet.
 
 ### 3. Apply a role inside a session
 
-`agent/task_role.rs`: `TaskRole`, given to a child session beside its `TaskSkills`.
-`agent/session.rs`: the body block, one helper for the decisions of a call, and the patch
-check. `session/skills.rs` and `session/skill_shell.rs` use that helper.
+`agent/task_role.rs`: `TaskRole`, given to a child session beside its `TaskSkills`, with the
+role's list and exclusions. `agent/session.rs`: the body block, and one helper for the decision
+of a call. The helper adds the skills' rules, takes the stricter of the two modes, then applies
+the role's list and the skills' exclusions. `session/skills.rs` and `session/skill_shell.rs`
+use it in place of their own calls to `with_skill_rules` and `restrict_skill`.
 
 - Agent, in `session/tests/task_role.rs`: `the_body_follows_the_brief_and_not_the_prefix`,
   `a_task_without_a_role_sends_the_same_request`,
   `a_patch_is_judged_as_the_write_or_edit_it_is`,
-  `a_skill_narrows_a_role_and_never_widens_it`, `report_and_stored_output_stay_available`,
+  `a_skills_allowed_tools_never_bring_back_what_a_role_leaves_out`, for calls and for the
+  skill's own commands, `a_skills_allowed_tools_skip_a_question_in_a_role_but_not_plan`,
+  `a_skills_exclusions_hold_in_a_role`, `a_roles_tools_grant_nothing`,
+  `report_and_stored_output_stay_available`,
   `the_stricter_mode_wins_for_every_pair_of_modes`,
   `a_roles_mode_covers_skills_their_commands_and_searches`,
   `a_role_cannot_delegate`, `the_turn_limit_ends_the_session`.
@@ -269,28 +278,22 @@ row. `code/defaults.rs`: the saved switch. Launch counts roles. Update `docs/set
 | Checks, review and landing | 5 |
 | A lead working alone | 4, 7 |
 
-## Decisions for the owner
+## Decisions
 
-1. **May a role's model send code to a provider or vendor not already in use?** Recommended:
-   no. Allow only the destinations of the lead and sidekick in use, and refuse others with
-   the reason. A project file could otherwise choose where your code goes. Asking once in
-   chat could come later, but `-p` would still refuse.
-2. **What if a role names a model you cannot run?** Recommended: refuse, as the spec says.
-   Files with `model: sonnet` then do not run on an OpenAI-only setup, and the lead can start
-   the task without the role. Using the sidekick instead would run more files, but not as
-   their authors wrote them.
-3. **Which choices count as a forced sidekick model?** The spec refuses a role that conflicts
-   with one but does not define it. Recommended: managed policy and `--sidekick-model`. A
-   model from settings or `/model` is a default that a role may replace.
-4. **Do `rebrief` and `split` keep the role?** The spec does not say. Recommended: yes, so
-   limits are not lost by accident.
-5. **Should a private question in a role be read-only?** Recommended: yes, as the spec says.
-   Such a role cannot run a test suite in its copy. Private questions without a role can
-   still run commands there, and this plan leaves them alone.
-6. **What is the switch called?** The spec names keys for skills and plugins only.
-   Recommended: `agents.<name>.enabled`, personal only.
-7. **Read `agents` folders below the project root?** Claude Code reads each one from the
-   working directory up to the root. The spec reads the root only. Recommended: follow the
-   spec now, and add the others if someone needs them.
+Settled by the owner on 2026-12-23.
+
+1. **A role's model sends code only to destinations already in use**, those of the lead and
+   the sidekick. Others are refused with the reason. A project file could otherwise choose
+   where your code goes. Asking once in chat could come later, but `-p` would still refuse.
+2. **A role that names a model you cannot run is refused.** Files with `model: sonnet` do not
+   run on an OpenAI-only setup. The lead can start the task without the role.
+3. **Managed policy and `--sidekick-model` force the sidekick model**, and a role that names
+   another is refused. A model from settings or `/model` is a default that a role may replace.
+4. **`rebrief` and `split` keep the role**, so limits are not lost by accident.
+5. **A private question in a role is read-only.** It cannot run a test suite in its copy.
+   Private questions without a role can still run commands there.
+6. **The switch is `agents.<name>.enabled`**, in personal settings only.
+7. **Within a project, only the `agents` folders in its root are read.** Claude Code reads each
+   one from the working directory up to the root. Add the others if someone needs them.
 
 [agents]: https://code.claude.com/docs/en/sub-agents
