@@ -260,7 +260,7 @@ pub mod sup {
         SpendMeter, TurnOutcome,
     };
     use fusor_config::{ConfigPaths, RuleOrigin, Scope};
-    use fusor_git::{HarnessRepo, UserEnv, UserRepo};
+    use fusor_git::{BorrowerFactory, CheckoutFactory, HarnessRepo, TasksRoot, UserEnv, UserRepo};
     use fusor_policy::{PermissionMode, Policy, PolicyOverlay, parse_rule};
     use fusor_protocol::journal::{AnswerSource, JournalEntry, LandMode};
     use fusor_protocol::task::{TaskBrief, TaskId};
@@ -273,6 +273,7 @@ pub mod sup {
     use fusor_provider::{ModelRequest, Provider, ProviderError, Providers, StreamEvent};
     use fusor_secrets::Scanner;
     use fusor_store::SessionStore;
+    use fusor_supervisor::queue::QueueDeps;
     use fusor_supervisor::{
         Limits, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError,
     };
@@ -901,6 +902,32 @@ pub mod sup {
         pub clock: Arc<FakeClock>,
         /// The session's `.fusorignore` matcher, as the supervisor holds it.
         pub fusorignore: Arc<fusor_git::fusorignore::SessionIgnore>,
+    }
+
+    /// The reconcile deps over `h`'s repo.
+    pub fn queue_deps(h: &H) -> QueueDeps {
+        let tasks = TasksRoot::open(h.sup.tasks_root()).unwrap();
+        QueueDeps {
+            store: h.repo.store.clone(),
+            harness: h.repo.harness.clone(),
+            exec: Arc::new(LocalExec),
+            checkouts: Arc::new(BorrowerFactory::new(h.repo.harness.clone(), &tasks))
+                as Arc<dyn CheckoutFactory>,
+            limits: Limits::default(),
+            tasks,
+            user: h.repo.repo.clone(),
+            parent_env: [
+                ("PATH".to_owned(), std::env::var("PATH").unwrap()),
+                (
+                    "HOME".to_owned(),
+                    h.repo.home.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into(),
+            keep_remote: false,
+            scanner: Arc::new(Scanner::empty()),
+            gate_reap_for_tests: None,
+        }
     }
 
     /// The supervisor's deps for `repo` with `o`; `None` when they cannot be built.

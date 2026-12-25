@@ -265,7 +265,7 @@ fn a_second_merge_question_explains_what_changed_alongside_the_original_reason()
     use fusor_protocol::AskClass;
     use fusor_protocol::task::TaskId;
 
-    let req = ApprovalRequest {
+    let mut req = ApprovalRequest {
         tool: "Merge".into(),
         input: serde_json::json!({"task":"t1", "paths":["build.sh"]}),
         cwd: "/repo".into(),
@@ -297,4 +297,33 @@ fn a_second_merge_question_explains_what_changed_alongside_the_original_reason()
     ] {
         assert!(facts.iter().any(|(_, line)| line.to_string() == reason));
     }
+
+    let scanner = Scanner::empty();
+    scanner.learn("TOKEN", "orchard moonlight");
+    let render = |req: &ApprovalRequest| {
+        preview(req, Some(&scanner), &Palette::default())
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    req.details.merge.as_mut().unwrap().files[0].diff = MergeDiff::Text {
+        before: "run old orchard moonlight\n".into(),
+        after: "run new orchard moonlight\n".into(),
+    };
+    let shown = render(&req);
+    assert!(shown.contains("Becomes executable"), "{shown}");
+    assert!(shown.contains("-run old [redacted: TOKEN]"), "{shown}");
+    assert!(shown.contains("+run new [redacted: TOKEN]"), "{shown}");
+    assert!(!shown.contains("moonlight"));
+
+    req.details.merge.as_mut().unwrap().files[0].diff = MergeDiff::Text {
+        before: String::new(),
+        after: "large\n".repeat(diff::DIFF_CAP + 1),
+    };
+    let shown = render(&req);
+    assert!(shown.contains("Becomes executable"), "{shown}");
+    assert!(shown.contains("too large to show"), "{shown}");
+    assert!(!shown.contains("+large"));
 }

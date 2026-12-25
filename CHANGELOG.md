@@ -203,8 +203,11 @@ Entries are written for people who use Fusor or script against it.
 ### Fixed
 
 - If a file changes after you approve a merge, Fusor shows the new diff
-  for that file and asks again. For example, making a build script
-  executable now needs another yes if another task changed its contents.
+  for that file and asks again. If another task edited a script you
+  agreed to make executable, you see what changed since your yes.
+  When you resume an unfinished merge approved in an older version,
+  Fusor asks once about the files as they would merge now. It honors
+  your latest refusal even if you gave it in an older version.
   In unattended runs, `--approve-exec-config` still covers every version
   of the file, including after a restart.
 - With delegation on, chat shows a streaming answer even when new text

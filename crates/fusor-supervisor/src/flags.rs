@@ -249,11 +249,15 @@ impl ExecFiles {
             .collect()
     }
 
+    pub fn result(&self, path: &Path) -> Option<&(u32, String)> {
+        self.0.get(path)?.as_ref()?.after.as_ref()
+    }
+
     pub fn key(&self) -> String {
         self.digest(true)
     }
 
-    /// Only for honoring old refusals. An old yes cannot prove the before side.
+    /// An old yes identifies the result but cannot prove the before side.
     pub fn legacy_key(&self) -> String {
         self.digest(false)
     }

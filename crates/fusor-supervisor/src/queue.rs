@@ -142,17 +142,34 @@ pub(crate) struct QueueState {
 }
 
 impl QueueState {
+    /// A session can alternate between versions. Journal order decides across both keys.
+    fn latest(&self, task: TaskId, key: &str, files: &ExecFiles) -> Option<&KeyedAnswer> {
+        let mut legacy = None;
+        self.answers.iter().rev().find(|a| {
+            a.task == task
+                && (a.key == key || &a.key == legacy.get_or_insert_with(|| files.legacy_key()))
+        })
+    }
+
     /// An old key can still prove a refusal, but never a yes.
     fn answer(&self, task: TaskId, key: &str, files: &ExecFiles) -> Option<bool> {
-        let lookup = |key: &str| {
-            self.answers
-                .iter()
-                .rev()
-                .find(|a| a.task == task && a.key == key)
-                .map(|a| a.yes)
-        };
-        lookup(key).or_else(|| lookup(&files.legacy_key()).filter(|yes| !yes))
+        self.latest(task, key, files)
+            .filter(|a| !a.yes || a.key == key)
+            .map(|a| a.yes)
     }
+
+    pub(crate) fn legacy_yes(&self, task: TaskId, files: &ExecFiles) -> bool {
+        let key = files.key();
+        self.latest(task, &key, files)
+            .is_some_and(|a| a.yes && a.key != key)
+    }
+}
+
+/// A legacy yes supplies the old preview, but every path still needs confirmation.
+#[derive(Default)]
+struct PreviousApproval {
+    files: ExecFiles,
+    legacy: bool,
 }
 
 /// One merge of the session.
@@ -440,13 +457,15 @@ fn up_front_answer() -> ApprovalRecord {
     }
 }
 
-/// The exact comparison that supplied the approval key also supplies the blob IDs.
+/// Use the merge's modes and blobs. A mode-only recheck compares the proposed
+/// text with the approved result, since the merge itself has no text diff.
 /// A failed preview still carries every listed path and the flags that made us ask.
 async fn merge_files(
     h: Arc<HarnessRepo>,
     paths: &[PathBuf],
     flags: &[Flag],
     changes: Vec<FileChange>,
+    approved: Option<&ExecFiles>,
     mut budget: u64,
 ) -> (Vec<MergeFile>, Vec<String>) {
     let withheld = diff::withheld(flags);
@@ -468,13 +487,20 @@ async fn merge_files(
             after_mode: None,
             diff: MergeDiff::Unavailable,
         };
-        if let Some(change) = changes.remove(path) {
+        if let Some(mut change) = changes.remove(path) {
             file.before_mode = change.before.as_ref().map(|(mode, _)| *mode);
             file.after_mode = change.after.as_ref().map(|(mode, _)| *mode);
             if withheld.contains_key(path.as_path()) {
                 file.diff = MergeDiff::Withheld;
             } else {
-                pending.push((files.len(), change));
+                let recheck = approved.is_some()
+                    && matches!((&change.before, &change.after),
+                        (Some((0o100644, a)), Some((0o100755, b)))
+                        | (Some((0o100755, a)), Some((0o100644, b))) if a == b);
+                if recheck {
+                    change.before = approved.and_then(|files| files.result(path)).cloned();
+                }
+                pending.push((files.len(), change, recheck));
             }
         }
         files.push(file);
@@ -482,7 +508,15 @@ async fn merge_files(
     if let Some(previews) = blocking(move || {
         pending
             .into_iter()
-            .filter_map(|(i, c)| read_merge_diff(&h, &c, &mut budget).map(|diff| (i, diff)))
+            .filter_map(|(i, mut change, recheck)| {
+                let mut diff = read_merge_diff(&h, &change, &mut budget, recheck);
+                if recheck && diff.is_none() {
+                    // The approved blob may no longer exist. Show the proposed text alone.
+                    change.before = None;
+                    diff = read_merge_diff(&h, &change, &mut budget, false);
+                }
+                diff.map(|diff| (i, diff))
+            })
             .collect::<Vec<_>>()
     })
     .await
@@ -500,7 +534,12 @@ async fn merge_files(
 
 /// Read neither side until both fit in the remaining budget. A missing object,
 /// a non-blob (a submodule) or an unreadable exclusion list gives no preview.
-fn read_merge_diff(h: &HarnessRepo, change: &FileChange, budget: &mut u64) -> Option<MergeDiff> {
+fn read_merge_diff(
+    h: &HarnessRepo,
+    change: &FileChange,
+    budget: &mut u64,
+    recheck: bool,
+) -> Option<MergeDiff> {
     if h.excluded(&change.path).ok()? {
         return Some(MergeDiff::Withheld);
     }
@@ -520,8 +559,8 @@ fn read_merge_diff(h: &HarnessRepo, change: &FileChange, budget: &mut u64) -> Op
     if bytes > *budget {
         return Some(MergeDiff::TooLarge);
     }
-    *budget -= bytes;
     let mut blobs = h.read_blobs(&ids).ok()?.into_iter();
+    *budget -= bytes;
     let [before, after] = sides.map(|side| {
         if side.is_none() {
             return Some(String::new());
@@ -531,6 +570,10 @@ fn read_merge_diff(h: &HarnessRepo, change: &FileChange, budget: &mut u64) -> Op
     });
     Some(match (before, after) {
         (Some(before), Some(after)) => MergeDiff::Text { before, after },
+        (None, Some(after)) if recheck => MergeDiff::Text {
+            before: String::new(),
+            after,
+        },
         _ => MergeDiff::Binary,
     })
 }
@@ -1012,7 +1055,7 @@ impl Supervisor {
             if !paths.is_empty() {
                 // The merged flags retain the old name and can add the destination of a rename.
                 let current = ExecFiles::new(&needs_merge_approval(&merged_flags), &changes);
-                if current != approved {
+                if approved.legacy || current != approved.files {
                     if !self
                         .merge_approval(
                             id,
@@ -1026,7 +1069,10 @@ impl Supervisor {
                     {
                         return;
                     }
-                    approved = current;
+                    approved = PreviousApproval {
+                        files: current,
+                        legacy: false,
+                    };
                 }
             }
             // Step 4.
@@ -1140,9 +1186,9 @@ impl Supervisor {
         head: &GitSha,
         flags: &[Flag],
         paths: &[PathBuf],
-    ) -> Option<ExecFiles> {
+    ) -> Option<PreviousApproval> {
         if paths.is_empty() {
-            return Some(ExecFiles::default());
+            return Some(PreviousApproval::default());
         }
         let (h, from, hd) = (self.private().harness.clone(), e.from.clone(), head.clone());
         let changes = match blocking(move || diff::changes(&h, &from, &hd)).await {
@@ -1163,9 +1209,14 @@ impl Supervisor {
             }
         };
         let files = ExecFiles::new(paths, &changes);
+        // Wait for the actual merge comparison before replacing an old yes.
+        let legacy = self.attended && lock(&self.state).queue.legacy_yes(id, &files);
+        if legacy {
+            return Some(PreviousApproval { files, legacy });
+        }
         self.merge_approval(id, e, flags, changes, &files, None)
             .await
-            .then_some(files)
+            .then_some(PreviousApproval { files, legacy })
     }
 
     /// Ask a person only about changed paths. The unattended flag answers
@@ -1177,8 +1228,9 @@ impl Supervisor {
         flags: &[Flag],
         changes: Vec<FileChange>,
         files: &ExecFiles,
-        approved: Option<&ExecFiles>,
+        previous: Option<&PreviousApproval>,
     ) -> bool {
+        let approved = previous.filter(|a| !a.legacy).map(|a| &a.files);
         let paths = files.changed_since(approved);
         let key = files.key();
         let recorded = lock(&self.state).queue.answer(id, &key, files);
@@ -1206,15 +1258,19 @@ impl Supervisor {
             .await;
             return false;
         }
-        let (mut files, other_files) = tokio::select! {
-            files = merge_files(self.private().harness.clone(), &paths, flags, changes, self.limits.diff_max_bytes) => files,
+        let baseline = previous.map(|a| &a.files);
+        let (mut previews, other_files) = tokio::select! {
+            files = merge_files(self.private().harness.clone(), &paths, flags, changes, baseline, self.limits.diff_max_bytes) => files,
             _ = e.token.cancelled() => return false,
         };
         if !self.still_queued(id) {
             return false;
         }
-        if approved.is_some() {
-            for file in &mut files {
+        if let Some(old) = baseline {
+            for (path, file) in paths.iter().zip(&mut previews) {
+                if approved.is_none() && old.result(path) == files.result(path) {
+                    continue;
+                }
                 file.causes.insert(0, MergeCause::ChangedAfterApproval);
             }
         }
@@ -1223,7 +1279,7 @@ impl Supervisor {
                 home: self.paths.home.clone(),
                 merge: Some(MergeDetails {
                     title: e.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
-                    files,
+                    files: previews,
                     other_files,
                 }),
                 ..Default::default()
@@ -2674,6 +2730,79 @@ impl Pending<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_missing_approved_blob_leaves_a_bounded_preview_of_the_current_script() {
+        use fusor_config::{ConfigPaths, StdFs};
+        use fusor_git::UserEnv;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let folder = home.join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let env = [("HOME".into(), home.display().to_string())].into();
+        let paths = ConfigPaths::from_env(&env, &folder, &StdFs::new(&env));
+        let user = UserRepo::discover_for_edits_with(&folder, UserEnv::isolated(&home))
+            .unwrap()
+            .for_copy(&paths, "test", &fusor_secrets::Scanner::empty())
+            .unwrap();
+        let h = Arc::new(HarnessRepo::open_or_create(&paths.fusor_dir, &user).unwrap());
+        let script = |sha: String| FileChange {
+            path: "build.rs".into(),
+            before: Some((0o100644, sha.clone())),
+            after: Some((0o100755, sha)),
+        };
+        let files = ["build.rs".into()];
+        let approved = ExecFiles::new(&files, &[script("a".repeat(40))]);
+        let current = script(h.hash_blob(b"new\n").unwrap().to_string());
+        for (budget, expected) in [
+            (3, MergeDiff::TooLarge),
+            (
+                4,
+                MergeDiff::Text {
+                    before: String::new(),
+                    after: "new\n".into(),
+                },
+            ),
+        ] {
+            let (shown, _) = merge_files(
+                h.clone(),
+                &files,
+                &[],
+                vec![current.clone()],
+                Some(&approved),
+                budget,
+            )
+            .await;
+            assert_eq!(shown[0].diff, expected);
+            assert_eq!(
+                (shown[0].before_mode, shown[0].after_mode),
+                (Some(0o100644), Some(0o100755))
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_matching_merge_answer_wins_across_key_formats() {
+        let files = ExecFiles::new(&["build.rs".into()], &[]);
+        let task = TaskId(1);
+        let key = files.key();
+        let mut queue = QueueState::default();
+        for (recorded, yes, expected) in [
+            (key.clone(), true, Some(true)),
+            (files.legacy_key(), false, Some(false)),
+            (key.clone(), true, Some(true)),
+            (files.legacy_key(), true, None),
+            (key.clone(), false, Some(false)),
+        ] {
+            queue.answers.push(KeyedAnswer {
+                task,
+                key: recorded,
+                yes,
+            });
+            assert_eq!(queue.answer(task, &key, &files), expected);
+        }
+    }
 
     #[test]
     fn a_goal_becomes_one_bounded_line() {

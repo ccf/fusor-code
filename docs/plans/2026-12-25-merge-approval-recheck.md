@@ -29,12 +29,33 @@ wins. If an answer is missing, the flag supplies an up-front yes for
 the initial or changed files. Without the flag, park the task. Recovery
 uses the original session's flag.
 
+## Review corrections
+
+- Finding 2. Looking up the new key first can hide a later refusal
+  recorded by an older version. Read matching answers for the task in
+  reverse journal order across both formats. An old refusal counts.
+  An old yes needs confirmation because it omits the before side.
+- Finding 3. A mode-only patch has identical text on both sides after
+  rebasing. For the second preview compare the approved result with
+  the proposed result. If the approved text is unavailable, show the
+  current text. Keep the actual mode change, preview limits and redaction.
+- Finding 4. Reconciliation has no approver, so it parks the task
+  before the live queue can ask. On attended resume, restart that
+  task only if its latest matching answer was an old yes. A gate
+  override can also put the same task back in the queue. In both
+  cases wait for the patch ID check and ask once about all the files
+  that need approval as they would merge now. Preserve refusals and
+  unattended recovery.
+
 ## Files
 
 - Start with the real queue in fusor-supervisor/tests/queue.rs. Check
   approval keys and recovery in the supervisor tests.
 - In fusor-supervisor/src/flags.rs and queue.rs, bind approvals to both
   sides and check the merged comparison in the live and recovery paths.
+  In resume.rs, recognize a parked merge that needs confirmation.
+  Reconciliation parks a task for executable config only after checking
+  that the integration branch did not take any pending merge intent.
 - Carry the explanation on the live request in fusor-agent/src/approval/details.rs
   and show it in fusor-tui/src/approvals/merge.rs. Check landing.rs separately
   for the same cause. Update the Unreleased section of CHANGELOG.md.
@@ -49,9 +70,15 @@ the second question, a moving tip, unattended runs, remembered answers,
 old records and resume. Check the second preview and the explanation.
 Change the script after the first answer and verify up-front approval
 live and on recovery, parking without the flag and a recorded refusal
-with the flag. For the correction, run formatting, both offline Clippy
-configurations and the offline supervisor suite with incremental
-compilation off and four build jobs.
+with the flag.
+
+For the review corrections, start with failing tests for mixed journal
+order, the mode-only preview and resume with a recovery queue. Check
+the rendered text and mode, missing or binary approved text, a changed
+tip, a gate override and a crash either side of the merge intent.
+Run formatting, both offline Clippy configurations and the offline
+agent, supervisor and terminal UI suites with incremental compilation
+off and five build jobs.
 
 ## Findings
 
@@ -75,3 +102,15 @@ After the conflict cleared, the lead's retry made the new text executable.
 Leave this unchanged. The folder decision can precede any write plan.
 Binding it to versions would require deciding what the person sees
 and approves across conflicts, retries and reopened sessions.
+
+## Deferred
+
+- Finding 1. Both queue paths skip the recheck when the reviewed
+  change needed no approval. For example, another task can rename a
+  `package.json` object from `commands` to `scripts` without changing
+  the patch ID of an edit inside it. Asking for a first yes on a file
+  that previously needed none is still undecided.
+- Finding 5. The queue runs one merge at a time and waits for the
+  answer inside that turn. An unrelated merge waits too, even though
+  the question holds no state mutex. Releasing the turn would require
+  rescheduling the entry and checking the tip again.

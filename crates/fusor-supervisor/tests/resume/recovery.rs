@@ -4,6 +4,7 @@
 
 use super::*;
 use fusor_git::fusorignore;
+use fusor_protocol::journal::{AnswerSource, ApprovalRecord, RecordedAnswer};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -158,11 +159,163 @@ async fn review(h: &H, action: &str) -> ToolOutput {
         .await
 }
 
+fn legacy_script_key(mode: u32, after: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    // The old key covered a length-prefixed path and only the result.
+    let mut hash = Sha256::new();
+    hash.update(8u64.to_be_bytes());
+    hash.update(format!("build.rs{mode:o} {after}\n"));
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn legacy_mode_change(answer: RecordedAnswer) -> H {
+    use fusor_git::merge::{Edit, commit_edits};
+
+    let repo = Repo::with(&[("build.rs", "old\n")]);
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    h.sup.hold_queue_for_tests(true);
+    h.router.sidekick("t1", writes_done("ready"));
+    let file = h.task_dir(1).join("work/build.rs");
+    h.router.before("t1", 2, move || {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    let step = h.add_step("make build.rs executable").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    h.next_events().await.unwrap();
+    assert!(!review(&h, "accept").await.is_error);
+
+    let repo = &h.repo.harness;
+    let old = repo.hash_blob(b"old\n").unwrap();
+    append(
+        &h,
+        J::Approval {
+            task: Some(TaskId(1)),
+            command: "build.rs".into(),
+            answer: ApprovalRecord {
+                answer,
+                source: AnswerSource::User,
+            },
+            exec_key: Some(legacy_script_key(0o100755, old.as_str())),
+        },
+    );
+    let branch = h.sup.integration_ref();
+    let tip = repo.resolve(branch).unwrap().unwrap();
+    let changed = commit_edits(
+        repo,
+        &tip,
+        &[Edit {
+            path: "build.rs".into(),
+            entry: Some((0o100644, repo.hash_blob(b"new\n").unwrap())),
+        }],
+        "refs/fusor/test/change",
+        "change text",
+    )
+    .unwrap();
+    repo.update_ref(branch, &changed, Some(&tip)).unwrap();
+    h
+}
+
+async fn resume_legacy(h: H, opts: Opts) -> H {
+    let queue = queue_deps(&h);
+    resume_with_queue(h, true, |_| {}, opts, Some(queue)).await
+}
+
+async fn check_confirmation(h: &H) {
+    until(|| h.sup.task_state(TaskId(1)) != Some(S::MergeQueue)).await;
+    let asks: Vec<_> = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter_map(|r| r.details.merge)
+        .collect();
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(
+        asks[0].files[0].diff,
+        fusor_agent::approval::MergeDiff::Text {
+            before: "old\n".into(),
+            after: "new\n".into(),
+        }
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Merged));
+}
+
+#[tokio::test]
+async fn a_legacy_yes_before_a_crash_needs_one_confirmation_after_reconcile() {
+    let h = legacy_mode_change(RecordedAnswer::Yes).await;
+    let h = resume_legacy(h, Opts::default()).await;
+    check_confirmation(&h).await;
+}
+
+#[tokio::test]
+async fn a_legacy_yes_with_an_unadvanced_intent_still_needs_confirmation() {
+    let h = legacy_mode_change(RecordedAnswer::Yes).await;
+    let result = h
+        .journal()
+        .into_iter()
+        .find_map(|e| match e {
+            J::TaskResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .unwrap();
+    append(
+        &h,
+        J::MergeIntent {
+            task: TaskId(1),
+            tip_before: result.base_sha.unwrap(),
+            commit: result.head_sha.unwrap(),
+            patch_id: "pending".into(),
+        },
+    );
+    let h = resume_legacy(h, Opts::default()).await;
+    check_confirmation(&h).await;
+}
+
+#[tokio::test]
+async fn a_legacy_refusal_or_an_unattended_resume_keeps_the_recovery_hold() {
+    for (answer, attended) in [
+        (RecordedAnswer::No { comment: None }, true),
+        (RecordedAnswer::Yes, false),
+    ] {
+        let h = legacy_mode_change(answer).await;
+        let h = resume_legacy(
+            h,
+            Opts {
+                attended,
+                ..Opts::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            h.sup.parked_reason(TaskId(1)).as_deref(),
+            Some("exec_config")
+        );
+        assert!(h.approver.asked().iter().all(|r| r.details.merge.is_none()));
+        assert!(restarts(&h).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn overriding_a_gate_after_a_legacy_yes_only_asks_about_the_rebased_script() {
+    let h = legacy_mode_change(RecordedAnswer::Yes).await;
+    moved(&h, 1, S::MergeQueue, S::LeadDecision, "MergeGatesFailed");
+    let h = resume_legacy(h, Opts::default()).await;
+    let out = h
+        .tool(
+            "TaskReview",
+            json!({
+                "action": "override_gate", "task": "t1", "reason": "obsolete check"
+            }),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    check_confirmation(&h).await;
+}
+
 #[tokio::test]
 async fn resume_reuses_a_merge_yes_only_when_it_proves_both_versions() {
-    use fusor_protocol::journal::{AnswerSource, ApprovalRecord, FileChange, RecordedAnswer};
+    use fusor_protocol::journal::FileChange;
     use fusor_supervisor::flags::exec_key;
-    use sha2::{Digest, Sha256};
 
     for (before, legacy) in [("old\n", false), ("old\n", true), ("different\n", false)] {
         let repo = Repo::with(&[("build.rs", "old\n")]);
@@ -182,11 +335,7 @@ async fn resume_reuses_a_merge_yes_only_when_it_proves_both_versions() {
         let blob = |s: &str| h.repo.harness.hash_blob(s.as_bytes()).unwrap().to_string();
         let after = blob("new\n");
         let key = if legacy {
-            // The old key covered a length-prefixed path and only the result.
-            let mut hash = Sha256::new();
-            hash.update(8u64.to_be_bytes());
-            hash.update(format!("build.rs100644 {after}\n"));
-            hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+            legacy_script_key(0o100644, &after)
         } else {
             let change = FileChange {
                 path: "build.rs".into(),

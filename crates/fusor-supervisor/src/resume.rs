@@ -428,6 +428,11 @@ impl Supervisor {
                     attempt,
                     elapsed,
                 } => {
+                    // Reconcile checked that the tip didn't take this intent
+                    // before it could park the merge for approval.
+                    if event == "Reconcile(exec_config)" {
+                        unsettled.remove(task);
+                    }
                     if let Some(t) = st.tasks.get(task) {
                         let work = |s| matches!(s, S::Running | S::Gates);
                         let takeover = |s| matches!(s, S::Takeover | S::TakeoverGates);
@@ -616,11 +621,15 @@ impl Supervisor {
             }
             let entering_queue = match task.state {
                 S::Parked => {
-                    if !matches!(
-                        st.parked_reasons.get(&id).map(String::as_str),
-                        Some("orphaned" | "user_quit")
-                    ) {
-                        continue;
+                    match st.parked_reasons.get(&id).map(String::as_str) {
+                        Some("orphaned" | "user_quit") => {}
+                        // Reconcile has no approver. Only restart an exec_config
+                        // hold for a person replacing a matching old yes.
+                        Some("exec_config")
+                            if self.attended
+                                && task.cx.saved == Some(S::MergeQueue)
+                                && self.needs_merge_confirmation(task, &st.queue) => {}
+                        _ => continue,
                     }
                     task.cx.saved == Some(S::MergeQueue)
                 }
@@ -643,6 +652,32 @@ impl Supervisor {
             active.push(id);
         }
         Ok(active)
+    }
+
+    fn needs_merge_confirmation(
+        &self,
+        task: &crate::task::Task,
+        queue: &crate::queue::QueueState,
+    ) -> bool {
+        use crate::flags::{ExecFiles, needs_merge_approval};
+
+        let Some((from, head)) = &task.reviewed else {
+            return false;
+        };
+        let copy = self.private();
+        let Ok((flags, changes)) = crate::queue::flags_between(
+            &copy.harness,
+            &copy.user,
+            from,
+            head,
+            &task.brief,
+            task.flags.clone(),
+            &self.limits,
+        ) else {
+            return false;
+        };
+        let paths = needs_merge_approval(&flags);
+        !paths.is_empty() && queue.legacy_yes(task.id, &ExecFiles::new(&paths, &changes))
     }
 
     /// A sidekick that reached Gates or CitationCheck has already finished. Its

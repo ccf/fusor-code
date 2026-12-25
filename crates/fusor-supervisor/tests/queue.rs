@@ -15,7 +15,6 @@ use common::sup::*;
 use common::{brief, git};
 use fusor_agent::approval::{MergeCause, MergeDiff, nobody_can_answer};
 use fusor_agent::{Answer, Asker, Pause};
-use fusor_git::{BorrowerFactory, CheckoutFactory, TasksRoot};
 use fusor_protocol::journal::{
     AnswerSource, ApprovalRecord, FileChange, JournalEntry, LandMode, RecordedAnswer,
 };
@@ -23,8 +22,7 @@ use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{Flag, GitSha, ProtectedClass, TaskBrief, TaskId, TaskState};
 use fusor_supervisor::IdleHook;
 use fusor_supervisor::Limits;
-use fusor_supervisor::queue::{MergeQueue, QueueDeps};
-use fusor_tools::LocalExec;
+use fusor_supervisor::queue::MergeQueue;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -1045,7 +1043,7 @@ async fn making_a_rebased_script_executable_needs_a_second_yes() {
     assert_eq!(
         shown(1).diff,
         MergeDiff::Text {
-            before: "new\n".into(),
+            before: "old\n".into(),
             after: "new\n".into()
         }
     );
@@ -1070,6 +1068,40 @@ async fn making_a_rebased_script_executable_needs_a_second_yes() {
         .collect();
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_recheck_shows_current_text_when_the_approved_blob_was_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::with(&[("build.rs", "old\0binary")]);
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    let script = h.task_dir(1).join("work/build.rs");
+    h.router.before("t1", 2, move || {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    to_review_with(&h, "t1", &BUILD[1..], &build_brief()).await;
+    change_script(&h);
+    accept(&h, "t1").await;
+    until("the queue to settle", || {
+        h.sup.task_state(TaskId(1)) != Some(TaskState::MergeQueue)
+    })
+    .await;
+    let asks: Vec<_> = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter_map(|r| r.details.merge)
+        .collect();
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(asks[0].files[0].diff, MergeDiff::Binary);
+    assert_eq!(
+        asks[1].files[0].diff,
+        MergeDiff::Text {
+            before: String::new(),
+            after: "new\n".into(),
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2909,32 +2941,6 @@ async fn the_leads_wait_covers_a_merge_between_its_move_and_event() {
 }
 
 // ---- reconcile ----
-
-/// The reconcile deps over `h`'s repo.
-fn queue_deps(h: &H) -> QueueDeps {
-    let tasks = TasksRoot::open(h.sup.tasks_root()).unwrap();
-    QueueDeps {
-        store: h.repo.store.clone(),
-        harness: h.repo.harness.clone(),
-        exec: Arc::new(LocalExec),
-        checkouts: Arc::new(BorrowerFactory::new(h.repo.harness.clone(), &tasks))
-            as Arc<dyn CheckoutFactory>,
-        limits: Limits::default(),
-        tasks,
-        user: h.repo.repo.clone(),
-        parent_env: [
-            ("PATH".to_owned(), std::env::var("PATH").unwrap()),
-            (
-                "HOME".to_owned(),
-                h.repo.home.to_string_lossy().into_owned(),
-            ),
-        ]
-        .into(),
-        keep_remote: false,
-        scanner: std::sync::Arc::new(fusor_secrets::Scanner::empty()),
-        gate_reap_for_tests: None,
-    }
-}
 
 /// A session left with task t1 (`files`, accepted by `test -f done.txt`) in the merge queue,
 /// as a crash leaves it: the live queue is held so it never runs.
