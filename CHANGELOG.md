@@ -53,8 +53,9 @@ Entries are written for people who use Fusor or script against it.
   later task updates waiting for a message that never arrives.
   Each restart appears once, with a reminder if it fell outside the replay.
   Chat says a change was checked only when checks passed on that patch.
-  It leaves out withdrawn scout reports, including their sources and quotes,
-  on redraw and exit.
+  Chat leaves out withdrawn scout reports on redraw and exit. As soon
+  as a scout is cancelled or abandoned, chat also drops its pending
+  notes, sources and quotes.
 - A merge in Fusor's private copy and a change applied to your folder have
   separate lines. Quitting during an apply no longer repeats an outcome
   already shown in chat. Chat names affected files in write and restore
@@ -152,6 +153,13 @@ Entries are written for people who use Fusor or script against it.
 
 ### Fixed
 
+- With delegation on, chat shows a streaming answer even when new text
+  keeps arriving. A permission question follows the text already queued.
+- A reviewed answer gives back its extra screen space when it appears.
+  Interrupting the lead later no longer marks that answer as unfinished.
+  A short `/model` warning keeps the chat at its usual height with tasks listed.
+- Resizing chat no longer repeats a line that just finished or a command
+  shown while Fusor waits to verify a scout report.
 - In a plain folder or a Git repository with no commits, Fusor could put a landing
   on hold with `SnapshotFailed` while cleaning up a finished task. It now rechecks
   the directory if a Git ref or lock disappears during the snapshot.

@@ -552,6 +552,54 @@ async fn a_finished_answer_stays_on_screen_with_delegation_at_18_and_19_rows() {
     }
 }
 
+async fn check_released_answer(height: u16) {
+    use crate::panel::tests::row;
+    use fusor_agent::Pause;
+    use fusor_protocol::{Timestamp, task::TaskState};
+
+    let e = env();
+    let launch = launch(&e, Arc::new(FakeProvider::default()), None);
+    let mut c = chat_sized(launch, 80, height);
+    c.app.delegating = true;
+    c.app.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    c.on_live(LiveEvent::Resumed);
+    c.on_live(LiveEvent::TurnDone {
+        ts: Timestamp::now(),
+        usage: Usage::default(),
+        cost_usd: Decimal::ZERO,
+    });
+    c.on_live(LiveEvent::Released {
+        ts: Timestamp::now(),
+        text: "Reviewed answer".into(),
+    });
+    let streaming = c.app.transcript.streaming();
+    c.on_live(LiveEvent::BlockDone);
+    c.on_live(LiveEvent::Paused(Pause::EndTurn));
+    c.draw().unwrap();
+    let visible = rows(c.term.backend().buffer());
+    assert!(has(&visible, "● Reviewed answer"), "{visible:?}");
+    assert!(has(&visible, "Ready"), "{visible:?}");
+    assert_eq!(c.height, 12);
+    assert!(!streaming);
+
+    // A task wakes the lead without a new user message.
+    c.on_live(LiveEvent::Resumed);
+    c.on_live(LiveEvent::Paused(Pause::Interrupted));
+    c.draw().unwrap();
+    assert_eq!(c.committed(), ["● Reviewed answer", "", "  interrupted"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_released_answer_returns_the_streaming_rows_at_80_by_24() {
+    check_released_answer(24).await;
+}
+
+#[tokio::test]
+async fn a_released_answer_stays_visible_at_80_by_16() {
+    check_released_answer(16).await;
+}
+
 #[tokio::test]
 async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
     use crate::panel::tests::{delegating, fixture};
@@ -677,6 +725,28 @@ async fn a_command_or_report_during_a_pending_resize_appears_once() {
         }
         c.quit().await;
     }
+}
+
+#[tokio::test]
+async fn a_line_finished_before_resize_replay_is_printed_once() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.app.transcript.user("earlier");
+    c.app.transcript.delta("streaming");
+    c.draw().unwrap();
+    c.term.backend_mut().resize(70, 30);
+    c.draw().unwrap();
+    let before = c.committed().len();
+    *c.replay_at.as_mut().unwrap() = Instant::now() + WAIT_LIMIT;
+
+    c.app.transcript.block_done();
+    c.draw().unwrap();
+    if let Some(at) = &mut c.replay_at {
+        *at = Instant::now();
+    }
+    c.draw().unwrap();
+    assert_eq!(&c.committed()[before..], ["› earlier", "", "● streaming"]);
+    c.quit().await;
 }
 
 #[tokio::test]

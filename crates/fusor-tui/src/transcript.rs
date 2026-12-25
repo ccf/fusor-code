@@ -449,6 +449,10 @@ impl Transcript {
         self.pending.iter().any(Row::is_evidence)
     }
 
+    pub fn prepend(&mut self, rows: &mut Vec<Row>) {
+        self.pending.splice(..0, rows.drain(..));
+    }
+
     /// Keep only unverified scout reports waiting for the next journal check.
     pub fn take_without_evidence(&mut self) -> Vec<Row> {
         self.pending

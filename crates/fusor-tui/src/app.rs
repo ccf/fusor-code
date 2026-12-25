@@ -1035,8 +1035,12 @@ impl App {
 
     pub fn on_live(&mut self, ev: LiveEvent) {
         match ev {
-            LiveEvent::TextDelta(t) | LiveEvent::Released { text: t, .. } => {
-                self.transcript.delta(&t)
+            LiveEvent::TextDelta(t) => self.transcript.delta(&t),
+            // A reviewed block can arrive after its TurnDone.
+            LiveEvent::Released { text, .. } => {
+                self.transcript.delta(&text);
+                self.transcript.block_done();
+                self.transcript.attempt_done();
             }
             LiveEvent::BlockDone => self.transcript.block_done(),
             LiveEvent::Retrying(class) => self.transcript.retrying(&class),

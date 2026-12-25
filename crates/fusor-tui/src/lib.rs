@@ -907,6 +907,10 @@ struct Chat<B: Backend> {
     live: mpsc::UnboundedReceiver<LiveEvent>,
     /// Text that may belong to a turn already in the channel.
     queued_text: Vec<LiveEvent>,
+    /// Queue lengths when we read the first fragment. A later task
+    /// notice may belong after a prompt outside this batch.
+    text_lookahead: usize,
+    text_notices: usize,
     told: Option<mpsc::UnboundedReceiver<String>>,
     /// Replaces the initial notice if the release check finishes during chat.
     updates: watch::Receiver<Option<String>>,
@@ -1198,6 +1202,8 @@ impl<B: Backend + Clone> Chat<B> {
             cancelling: None,
             live,
             queued_text: Vec::new(),
+            text_lookahead: 0,
+            text_notices: 0,
             told: first_run.told,
             updates,
             requests,
@@ -1274,17 +1280,20 @@ impl<B: Backend + Clone> Chat<B> {
                         LiveEvent::BlockDone | LiveEvent::Context(_) | LiveEvent::SpendChanged
                     )
             {
-                // A queued reply belongs at its turn's time. Look no further
-                // than the backlog: never wait for more of a streaming reply.
-                if !self.live.is_empty() {
+                // A queued reply belongs at its turn's time. New arrivals
+                // cannot extend the search for that turn.
+                if self.queued_text.is_empty() {
+                    self.text_lookahead = self.live.len();
+                    self.text_notices = journal.timeline.len();
+                }
+                if self.queued_text.len() < self.text_lookahead {
                     self.queued_text.push(ev);
                     return;
                 }
-                self.app.task_notes(journal.through(None));
+                self.app
+                    .task_notes(journal.take_until(None, self.text_notices));
             }
-            for part in self.queued_text.drain(..) {
-                self.app.on_live(part);
-            }
+            self.flush_text();
         }
         self.app.on_live(ev);
         // Only events actually in the queue can hold a notice, even if a
@@ -1293,6 +1302,12 @@ impl<B: Backend + Clone> Chat<B> {
             && self.live.is_empty()
         {
             self.app.task_notes(journal.through(None));
+        }
+    }
+
+    fn flush_text(&mut self) {
+        for part in self.queued_text.drain(..) {
+            self.app.on_live(part);
         }
     }
 
@@ -1308,6 +1323,14 @@ impl<B: Backend + Clone> Chat<B> {
         for _ in 0..self.live.len() {
             let Ok(ev) = self.live.try_recv() else { break };
             apply(self, ev);
+        }
+        // The drain can have an earlier cutoff than its first fragment.
+        if !self.queued_text.is_empty()
+            && let Some(journal) = &mut self.journal
+        {
+            self.app
+                .task_notes(journal.take_until(None, self.text_notices));
+            self.flush_text();
         }
     }
 
@@ -1368,7 +1391,7 @@ impl<B: Backend + Clone> Chat<B> {
     fn draw(&mut self) -> std::io::Result<()> {
         // Keep a hold or handoff with the frame that first shows it, even
         // when the timer won the race with the lead's channel.
-        if self.journal.as_ref().is_some_and(|j| j.timeline.waiting()) {
+        if self.journal.as_ref().is_some_and(|j| j.timeline.len() > 0) {
             self.drain_before_prompt(Self::on_live);
         }
         let visible = std::mem::take(&mut self.app.plan_prompt.confirm_drawn);
@@ -1486,8 +1509,12 @@ impl<B: Backend + Clone> Chat<B> {
         let Some(height) = self.app.overlay_rows() else {
             return live_height(rows, &self.app);
         };
-        // The picker has no gaps around its list.
-        let height = (height + self.app.panel.height()).min(rows);
+        // A short /model warning must keep the chat's space around the task list.
+        let mut height = height + self.app.panel.height();
+        if self.app.warning.is_some() {
+            height = height.max(live_height(rows, &self.app));
+        }
+        let height = height.min(rows);
         height + u16::from(rows == height + 1)
     }
 
@@ -1622,6 +1649,15 @@ impl<B: Backend + Clone> Chat<B> {
     fn take_lines(&mut self, width: u16, replay: bool) -> Vec<ratatui::text::Line<'static>> {
         use transcript::Kind;
 
+        // The first finished rows at the new width consume the replay.
+        // Old and new evidence then wait for the same journal check.
+        if replay
+            && self.replay_at.is_some()
+            && (self.replay_due() || self.app.transcript.pending_len() > 0)
+        {
+            self.replay_at = None;
+            self.app.transcript.prepend(&mut self.recent);
+        }
         let checked = self.journal.as_ref().is_none_or(|j| !j.read_failed);
         let mut pending = if checked {
             self.app.transcript.take_pending()
@@ -1641,28 +1677,11 @@ impl<B: Backend + Clone> Chat<B> {
                 self.recent.retain(keep);
             }
         }
-        // A sent skill with no question is a user row. Include it and
-        // the rest of its batch in the replay at this width, just once.
-        let immediate = pending.iter().any(|row| {
-            matches!(
-                row.kind,
-                Kind::User | Kind::Prompt | Kind::Command | Kind::Report
-            )
-        });
-        let mut start = self.recent.len();
-        if replay && (self.replay_due() || (immediate && self.replay_at.is_some())) {
-            if checked || !self.recent.iter().any(transcript::Row::is_evidence) {
-                self.replay_at = None;
-                start = 0;
-            } else {
-                self.replay_at = Some(Instant::now() + panel::POLL);
-            }
-        }
-        self.recent.extend(pending);
-        if start == self.recent.len() {
+        if pending.is_empty() {
             return Vec::new();
         }
-        let lines = row_lines(&self.recent[start..], width, &self.app);
+        let lines = row_lines(&pending, width, &self.app);
+        self.recent.extend(pending);
         resume::retain_tail(&mut self.recent);
         lines
     }

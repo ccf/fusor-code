@@ -143,6 +143,55 @@ impl Batch {
 const BLOCKED: &str = "→ t1  The sidekick is blocked, waiting for the lead";
 
 #[tokio::test]
+async fn incoming_fragments_do_not_extend_the_lookahead() {
+    let mut b = Batch::new().await;
+    b.blocked();
+    let fragment = |s: &str| LiveEvent::TextDelta(s.into());
+    b.tx.send(fragment("first ")).unwrap();
+    b.tx.send(fragment("answer")).unwrap();
+    b.chat.poll_tasks();
+    for later in [" more", " still"] {
+        let ev = b.chat.live.try_recv().unwrap();
+        b.chat.on_live(ev);
+        b.tx.send(fragment(later)).unwrap();
+    }
+    // A draw can drain another batch if the notice is still waiting.
+    assert_eq!(b.chat.app.transcript.tail(), "first answer");
+    b.chat.draw().unwrap();
+    assert_eq!(b.chat.committed(), [BLOCKED]);
+    assert!(b.chat.live_region().contains("● first answer"));
+    assert_eq!(b.chat.live.len(), 2);
+    b.chat.quit().await;
+}
+
+#[tokio::test]
+async fn a_notice_read_during_lookahead_waits_for_the_newly_queued_turn() {
+    let mut b = Batch::new().await;
+    let e = env();
+    let turn = logged_turn(&e, &quarter_dollar_session(&e).await);
+    b.tx.send(LiveEvent::TextDelta("done".into())).unwrap();
+    b.tx.send(LiveEvent::BlockDone).unwrap();
+    let first = b.chat.live.try_recv().unwrap();
+    b.chat.on_live(first);
+
+    // The next turn boundary and prompt were not part of the original queue.
+    b.tx.send(LiveEvent::TurnDone {
+        ts: b.log(turn),
+        usage: Usage::default(),
+        cost_usd: Decimal::ZERO,
+    })
+    .unwrap();
+    b.tx.send(LiveEvent::HumanSent {
+        ts: b.prompt("next"),
+        texts: vec!["next".into()],
+    })
+    .unwrap();
+    b.blocked();
+    b.chat.poll_tasks();
+    b.check(&["● done", "", "› next", "", BLOCKED]).await;
+}
+
+#[tokio::test]
 async fn a_complete_queued_reply_follows_even_an_unpolled_task_move() {
     let e = env();
     let turn = logged_turn(&e, &quarter_dollar_session(&e).await);
@@ -306,6 +355,40 @@ fn report(b: &Batch) {
 }
 
 #[tokio::test]
+async fn a_scout_stop_hides_the_queued_report_before_the_withdrawal_is_written() {
+    for (to, event, outcome) in [
+        (TaskState::Cancelled, "Cancel", "✗ t1  Cancelled"),
+        (
+            TaskState::Abandoned,
+            "GiveUp",
+            "✗ t1  The lead gave up the task",
+        ),
+    ] {
+        let mut b = Batch::new().await;
+        b.blocked();
+        report(&b);
+        b.chat.poll_tasks();
+        assert!(b.chat.app.transcript.has_evidence());
+        b.journal(JournalEntry::TaskMoved {
+            task: TaskId(1),
+            from: TaskState::LeadDecision,
+            to,
+            event: event.into(),
+            attempt: 1,
+            elapsed: None,
+        });
+        // The pre-draw read ends between TaskMoved and ScoutChecked.
+        b.chat.draw().unwrap();
+        let rows = b.chat.committed();
+        assert!(!has(&rows, "hidden"), "{rows:?}");
+        let records = b.fx.store.read_journal(&b.chat.id).unwrap();
+        let printed = crate::QueryProgress::default().print_lines(&records);
+        assert!(has(&printed, "hidden quote"), "{printed:?}");
+        b.check(&[BLOCKED, outcome]).await;
+    }
+}
+
+#[tokio::test]
 async fn a_resize_rechecks_evidence_before_an_immediate_replay() {
     let mut b = Batch::new().await;
     report(&b);
@@ -347,6 +430,58 @@ async fn a_failed_journal_check_withholds_pending_evidence_until_a_retry() {
     withdraw(&b);
     b.check(&["  Scout · t1 · result withdrawn · 1 dropped"])
         .await;
+}
+
+#[tokio::test]
+async fn a_failed_resize_replay_check_retries_only_the_evidence() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let mut b = Batch::new().await;
+    b.chat.app.transcript.user("earlier");
+    report(&b);
+    b.chat.poll_tasks();
+    b.chat.draw().unwrap();
+    assert!(has(&b.chat.committed(), "hidden quote"));
+    b.chat.term.backend_mut().resize(70, 30);
+    b.chat.draw().unwrap();
+    let before = b.chat.committed().len();
+    *b.chat.replay_at.as_mut().unwrap() = Instant::now() + crate::tests::WAIT_LIMIT;
+
+    let path =
+        b.fx.store
+            .log_path(&b.chat.id)
+            .with_file_name("journal.jsonl");
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let end = file.metadata().unwrap().len();
+    writeln!(file, "{{}}").unwrap();
+    b.chat.send("/status");
+    let shown = &b.chat.committed()[before..];
+    assert!(
+        has(shown, "› /status") && !has(shown, "hidden"),
+        "{shown:?}"
+    );
+
+    file.set_len(end).unwrap();
+    if let Some(at) = &mut b.chat.replay_at {
+        *at = Instant::now();
+    }
+    b.chat.draw().unwrap();
+    let shown = &b.chat.committed()[before..];
+    for marker in [
+        "› earlier",
+        "› /status",
+        "hidden quote",
+        "hidden source",
+        "hidden notes",
+    ] {
+        assert_eq!(
+            shown.iter().filter(|s| s.contains(marker)).count(),
+            1,
+            "{marker}: {shown:?}"
+        );
+    }
+    b.chat.quit().await;
 }
 
 #[tokio::test]

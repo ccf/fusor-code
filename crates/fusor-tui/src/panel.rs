@@ -530,8 +530,13 @@ impl JournalCursor {
     }
 
     pub fn through(&mut self, until: Option<Timestamp>) -> Vec<Notice> {
+        self.take_until(until, self.timeline.len())
+    }
+
+    pub fn take_until(&mut self, until: Option<Timestamp>, limit: usize) -> Vec<Notice> {
         self.timeline
             .through(until)
+            .take(limit)
             .filter(|n| !n.withdrawn(&self.progress.queries.withdrawn))
             .collect()
     }

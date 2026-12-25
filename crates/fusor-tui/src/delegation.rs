@@ -240,8 +240,8 @@ impl Timeline {
         self.0.push_back((at, note));
     }
 
-    pub fn waiting(&self) -> bool {
-        !self.0.is_empty()
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
 
     pub fn through(&mut self, until: Option<Timestamp>) -> impl Iterator<Item = Notice> {

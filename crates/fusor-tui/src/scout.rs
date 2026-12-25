@@ -61,6 +61,13 @@ impl QueryProgress {
                 withdrawn: true,
                 ..
             } => Some(*task),
+            // Chat can redraw between this move and the supervisor's
+            // separate ScoutChecked withdrawal. Withhold evidence now.
+            JournalEntry::TaskMoved {
+                task,
+                to: TaskState::Cancelled | TaskState::Abandoned,
+                ..
+            } if !print => Some(*task),
             _ => None,
         }));
         for r in records {

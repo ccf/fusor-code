@@ -29,6 +29,41 @@ fn deliver(a: &mut App, input: Event, read: Instant) {
 }
 
 #[tokio::test]
+async fn a_question_follows_the_text_queued_when_lookahead_started() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, _) = delegating(&fx, fake.clone(), fake, None).await;
+    let mut c = chat_sized(launch, 35, 9);
+    let (tx, rx) = mpsc::unbounded_channel();
+    c.live = rx;
+    tx.send(LiveEvent::SpendChanged).unwrap();
+    tx.send(delta("before the question")).unwrap();
+    tx.send(LiveEvent::BlockDone).unwrap();
+    c.drain_before_prompt(|c, ev| {
+        // Arrives after the drain counted its events, before the first fragment.
+        if ev == LiveEvent::SpendChanged {
+            tx.send(delta("later")).unwrap();
+        }
+        c.on_live(ev);
+    });
+    let (answer, _rx) = oneshot::channel();
+    c.app.on_request(command("make"), answer);
+    c.draw().unwrap();
+    let above = c.committed();
+    assert!(has(&above, "▌   make"), "{above:?}");
+    assert_eq!(
+        above.iter().find(|s| !s.is_empty()).map(String::as_str),
+        Some("● before the question"),
+        "{above:?}"
+    );
+    assert_eq!(c.live.try_recv(), Ok(delta("later")));
+    c.on_event(key(KeyCode::Esc));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn a_delayed_letter_of_a_reason_restarts_the_next_cards_pause() {
     let e = env();
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));

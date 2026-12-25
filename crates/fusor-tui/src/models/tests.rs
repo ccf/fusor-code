@@ -2200,14 +2200,19 @@ async fn esc_on_a_typed_warning_closes_it_and_changes_nothing() {
 
 #[tokio::test]
 async fn a_typed_warning_re_creates_no_area() {
-    for delegating in [false, true] {
-        let height = 10;
+    use crate::panel::tests::row;
+    use fusor_protocol::task::TaskState;
+
+    for (delegating, running, height) in [(false, false, 10), (true, false, 10), (true, true, 12)] {
         let e = env();
         let mut c = chat(picker_launch(
             &e,
             Arc::new(FakeProvider::new(vec![warning_turn()])),
         ));
         c.app.delegating = delegating;
+        if running {
+            c.app.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+        }
         c.send("first");
         c.idle().await;
         let before = area(&mut c, height);
