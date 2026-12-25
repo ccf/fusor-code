@@ -1053,7 +1053,16 @@ async fn making_a_rebased_script_executable_needs_a_second_yes() {
     );
     assert_eq!(t2_results(&h), 1);
     assert!(shown(1).causes.contains(&MergeCause::ChangedAfterApproval));
+    assert!(shown(1).causes.contains(&MergeCause::PermissionsOnly {
+        approved_text: true
+    }));
     assert!(!shown(0).causes.contains(&MergeCause::ChangedAfterApproval));
+    assert!(
+        !shown(0)
+            .causes
+            .iter()
+            .any(|c| matches!(c, MergeCause::PermissionsOnly { .. }))
+    );
     let keys: Vec<_> = h
         .journal()
         .into_iter()
@@ -1095,6 +1104,13 @@ async fn a_mode_recheck_shows_current_text_when_the_approved_blob_was_binary() {
         .collect();
     assert_eq!(asks.len(), 2, "{asks:?}");
     assert_eq!(asks[0].files[0].diff, MergeDiff::Binary);
+    assert!(
+        asks[1].files[0]
+            .causes
+            .contains(&MergeCause::PermissionsOnly {
+                approved_text: false
+            })
+    );
     assert_eq!(
         asks[1].files[0].diff,
         MergeDiff::Text {
@@ -1402,6 +1418,12 @@ async fn the_rebased_question_follows_a_renamed_script() {
         .unwrap();
     let script = &detail.files[1];
     assert_eq!(script.path, new);
+    assert!(
+        !script
+            .causes
+            .iter()
+            .any(|c| matches!(c, MergeCause::PermissionsOnly { .. }))
+    );
     assert_eq!(script.before_mode, Some(0o100644));
     assert_eq!(script.after_mode, Some(0o100755));
     assert_eq!(

@@ -221,6 +221,79 @@ async fn resume_legacy(h: H, opts: Opts) -> H {
     resume_with_queue(h, true, |_| {}, opts, Some(queue)).await
 }
 
+#[tokio::test]
+async fn a_mode_recheck_respects_the_other_tasks_capture_after_a_restart() {
+    use fusor_agent::approval::MergeDiff;
+    use fusor_protocol::task::Flag;
+    use fusor_secrets::Scanner;
+
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("TEST_TOKEN", "orchard moonlight");
+    let opts = |scanner| Opts {
+        scanner,
+        allow: vec![
+            "Bash(grep new build.rs)".into(),
+            "Bash(test -x build.rs)".into(),
+        ],
+        ..Opts::default()
+    };
+    let h = H::try_new(Repo::with(&[("build.rs", "old\n")]), opts(Some(scanner)))
+        .await
+        .unwrap();
+    for (id, gate) in [(1, "grep new build.rs"), (2, "test -x build.rs")] {
+        let task = TaskId(id).to_string();
+        let file = h.task_dir(id).join("work/build.rs");
+        h.router
+            .sidekick(&task, vec![call("done", "Report", report("ready"))]);
+        h.router.before(&task, 1, move || {
+            if id == 1 {
+                fs::write(file, "new orchard moonlight\n").unwrap();
+            } else {
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        });
+        let step = h.add_step(gate).await;
+        let brief = crate::common::brief(&["build.rs"], &[gate], false);
+        assert!(!h.start(&step, &brief).await.is_error);
+        h.next_events().await.unwrap();
+        assert_eq!(h.sup.task_state(TaskId(id)), Some(S::Review));
+    }
+    let marked: Vec<_> = h.journal().into_iter().filter_map(|entry| match entry {
+        J::TaskResult { task, result } if result.flags.iter().any(|f|
+            matches!(f, Flag::SecretContent { path, .. } if path == std::path::Path::new("build.rs"))
+        ) => Some(task),
+        _ => None,
+    }).collect();
+    assert_eq!(marked, [TaskId(1)]);
+    assert!(!review(&h, "accept").await.is_error);
+    h.until_state_within(1, S::Merged, 60).await;
+
+    // Only the first scanner knew the synthetic value.
+    let h = resume_with_opts(h, true, |_| {}, opts(None)).await;
+    let out = h
+        .tool("TaskReview", json!({"action":"accept","task":"t2"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(2, S::Merged, 60).await;
+    let previews: Vec<_> = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter_map(|r| r.details.merge)
+        .map(|m| m.files[0].diff.clone())
+        .collect();
+    assert_eq!(previews.len(), 3);
+    assert_eq!(previews[0], MergeDiff::Withheld);
+    assert_eq!(
+        previews[1],
+        MergeDiff::Text {
+            before: "old\n".into(),
+            after: "old\n".into()
+        }
+    );
+    assert_eq!(previews[2], MergeDiff::Withheld);
+}
+
 async fn check_confirmation(h: &H) {
     until(|| h.sup.task_state(TaskId(1)) != Some(S::MergeQueue)).await;
     let asks: Vec<_> = h

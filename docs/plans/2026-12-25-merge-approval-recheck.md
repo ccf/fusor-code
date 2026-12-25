@@ -47,6 +47,19 @@ uses the original session's flag.
   that need approval as they would merge now. Preserve refusals and
   unattended recovery.
 
+## Second review
+
+- Finding 2. The ordinary diff marks can make an earlier edit look
+  like part of a permissions change. Label the comparison above the
+  text. Distinguish a readable empty file from missing or binary
+  approved text. Check both labels at 60 columns without colour.
+- Finding 1. The queue checks the flags of the task changing the mode,
+  but another task can supply the text. A new scanner can miss what
+  the first capture marked. A rebase can combine several captures,
+  so check all tasks in the session for a mark on the path before
+  reading either side of a second preview. Follow a marked approved
+  blob even under a new name. Test this across a restart.
+
 ## Files
 
 - Start with the real queue in fusor-supervisor/tests/queue.rs. Check
@@ -114,3 +127,8 @@ and approves across conflicts, retries and reopened sessions.
   answer inside that turn. An unrelated merge waits too, even though
   the question holds no state mutex. Releasing the turn would require
   rescheduling the entry and checking the tip again.
+- Finding 3 in the second review. Resume restores the task's checks
+  and the merge failure state but loses the failed checks from the
+  merged tree. `override_gate` then spends a lead decision and records
+  an empty set of checks to skip. A persistent failure can exhaust
+  the remaining decisions.

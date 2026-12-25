@@ -61,6 +61,10 @@ pub struct MergeFile {
 pub enum MergeCause {
     /// The file in the proposed merge differs from the version the person approved.
     ChangedAfterApproval,
+    /// The text explains the recheck. Only permissions change in this merge.
+    PermissionsOnly {
+        approved_text: bool,
+    },
     Protected(ProtectedClass),
     /// The Git setting whose program path covers the file.
     InTreeProgram(String),

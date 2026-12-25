@@ -469,6 +469,11 @@ async fn merge_files(
     mut budget: u64,
 ) -> (Vec<MergeFile>, Vec<String>) {
     let withheld = diff::withheld(flags);
+    // A rebase can move a marked approved blob to a new name.
+    let withheld_blobs: BTreeSet<_> = withheld
+        .keys()
+        .filter_map(|path| approved?.result(path).map(|(_, id)| id))
+        .collect();
     let mut causes = BTreeMap::<_, Vec<_>>::new();
     for (path, cause) in flags.iter().filter_map(flags::merge_cause) {
         let list = causes.entry(path).or_default();
@@ -490,7 +495,13 @@ async fn merge_files(
         if let Some(mut change) = changes.remove(path) {
             file.before_mode = change.before.as_ref().map(|(mode, _)| *mode);
             file.after_mode = change.after.as_ref().map(|(mode, _)| *mode);
-            if withheld.contains_key(path.as_path()) {
+            if withheld.contains_key(path.as_path())
+                || change
+                    .before
+                    .iter()
+                    .chain(&change.after)
+                    .any(|(_, id)| withheld_blobs.contains(id))
+            {
                 file.diff = MergeDiff::Withheld;
             } else {
                 let recheck = approved.is_some()
@@ -513,7 +524,7 @@ async fn merge_files(
                 if recheck && diff.is_none() {
                     // The approved blob may no longer exist. Show the proposed text alone.
                     change.before = None;
-                    diff = read_merge_diff(&h, &change, &mut budget, false);
+                    diff = read_merge_diff(&h, &change, &mut budget, true);
                 }
                 diff.map(|diff| (i, diff))
             })
@@ -521,8 +532,9 @@ async fn merge_files(
     })
     .await
     {
-        for (i, diff) in previews {
+        for (i, (diff, comparison)) in previews {
             files[i].diff = diff;
+            files[i].causes.extend(comparison);
         }
     }
     let others = changes
@@ -539,9 +551,9 @@ fn read_merge_diff(
     change: &FileChange,
     budget: &mut u64,
     recheck: bool,
-) -> Option<MergeDiff> {
+) -> Option<(MergeDiff, Option<MergeCause>)> {
     if h.excluded(&change.path).ok()? {
-        return Some(MergeDiff::Withheld);
+        return Some((MergeDiff::Withheld, None));
     }
     let sides = [&change.before, &change.after];
     let ids = sides
@@ -557,7 +569,7 @@ fn read_merge_diff(
         .into_iter()
         .try_fold(0u64, u64::checked_add)?;
     if bytes > *budget {
-        return Some(MergeDiff::TooLarge);
+        return Some((MergeDiff::TooLarge, None));
     }
     let mut blobs = h.read_blobs(&ids).ok()?.into_iter();
     *budget -= bytes;
@@ -568,14 +580,19 @@ fn read_merge_diff(
         let bytes = blobs.next()?;
         String::from_utf8(bytes).ok().filter(|s| !s.contains('\0'))
     });
-    Some(match (before, after) {
+    // An empty approved file is still a real comparison.
+    let comparison = recheck.then_some(MergeCause::PermissionsOnly {
+        approved_text: change.before.is_some() && before.is_some(),
+    });
+    let diff = match (before, after) {
         (Some(before), Some(after)) => MergeDiff::Text { before, after },
         (None, Some(after)) if recheck => MergeDiff::Text {
             before: String::new(),
             after,
         },
-        _ => MergeDiff::Binary,
-    })
+        _ => return Some((MergeDiff::Binary, None)),
+    };
+    Some((diff, comparison))
 }
 
 /// An entry as the queue reads it from its task.
@@ -1259,8 +1276,21 @@ impl Supervisor {
             return false;
         }
         let baseline = previous.map(|a| &a.files);
+        // A rebase can combine several tasks' captures. On a second question
+        // respect every mark for the path, even if the scanner is new. Keep
+        // these flags out of the merge and landing decisions.
+        let mut preview_flags = std::borrow::Cow::Borrowed(flags);
+        if baseline.is_some() {
+            for task in lock(&self.state).tasks.values() {
+                for flag in task.flags.iter().chain(&task.head_flags) {
+                    if matches!(flag, Flag::SecretContent { .. }) {
+                        preview_flags.to_mut().push(flag.clone());
+                    }
+                }
+            }
+        }
         let (mut previews, other_files) = tokio::select! {
-            files = merge_files(self.private().harness.clone(), &paths, flags, changes, baseline, self.limits.diff_max_bytes) => files,
+            files = merge_files(self.private().harness.clone(), &paths, &preview_flags, changes, baseline, self.limits.diff_max_bytes) => files,
             _ = e.token.cancelled() => return false,
         };
         if !self.still_queued(id) {
@@ -2731,8 +2761,7 @@ impl Pending<'_> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_missing_approved_blob_leaves_a_bounded_preview_of_the_current_script() {
+    fn preview_repo() -> (tempfile::TempDir, Arc<HarnessRepo>) {
         use fusor_config::{ConfigPaths, StdFs};
         use fusor_git::UserEnv;
 
@@ -2747,6 +2776,48 @@ mod tests {
             .for_copy(&paths, "test", &fusor_secrets::Scanner::empty())
             .unwrap();
         let h = Arc::new(HarnessRepo::open_or_create(&paths.fusor_dir, &user).unwrap());
+        (tmp, h)
+    }
+
+    #[tokio::test]
+    async fn a_recheck_withholds_the_marked_approved_blob_even_under_a_new_name() {
+        let (_tmp, h) = preview_repo();
+        let old = PathBuf::from("a b/build.rs");
+        let renamed = PathBuf::from("ab/build.rs");
+        let other = PathBuf::from("other/build.rs");
+        let change = |path, text: &[u8]| FileChange {
+            path,
+            before: Some((0o100644, h.hash_blob(b"old\n").unwrap().to_string())),
+            after: Some((0o100755, h.hash_blob(text).unwrap().to_string())),
+        };
+        let marked = change(old.clone(), b"orchard moonlight\n");
+        let approved = ExecFiles::new(std::slice::from_ref(&old), &[marked]);
+        let flags = [Flag::SecretContent {
+            path: old.clone(),
+            kind: "TEST_TOKEN".into(),
+        }];
+        let changes = vec![
+            change(old.clone(), b"new\n"),
+            change(renamed.clone(), b"orchard moonlight\n"),
+            change(other.clone(), b"public\n"),
+        ];
+        let (shown, _) = merge_files(
+            h,
+            &[old, renamed, other],
+            &flags,
+            changes,
+            Some(&approved),
+            1024,
+        )
+        .await;
+        assert_eq!(shown[0].diff, MergeDiff::Withheld);
+        assert_eq!(shown[1].diff, MergeDiff::Withheld);
+        assert!(matches!(shown[2].diff, MergeDiff::Text { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_missing_approved_blob_leaves_a_bounded_preview_of_the_current_script() {
+        let (_tmp, h) = preview_repo();
         let script = |sha: String| FileChange {
             path: "build.rs".into(),
             before: Some((0o100644, sha.clone())),
@@ -2775,11 +2846,21 @@ mod tests {
             )
             .await;
             assert_eq!(shown[0].diff, expected);
+            if budget == 4 {
+                assert!(shown[0].causes.contains(&MergeCause::PermissionsOnly {
+                    approved_text: false
+                }));
+            }
             assert_eq!(
                 (shown[0].before_mode, shown[0].after_mode),
                 (Some(0o100644), Some(0o100755))
             );
         }
+        let empty = ExecFiles::new(&files, &[script(h.hash_blob(b"").unwrap().to_string())]);
+        let (shown, _) = merge_files(h, &files, &[], vec![current], Some(&empty), 4).await;
+        assert!(shown[0].causes.contains(&MergeCause::PermissionsOnly {
+            approved_text: true
+        }));
     }
 
     #[test]
