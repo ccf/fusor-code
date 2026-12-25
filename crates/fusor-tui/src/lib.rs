@@ -13,6 +13,7 @@ mod chat_inbox;
 mod commands;
 mod complete;
 mod cursor;
+mod delegation;
 mod diff;
 mod editor;
 mod effort;
@@ -43,7 +44,6 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
-use fusor_agent::extensions::typed_command;
 use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnInterrupt, TurnOutcome,
@@ -74,7 +74,7 @@ pub use crate::models::{
     Choice as ModelChoice, FirstAnswer, FirstCritic, FirstModels, FirstPicks, FirstRole,
     FirstScreen, Refusal, first_models, name as model_name, sent_to,
 };
-use crate::panel::Watcher;
+use crate::panel::JournalCursor;
 pub use crate::quit::PendingWork;
 #[cfg(test)]
 use crate::render::render;
@@ -833,13 +833,18 @@ impl Ended {
     }
 }
 
-/// A single row above the viewport isn't a valid terminal scroll region.
-/// Give it to the live chat instead.
-fn live_height(rows: u16, delegating: bool) -> u16 {
-    let mut height = LIVE_HEIGHT;
-    if delegating {
-        height += panel::MAX_ROWS as u16;
+fn live_height(rows: u16, app: &App) -> u16 {
+    let tasks = app.panel.height();
+    let mut height = LIVE_HEIGHT + tasks + u16::from(tasks > 0);
+    // Lend a streaming answer all three extra rows together, even
+    // between lines. A task changing state does not resize the area.
+    if tasks > 0 && app.transcript.streaming() {
+        height += 3;
     }
+    // Keep the 16-row cap on 18- and 19-row screens.
+    let full = LIVE_HEIGHT + panel::MAX_ROWS as u16;
+    height = height.min(full + u16::from(rows >= full + 4));
+    // A single row above the viewport isn't a valid terminal scroll region.
     height + u16::from(rows == height + 1)
 }
 
@@ -891,8 +896,8 @@ struct Chat<B: Backend> {
     cursor_row: u16,
     /// A width change needs one replay once the window has stopped moving.
     replay_at: Option<Instant>,
-    /// The supervisor's tasks and journal, when the session delegates.
-    watcher: Option<Watcher>,
+    /// Journal notices waiting for earlier live events, when the session delegates.
+    journal: Option<JournalCursor>,
     /// The supervisor, which ends the run when the session ends.
     sup: Option<Arc<Supervisor>>,
     /// A switch from Park to Cancel can outlast the merge queue Park is waiting on.
@@ -900,6 +905,12 @@ struct Chat<B: Backend> {
     /// The person's resolves of held landings, when the session delegates.
     landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
+    /// Text that may belong to a turn already in the channel.
+    queued_text: Vec<LiveEvent>,
+    /// Queue lengths when we read the first fragment. A later task
+    /// notice may belong after a prompt outside this batch.
+    text_lookahead: usize,
+    text_notices: usize,
     told: Option<mpsc::UnboundedReceiver<String>>,
     /// Replaces the initial notice if the release check finishes during chat.
     updates: watch::Receiver<Option<String>>,
@@ -956,13 +967,11 @@ impl<B: Backend + Clone> Chat<B> {
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
-        let said = tx.clone();
         let delegating = sup.is_some();
         let lead_id = deps.session.as_ref().map(|s| *s.id());
-        let mut watcher = sup
-            .clone()
-            .zip(lead_id)
-            .map(|(sup, id)| Watcher::new(sup, deps.store.clone(), id));
+        let mut journal = lead_id
+            .filter(|_| delegating)
+            .map(|id| JournalCursor::new(deps.store.clone(), id));
         let (inbox, user) = ChatInbox::new(deps.inbox.take(), sup.clone());
         let inbox = Arc::new(inbox.with_live(Some(tx)));
         deps.inbox = Some(inbox.clone());
@@ -1033,8 +1042,26 @@ impl<B: Backend + Clone> Chat<B> {
                 .cloned()
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
             let colours = app.palette();
-            app.transcript
-                .block(resume::transcript_tail(&log, &deps.cwd, &scanner, &colours));
+            // The replay and the first live poll share a cursor. Keep the
+            // current-state reminders when their events fell outside the tail.
+            let mut reminders = Vec::new();
+            let notes = if let (Some(sup), Some(cursor)) = (&sup, &mut journal) {
+                let rows = sup.task_rows();
+                if let Some(reason) = sup.last_stop_reason() {
+                    reminders.push(delegation::Notice::stopped(&reason));
+                }
+                reminders.extend(rows.iter().filter_map(|row| resume::task_note(sup, row)));
+                app.panel.restore(rows, cursor, &log)
+            } else {
+                JournalCursor::new(store.clone(), id).replay()
+            };
+            let tail = resume::replay(&log, &deps.cwd, &scanner, &colours, notes);
+            let reminders: Vec<_> = reminders
+                .iter()
+                .map(|n| n.draw(&colours, Some(&scanner)))
+                .filter(|row| resume::needs_reminder(row, &tail))
+                .collect();
+            app.transcript.block(tail);
             launch_notes(&mut app);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
                 app.transcript.note(&scanner.redact(&line).text);
@@ -1042,33 +1069,14 @@ impl<B: Backend + Clone> Chat<B> {
             if let Some(line) = &r.unfinished {
                 app.transcript.note(line);
             }
-            if let (Some(sup), Some(w)) = (&sup, &mut watcher) {
-                if let Some(reason) = sup.last_stop_reason() {
-                    app.transcript.note(&format!(
-                        "last recorded supervisor stop · {}",
-                        scanner.redact(&reason).text
-                    ));
-                }
-                // Prime the cursor's landing IDs without replaying old notices. The first
-                // frame and even an immediate /land or /quit see the restored state.
-                let rows = sup.task_rows();
+            if let Some(sup) = &sup {
                 app.status.delegating = sup.accepting_tasks();
-                for line in rows.iter().filter_map(|row| resume::task_note(sup, row)) {
-                    app.transcript.note(&scanner.redact(&line).text);
-                }
-                for line in app.panel.restore(rows, &mut w.cursor, &log) {
-                    app.transcript.note(&scanner.redact(&line).text);
-                }
+                app.transcript.block(reminders);
                 app.landings.restore(sup, &id);
                 if let Some(note) = app.landings.resume_note() {
                     app.transcript.note(&note);
                 }
             } else {
-                if let Ok(records) = store.read_journal(&id) {
-                    for line in QueryProgress::default().restore(&records) {
-                        app.transcript.note(&scanner.redact(&line).text);
-                    }
-                }
                 for line in landings::held_notes(&deps.store, &id) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
@@ -1155,21 +1163,15 @@ impl<B: Backend + Clone> Chat<B> {
         let c = cancel.clone();
         let session = tokio::spawn(async move {
             let mut first = inbox.first_message(&c).await?;
-            let mut refused = false;
             while !session.accept_prompt(&first, &c).await {
-                refused = true;
                 first = inbox.next_first(&c).await?;
-            }
-            // The chat has shown any other first message.
-            if refused || typed_command(&first).is_some() {
-                let _ = said.send(LiveEvent::HumanSent(vec![first.clone()]));
             }
             Some(session.run(first, c).await)
         });
         let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
         let size = backend.size().map_err(cannot_draw)?;
         app.set_rows(size.height);
-        let height = live_height(size.height, delegating);
+        let height = live_height(size.height, &app);
         let banner = if let Some(mut opening) = banner
             && size.width >= banner::MIN_WIDTH
             && size.height >= LIVE_HEIGHT + banner::HEIGHT
@@ -1194,11 +1196,14 @@ impl<B: Backend + Clone> Chat<B> {
             moved: None,
             cursor_row: 0,
             replay_at: None,
-            watcher,
+            journal,
             landings: sup.clone().map(landings::Driver::new),
             sup,
             cancelling: None,
             live,
+            queued_text: Vec::new(),
+            text_lookahead: 0,
+            text_notices: 0,
             told: first_run.told,
             updates,
             requests,
@@ -1227,29 +1232,83 @@ impl<B: Backend + Clone> Chat<B> {
         // A plan stop closes delegation. Read first, its prompt never shows beside a status
         // that still has delegation open.
         let stops = self.sup.as_ref().map(|sup| sup.plan_stops());
-        if let Some(w) = &mut self.watcher {
-            let (rows, notes, accepting) = w.poll();
-            self.app.panel.scouts = w.cursor.queries.active();
-            self.app.status.delegating = accepting;
-            self.app.on_tasks(rows, notes);
+        if let (Some(sup), Some(journal)) = (&self.sup, &mut self.journal) {
+            journal.collect(&mut self.app.landings);
+            // Check after reading. A live event may have arrived during the poll.
+            let notes = if self.live.is_empty() {
+                journal.through(None)
+            } else {
+                Vec::new()
+            };
+            self.app.panel.scouts = journal.progress.queries.active();
+            self.app.status.delegating = sup.accepting_tasks();
+            self.app.on_tasks(sup.task_rows(), notes);
         }
         if let Some(stops) = stops {
             self.app.on_plan_stops(stops);
         }
     }
 
+    fn final_poll(&mut self) {
+        self.poll_tasks();
+        if let Some(journal) = &mut self.journal {
+            self.app.task_notes(journal.finish());
+        }
+    }
+
     /// A resolve of a held landing finished: its outcome, then the landings as they are now.
     fn on_resolved(&mut self, done: landings::Resolved) {
-        self.app.on_resolved(&done);
         self.poll_tasks();
+        // The journal has accounted for the outcome. Show any earlier
+        // queued replies so its line is visible on the very next draw.
+        self.drain_before_prompt(Self::on_live);
+        self.app.on_resolved(&done);
     }
 
     fn on_live(&mut self, ev: LiveEvent) {
-        // Show a journalled merge or landing above the lead's response to it.
-        if ev == LiveEvent::Resumed {
+        if matches!(ev, LiveEvent::Resumed) {
             self.poll_tasks();
         }
+        if let Some(journal) = &mut self.journal {
+            if let Some(ts) = ev.record_time() {
+                journal.collect(&mut self.app.landings);
+                self.app.task_notes(journal.through(Some(ts)));
+            } else if matches!(ev, LiveEvent::TextDelta(_))
+                || !self.queued_text.is_empty()
+                    && matches!(
+                        ev,
+                        LiveEvent::BlockDone | LiveEvent::Context(_) | LiveEvent::SpendChanged
+                    )
+            {
+                // A queued reply belongs at its turn's time. New arrivals
+                // cannot extend the search for that turn.
+                if self.queued_text.is_empty() {
+                    self.text_lookahead = self.live.len();
+                    self.text_notices = journal.timeline.len();
+                }
+                if self.queued_text.len() < self.text_lookahead {
+                    self.queued_text.push(ev);
+                    return;
+                }
+                self.app
+                    .task_notes(journal.take_until(None, self.text_notices));
+            }
+            self.flush_text();
+        }
         self.app.on_live(ev);
+        // Only events actually in the queue can hold a notice, even if a
+        // failed write ended the session before a sent message was echoed.
+        if let Some(journal) = &mut self.journal
+            && self.live.is_empty()
+        {
+            self.app.task_notes(journal.through(None));
+        }
+    }
+
+    fn flush_text(&mut self) {
+        for part in self.queued_text.drain(..) {
+            self.app.on_live(part);
+        }
     }
 
     fn on_request(&mut self, req: ApprovalRequest, tx: oneshot::Sender<Answered>) {
@@ -1264,6 +1323,14 @@ impl<B: Backend + Clone> Chat<B> {
         for _ in 0..self.live.len() {
             let Ok(ev) = self.live.try_recv() else { break };
             apply(self, ev);
+        }
+        // The drain can have an earlier cutoff than its first fragment.
+        if !self.queued_text.is_empty()
+            && let Some(journal) = &mut self.journal
+        {
+            self.app
+                .task_notes(journal.take_until(None, self.text_notices));
+            self.flush_text();
         }
     }
 
@@ -1322,6 +1389,11 @@ impl<B: Backend + Clone> Chat<B> {
     /// Writes the finished rows above the live region, then draws it, after the bell when a
     /// prompt asks for it.
     fn draw(&mut self) -> std::io::Result<()> {
+        // Keep a hold or handoff with the frame that first shows it, even
+        // when the timer won the race with the lead's channel.
+        if self.journal.as_ref().is_some_and(|j| j.timeline.len() > 0) {
+            self.drain_before_prompt(Self::on_live);
+        }
         let visible = std::mem::take(&mut self.app.plan_prompt.confirm_drawn);
         if let Some(warning) = &self.app.warning {
             warning.before_draw();
@@ -1434,11 +1506,13 @@ impl<B: Backend + Clone> Chat<B> {
         if let Some(height) = render::approval_height(&self.app, area) {
             return height + u16::from(rows == height + 1);
         }
-        let Some(mut height) = self.app.overlay_rows() else {
-            return live_height(rows, self.app.delegating);
+        let Some(height) = self.app.overlay_rows() else {
+            return live_height(rows, &self.app);
         };
-        if self.app.delegating {
-            height += panel::MAX_ROWS as u16;
+        // A short /model warning must keep the chat's space around the task list.
+        let mut height = height + self.app.panel.height();
+        if self.app.warning.is_some() {
+            height = height.max(live_height(rows, &self.app));
         }
         let height = height.min(rows);
         height + u16::from(rows == height + 1)
@@ -1542,6 +1616,17 @@ impl<B: Backend + Clone> Chat<B> {
                 plan_prompt::withdraw_confirm(&mut self.app);
             }
         }
+        // Check just before committing rows. This draw itself may have
+        // scheduled a resize replay, even before the next timer poll.
+        if (self.app.transcript.has_evidence()
+            || self.replay_at.is_some() && self.recent.iter().any(transcript::Row::is_evidence))
+            && let Some(journal) = &mut self.journal
+        {
+            journal.collect(&mut self.app.landings);
+            if self.live.is_empty() {
+                self.app.task_notes(journal.through(None));
+            }
+        }
         self.flush_transcript(area.width)?;
         let app = &self.app;
         let mut placed = None;
@@ -1559,9 +1644,49 @@ impl<B: Backend + Clone> Chat<B> {
         Ok(())
     }
 
-    fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
+    /// All paths into scrollback go through this check, including shutdown
+    /// after a missed resize. Only a normal draw can replay earlier rows.
+    fn take_lines(&mut self, width: u16, replay: bool) -> Vec<ratatui::text::Line<'static>> {
         use transcript::Kind;
 
+        // The first finished rows at the new width consume the replay.
+        // Old and new evidence then wait for the same journal check.
+        if replay
+            && self.replay_at.is_some()
+            && (self.replay_due() || self.app.transcript.pending_len() > 0)
+        {
+            self.replay_at = None;
+            self.app.transcript.prepend(&mut self.recent);
+        }
+        let checked = self.journal.as_ref().is_none_or(|j| !j.read_failed);
+        let mut pending = if checked {
+            self.app.transcript.take_pending()
+        } else {
+            self.app.transcript.take_without_evidence()
+        };
+        // A withdrawal can arrive after a report was queued for display.
+        // Drop its rows from both the next frame and future resize replays.
+        if let Some(journal) = &self.journal {
+            let withdrawn = &journal.progress.queries.withdrawn;
+            if !withdrawn.is_empty() {
+                let keep = |row: &transcript::Row| {
+                    !matches!(row.kind, Kind::Delegation(delegation::NoticeKind::Evidence(id))
+                        if withdrawn.contains(&id))
+                };
+                pending.retain(keep);
+                self.recent.retain(keep);
+            }
+        }
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let lines = row_lines(&pending, width, &self.app);
+        self.recent.extend(pending);
+        resume::retain_tail(&mut self.recent);
+        lines
+    }
+
+    fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
         let full_height = self.term.get_frame().area().height == self.last_size.height;
         // This includes a resumed session's replay, already waiting on the first draw.
         if let Some(banner) = &mut self.banner {
@@ -1577,25 +1702,8 @@ impl<B: Backend + Clone> Chat<B> {
                 self.app.transcript.after_banner();
             }
         }
-        let pending = self.app.transcript.take_pending();
-        // A sent skill with no question is a user row. Include it and
-        // the rest of its batch in the replay at this width, just once.
-        let immediate = pending.iter().any(|row| {
-            matches!(
-                row.kind,
-                Kind::User | Kind::Prompt | Kind::Command | Kind::Report
-            )
-        });
-        let start = if self.replay_due() || (immediate && self.replay_at.is_some()) {
-            self.replay_at = None;
-            0
-        } else {
-            self.recent.len()
-        };
-        self.recent.extend(pending);
-        if start < self.recent.len() {
-            let lines = row_lines(&self.recent[start..], width, &self.app);
-            resume::retain_tail(&mut self.recent);
+        let lines = self.take_lines(width, true);
+        if !lines.is_empty() {
             let io = |e: B::Error| std::io::Error::other(e.to_string());
             if full_height {
                 scroll_lines(&mut self.term, &lines).map_err(io)?;
@@ -1687,13 +1795,13 @@ impl<B: Backend + Clone> Chat<B> {
                     start.elapsed()
                 }, if pulse.is_some() => {
                     self.app.spark = banner::spark(elapsed);
-                    dirty |= self.app.shows_spark() || self.app.tools.is_running();
+                    dirty |= self.app.shows_spark() || self.app.tools.is_running() || self.app.task_pulsing();
                 }
                 Some(done) = next_resolved(&mut self.landings) => {
                     self.on_resolved(done);
                     dirty = true;
                 }
-                _ = tasks.tick(), if self.watcher.is_some() => {
+                _ = tasks.tick(), if self.journal.is_some() => {
                     self.poll_tasks();
                     dirty = true;
                 }
@@ -1779,6 +1887,15 @@ impl<B: Backend + Clone> Chat<B> {
         let _ = self.term.backend_mut().flush();
     }
 
+    /// A missed resize rules out querying the cursor to rebuild the viewport.
+    fn shutdown_rows(&mut self, width: u16) -> Buffer {
+        let lines = self.take_lines(width, false);
+        let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        let mut rows = Buffer::empty(Rect::new(0, 0, width, height));
+        draw_lines(&lines, &mut rows);
+        rows
+    }
+
     /// Shows what is left of the session's events, then clears the live region, leaving the
     /// transcript in the scrollback.
     async fn finish(
@@ -1790,7 +1907,7 @@ impl<B: Backend + Clone> Chat<B> {
         #[cfg(all(feature = "test-rig", debug_assertions))]
         rig_wait("finish").await;
         while let Ok(ev) = self.live.try_recv() {
-            self.app.on_live(ev);
+            self.on_live(ev);
         }
         if let Some(told) = &mut self.told {
             while let Ok(line) = told.try_recv() {
@@ -1800,12 +1917,15 @@ impl<B: Backend + Clone> Chat<B> {
         if let Some(cancelling) = &mut self.cancelling {
             let _ = cancelling.await;
         }
-        self.poll_tasks();
+        self.final_poll();
         self.app.approvals.clear();
         let mut landing_outcomes = Vec::new();
         if let Some(driver) = &mut self.landings {
             while let Some(done) = driver.next().await {
-                landing_outcomes.push(self.app.landings.resolved(&done));
+                let line = self.app.landings.resolved(&done);
+                if !self.app.landings.already_reported(&done) {
+                    landing_outcomes.push(delegation::redacted(&line, self.app.scanner.as_deref()));
+                }
             }
         }
         // A quit with only a resolve in flight skipped end_run. The landing may still
@@ -1858,10 +1978,7 @@ impl<B: Backend + Clone> Chat<B> {
         let missed = self.moved.is_some() || self.term.size().is_ok_and(|s| s != self.last_size);
         if self.sync && missed {
             let width = self.term.size().map_or(self.last_size.width, |s| s.width);
-            let lines = row_lines(&self.app.transcript.take_pending(), width, &self.app);
-            let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-            let mut rows = Buffer::empty(Rect::new(0, 0, width, height));
-            draw_lines(&lines, &mut rows);
+            let rows = self.shutdown_rows(width);
             let _ = tty::replace_area(std::io::stdout(), self.cursor_row, &rows);
         } else {
             self.leave_area();
@@ -1892,7 +2009,7 @@ fn sync_pulse(
     app: &mut App,
     now: tokio::time::Instant,
 ) {
-    if (app.busy || app.tools.is_running()) && !app.ending {
+    if (app.busy || app.tools.is_running() || app.task_pulsing()) && !app.ending {
         pulse.get_or_insert_with(|| {
             app.spark = banner::spark(Duration::ZERO);
             let step = banner::SPARK_STEP;

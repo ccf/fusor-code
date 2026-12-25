@@ -464,7 +464,9 @@ fn a_sidekick_picked_in_chat_runs_the_next_task() {
     rig.see(&format!("{:<81}Sidekick GPT-6 Luna", "Default mode"));
     rig.see(READY);
     rig.send("check the environment\r");
-    rig.see("Sidekick: GPT-6 Luna · Running · ");
+    rig.see("? t1  check make");
+    rig.see("needs your yes");
+    rig.see("▌ Task    t1 · GPT-6 Luna · check make");
     rig.see("Waiting for your answer");
     rig.send("y");
     rig.see("check complete");

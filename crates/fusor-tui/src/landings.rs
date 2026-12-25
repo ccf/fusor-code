@@ -14,9 +14,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{JournalEntry, LandingId, LandingKind};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
+use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore};
-use fusor_supervisor::events::hold_reason;
+use fusor_supervisor::events::{flag_kind, hold_reason};
+use fusor_supervisor::flags::paths_of;
 use fusor_supervisor::landing::{
     JournalLandings, LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver,
     RevertOutcome, inspection_note, journal_landings, reason_lines,
@@ -26,6 +28,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::approvals::{PAUSE, typing};
+use crate::delegation::{file_error, hold_text, paths, plain, shown_json, shown_text};
 
 /// A resolve that finished: the landing, what was asked and how it ended.
 pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>);
@@ -33,9 +36,18 @@ pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>
 /// How much of a held landing's reason its row shows, so that the row fits a normal window.
 const REASON_CHARS: usize = 120;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reported {
+    Held,
+    Landed,
+    Reverted,
+    Abandoned,
+}
+
 /// The session's landings as the chat shows them.
 #[derive(Default)]
 pub struct LandingView {
+    scanner: Option<Scanner>,
     /// Every landing, as last polled.
     list: Vec<LandingInfo>,
     /// A scout-only resume can display a previous run's journal but cannot
@@ -49,6 +61,8 @@ pub struct LandingView {
     focused: bool,
     /// The resolve running now.
     running: Option<(LandingId, Resolution)>,
+    /// The journal can publish the result before the worker returns it.
+    reported: Option<Reported>,
     /// A resolve asked for, which the chat starts.
     request: Option<(LandingId, Resolution)>,
     /// The landing whose row was last shown, so a new one is noticed once.
@@ -64,6 +78,13 @@ pub struct LandingView {
 }
 
 impl LandingView {
+    pub(crate) fn new(scanner: Option<&Scanner>) -> Self {
+        Self {
+            scanner: scanner.cloned(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn restore(&mut self, sup: &Supervisor, id: &SessionId) {
         self.read_only = sup.private_unavailable().then(|| id.tag());
         self.update(sup.landings().list(), None);
@@ -96,6 +117,26 @@ impl LandingView {
         self.list
             .iter()
             .filter(|l| matches!(l.state, LandingState::Held(_)))
+    }
+
+    /// The task can still have a hold when the person has put its card off.
+    /// A partial write on a combined landing cannot be attributed to one task.
+    pub(crate) fn held_task(&self, id: fusor_protocol::task::TaskId) -> Option<&'static str> {
+        self.held().find_map(|l| {
+            if self.running.is_some_and(|(running, _)| running == l.id) {
+                return None;
+            }
+            let includes = match &l.kind {
+                LandingKind::Merge { task, .. } => *task == id,
+                LandingKind::Final { tasks, .. } => tasks.contains(&id),
+                LandingKind::Revert { .. } => false,
+            };
+            includes.then_some(if l.landed.is_empty() {
+                "not in folder"
+            } else {
+                "check folder"
+            })
+        })
     }
 
     /// Held landings left for later on exit, including those put off with `l`. A resolve
@@ -154,8 +195,7 @@ impl LandingView {
             return None;
         };
         // The reason can name every file; `v` and `/land` have all of it.
-        let why = hold_reason(h);
-        let mut why = why.lines().next().unwrap_or_default().to_owned();
+        let mut why = shown_reason(h, self.scanner.as_ref());
         if let Some((end, _)) = why.char_indices().nth(REASON_CHARS) {
             why.truncate(end);
             why.push('…');
@@ -267,7 +307,7 @@ impl LandingView {
             return (false, Vec::new());
         }
         match key.code {
-            KeyCode::Char('v') => (true, view_lines(l)),
+            KeyCode::Char('v') => (true, details(l, true, self.scanner.as_ref())),
             // Swallowed: the person meant an answer, not text.
             KeyCode::Char('a') if self.drawn.is_none_or(|(shown, _)| shown != id) => {
                 (true, Vec::new())
@@ -316,8 +356,39 @@ impl LandingView {
     /// The resolve the person asked for, which the chat starts; marked as running.
     pub fn take_request(&mut self) -> Option<(LandingId, Resolution)> {
         let r = self.request.take()?;
+        self.reported = None;
         self.running = Some(r);
         Some(r)
+    }
+
+    /// The revert worker knows which later landings must be reverted
+    /// first. Its journal entry can only say there was a conflict.
+    pub(crate) fn show_report(&mut self, id: LandingId, what: Reported) -> bool {
+        if let Some((running, action)) = self.running
+            && id == running
+        {
+            if action == Resolution::Revert && what == Reported::Abandoned {
+                return false;
+            }
+            self.reported = Some(what);
+        }
+        true
+    }
+
+    pub(crate) fn already_reported(&self, done: &Resolved) -> bool {
+        matches!(
+            (self.reported, &done.2),
+            (Some(Reported::Held), Ok(LandingOutcome::Held { .. }))
+                | (Some(Reported::Landed), Ok(LandingOutcome::Landed { .. }))
+                | (
+                    Some(Reported::Reverted),
+                    Ok(LandingOutcome::Reverted(
+                        RevertOutcome::Reverted { .. }
+                            | RevertOutcome::TreeMoved { .. }
+                            | RevertOutcome::RestoreFailed { .. }
+                    ))
+                )
+        )
     }
 
     /// A resolve finished: the line that says how.
@@ -326,10 +397,8 @@ impl LandingView {
         let (id, r, out) = done;
         // Paths and errors can contain control characters. This line also goes straight
         // to the terminal when the chat ends.
-        outcome_text(*id, *r, out).replace(
-            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
-            " ",
-        )
+        let scanner = self.scanner.as_ref();
+        shown_text(&outcome_text(*id, *r, out, scanner), scanner)
     }
 
     /// `/land`: every landing with its state and the reasons it is held; the landings put
@@ -372,14 +441,7 @@ impl LandingView {
         }
         let mut out = vec![format!("landings ({}):", self.list.len())];
         for l in &self.list {
-            out.push(format!("{} {}", label(l), state_text(&l.state)));
-            if let LandingState::Held(h) = &l.state {
-                out.extend(
-                    reason_lines(h, &l.flags)
-                        .into_iter()
-                        .map(|s| format!("    {s}")),
-                );
-            }
+            out.extend(details(l, false, self.scanner.as_ref()));
         }
         out
     }
@@ -475,7 +537,11 @@ pub fn stays_held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
 
 /// `/land` in a session without delegation: the landings its journal records, each held one
 /// with the commands that resolve it, or `None` when it has none.
-pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>> {
+pub fn journal_lines(
+    store: &SessionStore,
+    id: &SessionId,
+    scanner: Option<&Scanner>,
+) -> Option<Vec<String>> {
     let j = match from_journal(store, id) {
         Ok(list) => list?,
         Err(e) => {
@@ -486,7 +552,7 @@ pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>
     };
     let view = LandingView {
         list: j.landings,
-        ..LandingView::default()
+        ..LandingView::new(scanner)
     };
     let mut out = view.listing();
     let mut instructions = false;
@@ -516,37 +582,62 @@ fn label(l: &LandingInfo) -> String {
     }
 }
 
-fn state_text(s: &LandingState) -> String {
+/// Keep names literal and scan before quoting or clipping. A name can itself
+/// contain quotes, brackets or a newline.
+fn shown_reason(reason: &HoldReason, scanner: Option<&Scanner>) -> String {
+    let name = |p: &std::path::Path| shown_text(&p.to_string_lossy(), scanner);
+    match reason {
+        HoldReason::TreeMoved { paths, .. } => {
+            let names: Vec<_> = paths.iter().map(|p| name(p)).collect();
+            format!("the tree changed under it at {names:?}")
+        }
+        HoldReason::Flagged(flags) => {
+            let mut labels = Vec::new();
+            for flag in flags {
+                let mut label = flag_kind(flag);
+                for path in paths_of(flag) {
+                    label.push_str(&format!(" {:?}", name(path)));
+                }
+                labels.push(label);
+            }
+            format!("flagged: {}", labels.join(", "))
+        }
+        _ => shown_text(&hold_reason(reason), scanner),
+    }
+}
+
+fn state_text(s: &LandingState, scanner: Option<&Scanner>) -> String {
     match s {
         LandingState::Queued => "queued".into(),
-        LandingState::Held(h) => format!("held: {}", hold_reason(h)),
+        LandingState::Held(h) => format!("held: {}", shown_reason(h, scanner)),
         LandingState::Landed => "landed".into(),
         LandingState::Reverted => "reverted".into(),
         LandingState::Interrupted => "interrupted mid-write; a reconcile settles it".into(),
     }
 }
 
-/// `v`: the held landing's reasons in full, with the files it has written so far.
-fn view_lines(l: &LandingInfo) -> Vec<String> {
-    let mut out = vec![format!("{} {}", label(l), state_text(&l.state))];
+/// Both `/land` and `v` show the reasons in full. The latter also lists written files.
+fn details(l: &LandingInfo, written: bool, scanner: Option<&Scanner>) -> Vec<String> {
+    let mut out = vec![format!("{} {}", label(l), state_text(&l.state, scanner))];
     if let LandingState::Held(h) = &l.state {
-        out.extend(
-            reason_lines(h, &l.flags)
-                .into_iter()
-                .map(|s| format!("    {s}")),
-        );
+        for line in reason_lines(h, &l.flags) {
+            let text = if let Some(json) = line.strip_prefix("flag ")
+                && let Ok(flag) = serde_json::from_str(json)
+            {
+                format!("flag {}", shown_json(flag, scanner))
+            } else {
+                shown_text(&line, scanner)
+            };
+            out.push(format!("    {text}"));
+        }
     }
-    out.extend(
-        l.landed
-            .iter()
-            .map(|p| format!("    written {}", p.display())),
-    );
+    if written {
+        for path in &l.landed {
+            let name = shown_text(&path.to_string_lossy(), scanner);
+            out.push(format!("    written {name}"));
+        }
+    }
     out
-}
-
-fn paths(p: &[std::path::PathBuf]) -> String {
-    let v: Vec<String> = p.iter().map(|p| p.display().to_string()).collect();
-    v.join(", ")
 }
 
 /// How a resolve ended, in one line.
@@ -554,13 +645,14 @@ pub fn outcome_text(
     id: LandingId,
     r: Resolution,
     out: &Result<LandingOutcome, LandingError>,
+    scanner: Option<&Scanner>,
 ) -> String {
     let verb = match r {
         Resolution::Apply => "applied",
         Resolution::Revert => "reverted",
     };
     match out {
-        Err(e) => format!("↳ {id} not {verb}: {e}"),
+        Err(e) => format!("↳ {id} not {verb}: {}", plain(&e.to_string())),
         Ok(LandingOutcome::Landed {
             paths: p,
             not_landed,
@@ -576,7 +668,11 @@ pub fn outcome_text(
             s
         }
         Ok(LandingOutcome::Held { reason, .. }) => {
-            format!("↳ {id} is still held: {}", hold_reason(reason))
+            let why = match reason {
+                HoldReason::WriteFailed { .. } => hold_text(reason),
+                _ => shown_reason(reason, scanner),
+            };
+            format!("↳ {id} is still held: {why}")
         }
         Ok(LandingOutcome::Reverted(rv)) => match rv {
             RevertOutcome::Reverted { restored, .. } if restored.is_empty() => {
@@ -593,8 +689,9 @@ pub fn outcome_text(
             RevertOutcome::RestoreFailed {
                 error, unrestored, ..
             } => format!(
-                "↳ {id} reverted on the integration branch, but restoring failed ({error}); \
+                "↳ {id} reverted on the integration branch, but restoring failed ({}); \
                  still as landed: {}",
+                file_error(error, unrestored),
                 paths(unrestored)
             ),
             RevertOutcome::RevertFirst { later, .. } => {

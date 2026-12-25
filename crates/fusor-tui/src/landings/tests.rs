@@ -161,7 +161,7 @@ async fn apply_lands_and_the_row_clears() {
     );
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "↳ L1 landed in your working tree"),
+        has(&c.committed(), "✓ t1  L1 applied in your folder"),
         "{}",
         c.screen()
     );
@@ -175,7 +175,11 @@ async fn a_resolve_in_flight_is_awaited_when_the_chat_ends() {
     let fx = fixture();
     let (mut c, _sup, side) = run(
         &fx,
-        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+        &[
+            ("done.txt", "done\n"),
+            ("build.rs", "fn main() {}\n"),
+            ("orchard  moonlight.rs", "hi\n"),
+        ],
     )
     .await;
     until_held(&mut c, &side).await;
@@ -193,12 +197,15 @@ async fn a_resolve_in_flight_is_awaited_when_the_chat_ends() {
     assert!(c.app.cleared, "{}", c.screen());
     let said_held = has(&c.committed(), "L1 stays held");
 
+    let scanner = fusor_secrets::Scanner::empty();
+    scanner.learn("TEST", "orchard  moonlight");
+    c.app.scanner = Some(Arc::new(scanner));
     let ended = finish_after_apply(&fx, c, gate).await;
     assert!(ended.cleared);
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert_eq!(
         ended.landing_outcomes,
-        ["↳ L1 landed in your working tree: build.rs, done.txt"]
+        ["↳ L1 landed in your working tree: build.rs, done.txt, [redacted: TEST].rs"]
     );
     assert!(!said_held, "an apply in progress may still land");
 }
@@ -250,8 +257,9 @@ fn landing_outcomes_keep_their_marker() {
         }),
     ));
     let rows = app.transcript.take_pending();
-    assert_eq!(rows[0].text, "↳ L1 not applied: file changed");
-    assert_eq!(rows[2].text, "↳ L1 landed in your working tree: done.txt");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].text, "✗ L1  not applied: file changed");
+    assert_eq!(rows[1].text, "✓ L1  landed in your working tree: done.txt");
 }
 
 #[test]
@@ -303,7 +311,11 @@ async fn revert_asks_then_restores_the_tree() {
     resolved(&mut c).await;
     assert!(reverted(&fx, &sup));
     assert_eq!(sup.landings().list()[0].state, LandingState::Reverted);
-    assert!(has(&c.committed(), "↳ L1 reverted"), "{}", c.screen());
+    assert!(
+        has(&c.committed(), "✓ t1  L1 reverted in Fusor's private copy"),
+        "{}",
+        c.screen()
+    );
     // The tree is as it was before the task: nothing of it, the person's files untouched.
     assert_eq!(user_file(&fx, "build.rs"), None);
     assert_eq!(user_file(&fx, "done.txt"), None);
@@ -327,11 +339,20 @@ fn info(id: u32, task: u32, state: LandingState) -> LandingInfo {
 
 #[tokio::test]
 async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
+    for queued in [true, false] {
+        apply_during_plan_add(queued).await;
+    }
+}
+
+async fn apply_during_plan_add(queued: bool) {
     use fusor_supervisor::landing::{LandingOutcome, Resolution};
 
     let fx = fixture();
-    let fake = Arc::new(FakeProvider::default());
-    let (launch, _) = delegating(&fx, fake.clone(), fake, None).await;
+    let lead = Arc::new(HeldProvider::new(vec![
+        call("p", "Plan", json!({"action":"add","text":"check docs"})),
+        end("looking"),
+    ]));
+    let (launch, _) = delegating(&fx, lead.clone(), Arc::new(FakeProvider::default()), None).await;
     let lock = launch.deps.session.as_ref().unwrap().lock().clone();
     let mut c = chat(launch);
     let landing = LandingId(1);
@@ -363,6 +384,22 @@ async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
         c.app.landings.take_request(),
         Some((landing, Resolution::Apply))
     );
+    c.send("look up the docs");
+    lead.release();
+    lead.wait_for(1).await;
+    // A resolve can finish between the plan's journal write and its result,
+    // or after both are waiting for the UI.
+    let mut delayed = None;
+    if !queued {
+        while let Ok(event) = c.live.try_recv() {
+            if matches!(event, fusor_agent::LiveEvent::ToolResult { .. }) {
+                delayed = Some(event);
+                break;
+            }
+            c.on_live(event);
+        }
+        assert!(delayed.is_some());
+    }
     let reason = HoldReason::GateOverride;
     hold(reason.clone());
     c.on_resolved((
@@ -374,11 +411,142 @@ async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
             stage_kept: None,
         }),
     ));
-    c.draw().unwrap();
+    if let Some(event) = delayed {
+        c.on_live(event);
+    }
+    c.poll_tasks();
+    lead.release();
+    c.idle().await;
     let notes = c.committed().join("\n");
-    assert!(notes.contains("↳ L1 is still held"), "{notes}");
-    assert_eq!(notes.matches("held · L1").count(), 1, "{notes}");
-    assert!(notes.contains("held · L1: held as asked"), "{notes}");
+    assert_eq!(notes.matches("L1 ").count(), 2, "{notes}");
+    assert_eq!(notes.matches("L1 still held").count(), 1, "{notes}");
+    assert_eq!(notes.matches("L1 held:").count(), 1, "{notes}");
+    assert!(notes.contains("L1 held: held as requested"), "{notes}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn landing_names_are_literal_and_scanned_on_the_row_in_view_and_in_land() {
+    let e = env();
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard  moonlight");
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::default()),
+        Some(scanner),
+    ));
+    c.app.delegating = true;
+    let name = "[1]  orchard  moonlight.rs";
+    let mut held = info(
+        1,
+        1,
+        LandingState::Held(HoldReason::TreeMoved {
+            paths: vec![name.into()],
+            landed_paths: vec!["already\norchard  moonlight".into()],
+        }),
+    );
+    held.landed.push("a  b\norchard  moonlight".into());
+    c.app.on_landings(vec![held]);
+    let row = c.app.landings.row().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('v')));
+    c.draw().unwrap();
+    let view = c.committed().join("\n");
+    c.on_event(key(KeyCode::Esc));
+    let before = c.committed().len();
+    c.send("/land");
+    let listing = c.committed()[before..].join("\n");
+    for text in [&row, &view, &listing] {
+        assert!(text.contains("[1]  [redacted: TEST].rs"), "{text}");
+        assert!(
+            !text.contains("orchard") && !text.contains("moonlight"),
+            "{text}"
+        );
+    }
+    for text in [&view, &listing] {
+        assert!(text.contains("landed already?[redacted: TEST]"), "{text}");
+    }
+    assert!(view.contains("written a  b?[redacted: TEST]"), "{view}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn landing_notices_scan_the_original_name_as_well_as_the_escaped_name() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution};
+
+    let e = env();
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("ORIGINAL", "orchard\nmoonlight");
+    scanner.learn("SHOWN", "orchard?moonlight");
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::default()),
+        Some(scanner),
+    ));
+    let landing = LandingId(1);
+    let paths = vec![
+        "orchard\nmoonlight.rs".into(),
+        "orchard\u{202e}moonlight.rs".into(),
+    ];
+    let note = crate::delegation::Progress::default()
+        .note(&JournalEntry::Landed {
+            landing,
+            fallback: vec![],
+            stage_kept: None,
+            not_landed: paths.clone(),
+        })
+        .unwrap();
+    c.app.on_tasks(vec![], vec![note]);
+    c.app.on_resolved(&(
+        landing,
+        Resolution::Apply,
+        Ok(LandingOutcome::Landed {
+            landing,
+            paths,
+            fallback: vec![],
+            stage_kept: None,
+            not_landed: vec![],
+        }),
+    ));
+    let rows = c.app.transcript.take_pending();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(
+            row.text
+                .ends_with("[redacted: ORIGINAL].rs, [redacted: SHOWN].rs"),
+            "{}",
+            row.text
+        );
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn held_rows_scan_before_clipping_and_escaping_flag_names() {
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard\"  moonlight");
+    let e = env();
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::default()),
+        Some(scanner),
+    ));
+    let flag = Flag::ProtectedPath {
+        path: format!("{}orchard\"  moonlight.rs", "a".repeat(85)).into(),
+        class: ProtectedClass::BuildScripts,
+    };
+    c.app.on_landings(vec![info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![flag])),
+    )]);
+    let row = c.app.landings.row().unwrap();
+    assert!(
+        row.contains("[redacted:") && !row.contains("orchard"),
+        "{row}"
+    );
+    let listing = c.app.landings.list_lines().join("\n");
+    assert_eq!(listing.matches("[redacted: TEST]").count(), 2, "{listing}");
     c.quit().await;
 }
 
@@ -451,10 +619,10 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
                 80,
                 c.app.panel.height(),
                 std::time::SystemTime::now(),
-                &c.app.palette(),
+                &c.app,
             )
             .iter()
-            .any(|l| l.spans.iter().any(|s| s.content.contains("Running")))
+            .any(|l| l.spans.iter().any(|s| s.content.contains("running")))
     })
     .await;
     fs::write(fx.user.join("done.txt"), "mine\n").unwrap();
@@ -470,12 +638,12 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
-    assert!(has(&c.committed(), "↳ L1 is still held"), "{}", c.screen());
+    assert!(has(&c.committed(), "L1 still held"), "{}", c.screen());
     // Said once: the first hold's note, then the outcome line, not the note again.
     let notes = c
         .committed()
         .iter()
-        .filter(|l| l.contains("held · L1"))
+        .filter(|l| l.contains("L1 held:"))
         .count();
     assert_eq!(notes, 1, "{}", c.screen());
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("mine\n"));
@@ -487,7 +655,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     resolved(&mut c).await;
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "↳ L1 landed in your working tree: done.txt"),
+        has(&c.committed(), "✓ t1  L1 applied in your folder: done.txt"),
         "{}",
         c.screen()
     );
@@ -948,6 +1116,28 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
     }
 }
 
+fn check_held_history(lines: &[String]) {
+    let history = lines.join("\n");
+    for line in [
+        "  Planned 1 step",
+        "→ t1  write the files",
+        "✓ t1  Done, checked and accepted by the lead",
+        "✓ t1  You said yes: merged in Fusor's private copy",
+        "→ t1  Queued L1 for your folder",
+        "? t1  L1 held:",
+    ] {
+        assert_eq!(history.matches(line).count(), 1, "{line} in {history}");
+    }
+    for missing in [
+        "allowed · Merge",
+        "TaskReview",
+        "Delegate ·",
+        r#""state":"queued""#,
+    ] {
+        assert!(!history.contains(missing), "{missing} in {history}");
+    }
+}
+
 async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
     let (mut c, first, side) = run(
         fx,
@@ -955,6 +1145,9 @@ async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
     )
     .await;
     until_held(&mut c, &side).await;
+    c.poll_tasks();
+    c.draw().unwrap();
+    check_held_history(&c.committed());
     let id = c.quit().await.id;
     // The run is over: its supervisor lets go of the session.
     drop(first);
@@ -990,7 +1183,7 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     assert!(has(&lines, "L1 (t1) held: flagged"), "{}", c.screen());
     assert!(has(&lines, "Tab: [v]iew [a]pply"), "{}", c.screen());
     assert!(!has(&lines, "/quit"), "{}", c.screen());
-    assert!(!has(&lines, "merged · t1"), "old notices replayed");
+    check_held_history(&lines);
 
     c.app.pause();
     c.on_event(key(KeyCode::Tab));
@@ -998,7 +1191,11 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     resolved(&mut c).await;
     assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
-    assert!(has(&c.committed(), "landed · L1 (t1)"), "{}", c.screen());
+    assert!(
+        has(&c.committed(), "✓ t1  L1 applied in your folder"),
+        "{}",
+        c.screen()
+    );
     assert_eq!(c.quit().await.code, 0);
     assert!(!pending.needs_you(), "the earlier hold was resolved");
 }
@@ -1057,6 +1254,22 @@ async fn resumed_without_supervisor(fx: &Fx) -> (Chat<TestBackend>, fusor_store:
     (chat(l), id)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn land_without_a_supervisor_scans_the_saved_file_names_again() {
+    let fx = fixture();
+    let (mut c, _) = resumed_without_supervisor(&fx).await;
+    let scanner = fusor_secrets::Scanner::empty();
+    scanner.learn("TEST", "build.rs");
+    c.app.scanner = Some(Arc::new(scanner));
+    c.draw().unwrap();
+    let before = c.committed().len();
+    c.send("/land");
+    let listing = c.committed()[before..].join("\n");
+    assert!(!listing.contains("build.rs"), "{listing}");
+    assert!(listing.contains("[redacted: TEST]"), "{listing}");
+    c.quit().await;
+}
+
 /// Without a live supervisor the resume note names the held landing and `/land` lists it
 /// from the journal, with the command that lands it.
 #[tokio::test(flavor = "multi_thread")]
@@ -1066,6 +1279,7 @@ async fn a_resumed_session_lists_its_held_landing() {
     assert!(!c.app.delegating);
     c.draw().unwrap();
     let tag = id.tag();
+    check_held_history(&c.committed());
     assert!(
         has(
             &c.committed(),
@@ -1178,7 +1392,7 @@ async fn each_quit_choice_waits_for_a_resolve_in_flight() {
             assert!(!c.app.quitting && c.app.quit_dialog.is_none());
             drop(gate);
             resolved(&mut c).await;
-            assert!(has(&c.committed(), "↳ L1 landed in your working tree"));
+            assert!(has(&c.committed(), "✓ t1  L1 applied in your folder"));
             assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
             c.quit().await;
             continue;
@@ -1205,6 +1419,32 @@ async fn chat_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {
     c.pump_until(|c| has(&c.committed(), "› thanks") && !c.app.busy)
         .await;
     c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_does_not_repeat_an_apply_already_in_the_journal() {
+    let fx = fixture();
+    let mut c = chat_with_a_held_landing(&fx).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("a");
+    c.send("/quit");
+    let outcome = tokio::time::timeout(WAIT_LIMIT, &mut c.session)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::tests::wait_until("L1 applied", || {
+        c.landings.as_ref().unwrap().list()[0].state == LandingState::Landed
+    })
+    .await;
+    // Leave the worker completion queued. Only finish reads the journal and the reply.
+    let ended = c.finish(outcome, false, None).await;
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert!(
+        ended.landing_outcomes.is_empty(),
+        "{:?}",
+        ended.landing_outcomes
+    );
 }
 
 async fn park_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {
@@ -1270,4 +1510,110 @@ async fn park_with_a_held_landing_exits_needs_you() {
     let report = ended.report.expect("the supervisor ended the run");
     assert_eq!(report.held, [LandingId(1)]);
     assert_eq!(ended.code, 7);
+}
+
+#[test]
+fn a_journal_notice_cannot_hide_revert_instructions_or_a_refusal() {
+    use fusor_supervisor::landing::{LandingError, LandingOutcome, Resolution, RevertOutcome};
+    let landing = LandingId(1);
+    for (result, instruction) in [
+        (
+            Ok(LandingOutcome::Reverted(RevertOutcome::RevertFirst {
+                landing,
+                later: vec![LandingId(2)],
+                paths: vec!["file".into()],
+            })),
+            "revert L2 first",
+        ),
+        (
+            Err(LandingError::Refused(
+                "close the other session first".into(),
+            )),
+            "close the other session first",
+        ),
+    ] {
+        let (mut app, _rx) = crate::tests::app(&env());
+        app.landings.running = Some((landing, Resolution::Revert));
+        let note = crate::delegation::Progress::default()
+            .note(&JournalEntry::RevertAbandoned {
+                landing,
+                reason: "the revert conflicts with later landings".into(),
+            })
+            .unwrap();
+        app.on_tasks(vec![], vec![note]);
+        app.on_resolved(&(landing, Resolution::Revert, result));
+        let rows = app.transcript.take_pending();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].text.contains(instruction), "{rows:?}");
+    }
+}
+
+#[test]
+fn worker_file_errors_keep_the_exact_name_in_chat_and_at_shutdown() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution, RevertOutcome};
+    let landing = LandingId(1);
+    let path = "a  b\n[1].rs";
+    let error = format!(
+        r#"cannot write the directory of {path}: {{"error":"disk full","payload":"hidden"}}"#
+    );
+    for (action, outcome) in [
+        (
+            Resolution::Revert,
+            LandingOutcome::Reverted(RevertOutcome::RestoreFailed {
+                landing,
+                superseding: GitSha::parse(&"a".repeat(40)).unwrap(),
+                error: error.clone(),
+                restored: vec![],
+                unrestored: vec![path.into()],
+                stage_kept: None,
+            }),
+        ),
+        (
+            Resolution::Apply,
+            LandingOutcome::Held {
+                landing,
+                reason: HoldReason::WriteFailed {
+                    error,
+                    paths: vec![path.into()],
+                    landed_paths: vec![],
+                },
+                stage_kept: None,
+            },
+        ),
+    ] {
+        let done = (landing, action, Ok(outcome));
+        let (mut app, _rx) = crate::tests::app(&env());
+        app.on_resolved(&done);
+        let rows = app.transcript.take_pending();
+        let shutdown = super::LandingView::default().resolved(&done);
+        for line in [&rows[0].text, &shutdown] {
+            assert!(
+                line.contains("cannot write the directory of a  b?[1].rs: disk full"),
+                "{line}"
+            );
+            assert!(!line.contains("hidden"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn an_unjournalled_resolution_preserves_file_names() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution};
+    let (mut app, _rx) = crate::tests::app(&env());
+    let landing = LandingId(1);
+    app.on_resolved(&(
+        landing,
+        Resolution::Apply,
+        Ok(LandingOutcome::Landed {
+            landing,
+            paths: vec!["a  b.rs".into(), "[1].rs".into(), "a\nb.rs".into()],
+            fallback: vec![],
+            stage_kept: None,
+            not_landed: vec![],
+        }),
+    ));
+    assert_eq!(
+        app.transcript.take_pending()[0].text,
+        "✓ L1  landed in your working tree: a  b.rs, [1].rs, a?b.rs"
+    );
 }

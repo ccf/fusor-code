@@ -1,7 +1,7 @@
-//! The task panel: one row per delegated task, below the status rows, and the labelled
+//! The task panel: one row per delegated task, above the status rows, and the labelled
 //! transcript rows the supervisor's journal gives (Ruling T9).
 //!
-//! The rows come from [`Supervisor::task_rows`], polled beside a cursor over the lead
+//! The rows come from [`fusor_supervisor::Supervisor::task_rows`], polled beside a cursor over the lead
 //! session's journal, which reads only the entries written since the last poll: the journal
 //! carries no per-task model or spend, and the supervisor has no event bus.
 
@@ -9,19 +9,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
+use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, Role, StopReason, Timestamp};
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore};
+use fusor_supervisor::TaskRow;
 use fusor_supervisor::events::state_name;
-use fusor_supervisor::{Supervisor, TaskRow};
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
 
+use crate::app::App;
+use crate::delegation::{Notice, Progress, Timeline};
 use crate::models;
 use crate::palette::Palette;
-use crate::status::{SEP, capitalized};
+use crate::status::usd;
+use crate::words;
 
 /// The most rows the panel takes.
 pub const MAX_ROWS: usize = 6;
@@ -87,13 +89,12 @@ impl Panel {
         rows: Vec<TaskRow>,
         cursor: &mut JournalCursor,
         log: &[LogRecord],
-    ) -> Vec<String> {
+    ) -> Vec<(Timestamp, Notice)> {
         let mut ended = BTreeMap::new();
         let records = cursor.read();
-        let queries = cursor.queries.restore(&records);
-        self.scouts = cursor.queries.active();
+        let notes = cursor.progress.notes(&records, true);
+        self.scouts = cursor.progress.queries.active();
         for record in records {
-            cursor.note(&record.entry);
             if let JournalEntry::TaskMoved { task, to, .. } = record.entry
                 && to.is_terminal()
             {
@@ -113,7 +114,7 @@ impl Panel {
                 row.ended = Some(elapsed(&row.task, at.into()));
             }
         }
-        queries
+        notes
     }
 
     /// The live snapshot was taken just before handing off this prompt.
@@ -152,7 +153,7 @@ impl Panel {
         width: u16,
         capacity: u16,
         now: SystemTime,
-        c: &Palette,
+        app: &App,
     ) -> Vec<Line<'static>> {
         let limit = usize::from(capacity.min(self.height()));
         if limit == 0 {
@@ -180,10 +181,24 @@ impl Panel {
             pick.sort_by_key(|r| r.task.id);
             pick
         };
-        let mut out: Vec<Line<'static>> = shown.iter().map(|r| line(r, width, now, c)).collect();
+        let sidekick = app.ctl.as_ref().and_then(|ctl| ctl.sidekick());
+        let fields: Vec<_> = shown
+            .iter()
+            .map(|r| Fields::new(r, now, app, sidekick.as_ref()))
+            .collect();
+        let c = app.palette();
+        let mut out = table(&fields, usize::from(width), &c, app.spark.0);
         if shown.len() < self.rows.len() {
             let count = format!("… {} more", self.rows.len() - shown.len());
-            out.push(models::fit(Line::styled(count, c.dim), usize::from(width)));
+            let count = if words::width(&count) > usize::from(width) {
+                format!("+{}", self.rows.len() - shown.len())
+            } else {
+                count
+            };
+            out.push(models::fit(
+                Line::styled(count, c.muted()),
+                usize::from(width),
+            ));
         }
         out
     }
@@ -274,125 +289,174 @@ fn elapsed(task: &TaskRow, now: SystemTime) -> Duration {
     now.duration_since(task.since).unwrap_or_default()
 }
 
-/// The marker carries the distinction even with colour off or the state cut.
-fn marker(t: &TaskRow) -> &'static str {
-    match t.state {
-        TaskState::Delivered | TaskState::Merged => "✓",
-        TaskState::Cancelled | TaskState::Abandoned => "×",
-        TaskState::Parked => "◆",
-        TaskState::Waiting => "◷",
-        _ if t.paused.is_some() => "‖",
-        s if s.awaits_lead() => "●",
-        _ => "○",
+impl App {
+    /// A sidekick can keep working after the lead has finished its turn.
+    pub(crate) fn task_pulsing(&self) -> bool {
+        self.panel
+            .rows
+            .iter()
+            .any(|r| !r.task.state.is_terminal() && state(&r.task, self).0 == self.spark.0)
     }
 }
 
-fn tokens(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
-        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+/// The state and its mark are chosen together, including for a question
+/// still queued behind another task's question.
+fn state(t: &TaskRow, app: &App) -> (char, &'static str) {
+    use TaskState::*;
+    if app.approvals.task_waiting(t.id) {
+        return ('?', "needs your yes");
     }
-}
-
-/// Keep the clock and whole state words. First trade the token unit and
-/// spend for title space. Then let the title shrink before hiding the model.
-fn facts(t: &TaskRow, time: String, room: usize, title: usize, c: &Palette) -> Vec<Span<'static>> {
-    const LABEL: &str = "Sidekick: ";
-    let sep = SEP.width();
-    let spend = match (t.on_plan, t.spent.is_zero()) {
-        (true, true) => "Plan".to_owned(),
-        (true, false) => format!("${:.4} + Plan", t.spent.round_dp(4)),
-        (false, _) => format!("${:.4}", t.spent.round_dp(4)),
-    };
-    let mut model = models::name(&t.model);
-    model.retain(|ch| !ch.is_control());
-    let full = capitalized(&state_text(t.state, t.paused.as_ref()));
-    let concise = match t.state {
-        TaskState::Waiting => "Waiting",
-        TaskState::Running if t.paused.is_some() => "Paused",
-        _ => &full,
-    };
-    let model_width = LABEL.width() + model.width() + sep;
-    let mut left = room.saturating_sub(time.width());
-    let mut count = t.usage.map(|u| format!("↓ {}", tokens(u.output)));
-    let needed = title.min(24) + model_width + full.width() + sep + spend.width() + sep;
-    if let Some(s) = &mut count {
-        if needed + sep + s.width() + " tokens".width() <= left {
-            s.push_str(" tokens");
-        }
-        if title.min(2) + concise.width() + sep + s.width() + sep <= left {
-            left -= s.width() + sep;
-        } else {
-            count = None;
-        }
-    }
-    let show_spend = needed <= left;
-    // Give a longer state up to eight extra cells from the title. A pause
-    // reason can go, but never abbreviate the state to fit the model.
-    let available = left.saturating_sub(title.min(16));
-    let show_model = model_width + concise.width() + sep <= available;
-    let details = left.saturating_sub(title.min(24) + if show_model { model_width } else { 0 });
-    let state = if full.width() + sep <= details {
-        &full
-    } else {
-        concise
-    };
-    let mut spans = Vec::new();
-    if show_model && !model.is_empty() {
-        spans.push(Span::styled(LABEL, c.dim));
-        spans.push(Span::raw(model));
-        spans.push(Span::styled(SEP, c.dim));
-    }
-    if state.width() + sep <= left {
-        spans.push(Span::raw(state.to_owned()));
-        spans.push(Span::styled(SEP, c.dim));
-    }
-    spans.push(Span::raw(time));
-    for value in [count, show_spend.then_some(spend)].into_iter().flatten() {
-        spans.push(Span::styled(SEP, c.dim));
-        spans.push(Span::raw(value));
-    }
-    spans
-}
-
-fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
-    let width = usize::from(width);
-    let t = &r.task;
-    let style = if t.state.is_terminal() {
-        c.muted()
-    } else if t.state.awaits_lead()
-        || matches!(t.state, TaskState::Parked | TaskState::Waiting)
-        || t.paused.is_some()
+    if t.state == Merged
+        && let Some(held) = app.landings.held_task(t.id)
     {
-        c.plain.add_modifier(Modifier::BOLD)
+        return ('?', held);
+    }
+    let spark = app.spark.0;
+    match t.state {
+        Queued => ('○', "queued"),
+        Setup => (spark, "setting up"),
+        Running if t.paused.is_some() => ('‖', "paused"),
+        Running => (spark, "running"),
+        Gates => (spark, "checking"),
+        CitationCheck => (spark, "checking sources"),
+        LeadDecision => ('●', "needs the lead"),
+        Review => ('●', "in review"),
+        MergeQueue => ('○', "merge queued"),
+        Merged => ('✓', "merged"),
+        Takeover => ('●', "with the lead"),
+        TakeoverGates => (spark, "checking lead's work"),
+        Waiting => ('◷', "waiting"),
+        Parked => ('◆', "parked"),
+        Cancelled => ('✗', "cancelled"),
+        Abandoned => ('✗', "abandoned"),
+        Delivered => ('✓', "delivered"),
+    }
+}
+
+struct Fields {
+    mark: char,
+    id: String,
+    title: String,
+    model: String,
+    state: &'static str,
+    details: String,
+    time: String,
+    cost: String,
+}
+
+impl Fields {
+    fn new(
+        row: &Row,
+        now: SystemTime,
+        app: &App,
+        sidekick: Option<&fusor_protocol::ModelRef>,
+    ) -> Self {
+        let task = &row.task;
+        let (mark, state) = state(task, app);
+        let details = if matches!(mark, '‖' | '◷')
+            && let Some(reason) = &task.paused
+        {
+            format!("{state}: {}", pause_text(reason))
+        } else {
+            state.to_owned()
+        };
+        let model = if Some(&task.model) == sidekick {
+            String::new()
+        } else {
+            words::drawn(&models::name(&task.model)).collect()
+        };
+        let cost = match (task.on_plan, task.spent.is_zero()) {
+            (true, true) => "Plan".into(),
+            (true, false) => format!("{} + Plan", usd(task.spent)),
+            (false, _) => usd(task.spent),
+        };
+        Self {
+            mark,
+            id: task.id.to_string(),
+            title: crate::delegation::task_title(&task.title, app.scanner.as_deref()),
+            model,
+            state,
+            details,
+            time: clock(row.ended.unwrap_or_else(|| elapsed(task, now))),
+            cost,
+        }
+    }
+}
+
+/// Count cells only on the rows in view. Leave a useful title before
+/// spending space on a clock, a price or an unusually long model name.
+fn table(rows: &[Fields], width: usize, c: &Palette, spark: char) -> Vec<Line<'static>> {
+    let widest = |field: fn(&Fields) -> &str| {
+        rows.iter()
+            .map(|r| words::width(field(r)))
+            .max()
+            .unwrap_or(0)
+    };
+    let id = widest(|r| &r.id);
+    let title = 2 + id + 2;
+    let useful = widest(|r| &r.title).min(16);
+    let room = width.saturating_sub(title + useful + 2);
+    // Keep pause reasons in full while they still leave a usable title.
+    let details = widest(|r| &r.details);
+    let state = if details <= room {
+        details
     } else {
-        c.plain
+        widest(|r| r.state)
     };
-    // Labels recede in a bold row too.
-    let c = &Palette {
-        dim: c.dim.remove_modifier(Modifier::BOLD),
-        ..*c
-    };
-    let time = clock(r.ended.unwrap_or_else(|| elapsed(t, now)));
-    let prefix = format!("{} {}  ", marker(t), t.id);
-    let title: String = t.title.chars().filter(|ch| !ch.is_control()).collect();
-    let room = width.saturating_sub(prefix.width() + 2);
-    let right = facts(t, time, room, title.width(), c);
-    let right_width = right.iter().map(Span::width).sum::<usize>();
-    if right_width >= width {
-        return models::fit(Line::from(right).style(style), width);
-    }
-    let left = width - right_width;
-    // When the task id itself is cut, the mark already covers the title.
-    let title_room = left.saturating_sub(prefix.width() + 2);
-    let mut row = models::fit(Line::styled(prefix, style), left);
-    if title_room > 0 {
-        row.push_span(models::shorten(&title, title_room));
-    }
-    row.push_span(" ".repeat(left - row.width()));
-    row.spans.extend(right);
-    row
+    let state = state.max(if width >= 60 { 14 } else { 0 });
+    let time = widest(|r| &r.time).max(3);
+    let cost = widest(|r| &r.cost);
+    let timed = state + 2 + time <= room;
+    let priced = timed && width > 60 && state + 2 + time + 2 + cost <= room;
+    let end_time = width - if priced { cost + 2 } else { 0 };
+    let end_state = end_time - if timed { time + 2 } else { 0 };
+    let start_state = end_state.saturating_sub(state).max(title);
+    let model = widest(|r| &r.model).min(start_state.saturating_sub(title + useful + 4));
+    rows.iter()
+        .map(|r| {
+            let style = match r.mark {
+                '?' => c.plain.add_modifier(Modifier::BOLD),
+                '✓' if c.err.fg.is_some() => c.plain.fg(Color::Green),
+                '✗' => c.err,
+                ch if ch == spark => c.spark,
+                _ => c.plain,
+            };
+            let mut line = Line::from(Span::styled(r.mark.to_string(), style));
+            let mut put = |col: usize, text: &str, style: Style| {
+                if text.is_empty() || col >= width {
+                    return;
+                }
+                line.push_span(" ".repeat(col.saturating_sub(words::line_width(&line))));
+                line.push_span(Span::styled(models::shorten(text, width - col), style));
+            };
+            put(2, &r.id, c.muted());
+            let end_title = if r.model.is_empty() || model < 4 {
+                start_state
+            } else {
+                start_state - model - 2
+            };
+            put(
+                title,
+                &models::shorten(&r.title, end_title.saturating_sub(title + 2)),
+                c.plain,
+            );
+            if end_title != start_state {
+                put(end_title, &models::shorten(&r.model, model), c.plain);
+            }
+            put(
+                start_state,
+                if details <= room { &r.details } else { r.state },
+                if r.mark == '?' { style } else { c.plain },
+            );
+            if timed {
+                put(end_time - r.time.len(), &r.time, c.muted());
+            }
+            if priced {
+                put(width - r.cost.len(), &r.cost, c.plain);
+            }
+            line
+        })
+        .collect()
 }
 
 /// A state as the panel names it, with the provider's pause when there is one.
@@ -432,36 +496,15 @@ fn clock(d: Duration) -> String {
     }
 }
 
-/// The supervisor's task rows, and its journal read through a cursor.
-pub struct Watcher {
-    sup: Arc<Supervisor>,
-    pub cursor: JournalCursor,
-}
-
-impl Watcher {
-    pub fn new(sup: Arc<Supervisor>, store: Arc<SessionStore>, id: SessionId) -> Self {
-        Self {
-            sup,
-            cursor: JournalCursor::new(store, id),
-        }
-    }
-
-    /// The task rows now, and the labelled rows for the journal entries written since the
-    /// last poll, and whether the supervisor is accepting new tasks.
-    pub fn poll(&mut self) -> (Vec<TaskRow>, Vec<String>, bool) {
-        let notes = self.cursor.poll();
-        (self.sup.task_rows(), notes, self.sup.accepting_tasks())
-    }
-}
-
 /// Reads the lead session's journal from where it last stopped (Ruling T9).
 pub struct JournalCursor {
     store: Arc<SessionStore>,
     id: SessionId,
     offset: u64,
-    /// Each landing's task, from its `LandingQueued`.
-    landings: BTreeMap<LandingId, TaskId>,
-    pub queries: crate::QueryProgress,
+    pub timeline: Timeline,
+    /// An unreadable journal cannot confirm that queued evidence still stands.
+    pub read_failed: bool,
+    pub progress: Progress,
 }
 
 impl JournalCursor {
@@ -470,93 +513,63 @@ impl JournalCursor {
             store,
             id,
             offset: 0,
-            landings: BTreeMap::new(),
-            queries: crate::QueryProgress::default(),
+            timeline: Timeline::default(),
+            read_failed: false,
+            progress: Progress::default(),
         }
+    }
+
+    /// Register outcomes as soon as they arrive, even when an earlier
+    /// live event is still queued ahead of the notice.
+    pub fn collect(&mut self, landings: &mut crate::landings::LandingView) {
+        for (ts, mut note) in self.poll() {
+            if note.register(landings) {
+                self.timeline.push(ts, note);
+            }
+        }
+    }
+
+    pub fn through(&mut self, until: Option<Timestamp>) -> Vec<Notice> {
+        self.take_until(until, self.timeline.len())
+    }
+
+    pub fn take_until(&mut self, until: Option<Timestamp>, limit: usize) -> Vec<Notice> {
+        self.timeline
+            .through(until)
+            .take(limit)
+            .filter(|n| !n.withdrawn(&self.progress.queries.withdrawn))
+            .collect()
+    }
+
+    /// A cancellation normally waits one batch for its reason or a
+    /// replacement. At shutdown there will be no next batch.
+    pub fn finish(&mut self) -> Vec<Notice> {
+        for (ts, note) in self.progress.notes(&[], true) {
+            self.timeline.push(ts, note);
+        }
+        self.through(None)
     }
 
     /// A journal that cannot be read now is read again at the next poll.
     fn read(&mut self) -> Vec<JournalRecord> {
-        let Ok((records, offset)) = self.store.read_journal_from(&self.id, self.offset) else {
+        let read = self.store.read_journal_from(&self.id, self.offset);
+        self.read_failed = read.is_err();
+        let Ok((records, offset)) = read else {
             return Vec::new();
         };
         self.offset = offset;
         records
     }
 
-    /// The labelled rows for the entries written since the last poll.
-    pub fn poll(&mut self) -> Vec<String> {
+    /// Interpret the whole read before ordering its notices for display.
+    pub fn poll(&mut self) -> Vec<(Timestamp, Notice)> {
         let records = self.read();
-        let mut notes = self.queries.lines(&records, false);
-        notes.extend(records.iter().filter_map(|r| self.note(&r.entry)));
-        notes
+        self.progress.notes(&records, false)
     }
 
-    /// The labelled row for `e`, for the entries a person watches for.
-    fn note(&mut self, e: &JournalEntry) -> Option<String> {
-        let of = |l: &LandingId, landings: &BTreeMap<LandingId, TaskId>| match landings.get(l) {
-            Some(t) => format!("{l} ({t})"),
-            None => l.to_string(),
-        };
-        Some(match e {
-            JournalEntry::GateOverride { task, reason, .. } => {
-                format!(
-                    "gate override · {task}: the lead accepted it with failing checks: {reason}"
-                )
-            }
-            JournalEntry::Merged { task, .. } => {
-                format!("merged · {task} into the integration branch")
-            }
-            JournalEntry::RouterOverride {
-                step,
-                advice,
-                reason,
-            } => format!("router override · {step}: {reason} (the router said: {advice})"),
-            JournalEntry::LandingQueued { landing, kind } => {
-                if let LandingKind::Merge { task, .. } = kind {
-                    self.landings.insert(*landing, *task);
-                }
-                return None;
-            }
-            JournalEntry::Landed { landing, .. } => {
-                format!(
-                    "landed · {} in your working tree",
-                    of(landing, &self.landings)
-                )
-            }
-            JournalEntry::LandingHeld {
-                landing, reason, ..
-            } => format!(
-                "held · {}: {}",
-                of(landing, &self.landings),
-                hold_text(reason)
-            ),
-            JournalEntry::LandingReverted { landing, .. } => {
-                format!("reverted · {}", of(landing, &self.landings))
-            }
-            JournalEntry::Parked { task, reason } => format!("parked · {task}: {reason}"),
-            JournalEntry::Cancelled { task, reason } => format!("cancelled · {task}: {reason}"),
-            JournalEntry::TaskRestarted { task, new_task, .. } => {
-                format!("restarted · {task} as {new_task}")
-            }
-            _ => return None,
-        })
-    }
-}
-
-/// Why a landing is held, in a few words.
-fn hold_text(r: &HoldReason) -> String {
-    match r {
-        HoldReason::Flagged(f) => format!("{} flag(s) to review", f.len()),
-        HoldReason::GateOverride => "its checks were overridden".into(),
-        HoldReason::TreeMoved { paths, .. } => {
-            format!("{} file(s) changed in your tree since", paths.len())
-        }
-        HoldReason::WriteFailed { error, .. } => format!("a write failed: {error}"),
-        HoldReason::SnapshotFailed { reason } => format!("the snapshot failed: {reason}"),
-        HoldReason::BranchChanged { .. } => "your branch changed".into(),
-        HoldReason::Requested => "held as asked".into(),
-        HoldReason::Reconciled { .. } => "found by a reconcile".into(),
+    pub fn replay(&mut self) -> Vec<(Timestamp, Notice)> {
+        let records = self.read();
+        self.progress.notes(&records, true)
     }
 }
 

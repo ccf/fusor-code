@@ -133,6 +133,7 @@ fn an_asked_quiet_call_is_never_folded() {
             let (mut a, _rx) = app(&env());
             run(&mut a, "Read", "a", "", false);
             a.on_live(LiveEvent::ToolCall {
+                ts: fusor_protocol::Timestamp::now(),
                 id: "asked".into(),
                 name: name.into(),
                 input: json!({"file_path": arg, "url": arg}),
@@ -319,7 +320,7 @@ async fn a_landing_outcome_does_not_split_the_leads_run() {
         ));
     })
     .await;
-    assert_eq!(rows, ["", "↳ L1 not applied: file changed"]);
+    assert_eq!(rows, ["", "✗ L1  not applied: file changed"]);
 }
 
 #[tokio::test]
@@ -820,4 +821,32 @@ fn wrapped_output_and_live_notices_keep_their_indents() {
     let buf = term.backend().buffer();
     assert_eq!(rows(buf)[..4], ["", "● Checking", "", "  not sent"]);
     assert_eq!(buf[(2, 3)].fg, Color::Red);
+}
+
+#[tokio::test]
+async fn plan_and_review_rows_redact_the_display_copy_and_stay_together_across_draws() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    let key = "private-value-for-the-fixture";
+    scanner.learn("KEY", key);
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), Some(scanner)));
+    for n in ["1", "2"] {
+        c.on_live(call(n, "Plan", json!({"action":"add","text":key})));
+        c.on_live(result(n, &format!("added s{n}"), false));
+        c.draw().unwrap();
+    }
+    c.on_live(call(
+        "3",
+        "Plan",
+        json!({"action":"retract","step":"s1","reason":key}),
+    ));
+    c.on_live(result("3", "retracted s1", false));
+    c.draw().unwrap();
+    c.on_live(call("4", "ReadDiff", json!({"task":"t2","path":key})));
+    c.on_live(result("4", "diff body", false));
+    c.draw().unwrap();
+    let text = c.committed().join("\n");
+    assert!(!text.contains(key), "{text}");
+    assert!(text.contains("  Planned 2 steps\n  The lead withdrew s1 · [redacted: KEY]\n✓ t2  The lead requested the diff for [redacted: KEY]"), "{text}");
+    c.quit().await;
 }

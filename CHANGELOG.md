@@ -36,6 +36,32 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- In chat, the task list now starts just under the input rule or one row
+  below a question. It takes space only while tasks are listed, so enabling
+  delegation leaves startup notes in view. A bold question mark shows
+  which task needs your answer.
+  Titles, states, times and costs line up. At 60 columns the list leaves
+  out costs. Each task names its model only if it differs from the current
+  sidekick. At 80×24, three running tasks leave eight rows for the answer.
+  In terminals 18 or 19 rows high, a short answer stays visible when it finishes.
+  Task titles keep their spacing in the list, questions and chat. Chat
+  hides secrets in titles, messages, task IDs, plan reasons and file names
+  shown for held changes, including in `/land`.
+- Chat and resumed sessions show short lines for handovers, reviews, retries
+  and failures. Chat puts these lines in order with queued messages and tool
+  results, even when it falls behind. A failed log write no longer leaves
+  later task updates waiting for a message that never arrives.
+  Each restart appears once, with a reminder if it fell outside the replay.
+  Chat says a change was checked only when checks passed on that patch.
+  Chat leaves out withdrawn scout reports on redraw and exit. As soon
+  as a scout is cancelled or abandoned, chat also drops its pending
+  notes, sources and quotes.
+- A merge in Fusor's private copy and a change applied to your folder have
+  separate lines. Quitting during an apply no longer repeats an outcome
+  already shown in chat. Chat names affected files in write and restore
+  errors, explains why a diff was withheld and when a person must decide,
+  and lists any changes to revert first. Use `/land` for the details of
+  a held change.
 - Slash commands that write a report or note in chat now appear above it,
   like `› /status`. Arguments appear on one line with secrets redacted.
   For `/cost`, the command appears right away and the report follows when
@@ -127,6 +153,13 @@ Entries are written for people who use Fusor or script against it.
 
 ### Fixed
 
+- With delegation on, chat shows a streaming answer even when new text
+  keeps arriving. A permission question follows the text already queued.
+- A reviewed answer gives back its extra screen space when it appears.
+  Interrupting the lead later no longer marks that answer as unfinished.
+  A short `/model` warning keeps the chat at its usual height with tasks listed.
+- Resizing chat no longer repeats a line that just finished or a command
+  shown while Fusor waits to verify a scout report.
 - In a plain folder or a Git repository with no commits, Fusor could put a landing
   on hold with `SnapshotFailed` while cleaning up a finished task. It now rechecks
   the directory if a Git ref or lock disappears during the snapshot.

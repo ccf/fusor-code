@@ -1308,7 +1308,7 @@ async fn shift_tab_cycles_default_accept_edits_plan() {
         .collect();
     assert_eq!(switches, ["acceptEdits", "plan", "default", "acceptEdits"]);
     // A journal with only mode changes has no supervisor or landings.
-    assert_eq!(crate::landings::journal_lines(&e.store, &c.id), None);
+    assert_eq!(crate::landings::journal_lines(&e.store, &c.id, None), None);
     assert!(
         c.live_region().contains("Accept edits mode"),
         "{}",
@@ -1879,6 +1879,7 @@ fn overwriting_a_file_too_large_to_preview_says_so() {
     // The row of a call that was not asked about.
     let (mut a, _rx) = app(Status::default());
     a.on_live(LiveEvent::ToolCall {
+        ts: fusor_protocol::Timestamp::now(),
         id: "w1".into(),
         name: "Write".into(),
         input,
@@ -1887,6 +1888,7 @@ fn overwriting_a_file_too_large_to_preview_says_so() {
         existing: true,
     });
     a.on_live(LiveEvent::ToolResult {
+        ts: fusor_protocol::Timestamp::now(),
         id: "w1".into(),
         content: "wrote".into(),
         is_error: false,

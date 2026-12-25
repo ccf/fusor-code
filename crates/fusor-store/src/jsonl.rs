@@ -94,14 +94,14 @@ impl<R: Record> Writer<R> {
     }
 }
 
-/// Appends one record to the session's file at `path`, syncs it to disk and returns its seq.
+/// Appends one record to the session's file at `path`, syncs it and returns its seq and time.
 /// `writers` caches the open file between appends.
 pub(crate) fn append<R: Record>(
     writers: &mut HashMap<SessionId, Writer<R>>,
     id: &SessionId,
     path: &Path,
     body: &R::Body,
-) -> Result<u64, StoreError> {
+) -> Result<(u64, Timestamp), StoreError> {
     // Something other than this writer changed the file, such as a torn line left by a
     // crashed process: scan it again rather than write after it.
     if let Some(w) = writers.get(id)
@@ -116,9 +116,10 @@ pub(crate) fn append<R: Record>(
             .or_insert(Writer::recover(path, SCHEMA_VERSION)?),
     };
     let seq = w.next_seq;
+    let ts = Timestamp::now();
     let mut line = serde_json::to_vec(&RecordOut {
         seq,
-        ts: Timestamp::now(),
+        ts,
         schema: R::write_schema(body),
         key: R::BODY,
         body,
@@ -138,7 +139,7 @@ pub(crate) fn append<R: Record>(
     }
     w.end += line.len() as u64;
     w.next_seq += 1;
-    Ok(seq)
+    Ok((seq, ts))
 }
 
 struct Scan<R> {
@@ -259,14 +260,22 @@ pub(crate) fn read_from<R: Record>(
 ) -> Result<(Vec<R>, u64), StoreError> {
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.is_dir() => {
-            return Ok((Vec::new(), from));
+        Err(e) if from == 0 && e.kind() == std::io::ErrorKind::NotFound && dir.is_dir() => {
+            return Ok((Vec::new(), 0));
         }
         Err(e) => return Err(e.into()),
     };
-    // Nothing past the offset yet, or a file cut back below it (a torn tail it never read).
-    if file.metadata()?.len() <= from {
-        return Ok((Vec::new(), from));
+    // A cursor only advances over complete lines. Repairing a torn tail
+    // can never remove the committed prefix it has already seen.
+    match file.metadata()?.len().cmp(&from) {
+        std::cmp::Ordering::Less => {
+            return Err(StoreError::Corrupt(format!(
+                "{}: missing committed records before byte {from}",
+                path.display()
+            )));
+        }
+        std::cmp::Ordering::Equal => return Ok((Vec::new(), from)),
+        std::cmp::Ordering::Greater => {}
     }
     let scan = scan::<R>(&file, path, true, from, SCHEMA_VERSION)?;
     Ok((scan.records, scan.end))

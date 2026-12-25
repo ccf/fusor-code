@@ -69,7 +69,7 @@ impl SessionStore {
     pub fn journal_append(&self, lock: &LiveLock, e: &JournalEntry) -> Result<u64, StoreError> {
         self.check_lock(lock)?;
         let id = lock.id();
-        jsonl::append(&mut self.journals(), id, &self.journal_path(id), e)
+        jsonl::append(&mut self.journals(), id, &self.journal_path(id), e).map(|(seq, _)| seq)
     }
 
     /// Reads the session's journal. A torn final line is dropped; any other bad line is an
@@ -80,7 +80,8 @@ impl SessionStore {
 
     /// The session's journal entries after byte `offset` (0, or an offset this returned
     /// before) and the offset after them, so a poll reads only what is new (Ruling T9). As
-    /// [`SessionStore::read_journal`], a torn final line is not read.
+    /// [`SessionStore::read_journal`], a torn final line is not read. A missing journal
+    /// is empty only at the start. Losing a previously read prefix is a read error.
     pub fn read_journal_from(
         &self,
         id: &SessionId,

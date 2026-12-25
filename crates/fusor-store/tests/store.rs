@@ -320,6 +320,17 @@ fn a_schema_2_store_migrates_and_its_log_reads_unchanged() {
 }
 
 #[test]
+fn append_returns_the_time_in_the_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let event = ended(SessionOutcome::Completed);
+    let stamp = store.append_with_time(&lock, &event).unwrap();
+    let record = store.read_log(&id).unwrap().pop().unwrap();
+    assert_eq!(stamp, (record.seq, record.ts));
+}
+
+#[test]
 fn append_then_read_round_trips_in_order() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();

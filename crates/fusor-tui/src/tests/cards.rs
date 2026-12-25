@@ -29,6 +29,41 @@ fn deliver(a: &mut App, input: Event, read: Instant) {
 }
 
 #[tokio::test]
+async fn a_question_follows_the_text_queued_when_lookahead_started() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, _) = delegating(&fx, fake.clone(), fake, None).await;
+    let mut c = chat_sized(launch, 35, 9);
+    let (tx, rx) = mpsc::unbounded_channel();
+    c.live = rx;
+    tx.send(LiveEvent::SpendChanged).unwrap();
+    tx.send(delta("before the question")).unwrap();
+    tx.send(LiveEvent::BlockDone).unwrap();
+    c.drain_before_prompt(|c, ev| {
+        // Arrives after the drain counted its events, before the first fragment.
+        if ev == LiveEvent::SpendChanged {
+            tx.send(delta("later")).unwrap();
+        }
+        c.on_live(ev);
+    });
+    let (answer, _rx) = oneshot::channel();
+    c.app.on_request(command("make"), answer);
+    c.draw().unwrap();
+    let above = c.committed();
+    assert!(has(&above, "▌   make"), "{above:?}");
+    assert_eq!(
+        above.iter().find(|s| !s.is_empty()).map(String::as_str),
+        Some("● before the question"),
+        "{above:?}"
+    );
+    assert_eq!(c.live.try_recv(), Ok(delta("later")));
+    c.on_event(key(KeyCode::Esc));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn a_delayed_letter_of_a_reason_restarts_the_next_cards_pause() {
     let e = env();
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
@@ -573,6 +608,36 @@ async fn a_rebuild_drains_the_cursor_readers_typeahead_in_order() {
         events.next().await.unwrap().unwrap(),
         Event::Paste("next".into())
     );
+}
+
+#[tokio::test]
+async fn a_question_leaves_one_blank_after_a_tool_result_and_before_the_list() {
+    use crate::panel::tests::row;
+    use fusor_protocol::task::TaskState;
+
+    let e = env();
+    let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 100, 30);
+    c.app.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    c.on_live(call("b1", "Bash", json!({"command": "echo done"})));
+    c.on_live(result("b1", "finished command", false));
+    c.draw().unwrap();
+    let (tx, _rx) = oneshot::channel();
+    c.on_request(command("make"), tx);
+    c.draw().unwrap();
+    let screen = rows(c.term.backend().buffer());
+    let result = screen
+        .iter()
+        .position(|s| s.contains("finished command"))
+        .unwrap();
+    let card = screen.iter().position(|s| s.starts_with("▌")).unwrap();
+    let end = screen.iter().rposition(|s| s.starts_with("▌")).unwrap();
+    assert_eq!(card, result + 2, "{screen:?}");
+    assert_eq!(screen[result + 1], "");
+    assert_eq!(screen[end + 1], "");
+    assert!(screen[end + 2].contains("task number 1"), "{screen:?}");
+    c.on_event(key(KeyCode::Esc));
+    c.app.panel.update(vec![], std::time::SystemTime::now());
+    c.quit().await;
 }
 
 #[tokio::test]

@@ -19,26 +19,6 @@ use crate::words;
 /// Eight rows for the chat, editor and status, plus the two input rules.
 pub const LIVE_HEIGHT: u16 = 10;
 
-fn approval_hint(app: &App, width: u16) -> Option<Line<'static>> {
-    if app.panel.height() == 0 || !app.task_approval_keys() {
-        return None;
-    }
-    let c = app.palette();
-    let key = |text| Span::styled(text, c.act);
-    let sep = Span::styled(crate::status::SEP, c.dim);
-    let mut hint = Line::from(vec![
-        Span::styled("Task approvals", c.dim),
-        sep.clone(),
-        key("y to allow"),
-        sep.clone(),
-        key("Esc to deny"),
-    ]);
-    if words::line_width(&hint) > usize::from(width) {
-        hint = Line::from(vec![key("y allow"), sep, key("Esc deny")]);
-    }
-    (words::line_width(&hint) <= usize::from(width)).then_some(hint)
-}
-
 fn input_border(app: &App, area: Rect) -> u16 {
     u16::from(app.approvals.current().is_none() && area.height >= LIVE_HEIGHT + app.panel.height())
 }
@@ -68,27 +48,28 @@ fn render_status(
             last.push_span("…");
         }
     } else {
-        // A selection must keep at least one row, even if other choices scroll.
+        // Keep the controls and the tail of a live response above the editor.
         let capacity = panel_capacity(
             area.height - rows.len() as u16,
-            u16::try_from(reserved + controls.min(1)).unwrap_or(u16::MAX),
+            u16::try_from(reserved + controls).unwrap_or(u16::MAX),
             prompt,
         );
+        let capacity = capacity - u16::from(chat > 0 && capacity > 1);
         let c = app.palette();
-        // Reserve the answer keys first, even if the list then has to shrink.
-        let hint = approval_hint(app, area.width).filter(|_| capacity > 0);
-        let capacity = capacity - u16::from(hint.is_some());
-        let tasks = app
-            .panel
-            .lines(area.width, capacity, std::time::SystemTime::now(), &c);
-        if !tasks.is_empty()
-            && reserved + controls + chat + rows.len() + tasks.len() + usize::from(hint.is_some())
-                < height
-        {
-            rows.push(Line::default());
+        // The input rule separates the list from the draft. A card
+        // needs a blank instead. Keep a row for the hidden count.
+        let gaps = capacity.saturating_sub(1).min(1 + u16::from(prompt));
+        let tasks = app.panel.lines(
+            area.width,
+            capacity - gaps,
+            std::time::SystemTime::now(),
+            app,
+        );
+        if !tasks.is_empty() {
+            let above = (prompt && gaps > 0).then(Line::default);
+            let below = (gaps > u16::from(prompt)).then(Line::default);
+            rows.splice(..0, above.into_iter().chain(tasks).chain(below));
         }
-        rows.extend(hint);
-        rows.extend(tasks);
         if let Some(notice) = &app.update_notice
             && rows.len() + reserved + controls + chat + 1 < height
             && words::width(notice) + 2 <= usize::from(area.width)
@@ -139,7 +120,19 @@ fn notice_lines(app: &App, width: u16) -> Vec<Line<'static>> {
 
 /// Chat rows above the editor, in display order, wrapped before sizing the update notice.
 fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines = row_lines(&app.transcript.live_rows(), width, app);
+    let live = app.transcript.live_rows();
+    let mut lines = row_lines(&live, width, app);
+    let mut starts_delegation = live.first().is_some_and(|r| r.kind == Kind::Planned);
+    let mut previous = starts_delegation;
+    for (header, delegation) in app.tools.running_calls(app.spark.0, app.palette().spark) {
+        if lines.is_empty() {
+            starts_delegation = delegation;
+        } else if !delegation || !previous {
+            lines.push(Line::default());
+        }
+        lines.push(tool_rows::fit(&header, width));
+        previous = delegation;
+    }
     let mut block = |rows: Vec<Line<'static>>| {
         if !rows.is_empty() {
             if !lines.is_empty() {
@@ -148,15 +141,12 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             lines.extend(rows);
         }
     };
-    for header in app.tools.running(app.spark.0, app.palette().spark) {
-        block(vec![tool_rows::fit(&header, width)]);
-    }
     // Sent while the lead works, and not yet taken by it.
     for q in app.queued() {
         block(row_lines(&[app.queued_row(&q)], width, app));
     }
     block(notice_lines(app, width));
-    if !lines.is_empty() && app.transcript.live_starts_block() {
+    if !lines.is_empty() && app.transcript.live_starts_block(starts_delegation) {
         lines.insert(0, Line::default());
     }
     lines
@@ -489,8 +479,7 @@ pub(crate) fn scrolled(text: &[char], cursor: usize, width: u16, label: usize) -
 /// Status and task rows accompany the question. Preserve the compact
 /// card even if that means the task list has to shrink.
 fn footer(app: &App, area: Rect, card: &crate::card::Card) -> u16 {
-    let hint = u16::from(approval_hint(app, area.width).is_some());
-    let status = (2 + hint).min(area.height.saturating_sub(COMPACT_PROMPT_ROWS).max(1));
+    let status = 2_u16.min(area.height.saturating_sub(COMPACT_PROMPT_ROWS).max(1));
     if app.panel.height() == 0 {
         return status;
     }
@@ -501,7 +490,7 @@ fn footer(app: &App, area: Rect, card: &crate::card::Card) -> u16 {
     } else {
         COMPACT_PROMPT_ROWS
     };
-    status + app.panel.height().min(room.saturating_sub(reserve))
+    status + (app.panel.height() + 2).min(room.saturating_sub(reserve))
 }
 
 /// As with the model screen, lend the question the rows it needs. Leave a
@@ -513,12 +502,11 @@ pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
     let room = usize::from(area.height.saturating_sub(below));
     let full = card.full_height(app, area.width);
     let height = if full <= room {
-        let height = full + usize::from(app.panel.height() > 0 && full < room);
         // Only add the invocation if the entire uncompressed card still fits.
-        if height + 2 <= room && app.approvals.typed().is_some() {
-            height + 2
+        if full + 2 <= room && app.approvals.typed().is_some() {
+            full + 2
         } else {
-            height
+            full
         }
     } else {
         let budget = room
@@ -578,6 +566,11 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         }
         let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
+            if matches!(row.kind, Kind::Delegation(_)) {
+                let prefix = line.spans.iter().take(2).map(Span::width).sum();
+                out.extend(words::wrap_indented(line, width, prefix));
+                continue;
+            }
             if row.kind == Kind::Report {
                 let prefix = &line.spans[0];
                 let column = words::width(&prefix.content);
@@ -732,7 +725,7 @@ pub fn wrap(text: &str, width: u16) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::app::PromptInput;
-    use crate::tests::{app, chat, env, launch, rows};
+    use crate::tests::{app, chat, env, has, launch, rows};
     use fusor_agent::FakeProvider;
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
@@ -998,7 +991,8 @@ mod tests {
             ]
         );
         assert_eq!(screen[2], "› draft");
-        assert_eq!(screen[5], "… 6 more");
+        assert_eq!(screen[3], "… 6 more");
+        assert_eq!(screen[4..], a.status_rows(41));
         for (x, style) in [(0, a.palette().need), (29, a.palette().act)] {
             assert_eq!(Some(buf[(x, 0)].fg), style.fg);
             assert!(!buf[(x, 0)].modifier.contains(Modifier::DIM));
@@ -1225,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn task_approval_reserves_the_hint_and_choices_before_six_task_rows() {
+    fn task_approval_reserves_choices_and_status_before_six_task_rows() {
         use crate::panel::tests::{row, sidekick_req};
         use fusor_protocol::task::TaskState;
         use std::path::Path;
@@ -1244,8 +1238,7 @@ mod tests {
             ),
             tx,
         );
-        // The new Task fact needs a row of its own. Keep the same room for
-        // the hint and the task list, including its overflow count.
+        // Keep the question in full and the count of tasks that no longer fit.
         for width in [80, 41, 40] {
             let mut term = ratatui::Terminal::new(TestBackend::new(width, 17)).unwrap();
             term.draw(|f| render(&a, f)).unwrap();
@@ -1254,12 +1247,12 @@ mod tests {
                 .iter()
                 .position(|l| l.starts_with("Default mode"))
                 .unwrap();
-            let hint = if width >= 41 {
-                "Task approvals · y to allow · Esc to deny"
-            } else {
-                "y allow · Esc deny"
-            };
-            assert_eq!(screen[mode + 1], hint, "{screen:?}");
+            assert_eq!(mode, screen.len() - 1, "{screen:?}");
+            assert_eq!(screen[mode - 1..], a.status_rows(width), "{screen:?}");
+            assert!(
+                !has(&screen, "Task approvals") && !has(&screen, "y allow"),
+                "{screen:?}"
+            );
             for text in [
                 "▌ The sidekick on t1",
                 "▌   four",
@@ -1275,9 +1268,11 @@ mod tests {
                     "missing {text} in {screen:?}"
                 );
             }
-            assert!(screen[mode + 2].starts_with("○ t"), "{screen:?}");
+            assert_eq!(screen[mode - 2], "", "{screen:?}");
+            assert!(screen[mode - 3].ends_with(" more"), "{screen:?}");
             if width == 80 {
-                assert_eq!(screen.last().unwrap(), "… 2 more", "{screen:?}");
+                assert!(has(&screen, "⋅ t"), "{screen:?}");
+                assert_eq!(screen[mode - 3], "… 3 more", "{screen:?}");
             }
         }
         // On a short screen the compact card and answer keys use all the
@@ -1287,7 +1282,8 @@ mod tests {
         assert_eq!(short[1], "▌   one");
         assert_eq!(short[2], "▌ (shown in full above)");
         assert!(short[3].contains("n no"), "{short:?}");
-        assert_eq!(short[6], "Task approvals · y to allow · Esc to deny");
+        assert_eq!(short[5..], a.status_rows(80));
+        assert!(!has(&short, "Task approvals"));
 
         a.prompt = PromptInput::Lasting { session: false };
         let mut term = ratatui::Terminal::new(TestBackend::new(40, 16)).unwrap();
@@ -1437,6 +1433,7 @@ mod tests {
         let e = env();
         let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
         c.app.on_live(fusor_agent::LiveEvent::ToolCall {
+            ts: fusor_protocol::Timestamp::now(),
             id: "r1".into(),
             name: "Read".into(),
             input: serde_json::json!({"file_path": "a.txt"}),
@@ -1633,5 +1630,29 @@ mod tests {
         // At the start, the text from its first char.
         let (visible, before) = scrolled(&text, 0, 20, 2);
         assert_eq!((visible.chars().count(), before), (9, 0));
+    }
+
+    #[test]
+    fn live_delegation_calls_join_the_last_committed_event() {
+        let (mut a, _rx) = crate::tests::app(&crate::tests::env());
+        a.transcript
+            .block([crate::delegation::row('→', "t1", "Title", &a.palette())]);
+        a.transcript.take_pending();
+        for (id, name) in [("1", "Delegate"), ("2", "TaskReview"), ("3", "Bash")] {
+            a.tools.call(
+                id,
+                name,
+                serde_json::json!({"action":"status","task":"t1"}),
+                (None, false),
+                false,
+                std::path::Path::new("/"),
+            );
+        }
+        let rows = chat_lines(&a, 60);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[0].to_string().contains("Checking task status"));
+        assert!(rows[1].to_string().contains("Reviewing the task"));
+        assert_eq!(rows[2].to_string(), "");
+        assert!(rows[3].to_string().contains("Bash"));
     }
 }

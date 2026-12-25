@@ -18,6 +18,7 @@ required-features = ["test-rig"]
 async-trait.workspace = true
 crossterm.workspace = true
 fusor-agent.workspace = true
+fusor-config.workspace = true
 fusor-policy.workspace = true
 fusor-protocol.workspace = true
 fusor-provider.workspace = true
@@ -39,7 +40,6 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tokio-util.workspace = true
 
 [dev-dependencies]
-fusor-config.workspace = true
 fusor-provider = { workspace = true, features = ["test-util"] }
 fusor-git = { workspace = true, features = ["test-util"] }
 portable-pty.workspace = true

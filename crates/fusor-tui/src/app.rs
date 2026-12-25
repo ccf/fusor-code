@@ -153,10 +153,7 @@ pub struct App {
     /// The session's landings, a held one as a prompt row.
     pub landings: crate::landings::LandingView,
     pub plan_prompt: crate::plan_prompt::PlanPrompt,
-    /// A landing a resolve just found still held: its outcome line said so, so the journal's
-    /// note of the same hold is not written again.
-    said_held: Option<fusor_protocol::journal::LandingId>,
-    scanner: Option<Arc<Scanner>>,
+    pub(crate) scanner: Option<Arc<Scanner>>,
     user: mpsc::UnboundedSender<UserInput>,
     cwd: PathBuf,
 }
@@ -181,7 +178,7 @@ impl App {
         let colours = Palette::new(enabled, true_colour, light, background, spark.1);
         Self {
             transcript: Transcript::new(colours),
-            tools: ToolRows::new(colours),
+            tools: ToolRows::new(colours, scanner.as_deref()),
             editor: Editor::default(),
             files: Files::default(),
             costs: Default::default(),
@@ -229,9 +226,8 @@ impl App {
             bell: false,
             delegating: false,
             panel: crate::panel::Panel::default(),
-            landings: crate::landings::LandingView::default(),
+            landings: crate::landings::LandingView::new(scanner.as_deref()),
             plan_prompt: Default::default(),
-            said_held: None,
             scanner,
             user,
             cwd,
@@ -583,21 +579,26 @@ impl App {
     /// The supervisor's task rows and the labelled rows its journal gave since the last
     /// poll. The bell rings when a task ends or is parked while the person is away from the
     /// keys.
-    pub fn on_tasks(&mut self, rows: Vec<fusor_supervisor::TaskRow>, notes: Vec<String>) {
-        let said = self.said_held.take().map(|id| format!("held · {id}"));
-        for n in &notes {
-            let again = said.as_ref().is_some_and(|p| {
-                n.strip_prefix(p.as_str())
-                    .is_some_and(|r| r.starts_with([' ', ':']))
-            });
-            if !again {
-                self.transcript.aside_note(n);
-            }
-        }
+    pub fn on_tasks(
+        &mut self,
+        rows: Vec<fusor_supervisor::TaskRow>,
+        notes: Vec<crate::delegation::Notice>,
+    ) {
+        self.task_notes(notes);
         if self.panel.update(rows, std::time::SystemTime::now())
             && quiet_long_enough(self.last_key, Instant::now())
         {
             self.bell = true;
+        }
+    }
+
+    pub fn task_notes(&mut self, notes: Vec<crate::delegation::Notice>) {
+        for mut note in notes {
+            if !note.register(&mut self.landings) {
+                continue;
+            }
+            self.transcript
+                .block([note.draw(&self.palette(), self.scanner.as_deref())]);
         }
     }
 
@@ -664,9 +665,21 @@ impl App {
     /// A resolve of a held landing finished: the transcript says how.
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
-        self.transcript.block([Row::new(Kind::Note, line)]);
-        if let (id, _, Ok(fusor_supervisor::landing::LandingOutcome::Held { .. })) = done {
-            self.said_held = Some(*id);
+        // A refused or failed action need not leave a journal entry.
+        if !self.landings.already_reported(done) {
+            let text = line
+                .strip_prefix(&format!("↳ {} ", done.0))
+                .unwrap_or(&line);
+            use fusor_supervisor::landing::{LandingOutcome, RevertOutcome};
+            let mark = match &done.2 {
+                Ok(LandingOutcome::Landed { not_landed, .. }) if not_landed.is_empty() => '✓',
+                Ok(LandingOutcome::Reverted(RevertOutcome::Reverted { .. })) => '✓',
+                Ok(LandingOutcome::Held { .. }) => '?',
+                _ => '✗',
+            };
+            let note = crate::delegation::Notice::literal(mark, done.0, text)
+                .draw(&self.palette(), self.scanner.as_deref());
+            self.transcript.block([note]);
         }
     }
 
@@ -920,11 +933,7 @@ impl App {
                 Unnamed | Stripped => format!("allowed{whom} · some commands may still ask"),
                 _ => format!("allowed, and not asked again{whom}"),
             };
-            self.transcript.aside_note(&crate::shown_safely(&format!(
-                "{note} · {} {}",
-                req.tool,
-                first_line(&subject(&req))
-            )));
+            self.permission_note(&req, &note);
         }
         self.answered_prompt();
     }
@@ -939,14 +948,25 @@ impl App {
             Answer::No { comment: None } => "denied".to_owned(),
             Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
-        if let Some(req) = self.approvals.answer(answer) {
+        if let Some(req) = self.approvals.answer(answer)
+            // Only the journal can say whether the answer was still applicable.
+            && !(req.tool == "Merge" && matches!(req.asker, fusor_agent::Asker::Runtime {..}))
+        {
+            self.permission_note(&req, &note);
+        }
+        self.answered_prompt();
+    }
+
+    fn permission_note(&mut self, req: &ApprovalRequest, note: &str) {
+        if let Some(row) = self.tools.permission(req, note) {
+            self.transcript.block([row]);
+        } else {
             self.transcript.aside_note(&crate::shown_safely(&format!(
                 "{note} · {} {}",
                 req.tool,
-                first_line(&subject(&req))
+                first_line(&subject(req))
             )));
         }
-        self.answered_prompt();
     }
 
     fn answered_prompt(&mut self) {
@@ -1016,6 +1036,12 @@ impl App {
     pub fn on_live(&mut self, ev: LiveEvent) {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),
+            // A reviewed block can arrive after its TurnDone.
+            LiveEvent::Released { text, .. } => {
+                self.transcript.delta(&text);
+                self.transcript.block_done();
+                self.transcript.attempt_done();
+            }
             LiveEvent::BlockDone => self.transcript.block_done(),
             LiveEvent::Retrying(class) => self.transcript.retrying(&class),
             LiveEvent::ToolCall {
@@ -1025,6 +1051,7 @@ impl App {
                 decision,
                 before,
                 existing,
+                ..
             } => {
                 // An asked file change's prompt showed its diff.
                 let asked = matches!(decision, Decision::Ask { .. });
@@ -1036,6 +1063,7 @@ impl App {
                 id,
                 content,
                 is_error,
+                ..
             } => {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
@@ -1045,7 +1073,14 @@ impl App {
                 self.transcript.under(text);
             }
             LiveEvent::SpendChanged => {}
-            LiveEvent::CriticNotice(notice) => self.transcript.aside_note(&notice),
+            LiveEvent::CriticNotice(notice) => {
+                if let Some(note) = crate::delegation::critic(&notice) {
+                    self.transcript
+                        .block([note.draw(&self.palette(), self.scanner.as_deref())]);
+                } else {
+                    self.transcript.aside_note(&notice);
+                }
+            }
             LiveEvent::CriticCleared { critic, lead } => {
                 crate::commands::critic_cleared(self, &critic, &lead);
             }
@@ -1081,7 +1116,7 @@ impl App {
             }
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
-            LiveEvent::HumanSent(texts) => {
+            LiveEvent::HumanSent { texts, .. } => {
                 for text in texts {
                     self.show_sent(&text);
                 }
@@ -1416,7 +1451,7 @@ impl App {
         self.light_background = light;
         let colours = self.palette();
         self.transcript = Transcript::new(colours);
-        self.tools = ToolRows::new(colours);
+        self.tools = ToolRows::new(colours, self.scanner.as_deref());
     }
 
     /// As if the person had been away from the keys long enough for the bell.
@@ -1441,13 +1476,6 @@ impl App {
             return (Vec::new(), 0);
         }
         commands::popup_extensions(self, most)
-    }
-
-    /// Whether y and Esc answer a task on the current prompt.
-    pub(crate) fn task_approval_keys(&self) -> bool {
-        self.approvals.task_waiting()
-            && matches!(self.prompt, PromptInput::Choosing)
-            && !self.pausing(Instant::now())
     }
 
     /// State and keyboard hints that replace the lead's status and spark.

@@ -82,7 +82,7 @@ fn visible(events: &[LiveEvent]) -> String {
     events
         .iter()
         .filter_map(|ev| {
-            if let LiveEvent::TextDelta(t) = ev {
+            if let LiveEvent::TextDelta(t) | LiveEvent::Released { text: t, .. } = ev {
                 Some(t.as_str())
             } else {
                 None
@@ -410,12 +410,18 @@ async fn pending_steering_is_part_of_the_goal_before_review() {
             .unwrap()
             .contains("also test")
     );
-    assert_eq!(visible(&drain(&mut rx)), "progressprogressfinished");
+    let live = drain(&mut rx);
+    assert_eq!(visible(&live), "progressprogressfinished");
     let log = e.store.read_log(s.id()).unwrap();
     let released = log
         .iter()
         .find(|r| matches!(r.event, LogEvent::ReplyReleased { .. }))
         .unwrap();
+    let start = live.iter().find_map(|ev| match ev {
+        LiveEvent::Released { .. } => ev.record_time(),
+        _ => None,
+    });
+    assert_eq!(start, Some(released.ts));
     assert_eq!(
         serde_json::to_value(&released.event).unwrap()["progress"],
         true
@@ -594,16 +600,21 @@ async fn refusal_truncation_and_exhausted_checking_retries_release_the_earlier_a
         });
         assert_eq!(s.run("go".into(), CancellationToken::new()).await, outcome);
         assert_eq!(lead.requests().len(), count);
-        assert_eq!(visible(&drain(&mut live)), "progressfirst answer");
-        let log = events(&e.store, s.id());
+        let live = drain(&mut live);
+        assert_eq!(visible(&live), "progressfirst answer");
+        let log = e.store.read_log(s.id()).unwrap();
         let releases = log
             .iter()
-            .filter_map(|event| match event {
-                LogEvent::ReplyReleased { text, .. } => Some(text.as_str()),
+            .filter_map(|record| match &record.event {
+                LogEvent::ReplyReleased { text, .. } => Some((text.as_str(), record.ts)),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(releases, ["first answer"]);
+        let start = live.iter().find_map(|ev| match ev {
+            LiveEvent::Released { text, .. } if text == "first answer" => ev.record_time(),
+            _ => None,
+        });
+        assert_eq!(releases, [("first answer", start.unwrap())]);
     }
 }
 

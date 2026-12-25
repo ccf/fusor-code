@@ -1103,21 +1103,29 @@ impl Session {
     /// something that cannot run: the person is told why, and another prompt can follow.
     pub async fn accept_prompt(&mut self, prompt: &str, cancel: &CancellationToken) -> bool {
         self.arm(cancel);
-        self.accepted = self.check_prompt(prompt).await;
+        self.check_prompt(prompt).await;
+        let accepted = matches!(self.first_prompt, FirstPrompt::Accepted(_));
         if let Some(i) = &self.interrupt {
             i.disarm();
             // An Esc that came after the prompt is for the run, which starts its own turn.
-            if self.accepted && self.turn.is_cancelled() && !cancel.is_cancelled() {
+            if accepted && self.turn.is_cancelled() && !cancel.is_cancelled() {
                 i.fire();
             }
         }
-        self.accepted
+        accepted
     }
 
-    pub(super) async fn check_prompt(&mut self, prompt: &str) -> bool {
+    pub(super) async fn check_prompt(&mut self, prompt: &str) {
         let events = vec![LeadEvent::human(prompt)];
-        match self.run_typed_events(events, Some(&Pause::EndTurn)).await {
-            Ok(kept) => !kept.is_empty(),
+        self.first_prompt = match self.run_typed_events(events, Some(&Pause::EndTurn)).await {
+            Ok(kept) => match kept.first() {
+                Some(first) => {
+                    let echo = typed_command(&first.text).is_some()
+                        || matches!(self.first_prompt, FirstPrompt::Refused);
+                    FirstPrompt::Accepted(echo.then(|| first.text.clone()))
+                }
+                None => FirstPrompt::Refused,
+            },
             Err(e) => {
                 tracing::error!(error = %e, "writing the session log failed");
                 self.show(LiveEvent::Refused {
@@ -1126,8 +1134,8 @@ impl Session {
                     waiting: true,
                     more: false,
                 });
-                false
+                FirstPrompt::Refused
             }
-        }
+        };
     }
 }

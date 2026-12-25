@@ -35,6 +35,8 @@ pub enum LiveEvent {
     /// A piece of the model's visible text, as it streams in. A retried request streams its
     /// text again.
     TextDelta(String),
+    /// A complete text block held back until its turn or release was recorded.
+    Released { ts: Timestamp, text: String },
     /// A content block of the streaming response finished.
     BlockDone,
     /// The request failed with this class and is sent again: the text the failed attempt
@@ -42,6 +44,7 @@ pub enum LiveEvent {
     Retrying(ErrorClass),
     /// A tool call and the decision on it, as it is logged, before it runs.
     ToolCall {
+        ts: Timestamp,
         id: String,
         name: String,
         input: Value,
@@ -57,6 +60,7 @@ pub enum LiveEvent {
     },
     /// A tool call's result, redacted, as it is logged.
     ToolResult {
+        ts: Timestamp,
         id: String,
         content: String,
         is_error: bool,
@@ -78,7 +82,11 @@ pub enum LiveEvent {
     /// A change or undo made the critic's model the lead, so the critic is off.
     CriticCleared { critic: ModelRef, lead: ModelRef },
     /// An ordinary model turn finished and was charged.
-    TurnDone { usage: Usage, cost_usd: Decimal },
+    TurnDone {
+        ts: Timestamp,
+        usage: Usage,
+        cost_usd: Decimal,
+    },
     /// The session waits on its inbox for this.
     Paused(Pause),
     /// The inbox ended the pause with something for the model: a new turn starts, whether
@@ -123,8 +131,23 @@ pub enum LiveEvent {
         until: Timestamp,
     },
     /// The person's messages, as the request that carries them is built: after the tool
-    /// results they follow. Not the run's prompt.
-    HumanSent(Vec<String>),
+    /// results they follow. Includes a typed skill accepted as the first prompt.
+    HumanSent { ts: Timestamp, texts: Vec<String> },
+}
+
+impl LiveEvent {
+    /// Place journal notices among the live conversation at the same
+    /// times as in a replay. Streaming fragments have no record of their own.
+    pub fn record_time(&self) -> Option<Timestamp> {
+        match self {
+            Self::ToolCall { ts, .. }
+            | Self::ToolResult { ts, .. }
+            | Self::TurnDone { ts, .. }
+            | Self::Released { ts, .. }
+            | Self::HumanSent { ts, .. } => Some(*ts),
+            _ => None,
+        }
+    }
 }
 
 /// A time for a person to read, in the user's time zone.

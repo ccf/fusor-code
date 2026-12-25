@@ -709,6 +709,14 @@ impl AccessSwitch {
     }
 }
 
+/// Chat already shows an initial plain prompt. A typed invocation or
+/// a replacement after a refusal needs its own echo when it enters history.
+enum FirstPrompt {
+    Unchecked,
+    Refused,
+    Accepted(Option<String>),
+}
+
 /// A lead session. It holds the session's live lock until it and every tool context drop.
 pub struct Session {
     reviews: Arc<crate::critic::Rounds>,
@@ -774,8 +782,7 @@ pub struct Session {
     /// The start of the next request, once a command of its message, or of one refused
     /// before it, has run.
     early: Option<skill_shell::EarlyStart>,
-    /// The first prompt passed [`Session::accept_prompt`].
-    accepted: bool,
+    first_prompt: FirstPrompt,
     approver: Arc<dyn Approver>,
     overlay: Arc<PolicyOverlay>,
     inbox: Option<Arc<dyn Inbox>>,
@@ -1114,7 +1121,7 @@ impl Session {
             pending_system: Vec::new(),
             typed: Vec::new(),
             early: None,
-            accepted: false,
+            first_prompt: FirstPrompt::Unchecked,
             approver: deps.approver,
             overlay: deps.overlay,
             inbox: deps.inbox,
@@ -1628,6 +1635,7 @@ impl Session {
                 vec![],
                 Some(id),
             )
+            .map(|_| ())
         })
     }
 
@@ -1738,11 +1746,15 @@ impl Session {
         prompt: String,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, StoreError> {
-        if !self.accepted && !self.check_prompt(&prompt).await {
+        if !matches!(self.first_prompt, FirstPrompt::Accepted(_)) {
+            self.check_prompt(&prompt).await;
+        }
+        let FirstPrompt::Accepted(echo) = &mut self.first_prompt else {
             return Ok(TurnOutcome::Failed {
                 class: ErrorClass::Invalid,
             });
-        }
+        };
+        let echo = echo.take();
         let mut content = Vec::new();
         if self.history.is_empty() {
             content.push(text(env_facts(&self.cwd, self.clock.utc_now())));
@@ -1777,7 +1789,7 @@ impl Session {
         if let Some(notice) = self.begin_request().await {
             content.push(text(notice.to_owned()));
         }
-        self.push_history(
+        let ts = self.push_history(
             Message {
                 role: Role::User,
                 content,
@@ -1788,6 +1800,12 @@ impl Session {
         self.tell_changes();
         self.queue_typed();
         self.push_answers(Vec::new(), &[])?;
+        if let Some(message) = echo {
+            self.show(LiveEvent::HumanSent {
+                ts,
+                texts: vec![message],
+            });
+        }
         self.show_active();
 
         // Whether the next request resends a paused turn, which takes no new user message.
@@ -2131,7 +2149,7 @@ impl Session {
             } else {
                 None
             };
-            let turn_seq = self.log(&LogEvent::ModelTurn {
+            let (turn_seq, ts) = self.log_with_time(&LogEvent::ModelTurn {
                 draft: private,
                 model: req.model,
                 request,
@@ -2155,7 +2173,7 @@ impl Session {
                 estimated: false,
             });
             if holding && !draft {
-                self.show_message(&message);
+                self.show_message(&message, ts);
             }
             // Mark the boundary before publishing TurnDone. Chat can still
             // be busy for the entire capture, so its queue alone cannot tell
@@ -2167,6 +2185,7 @@ impl Session {
                 inbox.set_request_closing(true);
             }
             self.show(LiveEvent::TurnDone {
+                ts,
                 usage,
                 cost_usd: cost,
             });
@@ -2428,13 +2447,19 @@ impl Session {
         // carries any envelope it needs. Only a human message goes unredacted.
         let mut typed = Vec::new();
         let mut human = Vec::new();
+        let mut sent = Vec::new();
         let mut review = review;
         for ev in std::mem::take(&mut self.events) {
             if let Some(id) = ev.review {
                 // One history entry per delivery marker, even if two tasks
                 // reached the same safe point. Send them in the same request.
                 if review.is_some() {
-                    self.push_answers_with_review(std::mem::take(&mut content), &typed, review)?;
+                    let ts = self.push_answers_with_review(
+                        std::mem::take(&mut content),
+                        &typed,
+                        review,
+                    )?;
+                    sent.push((ts, std::mem::take(&mut human)));
                     typed.clear();
                 }
                 review = Some(id);
@@ -2446,9 +2471,15 @@ impl Session {
             content.push(text(ev.text));
         }
         self.queue_typed();
-        self.push_answers_with_review(content, &typed, review)?;
-        if !human.is_empty() {
-            self.show(LiveEvent::HumanSent(human));
+        let ts = self.push_answers_with_review(content, &typed, review)?;
+        // Echo only after the whole batch succeeds, with each message
+        // attached to the history record that carries it.
+        for (ts, texts) in sent.into_iter().chain([(ts, human)]) {
+            if let Some(ts) = ts
+                && !texts.is_empty()
+            {
+                self.show(LiveEvent::HumanSent { ts, texts });
+            }
         }
         self.show_active();
         Ok(())
@@ -2497,6 +2528,7 @@ impl Session {
         typed: &[usize],
     ) -> Result<(), StoreError> {
         self.push_answers_with_review(content, typed, None)
+            .map(|_| ())
     }
 
     fn push_answers_with_review(
@@ -2504,10 +2536,12 @@ impl Session {
         content: Vec<ContentBlock>,
         typed: &[usize],
         review: Option<u64>,
-    ) -> Result<(), StoreError> {
-        if !content.is_empty() {
+    ) -> Result<Option<Timestamp>, StoreError> {
+        let ts = if content.is_empty() {
+            None
+        } else {
             let instructions = std::mem::take(&mut self.outbox_instructions);
-            self.push_history_with_review(
+            Some(self.push_history_with_review(
                 Message {
                     role: Role::User,
                     content,
@@ -2515,8 +2549,8 @@ impl Session {
                 typed,
                 instructions,
                 review,
-            )?;
-        }
+            )?)
+        };
         // Keep the whole batch together. A second system message would otherwise
         // be deferred until after the next answer.
         if !self.pending_system.is_empty() {
@@ -2535,7 +2569,7 @@ impl Session {
                 }
             }
         }
-        Ok(())
+        Ok(ts)
     }
 
     fn charge(&mut self, access: Access, usage: Option<&Usage>) -> (Decimal, Option<Billing>) {
@@ -2719,7 +2753,7 @@ impl Session {
                 call,
             })?;
         }
-        self.log(&LogEvent::ToolResult {
+        let (_, ts) = self.log_with_time(&LogEvent::ToolResult {
             id: id.to_owned(),
             content: out.content.clone(),
             skill_activation,
@@ -2734,6 +2768,7 @@ impl Session {
             duration_ms: millis(self.clock.now(), started),
         })?;
         self.show(LiveEvent::ToolResult {
+            ts,
             id: id.to_owned(),
             content: out.content.clone(),
             is_error: out.is_error,
@@ -3289,7 +3324,7 @@ impl Session {
         input: &Value,
         decision: Decision,
     ) -> Result<u64, StoreError> {
-        let seq = self.log(&LogEvent::ToolCall {
+        let (seq, ts) = self.log_with_time(&LogEvent::ToolCall {
             id: id.to_owned(),
             name: name.to_owned(),
             input: input.clone(),
@@ -3303,6 +3338,7 @@ impl Session {
                 (None, false)
             };
         self.show(LiveEvent::ToolCall {
+            ts,
             id: id.to_owned(),
             name: name.to_owned(),
             input: input.clone(),
@@ -3339,7 +3375,7 @@ impl Session {
         message: Message,
         typed: &[usize],
         instructions: Vec<InstructionPlacement>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Timestamp, StoreError> {
         self.push_history_with_review(message, typed, instructions, None)
     }
 
@@ -3349,7 +3385,7 @@ impl Session {
         typed: &[usize],
         instructions: Vec<InstructionPlacement>,
         review: Option<u64>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Timestamp, StoreError> {
         for (i, block) in message.content.iter_mut().enumerate() {
             if typed.contains(&i) {
                 continue;
@@ -3371,7 +3407,7 @@ impl Session {
             }
         }
         let skill_catalog = self.save_skill_catalog()?;
-        let seq = self.log(&LogEvent::HistoryMessage {
+        let (seq, ts) = self.log_with_time(&LogEvent::HistoryMessage {
             review,
             skill_catalog,
             message: message.clone(),
@@ -3412,7 +3448,7 @@ impl Session {
         self.history.push(message);
         self.origins.push(None);
         self.publish_size();
-        Ok(())
+        Ok(ts)
     }
 
     /// `text` with every secret the scanner finds replaced by its marker. A redaction is
@@ -3454,13 +3490,17 @@ impl Session {
     }
 
     fn log(&self, ev: &LogEvent) -> Result<u64, StoreError> {
+        self.log_with_time(ev).map(|(seq, _)| seq)
+    }
+
+    fn log_with_time(&self, ev: &LogEvent) -> Result<(u64, Timestamp), StoreError> {
         if self.ctx.is_scout()
             && matches!(ev, LogEvent::ModelTurn { .. } | LogEvent::ToolCall { .. })
         {
             let logged = crate::scanning::redact_scout_log(&self.scanner, ev);
-            return self.store.append(&self.lock, &logged);
+            return self.store.append_with_time(&self.lock, &logged);
         }
-        self.store.append(&self.lock, ev)
+        self.store.append_with_time(&self.lock, ev)
     }
 
     /// Sends `ev` to the live channel, if there is one and anyone still reads it.

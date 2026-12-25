@@ -1,3 +1,5 @@
+mod ordering;
+
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -274,6 +276,52 @@ async fn replay_and_picker_redact_a_now_known_secret() {
     assert!(has(&picker.lines(32, Timestamp::now()), "find [red"));
     c.quit().await;
     assert!(e.store.read_log(&id).unwrap().starts_with(&before));
+}
+
+#[test]
+fn model_task_ids_are_redacted_for_display_but_still_match_the_original_diff() {
+    let scanner = Scanner::empty();
+    scanner.learn("PIN", "87654321");
+    let input = json!({"task":"t87654321", "path":"a.rs"});
+    let cwd = Path::new(".");
+    let colours = Palette::default();
+    for (failed, content, expected) in [
+        (
+            true,
+            "there is no task t87654321",
+            "✗ t[redacted: PIN]  Requesting a diff failed · there is no task t[redacted: PIN]",
+        ),
+        (
+            false,
+            "[fusor: t87654321's diff of that path is withheld: the capture flagged it excluded, so no part of it is shown (Ruling S11); the landing waits for a person]",
+            "✓ t[redacted: PIN]  The lead requested the diff for a.rs · withheld: the capture flagged it excluded, so the landing waits for a person",
+        ),
+    ] {
+        let mut tools = ToolRows::new(colours, Some(&scanner));
+        tools.call("a", "ReadDiff", input.clone(), (None, false), false, cwd);
+        let running = tools.running('⋅', colours.spark).next().unwrap();
+        assert_eq!(running.to_string(), "⋅ t[redacted: PIN]  Requesting a diff");
+        let live = tools.result_took("a", failed, content, None);
+        let log = records(vec![
+            LogEvent::ToolCall {
+                id: "a".into(),
+                name: "ReadDiff".into(),
+                input: input.clone(),
+                decision: Decision::Allow,
+            },
+            LogEvent::ToolResult {
+                id: "a".into(),
+                content: content.into(),
+                is_error: failed,
+                duration_ms: 1,
+                pointer: None,
+                pointer_source: None,
+                skill_activation: None,
+            },
+        ]);
+        assert_eq!(live, transcript_tail(&log, cwd, &scanner, &colours));
+        assert_eq!(live[0].text, expected);
+    }
 }
 
 #[test]
@@ -654,6 +702,118 @@ async fn resume_without_a_supervisor_names_the_unfinished_tasks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn queued_plans_precede_the_handoff_in_live_chat_and_replay() {
+    use crate::panel::tests::{brief, call, delegating, fixture};
+    use fusor_protocol::task::TaskKind;
+
+    for timer_first in [false, true] {
+        let fx = fixture();
+        let query = brief(TaskKind::Query, "read the docs", &[]);
+        let second = brief(TaskKind::Query, "check examples", &[]);
+        let lead = Arc::new(FakeProvider::new(vec![
+            end("ready"),
+            call("show", "Plan", json!({"action":"show"})),
+            call("p1", "Plan", json!({"action":"add","text":"check docs"})),
+            call("p2", "Plan", json!({"action":"add","text":"check code"})),
+            call(
+                "d",
+                "Delegate",
+                json!({"action":"start","step":"s1","brief":query}),
+            ),
+            call(
+                "p3",
+                "Plan",
+                json!({"action":"add","text":"check examples"}),
+            ),
+            call(
+                "d2",
+                "Delegate",
+                json!({"action":"start","step":"s3","brief":second}),
+            ),
+            end("looking"),
+        ]));
+        let side = Arc::new(HeldProvider::new(vec![end("reading"), end("reading")]));
+        let (launch, _) = delegating(&fx, lead.clone(), side, None).await;
+        let mut c = chat(launch);
+        c.send("ready?");
+        c.idle().await;
+        c.send("look up the docs");
+        // Leave the resume event and both batches queued, as on a busy terminal.
+        wait_until("both handoffs", || lead.requests().len() == 8).await;
+        if timer_first {
+            c.poll_tasks();
+        }
+        c.drain_before_prompt(crate::Chat::on_live);
+        c.idle().await;
+        let live = c.committed();
+        let log = fx.store.read_log(&c.id).unwrap();
+        let notes = crate::panel::JournalCursor::new(fx.store.clone(), c.id).replay();
+        let tail = replay(&log, &fx.user, &Scanner::empty(), &c.app.palette(), notes);
+        let expected = [
+            "  The lead checked the plan",
+            "  Planned 2 steps",
+            "→ t1  read the docs",
+            "  Planned 1 step",
+            "→ t2  check examples",
+        ];
+        let rows = |lines: Vec<String>| {
+            lines
+                .into_iter()
+                .filter(|s| s.contains("plan") || s.contains("Planned") || s.starts_with("→ t"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(c.recent, tail, "timer first: {timer_first}");
+        assert_eq!(rows(tail.into_iter().map(|r| r.text).collect()), expected);
+        assert_eq!(rows(live), expected, "timer first: {timer_first}");
+        c.quit().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_task_waiting_for_the_lead_has_one_resume_line() {
+    use crate::panel::tests::{brief, call, delegate, delegating, delegating_at, fixture};
+    use fusor_protocol::task::TaskKind;
+
+    let fx = fixture();
+    let mut script = delegate(&brief(
+        TaskKind::Edit,
+        "write done.txt",
+        &["test -f done.txt"],
+    ));
+    script.extend([end("waiting"), end("need an answer")]);
+    let side = Arc::new(FakeProvider::new(vec![call(
+        "report",
+        "Report",
+        json!({"claimed_status":"blocked","findings":[],"open_questions":["which file?"],"notes":"stuck"}),
+    )]));
+    let (launch, sup) = delegating(&fx, Arc::new(FakeProvider::new(script)), side, None).await;
+    let mut c = chat(launch);
+    c.send("write the file");
+    c.pump_until(|c| !c.app.busy && sup.task_state(TaskId(1)) == Some(TaskState::LeadDecision))
+        .await;
+    let id = c.quit().await.id;
+    drop(sup);
+    wait_until("release of the lead lock", || {
+        fx.store.lock_session(&id).unwrap().is_some()
+    })
+    .await;
+
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, sup) = delegating_at(&fx, fake.clone(), fake, None, Some(id)).await;
+    assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let mut c = chat(launch);
+    c.poll_tasks();
+    c.draw().unwrap();
+    let lines = c.committed();
+    let restarts: Vec<_> = lines
+        .iter()
+        .filter(|s| s.starts_with("→ t1  ") && s.to_lowercase().contains("resumed"))
+        .collect();
+    assert_eq!(restarts, ["→ t1  Resumed, waiting for the lead"]);
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resume_lists_a_task_that_remains_parked_with_its_reason() {
     resume_interrupted_query(true).await;
 }
@@ -703,8 +863,8 @@ async fn resume_interrupted_query(private: bool) {
     c.draw().unwrap();
     let lines = c.committed().join("\n");
     if private {
-        assert!(lines.contains("t1 remains parked (run_limit)"), "{lines}");
-        assert_eq!(lines.matches("run_limit").count(), 1, "{lines}");
+        assert!(lines.contains("→ t1  Parked: run limit reached"), "{lines}");
+        assert_eq!(lines.matches("run limit reached").count(), 1, "{lines}");
     } else {
         assert!(lines.contains("Scout · t1 · result withdrawn"), "{lines}");
         assert!(lines.contains("dropped"), "{lines}");
@@ -2166,4 +2326,149 @@ async fn stopping_the_leads_check_releases_its_answer_before_the_next_chat_promp
         })
         .collect::<Vec<_>>();
     assert_eq!(releases, ["earlier answer", "next answer"]);
+}
+
+#[tokio::test]
+async fn delegation_redacts_the_decoded_row_once_in_live_chat_and_on_replay() {
+    use fusor_agent::LiveEvent;
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("TEST_SECRET", "orchard moonlight");
+    // A second scan would redact the marker itself.
+    scanner.learn("DOUBLE_SCAN", "[redacted: TEST_SECRET]");
+    let diagnostic = r#"{"message":"orchard\u0020moonlight"}"#;
+    let mut c = chat(launch(
+        &e,
+        Arc::new(FakeProvider::default()),
+        Some(scanner.clone()),
+    ));
+    let note = || Notice::stopped(diagnostic);
+    c.app.on_tasks(vec![], vec![note()]);
+    let input = json!({"action":"accept","task":"t1"});
+    c.app.on_live(LiveEvent::ToolCall {
+        ts: fusor_protocol::Timestamp::now(),
+        id: "a".into(),
+        name: "TaskReview".into(),
+        input: input.clone(),
+        decision: Decision::Allow,
+        before: None,
+        existing: false,
+    });
+    c.app.on_live(LiveEvent::ToolResult {
+        ts: fusor_protocol::Timestamp::now(),
+        id: "a".into(),
+        content: diagnostic.into(),
+        is_error: true,
+    });
+    let critic = format!("t1 · Critic review failed ({diagnostic}).");
+    c.app.on_live(LiveEvent::CriticNotice(critic.clone()));
+    let live = c.app.transcript.take_pending();
+    let log = records(vec![
+        LogEvent::ToolCall {
+            id: "a".into(),
+            name: "TaskReview".into(),
+            input,
+            decision: Decision::Allow,
+        },
+        LogEvent::ToolResult {
+            id: "a".into(),
+            content: diagnostic.into(),
+            is_error: true,
+            duration_ms: 1,
+            pointer: None,
+            pointer_source: None,
+            skill_activation: None,
+        },
+        LogEvent::UndeliveredEvents {
+            events: vec![fusor_protocol::UndeliveredEvent {
+                text: critic,
+                human: false,
+            }],
+        },
+    ]);
+    let past = replay(
+        &log,
+        &e.root,
+        &scanner,
+        &c.app.palette(),
+        vec![(log[0].ts, note())],
+    );
+    assert_eq!(live, past);
+    assert_eq!(live.len(), 3);
+    for row in live {
+        assert!(row.text.contains("[redacted: TEST_SECRET]"), "{row:?}");
+        assert!(!row.text.contains("orchard"));
+        assert_eq!(row.text, row.line.unwrap().to_string());
+    }
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fast_restart_keeps_just_one_line_even_if_the_replay_is_cut() {
+    use crate::panel::tests::{brief, call, delegate, delegating, delegating_at, fixture};
+    use fusor_protocol::{journal::JournalEntry, task::TaskKind};
+
+    for cut in [false, true] {
+        let fx = fixture();
+        let mut script = delegate(&brief(
+            TaskKind::Edit,
+            "write done.txt",
+            &["test -f done.txt"],
+        ));
+        script.push(end("waiting"));
+        let side = Arc::new(HeldProvider::new(vec![end("still working")]));
+        let (launch, sup) = delegating(&fx, Arc::new(FakeProvider::new(script)), side, None).await;
+        let mut c = chat(launch);
+        c.send("write the file");
+        c.pump_until(|c| !c.app.busy && sup.task_state(TaskId(1)) == Some(TaskState::Running))
+            .await;
+        let id = c.quit().await.id;
+        assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::Parked));
+        drop(sup);
+        wait_until("release of the lead lock", || {
+            fx.store.lock_session(&id).unwrap().is_some()
+        })
+        .await;
+
+        let side = Arc::new(FakeProvider::new(vec![call(
+            "report",
+            "Report",
+            json!({"claimed_status":"blocked","findings":[],"open_questions":["which file?"],"notes":"stuck"}),
+        )]));
+        let (launch, sup) =
+            delegating_at(&fx, Arc::new(FakeProvider::default()), side, None, Some(id)).await;
+        wait_until("restarted task to block", || {
+            sup.task_state(TaskId(1)) == Some(TaskState::LeadDecision)
+        })
+        .await;
+        if cut {
+            let lock = launch.deps.session.as_ref().unwrap().lock();
+            for i in 0..TAIL_LINES {
+                fx.store
+                    .journal_append(
+                        lock,
+                        &JournalEntry::CopyUnavailable {
+                            reason: format!("copy {i}"),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let mut c = chat(launch);
+        c.poll_tasks();
+        c.draw().unwrap();
+        let lines = c.committed();
+        let restarts: Vec<_> = lines
+            .iter()
+            .filter(|s| s.starts_with("→ t1  ") && s.to_lowercase().contains("resumed"))
+            .collect();
+        if cut {
+            assert!(has(&lines, "earlier lines"));
+            assert_eq!(restarts, ["→ t1  Resumed, waiting for the lead"]);
+        } else {
+            assert!(has(&lines, "blocked, waiting for the lead"), "{lines:?}");
+            assert_eq!(restarts, ["→ t1  Task resumed"]);
+        }
+        c.quit().await;
+    }
 }

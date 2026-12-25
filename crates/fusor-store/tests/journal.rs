@@ -750,6 +750,23 @@ fn live_lock_unlocks_even_when_its_fd_was_duplicated() {
 }
 
 #[test]
+fn a_missing_or_shortened_journal_cannot_confirm_a_previous_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    store.journal_append(&lock, &msg("a")).unwrap();
+    let (_, at) = store.read_journal_from(&id, 0).unwrap();
+    let path = session_file(tmp.path(), &id, "journal.jsonl");
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved).unwrap();
+    assert!(store.read_journal_from(&id, at).is_err());
+    fs::write(&path, "").unwrap();
+    assert!(store.read_journal_from(&id, at).is_err());
+    fs::rename(saved, path).unwrap();
+    assert_eq!(store.read_journal_from(&id, at).unwrap(), (vec![], at));
+}
+
+#[test]
 fn journal_cursor_reads_only_new_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();

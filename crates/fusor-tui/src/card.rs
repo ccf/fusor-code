@@ -275,7 +275,7 @@ impl Card {
                 ));
             }
         }
-        parts.join(true, true, true).lines
+        parts.join(2, true, true).lines
     }
 
     fn scope_heading(&self) -> Line<'static> {
@@ -295,29 +295,37 @@ impl Card {
 
     /// The card with all spacing, before adding an optional typed line.
     pub fn full_height(&self, app: &App, width: u16) -> usize {
-        self.sections(app, width, &app.prompt).spaced_height() + 2
+        self.sections(app, width, &app.prompt).spaced_height() + Self::outside(app)
+    }
+
+    /// The task list supplies the trailing blank. Count it only once,
+    /// both when sizing the viewport and when drawing.
+    fn outside(app: &App) -> usize {
+        1 + usize::from(app.panel.height() == 0)
     }
 
     pub fn layout(&self, app: &App, width: u16, room: usize) -> Layout {
         let mut parts = self.sections(app, width, &app.prompt);
         if parts.height() <= room {
             let inside = parts.spaced_height();
+            let outside = Self::outside(app);
             // Keep both margins and all card rows ahead of the invocation and its gap.
-            if inside + 4 <= room
+            if inside + outside + 2 <= room
                 && let Some(text) = app.approvals.typed()
             {
                 let mut prefix = crate::row_lines(&[app.skill_row(text)], width, app);
                 prefix.push(Line::default());
                 parts.title.splice(..0, prefix);
             }
-            return parts.join(inside + 2 <= room, inside <= room, true);
+            let gaps = if inside + outside <= room { outside } else { 0 };
+            return parts.join(gaps, inside <= room, true);
         }
         parts.pack(&self.answers);
         let fits = parts.height() <= room;
         if !fits {
             parts.compact(&self.answers, room);
         }
-        parts.join(false, false, fits)
+        parts.join(0, false, fits)
     }
 
     fn sections(&self, app: &App, width: u16, prompt: &PromptInput) -> Sections {
@@ -501,7 +509,7 @@ impl Sections {
         }
     }
 
-    fn join(self, outside: bool, inside: bool, fits: bool) -> Layout {
+    fn join(self, outside: usize, inside: bool, fits: bool) -> Layout {
         let scope_clipped = self.selection.is_some_and(|s| s.end > self.facts.len());
         let Self {
             page,
@@ -513,7 +521,7 @@ impl Sections {
             ..
         } = self;
         let mut lines = Vec::new();
-        if outside {
+        if outside > 0 {
             lines.push(Line::default());
         }
         lines.extend(title);
@@ -528,7 +536,7 @@ impl Sections {
         let end = append(facts);
         let cursor = caret.map(|x| (x, end.saturating_sub(1) as u16));
         append(answers);
-        if outside {
+        if outside == 2 {
             lines.push(Line::default());
         }
         Layout {

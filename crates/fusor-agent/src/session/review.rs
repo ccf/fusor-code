@@ -22,10 +22,13 @@ enum AnswerReview {
 }
 
 impl Session {
-    pub(super) fn show_message(&self, message: &Message) {
+    pub(super) fn show_message(&self, message: &Message, ts: Timestamp) {
         for block in &message.content {
             if let ContentBlock::Text { text, .. } = block {
-                self.show(LiveEvent::TextDelta(text.clone()));
+                self.show(LiveEvent::Released {
+                    text: text.clone(),
+                    ts,
+                });
                 self.show(LiveEvent::BlockDone);
             }
         }
@@ -77,15 +80,22 @@ impl Session {
     /// text neither appends an assistant message nor creates another turn.
     pub(super) fn release_held_answer(&mut self) -> Option<String> {
         let (turn, text) = self.held_answer.take()?;
-        if let Err(e) = self.log(&LogEvent::ReplyReleased {
+        let event = match self.log_with_time(&LogEvent::ReplyReleased {
             turn,
             text: text.clone(),
             progress: false,
         }) {
-            tracing::error!(error = %e, "logging the earlier answer failed");
-        }
+            Ok((_, ts)) => LiveEvent::Released {
+                ts,
+                text: text.clone(),
+            },
+            Err(e) => {
+                tracing::error!(error = %e, "logging the earlier answer failed");
+                LiveEvent::TextDelta(text.clone())
+            }
+        };
         self.notice("The lead did not finish checking the review. Showing its earlier answer.");
-        self.show(LiveEvent::TextDelta(text.clone()));
+        self.show(event);
         self.show(LiveEvent::BlockDone);
         Some(text)
     }
@@ -185,13 +195,13 @@ impl Session {
             {
                 let _ = self.reviews.skip(work, "The critic was turned off.");
             }
-            self.log(&LogEvent::ReplyReleased {
+            let (_, ts) = self.log_with_time(&LogEvent::ReplyReleased {
                 turn,
                 text: message_text(message),
                 progress,
             })?;
             self.held_answer = None;
-            self.show_message(message);
+            self.show_message(message, ts);
         }
         if progress || check {
             if let Some(inbox) = &self.inbox {
