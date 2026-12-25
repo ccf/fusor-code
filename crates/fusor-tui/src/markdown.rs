@@ -37,6 +37,8 @@ pub struct Markdown {
     colours: Palette,
     /// The fenced code block the next line is in.
     fence: Option<Fence>,
+    /// Content columns of the enclosing list items, outermost first.
+    list: Vec<usize>,
     /// Lines held back: a line that may be a table's header, or a table's lines so far.
     held: Vec<String>,
     /// Whether the held lines are a table, its header and delimiter row seen.
@@ -64,6 +66,8 @@ impl Markdown {
     pub fn line(&mut self, src: &str) -> Vec<AnswerLine> {
         let src = src.strip_suffix('\r').unwrap_or(src);
         let mut out = Vec::new();
+        let column = indentation(src);
+        let literal = self.fence.is_none() && !src.trim().is_empty() && self.indented_code(column);
         if !self.held.is_empty() {
             let keep = if self.table {
                 // A line that starts another block ends the table, pipe or not.
@@ -71,19 +75,28 @@ impl Markdown {
             } else {
                 is_delimiter_row(src, cells(&self.held[0]).len())
             };
-            if keep {
+            if keep && !literal {
                 self.held.push(src.to_owned());
                 self.table = true;
                 return out;
             }
             out.extend(self.flush());
         }
+        if self.fence.is_none() && !src.trim().is_empty() {
+            self.list.retain(|&level| level <= column);
+            if !literal && let Block::Item { marker, indent, .. } = kind(src) {
+                let gap = indentation(&src[indent.len() + marker.len()..]);
+                self.list.push(column + marker.len() + gap.max(1));
+            }
+        }
         if let Some(f) = &mut self.fence {
             if closes(f, src) {
                 self.fence = None;
             } else {
-                out.push(code_line(&mut f.hl, src, &self.colours));
+                out.push(code_line(Some(&mut f.hl), src, &self.colours));
             }
+        } else if literal {
+            out.push(code_line(None, src, &self.colours));
         } else if let Some((ch, len, lang)) = opening(src) {
             self.fence = Some(Fence {
                 ch,
@@ -102,6 +115,7 @@ impl Markdown {
     /// The block ended: what was held, rendered, and any fence left open closed.
     pub fn finish(&mut self) -> Vec<AnswerLine> {
         self.fence = None;
+        self.list.clear();
         self.flush()
     }
 
@@ -113,6 +127,13 @@ impl Markdown {
     /// Whether lines are held back that the person has not seen committed.
     pub fn holding(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    /// Four spaces beyond a list's content start code. Shallower indents
+    /// still allow continuation text and nested list markers.
+    fn indented_code(&self, column: usize) -> bool {
+        let base = self.list.iter().rfind(|&&level| level <= column);
+        column >= base.copied().unwrap_or(0) + 4
     }
 
     /// What the live region shows: the held lines, then the unfinished `tail` as it would
@@ -127,8 +148,10 @@ impl Markdown {
         // next chunk arrives. Literal lookalikes appear once disambiguated.
         if let Some(f) = &self.fence {
             if !closes(f, tail) && !indented(tail).is_some_and(|t| t.chars().all(|c| c == f.ch)) {
-                out.push(code_line(&mut f.hl.clone(), tail, &self.colours));
+                out.push(code_line(Some(&mut f.hl.clone()), tail, &self.colours));
             }
+        } else if !tail.trim().is_empty() && self.indented_code(indentation(tail)) {
+            out.push(code_line(None, tail, &self.colours));
         } else if !pending_marker(tail) {
             let line = if self.table && kind(tail) == Block::Paragraph && tail.contains('|') {
                 Line::raw(tail.to_owned())
@@ -164,17 +187,24 @@ impl Markdown {
     }
 }
 
-/// A complete line of a fenced code block, highlighted by the block's language; plain for
-/// a language it does not know, or none.
-fn code_line(hl: &mut Highlighter, src: &str, colours: &Palette) -> AnswerLine {
+fn indentation(src: &str) -> usize {
+    words::drawn(src).take_while(|&c| c == ' ').count()
+}
+
+/// A literal code line, highlighted where a fence named the language.
+fn code_line(hl: Option<&mut Highlighter>, src: &str, colours: &Palette) -> AnswerLine {
     let mut line = Line::default();
     let mut tint = Style::new();
     if let Some(bg) = colours.code_background() {
         tint = tint.bg(bg);
         line.push_span(Span::styled(" ", tint));
     }
-    for (style, text) in hl.line(src) {
-        line.push_span(Span::styled(text, style.patch(tint)));
+    if let Some(hl) = hl {
+        for (style, text) in hl.line(src) {
+            line.push_span(Span::styled(text, style.patch(tint)));
+        }
+    } else {
+        line.push_span(Span::styled(src.to_owned(), tint));
     }
     AnswerLine { line, code: true }
 }
@@ -715,6 +745,40 @@ mod tests {
         assert_eq!(plain(&partial[0]), "Last word");
         assert_eq!(plain(&md.preview(r"A \``")[0]), "A ``");
         assert_eq!(plain(&md.line("A `literal")[0]), "A `literal");
+    }
+
+    #[test]
+    fn indented_code_keeps_literal_markers_outside_and_inside_lists() {
+        let colours = Palette::new(true, true, false, Background::Light, Color::Reset);
+        let mut md = Markdown::new(colours);
+        for src in [
+            "    const s = `hello`;",
+            "        **literal** | `x`",
+            "    - `still code`",
+            "\tconst label = `prefix`;",
+        ] {
+            let preview = md.preview(src);
+            let rows = md.line(src);
+            assert_eq!(preview, rows);
+            assert_eq!(plain(&rows[0]), format!(" {src}"));
+            assert!(rows[0].code);
+        }
+
+        let list = feed(&mut md, "- item\n    - `child`\n      continued `text`");
+        assert_eq!(
+            list.iter().map(plain).collect::<Vec<_>>(),
+            ["• item", "    • child", "      continued text"]
+        );
+        let src = "          const s = `literal`;";
+        let preview = md.preview(src);
+        assert_eq!(preview, md.line(src));
+        assert!(preview[0].code);
+        assert_eq!(plain(&preview[0]), format!(" {src}"));
+        let list = feed(&mut md, "-   item\n      - `child`");
+        assert_eq!(plain(&list[1]), "      • child");
+        assert!(md.line("            `literal`")[0].code);
+        md.finish();
+        assert!(md.line("    `literal`")[0].code);
     }
 
     #[test]

@@ -46,7 +46,7 @@ async fn a_key_session_never_shows_the_row() {
     c.send("/sidekick");
     assert_eq!(
         c.app.notice.as_deref(),
-        Some("There is no /sidekick, so nothing was sent — try /help.")
+        Some("There is no /sidekick. Nothing was sent. /help lists the commands.")
     );
     held(&mut c);
     press(&mut c, Tab);
@@ -583,7 +583,7 @@ async fn sidekick_brings_back_a_dismissed_prompt_only_with_plan_hooks() {
     c.send("/sidekick");
     assert_eq!(
         c.app.notice.as_deref(),
-        Some("There is no /sidekick, so nothing was sent — try /help.")
+        Some("There is no /sidekick. Nothing was sent. /help lists the commands.")
     );
     hooks(&mut c);
     c.send("/help");
@@ -594,7 +594,7 @@ async fn sidekick_brings_back_a_dismissed_prompt_only_with_plan_hooks() {
         assert_eq!(
             c.app.notice,
             Some(format!(
-                "There is no {name}, so nothing was sent — try /help."
+                "There is no {name}. Nothing was sent. /help lists the commands."
             ))
         );
     }
@@ -1980,10 +1980,7 @@ mod choice {
             "  resumed session {} · the lead has its full history",
             id.tag()
         );
-        assert_eq!(
-            rows,
-            ["› one", "", "● paid turn", "", "✦ Done", "", &resumed]
-        );
+        assert_eq!(rows, ["› one", "", "● paid turn", "", &resumed]);
     }
 
     #[tokio::test]

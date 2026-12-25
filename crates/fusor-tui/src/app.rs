@@ -981,7 +981,21 @@ impl App {
             Answer::No { comment: None } => "denied".to_owned(),
             Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
-        if let Some(req) = self.approvals.answer(answer)
+        // A lead call will print the refusal with its result. The lead
+        // can also have joined a question a sidekick asked first.
+        let lead_result = std::cell::Cell::new(false);
+        let req = if matches!(answer, Answer::No { .. }) && self.tools.is_running() {
+            self.approvals.answer_each(|asker| {
+                if matches!(asker, fusor_agent::Asker::Lead) {
+                    lead_result.set(true);
+                }
+                answer.clone()
+            })
+        } else {
+            self.approvals.answer(answer)
+        };
+        if let Some(req) = req
+            && !lead_result.get()
             // Only the journal can say whether the answer was still applicable.
             && !(req.tool == "Merge" && matches!(req.asker, fusor_agent::Asker::Runtime {..}))
         {
@@ -991,15 +1005,22 @@ impl App {
     }
 
     fn permission_note(&mut self, req: &ApprovalRequest, note: &str) {
-        if let Some(row) = self.tools.permission(req, note) {
-            self.transcript.block([row]);
-        } else {
-            self.transcript.aside_note(&crate::shown_safely(&format!(
-                "{note} · {} {}",
-                req.tool,
-                first_line(&subject(req))
-            )));
-        }
+        let scanner = self
+            .scanner
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(Scanner::empty);
+        let row = self
+            .tools
+            .permission(req, note, &scanner)
+            .unwrap_or_else(|| {
+                let text = format!("  {note} · {} {}", req.tool, first_line(&subject(req)));
+                Row::new(
+                    Kind::Note,
+                    crate::delegation::shown_text(&text, Some(&scanner)),
+                )
+            });
+        self.transcript.block([row]);
     }
 
     fn answered_prompt(&mut self) {
@@ -1068,6 +1089,19 @@ impl App {
         self.busy || self.plan_prompt.lead_paused().is_some()
     }
 
+    /// A task can wake the lead after EndTurn. The inbox can also be
+    /// ahead of the screen, so check for queued live events last.
+    pub(crate) fn close_if_idle(&mut self, live: &mpsc::UnboundedReceiver<LiveEvent>) {
+        if !self.busy && self.last_response.is_some() && self.steer.idle() && live.is_empty() {
+            self.close_turn();
+        }
+    }
+
+    fn close_turn(&mut self) {
+        let times = self.turn_started.take().zip(self.last_response.take());
+        self.transcript.completed(times);
+    }
+
     pub fn on_live(&mut self, ev: LiveEvent) {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),
@@ -1133,11 +1167,13 @@ impl App {
             }
             // "Would stop here": the lead is idle unless a message is already waiting for it.
             LiveEvent::Paused(why @ (Pause::EndTurn | Pause::PlanStopped(_))) => {
+                let queued = self.steer.will_resume();
                 if why == Pause::EndTurn
-                    && (self.last_response.is_some() || self.transcript.streaming())
+                    && !queued
+                    && self.send_after.is_none()
+                    && !self.steer.supervised
                 {
-                    let times = self.turn_started.take().zip(self.last_response.take());
-                    self.transcript.completed(times);
+                    self.close_turn();
                 } else {
                     self.transcript.finish();
                 }
@@ -1147,23 +1183,23 @@ impl App {
                     // is pending, and must not end the replacement's turn.
                     self.interrupt.clear();
                     self.send(text);
-                } else if !self.steer.will_resume() {
+                } else if !queued {
                     self.busy = false;
                     // An Esc that reached no turn was for the one just over.
                     self.interrupt.clear();
                 }
                 // Otherwise the queued messages are the lead's next.
                 if let Pause::PlanStopped(class) = why {
+                    self.turn_started = None;
+                    self.last_response = None;
                     self.lead_stopped(class);
                 }
             }
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
             LiveEvent::HumanSent { texts, ts } => {
-                // Steering in the middle of a tool run belongs to that turn.
-                if self.last_response.is_none() {
-                    self.turn_started = Some(ts);
-                }
+                // Neither steering nor a task wake starts the clock over.
+                self.turn_started.get_or_insert(ts);
                 for text in texts {
                     self.show_sent(&text);
                 }
@@ -1207,7 +1243,6 @@ impl App {
             LiveEvent::Paused(_) => self.transcript.block_done(),
             // A new turn: the person's messages, or a task's result, resumed the lead.
             LiveEvent::Resumed => {
-                self.turn_started.get_or_insert_with(Timestamp::now);
                 self.last_response = None;
                 if let Some(cause) = self.plan_prompt.lead_paused()
                     && self.notice == Some(self.plan_prompt.notice(cause))
@@ -1674,4 +1709,65 @@ const QUIT_AGAIN: &str = "press Ctrl+C again to quit";
 
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_row_waits_until_the_sidekick_and_lead_finish() {
+    use crate::panel::tests::{brief, call, delegate, delegating, fixture, report};
+    use crate::tests::{chat, end, has};
+    use fusor_agent::{FakeProvider, HeldProvider};
+    use fusor_protocol::task::TaskKind;
+
+    let fx = fixture();
+    let mut script = delegate(&brief(TaskKind::Query, "find the readme", &[]));
+    script.extend([end("waiting"), end("found it")]);
+    let sidekick = Arc::new(HeldProvider::new(vec![call(
+        "r1",
+        "Report",
+        report("found"),
+    )]));
+    let (launch, _) = delegating(
+        &fx,
+        Arc::new(FakeProvider::new(script)),
+        sidekick.clone(),
+        None,
+    )
+    .await;
+    let mut c = chat(launch);
+    c.send("look it up");
+    let start = Timestamp::now() - time::SignedDuration::seconds(5);
+    c.app.turn_started = Some(start);
+    c.idle().await;
+    assert!(has(&c.committed(), "● waiting"));
+    assert!(!has(&c.committed(), "✦ Done"));
+    let replay = |id| {
+        let mut log = fx.store.read_log(&id).unwrap();
+        let prompt = log
+            .iter_mut()
+            .find(|r| matches!(r.event, fusor_protocol::LogEvent::HistoryMessage { .. }))
+            .unwrap();
+        prompt.ts = start;
+        crate::resume::transcript_tail(&log, &fx.user, &Scanner::empty(), &Palette::default())
+            .into_iter()
+            .filter(|row| row.text.starts_with("✦ Done"))
+            .map(|r| r.text)
+            .collect::<Vec<_>>()
+    };
+    assert!(replay(c.id).is_empty());
+    sidekick.release();
+    c.pump_until(|c| has(&c.committed(), "● found it") && has(&c.committed(), "✦ Done"))
+        .await;
+    let rows = c.committed().join("\n");
+    assert_eq!(rows.matches("✦ Done").count(), 1);
+    let log = fx.store.read_log(&c.id).unwrap();
+    let answer = log
+        .iter()
+        .rev()
+        .find(|r| matches!(r.event, fusor_protocol::LogEvent::ModelTurn { .. }))
+        .unwrap();
+    let seconds = (answer.ts - start).whole_seconds();
+    assert!(rows.contains(&format!("✦ Done in {seconds}s")), "{rows}");
+    assert_eq!(replay(c.id), [format!("✦ Done in {seconds}s")]);
+    c.quit().await;
 }

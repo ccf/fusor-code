@@ -586,10 +586,7 @@ async fn check_released_answer(height: u16) {
     c.on_live(LiveEvent::Resumed);
     c.on_live(LiveEvent::Paused(Pause::Interrupted));
     c.draw().unwrap();
-    assert_eq!(
-        c.committed(),
-        ["● Reviewed answer", "", "✦ Done", "", "  interrupted"]
-    );
+    assert_eq!(c.committed(), ["● Reviewed answer", "", "  interrupted"]);
     c.quit().await;
 }
 
@@ -2846,24 +2843,24 @@ async fn long_output_shows_both_ends_until_ctrl_o() {
     c.send("count");
     c.idle().await;
     let lines = c.committed();
-    let at = lines.iter().position(|l| l == "    1").unwrap();
+    let at = lines.iter().position(|l| l == "  │ 1").unwrap();
     assert_eq!(
         lines[at..at + 5],
         [
-            "    1",
-            "    2",
-            "    … 8 more lines (Ctrl+O)",
-            "    11",
-            "    12"
+            "  │ 1",
+            "  │ 2",
+            "  │ … 8 more lines (Ctrl+O)",
+            "  │ 11",
+            "  │ 12"
         ]
     );
-    assert!(!lines.iter().any(|l| l == "    6"));
+    assert!(!lines.iter().any(|l| l == "  │ 6"));
     c.on_event(ctrl('o'));
     c.draw().unwrap();
     let lines = c.committed();
     for n in 1..=12 {
         assert_eq!(
-            lines.iter().filter(|l| **l == format!("    {n}")).count(),
+            lines.iter().filter(|l| **l == format!("  │ {n}")).count(),
             1,
             "{}",
             c.screen()
@@ -3008,8 +3005,9 @@ fn ctrl_o_mid_line_keeps_the_answer_line_whole() {
     let rows = rows_and_code(&mut a);
     let at = rows
         .iter()
-        .position(|(t, _)| t == "● let half line")
+        .position(|(t, _)| t == "  let half line")
         .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(rows[at - 1], ("●".to_owned(), false));
     assert!(
         rows[at].1 && rows[at + 1] == ("  let next".to_owned(), true),
         "{rows:?}"

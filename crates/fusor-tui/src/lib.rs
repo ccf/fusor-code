@@ -1262,6 +1262,7 @@ impl<B: Backend + Clone> Chat<B> {
         if let Some(journal) = &mut self.journal {
             self.app.task_notes(journal.finish());
         }
+        self.app.close_if_idle(&self.live);
     }
 
     /// A resolve of a held landing finished: its outcome, then the landings as they are now.
@@ -1348,6 +1349,7 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn on_event_at(&mut self, ev: Event, read: Instant) {
+        self.app.close_if_idle(&self.live);
         self.finish_banner();
         match ev {
             Event::Key(k) => {
@@ -1413,6 +1415,7 @@ impl<B: Backend + Clone> Chat<B> {
         if self.journal.as_ref().is_some_and(|j| j.timeline.len() > 0) {
             self.drain_before_prompt(Self::on_live);
         }
+        self.app.close_if_idle(&self.live);
         let visible = std::mem::take(&mut self.app.plan_prompt.confirm_drawn);
         if let Some(warning) = &self.app.warning {
             warning.before_draw();

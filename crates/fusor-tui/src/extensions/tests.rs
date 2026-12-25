@@ -515,7 +515,7 @@ async fn a_skill_with_a_list_says_what_it_may_do_without_asking() {
         c.app.pause();
         press(&mut c, KeyCode::Char('y'));
         c.idle().await;
-        under(&c.committed(), "    release");
+        under(&c.committed(), "  │ release");
         c.type_str("/extensions");
         press(&mut c, KeyCode::Enter);
         let screen = c.live_region();
@@ -989,19 +989,19 @@ async fn an_unknown_name_offers_the_nearest_and_says_why_a_known_one_cannot_run(
     for (typed, said) in [
         (
             "/standpu now",
-            "There is no /standpu, so nothing was sent — try /standup.",
+            "There is no /standpu. Did you mean /standup? Nothing was sent.",
         ),
         (
             "/stauts",
-            "There is no /stauts, so nothing was sent — try /stats.",
+            "There is no /stauts. Did you mean /stats? Nothing was sent.",
         ),
         (
             "/nothing-like-it",
-            "There is no /nothing-like-it, so nothing was sent — try /help.",
+            "There is no /nothing-like-it. Nothing was sent. /help lists the commands.",
         ),
         (
             "/usr/bin/env is missing",
-            "There is no /usr/bin/env, so nothing was sent — try /help.",
+            "There is no /usr/bin/env. Nothing was sent. /help lists the commands.",
         ),
         (
             "/lead",

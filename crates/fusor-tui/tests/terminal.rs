@@ -1602,7 +1602,7 @@ fn only_the_resting_spark_remains_when_the_lead_is_done() {
         .filter(|row| row.starts_with(['⋅', '✧', '✦']))
         .collect();
     assert_eq!(sparks.len(), 1, "{history}");
-    assert!(sparks[0].starts_with("✦ Done"), "{history}");
+    assert_eq!(sparks[0].trim_end(), "✦ Done in 4s", "{history}");
     rig.quit();
 }
 
@@ -1639,7 +1639,14 @@ fn gated_tool_in(pair: PtyPair, setup: impl FnOnce(&TempDir)) -> (Rig, fs::File)
     ];
     let home = Rig::home(false, script);
     setup(&home);
-    let mut rig = Rig::spawn_in(pair, false, home, &[]);
+    let mut rig = Rig::launch(
+        pair,
+        false,
+        home,
+        &[],
+        None,
+        &[("FUSOR_RIG_TURN_SECS", "4")],
+    );
     // Hold the tool on a FIFO until the test releases it. Open both ends here
     // so a failure to start the tool can't block the test itself.
     let gate = rig.project.join("gate");
@@ -3186,6 +3193,8 @@ impl Rig {
         cmd.env("PATH", std::env::var_os("PATH").unwrap());
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "TrUeCoLoR");
+        // Short scripted replies never displace two rows of history.
+        cmd.env("FUSOR_RIG_TURN_SECS", "0");
         for &(name, value) in env {
             cmd.env(name, value);
         }

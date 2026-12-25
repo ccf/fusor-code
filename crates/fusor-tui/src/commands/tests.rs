@@ -1386,7 +1386,7 @@ fn a_slash_typo_is_quiet_and_only_the_suggestion_is_blue() {
     let (mut a, mut rx) = app(Status::default());
     type_into(&mut a, "/modle now");
     key(&mut a, KeyCode::Enter);
-    let expected = "  There is no /modle, so nothing was sent — try /model.";
+    let expected = "  There is no /modle. Did you mean /model? Nothing was sent.";
     for (width, bg, enabled, rgb) in [
         (100, Dark, true, true),
         (60, Light, true, true),
@@ -1403,13 +1403,28 @@ fn a_slash_typo_is_quiet_and_only_the_suggestion_is_blue() {
         let y = rows.iter().position(|s| s == expected).expect("typo row") as u16;
         for (x, ch) in expected.chars().enumerate() {
             let cell = &buf[(x as u16, y)];
-            let guess = (48..54).contains(&x);
+            let guess = (35..41).contains(&x);
             let bold = guess || (14..20).contains(&x);
             assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{x} {ch}");
             let fg = if guess { a.palette().act.fg } else { None };
             assert_eq!(cell.fg, fg.unwrap_or(Color::Reset), "{x} {ch}");
         }
     }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_distant_slash_typo_points_to_help_without_guessing() {
+    let (mut a, mut rx) = app(Status::default());
+    type_into(&mut a, "/xyz");
+    key(&mut a, KeyCode::Enter);
+    let mut term = ratatui::Terminal::new(TestBackend::new(100, 14)).unwrap();
+    term.draw(|f| crate::render::render(&a, f)).unwrap();
+    assert!(
+        crate::tests::rows(term.backend().buffer())
+            .iter()
+            .any(|s| s == "  There is no /xyz. Nothing was sent. /help lists the commands.")
+    );
     assert!(rx.try_recv().is_err());
 }
 
@@ -1425,7 +1440,7 @@ fn a_wide_slash_name_survives_wrapping_in_a_narrow_chat() {
         .join("")
         .replace(' ', "");
     assert!(
-        screen.contains("Thereisno/東京,sonothingwassent—try/help."),
+        screen.contains("Thereisno/東京.Nothingwassent./helpliststhecommands."),
         "{screen}"
     );
     assert!(!screen.contains("sample"));
@@ -1438,7 +1453,7 @@ fn a_slash_typo_checks_the_whole_displayed_sentence_for_secrets() {
     let scanner = Arc::new(fusor_secrets::Scanner::empty());
     scanner.learn("NAME", "private-word");
     scanner.learn("DRAWN", "control?word");
-    scanner.learn("SUGGESTION", "try /model");
+    scanner.learn("SUGGESTION", "mean /model");
     a.scanner = Some(scanner);
     for (name, label) in [
         ("/private-word", "NAME"),
@@ -1449,7 +1464,7 @@ fn a_slash_typo_checks_the_whole_displayed_sentence_for_secrets() {
         let notice = a.notice.as_deref().unwrap();
         assert!(notice.contains(&format!("[redacted: {label}]")), "{notice}");
         assert!(!notice.contains("private-word") && !notice.contains("control?word"));
-        assert!(!notice.contains("try /model"));
+        assert!(!notice.contains("mean /model"));
     }
     assert!(rx.try_recv().is_err());
 }
@@ -1476,7 +1491,7 @@ fn compact_and_sandbox_say_not_available() {
     let notice = a.notice.clone().unwrap_or_default();
     assert_eq!(
         notice,
-        "There is no /frobnicate, so nothing was sent — try /help."
+        "There is no /frobnicate. Nothing was sent. /help lists the commands."
     );
     assert!(rx.try_recv().is_err());
     assert!(a.transcript.take_pending().is_empty());
@@ -1626,7 +1641,7 @@ async fn key_help_and_completion_are_unchanged() {
         assert_eq!(
             a.notice,
             Some(format!(
-                "There is no {name}, so nothing was sent — try /help."
+                "There is no {name}. Nothing was sent. /help lists the commands."
             ))
         );
     }

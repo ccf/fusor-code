@@ -363,6 +363,49 @@ fn code_in_a_sentence_keeps_its_backticks() {
 }
 
 #[test]
+fn a_muted_bar_follows_each_wrapped_reason_and_stays_without_colour() {
+    use crate::palette::Background;
+    for (scheme, bg) in [
+        (DARK, Background::Dark),
+        (LIGHT, Background::Light),
+        (NO_COLOR, Background::Unknown),
+        (SIXTEEN, Background::Dark),
+    ] {
+        let mut a = app_in(scheme);
+        a.background = bg;
+        a.set_colours(scheme.enabled, scheme.true_colour, scheme.light);
+        a.on_live(call("b", "Bash", json!({"command":"check"})));
+        let reason = "Your deny rule Bash(git push:*) matches it. It did not run.";
+        a.on_live(result("b", reason, true));
+        let pending = a.transcript.take_pending();
+        for width in [100, 60, 100] {
+            let lines = crate::render::row_lines(&pending, width, &a);
+            let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, width, 3));
+            crate::render::draw_lines(&lines, &mut buf);
+            if width == 60 {
+                assert_eq!(
+                    rows(&buf)[1..],
+                    [
+                        "  │ Your deny rule Bash(git push:*) matches it. It did not",
+                        "  │ run."
+                    ]
+                );
+            } else {
+                assert_eq!(rows(&buf)[1], format!("  │ {reason}"));
+            }
+            for y in 1..lines.len() as u16 {
+                let bar = &buf[(2, y)];
+                let muted = a.palette().muted();
+                assert_eq!(bar.fg, muted.fg.unwrap_or(Color::Reset));
+                assert_eq!(bar.modifier, muted.add_modifier);
+                assert_eq!(buf[(4, y)].fg, Color::Reset);
+                assert_eq!(buf[(4, y)].modifier, Modifier::empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_reported_background_sets_the_accents_and_all_dim_text() {
     use crate::palette::Background;
     for (background, scheme, grey) in [
@@ -389,7 +432,7 @@ fn a_reported_background_sets_the_accents_and_all_dim_text() {
             );
         }
         assert!(!rows(&history).iter().any(|s| s.contains("```")));
-        assert!(rows(&history).iter().any(|s| s == "    last line"));
+        assert!(rows(&history).iter().any(|s| s == "  │ last line"));
         assert!(!muted.iter().any(|s| s.contains("last line")));
         a.update_notice = Some("update available".to_owned());
         for buf in [&history, &live(&a, 100)] {
@@ -435,8 +478,8 @@ fn dim_rows_queued_before_the_background_was_known_use_the_drawn_palette() {
     let history = committed(&mut a, 100);
     let grey = drawn_in(&history, Color::Rgb(89, 99, 110));
     assert!(grey.iter().any(|s| s.contains("(https://example.com)")));
-    assert!(grey.iter().any(|s| s == "checking"));
-    assert!(!grey.iter().any(|s| s == "result"));
+    assert!(grey.iter().any(|s| s == "│ checking"));
+    assert!(!grey.iter().any(|s| s.contains("result")));
     assert!(
         history
             .content()

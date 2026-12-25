@@ -2,6 +2,9 @@
 //! from its old and new strings, a `Write` against the file before the call, and an
 //! `apply_patch` from its V4A diff.
 
+use std::collections::HashMap;
+
+use fusor_secrets::Scanner;
 use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -40,15 +43,58 @@ pub struct DiffLine {
     pub old: Option<usize>,
     pub new: Option<usize>,
     pub text: String,
+    ending: &'static str,
 }
 
-/// The unified diff from `old` to `new`, with [`CONTEXT`] lines around each change.
+/// Scan a whole source, including context outside the preview. A hit that
+/// spans several lines gets a marker on each, preserving the line numbers.
+fn masks(source: &str, scanner: Option<&Scanner>) -> impl Fn(&str) -> Option<String> {
+    let hits = scanner.map_or_else(Vec::new, |s| s.scan(source));
+    move |line| {
+        if hits.is_empty() {
+            return None;
+        }
+        let range = source.substr_range(line).expect("line from this source");
+        let first = hits.partition_point(|h| h.end <= range.start);
+        let mut pos = range.start;
+        let mut shown = String::new();
+        for hit in hits[first..].iter().take_while(|h| h.start < range.end) {
+            shown.push_str(&source[pos..hit.start.max(pos)]);
+            shown.push_str(&format!("[redacted: {}]", hit.kind));
+            pos = hit.end.min(range.end);
+        }
+        if pos == range.start {
+            return None;
+        }
+        shown.push_str(&source[pos..range.end]);
+        shown.truncate(shown.trim_end_matches(['\r', '\n']).len());
+        Some(shown)
+    }
+}
+
+#[cfg(test)]
 pub fn unified(old: &str, new: &str) -> Vec<DiffLine> {
-    unified_lines(&TextDiff::from_lines(old, new), usize::MAX)
+    unified_lines(old, new, None, usize::MAX, None)
 }
 
-/// Stop as soon as one line beyond the preview limit proves it won't fit.
-fn unified_lines(diff: &TextDiff<'_, '_, str>, limit: usize) -> Vec<DiffLine> {
+/// Compare the original lines. Substitute display text only after the
+/// comparison, using both sides for context that may be secret in either.
+fn unified_lines(
+    old: &str,
+    new: &str,
+    scanner: Option<&Scanner>,
+    limit: usize,
+    deadline: Option<std::time::Instant>,
+) -> Vec<DiffLine> {
+    let mask_old = masks(old, scanner);
+    let mask_new = masks(new, scanner);
+    let old = old.split_inclusive('\n').collect::<Vec<_>>();
+    let new = new.split_inclusive('\n').collect::<Vec<_>>();
+    let mut config = TextDiff::configure();
+    if let Some(deadline) = deadline {
+        config.deadline(deadline);
+    }
+    let diff = config.newline_terminated(true).diff_slices(&old, &new);
     let mut out = Vec::new();
     for (i, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
         if i > 0 {
@@ -57,6 +103,7 @@ fn unified_lines(diff: &TextDiff<'_, '_, str>, limit: usize) -> Vec<DiffLine> {
                 old: None,
                 new: None,
                 text: String::new(),
+                ending: "",
             });
         }
         for op in group {
@@ -64,6 +111,20 @@ fn unified_lines(diff: &TextDiff<'_, '_, str>, limit: usize) -> Vec<DiffLine> {
                 if out.len() > limit {
                     return out;
                 }
+                let (text, ending) = if let Some(s) = c.value().strip_suffix("\r\n") {
+                    (s, "CRLF")
+                } else if let Some(s) = c.value().strip_suffix('\n') {
+                    (s, "LF")
+                } else {
+                    (c.value(), "no newline")
+                };
+                let old_mask = c.old_index().and_then(|n| mask_old(old[n]));
+                let new_mask = c.new_index().and_then(|n| mask_new(new[n]));
+                let text = match (old_mask, new_mask) {
+                    (Some(a), Some(b)) if a != b => "[redacted]".to_owned(),
+                    (Some(mask), _) | (_, Some(mask)) => mask,
+                    _ => text.to_owned(),
+                };
                 out.push(DiffLine {
                     change: match c.tag() {
                         ChangeTag::Equal => Change::Context,
@@ -72,12 +133,69 @@ fn unified_lines(diff: &TextDiff<'_, '_, str>, limit: usize) -> Vec<DiffLine> {
                     },
                     old: c.old_index().map(|n| n + 1),
                     new: c.new_index().map(|n| n + 1),
-                    text: c.value().trim_end_matches(['\n', '\r']).to_owned(),
+                    text,
+                    ending,
                 });
             }
         }
     }
+    mark_whitespace(&mut out);
     out
+}
+
+/// Compare whitespace by the space it occupies. When that loses a change,
+/// show the characters instead, including non-breaking and other spaces.
+fn whitespace(text: &str, visible: bool) -> String {
+    let body = text.trim_end();
+    let mut out = String::with_capacity(text.len());
+    for (i, ch) in (if visible { text } else { body }).char_indices() {
+        match ch {
+            '\t' => out.push_str(if visible { "→" } else { "    " }),
+            ' ' if i >= body.len() => out.push('·'),
+            ' ' => out.push(' '),
+            c if c.is_whitespace() && visible => out.extend(c.escape_unicode()),
+            c if c.is_whitespace() => {
+                let cells = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
+                out.extend(std::iter::repeat_n(' ', cells));
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Show tabs, trailing spaces and line endings only where the ordinary
+/// layout would make a removed line and an added line look identical.
+/// Match by displayed text so an extra insertion cannot shift the pairs.
+fn mark_whitespace(lines: &mut [DiffLine]) {
+    let changed = |l: &DiffLine| matches!(l.change, Change::Added | Change::Removed);
+    let key = |l: &DiffLine| whitespace(&l.text, false);
+    for group in lines.chunk_by_mut(|a, b| changed(a) && changed(b)) {
+        if !group.iter().any(|l| l.change == Change::Added)
+            || !group.iter().any(|l| l.change == Change::Removed)
+        {
+            continue;
+        }
+        let mut seen = HashMap::new();
+        for line in group.iter() {
+            let (first, ending, both, mixed) =
+                seen.entry(key(line))
+                    .or_insert((line.change, line.ending, false, false));
+            *both |= *first != line.change;
+            *mixed |= *ending != line.ending;
+        }
+        for line in group {
+            let (_, _, both, mixed) = seen[&key(line)];
+            if !both {
+                continue;
+            }
+            let mut marked = whitespace(&line.text, true);
+            if mixed {
+                marked.push_str(&format!(" [{}]", line.ending));
+            }
+            line.text = marked;
+        }
+    }
 }
 
 /// The file a call changes and its diff, for `Edit`, `Write` and `apply_patch`; `None` for
@@ -86,7 +204,9 @@ pub fn for_call(
     name: &str,
     input: &Value,
     before: Option<&str>,
+    scanner: Option<&Scanner>,
 ) -> Option<(String, Vec<DiffLine>)> {
+    let unified = |old: &str, new: &str| unified_lines(old, new, scanner, usize::MAX, None);
     let field = |k: &str| input.get(k).and_then(Value::as_str);
     match name {
         "Edit" => {
@@ -127,7 +247,7 @@ pub fn for_call(
                     unified(before.unwrap_or(""), &content)
                 }
                 "delete_file" => unified(before.unwrap_or(""), ""),
-                _ => v4a(diff),
+                _ => v4a(diff, scanner),
             };
             Some((path.to_owned(), lines))
         }
@@ -160,6 +280,7 @@ pub fn compact(lines: Vec<DiffLine>) -> Vec<DiffLine> {
                 old: None,
                 new: None,
                 text: String::new(),
+                ending: "",
             });
             gap = false;
         }
@@ -233,7 +354,7 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
             )],
         };
     }
-    let Some((path, mut lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
+    let Some((path, mut lines)) = for_call(&req.tool, &req.input, before.as_deref(), None) else {
         return Preview {
             verb,
             available: false,
@@ -318,23 +439,12 @@ fn merge_file(
         MergeDiff::TooLarge => "The diff is too large to show.",
         MergeDiff::Withheld => "Fusor withheld this diff to protect private content.",
         MergeDiff::Text { before, after } => {
-            let before = redacted(before, scanner);
-            let after = redacted(after, scanner);
             // Avoid building an enormous list of changes for a large file
             // addition or deletion. Keep each file whole or say why we can't.
             if before.lines().count().abs_diff(after.lines().count()) > *left {
                 "The diff is too large to show."
             } else {
-                // As in file review, count only LF as a line break. A
-                // deadline bounds the search for a minimal diff. A larger
-                // replacement still describes every changed line.
-                let old = before.split_inclusive('\n').collect::<Vec<_>>();
-                let new = after.split_inclusive('\n').collect::<Vec<_>>();
-                let diff = TextDiff::configure()
-                    .deadline(deadline)
-                    .newline_terminated(true)
-                    .diff_slices(&old, &new);
-                lines = unified_lines(&diff, *left);
+                lines = unified_lines(before, after, scanner, *left, Some(deadline));
                 if lines.len() > *left {
                     lines.clear();
                     "The diff is too large to show."
@@ -416,25 +526,42 @@ pub fn has_diff(tool: &str) -> bool {
 
 /// An `update_file` V4A diff's lines as they are written: hunks of ` `, `-` and `+` lines,
 /// each started by an `@@` line. It carries no line numbers.
-fn v4a(diff: &str) -> Vec<DiffLine> {
-    let line = |change, text: &str| DiffLine {
-        change,
-        old: None,
-        new: None,
-        text: text.to_owned(),
-    };
+fn v4a(diff: &str, scanner: Option<&Scanner>) -> Vec<DiffLine> {
+    let mask = masks(diff, scanner);
     let mut out = Vec::new();
-    for l in diff.lines().filter(|l| *l != EOF_MARKER) {
+    for raw in diff.split_inclusive('\n') {
+        // An update preserves the file's line endings. Label the
+        // difference in the patch itself when its separators vary.
+        let (l, ending) = if let Some(l) = raw.strip_suffix("\r\n") {
+            (l, "CRLF in patch")
+        } else if let Some(l) = raw.strip_suffix('\n') {
+            (l, "LF in patch")
+        } else {
+            (raw, "no newline in patch")
+        };
+        if l == EOF_MARKER {
+            continue;
+        }
+        let line = |change, text: &str| DiffLine {
+            change,
+            old: None,
+            new: None,
+            text: text.to_owned(),
+            ending,
+        };
+        let masked = mask(l);
+        let shown = masked.as_deref().unwrap_or(l);
+        let body = |sign| shown.strip_prefix(sign).unwrap_or(shown);
         if l.starts_with("@@") {
             if !out.is_empty() {
                 out.push(line(Change::Gap, ""));
             }
-        } else if let Some(t) = l.strip_prefix('+') {
-            out.push(line(Change::Added, t));
-        } else if let Some(t) = l.strip_prefix('-') {
-            out.push(line(Change::Removed, t));
+        } else if l.starts_with('+') {
+            out.push(line(Change::Added, body('+')));
+        } else if l.starts_with('-') {
+            out.push(line(Change::Removed, body('-')));
         } else if !out.is_empty() || !l.trim().is_empty() {
-            out.push(line(Change::Context, l.strip_prefix(' ').unwrap_or(l)));
+            out.push(line(Change::Context, body(' ')));
         }
     }
     // Blank context has no line number here. Keep it only between visible rows.
@@ -444,6 +571,7 @@ fn v4a(diff: &str) -> Vec<DiffLine> {
     {
         out.pop();
     }
+    mark_whitespace(&mut out);
     out
 }
 
@@ -667,6 +795,73 @@ mod tests {
     }
 
     #[test]
+    fn otherwise_invisible_changes_survive_trimming_and_tab_expansion() {
+        for (old, new, minus, plus) in [
+            ("\tx\n", "    x\n", "→x", "    x"),
+            ("x\n", "x  \n", "x", "x··"),
+            ("x \n", "x\u{a0}\n", "x·", "x\\u{a0}"),
+            ("x y\n", "x\u{a0}y\n", "x y", "x\\u{a0}y"),
+            ("x\r\n", "x\n", "x [CRLF]", "x [LF]"),
+            ("x\n", "x", "x [LF]", "x [no newline]"),
+        ] {
+            let rows = all_rows("x", &unified(old, new), &Palette::default());
+            for width in [60, 100] {
+                let lines: Vec<_> = drawn(&rows, width).iter().map(Line::to_string).collect();
+                assert_eq!(lines, [format!("  1 -{minus}"), format!("  1 +{plus}")]);
+            }
+        }
+    }
+
+    #[test]
+    fn otherwise_invisible_changes_are_visible_in_patch_and_merge_previews() {
+        use fusor_agent::approval::{MergeDiff, MergeFile};
+        let c = Palette::default();
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(
+            "apply_patch",
+            json!({"type":"update_file", "path":"x", "diff":"@@\n-\ta\n-b \n+extra\n+    a\n+b\n"}),
+            dir.path(),
+        );
+        let shown = for_request(&req, &c);
+        assert_eq!(
+            texts(&shown.rows),
+            [
+                "  x  +3 -2",
+                "  -→a",
+                "  -b·",
+                "  +extra",
+                "  +    a",
+                "  +b"
+            ]
+        );
+        let mixed = v4a("@@\n-same\r\n+same\n", None);
+        assert_eq!(
+            texts(&all_rows("x", &mixed, &c)),
+            ["  -same [CRLF in patch]", "  +same [LF in patch]"]
+        );
+        let file = MergeFile {
+            path: "x".into(),
+            causes: vec![],
+            before_mode: Some(0o100644),
+            after_mode: Some(0o100644),
+            diff: MergeDiff::Text {
+                before: "a\r\n".into(),
+                after: "a\n".into(),
+            },
+        };
+        let mut limit = DIFF_CAP;
+        let shown = merge_file(
+            &file,
+            &mut Line::default(),
+            &mut limit,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            None,
+            &c,
+        );
+        assert_eq!(texts(&shown), ["  1 -a [CRLF]", "  1 +a [LF]"]);
+    }
+
+    #[test]
     fn diff_colours_cover_the_number_sign_code_and_padding() {
         let (mut app, _rx) = crate::tests::app(&crate::tests::env());
         let before = format!("{}        if ready {{\n        Some(x)\n", "a\n".repeat(13));
@@ -860,7 +1055,7 @@ mod tests {
     fn edit_renders_a_numbered_unified_diff() {
         let before = "a\nb\nc\nd\ne\nf\ng\nh\n";
         let input = json!({"file_path": "/r/x.txt", "old_string": "e\n", "new_string": "E\nE2\n"});
-        let (path, lines) = for_call("Edit", &input, Some(before)).unwrap();
+        let (path, lines) = for_call("Edit", &input, Some(before), None).unwrap();
         assert_eq!(path, "/r/x.txt");
         let (shown, rest) = rows(&path, &lines, &crate::palette::Palette::default());
         assert!(rest.is_empty());
@@ -872,7 +1067,7 @@ mod tests {
             ]
         );
         // Without the file, the strings alone, numbered from 1.
-        let (_, lines) = for_call("Edit", &input, None).unwrap();
+        let (_, lines) = for_call("Edit", &input, None, None).unwrap();
         assert_eq!(
             texts(&rows("x.txt", &lines, &crate::palette::Palette::default()).0),
             ["  1 -e", "  1 +E", "  2 +E2"]
@@ -884,7 +1079,7 @@ mod tests {
         let before = "a\n".repeat(9) + "old\n";
         let input =
             json!({"file_path": "x.txt", "old_string": "old", "new_string": "let one = two;"});
-        let (path, lines) = for_call("Edit", &input, Some(&before)).unwrap();
+        let (path, lines) = for_call("Edit", &input, Some(&before), None).unwrap();
         let (app, _rx) = crate::tests::app(&crate::tests::env());
         let drawn: Vec<String> = crate::render::row_lines(
             &all_rows(&path, &lines, &crate::palette::Palette::default()),
@@ -907,7 +1102,7 @@ mod tests {
     #[test]
     fn write_of_a_new_file_is_all_additions() {
         let input = json!({"file_path": "new.txt", "content": "one\ntwo\n"});
-        let (_, lines) = for_call("Write", &input, None).unwrap();
+        let (_, lines) = for_call("Write", &input, None, None).unwrap();
         assert!(lines.iter().all(|l| l.change == Change::Added));
         assert_eq!(
             texts(&rows("new.txt", &lines, &crate::palette::Palette::default()).0),
@@ -919,7 +1114,7 @@ mod tests {
     fn diff_over_the_cap_is_cut_and_counted() {
         let content: String = (0..250).map(|i| format!("{i}\n")).collect();
         let input = json!({"file_path": "big.txt", "content": content});
-        let (_, lines) = for_call("Write", &input, None).unwrap();
+        let (_, lines) = for_call("Write", &input, None, None).unwrap();
         let (shown, rest) = rows("big.txt", &lines, &crate::palette::Palette::default());
         assert_eq!((shown.len(), rest.len()), (DIFF_CAP, 50));
     }
@@ -927,7 +1122,7 @@ mod tests {
     #[test]
     fn apply_patch_shows_like_an_edit() {
         let create = json!({"type": "create_file", "path": "a.py", "diff": "+x = 1\n+y = 2\n"});
-        let (path, lines) = for_call("apply_patch", &create, None).unwrap();
+        let (path, lines) = for_call("apply_patch", &create, None, None).unwrap();
         assert_eq!(path, "a.py");
         assert_eq!(
             texts(&rows(&path, &lines, &crate::palette::Palette::default()).0),
@@ -935,7 +1130,7 @@ mod tests {
         );
         let update =
             json!({"type": "update_file", "path": "a.py", "diff": "@@\n x = 1\n-y = 2\n+y = 3\n"});
-        let (_, lines) = for_call("apply_patch", &update, Some("x = 1\ny = 2\n")).unwrap();
+        let (_, lines) = for_call("apply_patch", &update, Some("x = 1\ny = 2\n"), None).unwrap();
         assert_eq!(
             texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
             ["   x = 1", "  -y = 2", "  +y = 3"]
@@ -946,13 +1141,13 @@ mod tests {
     fn apply_patch_skips_the_end_of_file_marker() {
         let create =
             json!({"type": "create_file", "path": "a.py", "diff": "+x = 1\n*** End of File\n"});
-        let (_, lines) = for_call("apply_patch", &create, None).unwrap();
+        let (_, lines) = for_call("apply_patch", &create, None, None).unwrap();
         assert_eq!(
             texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
             ["  1 +x = 1"]
         );
         let update = json!({"type": "update_file", "path": "a.py", "diff": "@@\n-y = 2\n+y = 3\n*** End of File\n"});
-        let (_, lines) = for_call("apply_patch", &update, Some("y = 2\n")).unwrap();
+        let (_, lines) = for_call("apply_patch", &update, Some("y = 2\n"), None).unwrap();
         assert_eq!(
             texts(&rows("a.py", &lines, &crate::palette::Palette::default()).0),
             ["  -y = 2", "  +y = 3"]
@@ -965,7 +1160,7 @@ mod tests {
     fn edit_of_a_crlf_file_previews_in_place() {
         let before = "a\r\nb\r\nc\r\n";
         let input = json!({"file_path": "x.txt", "old_string": "b\n", "new_string": "B\n"});
-        let (_, lines) = for_call("Edit", &input, Some(before)).unwrap();
+        let (_, lines) = for_call("Edit", &input, Some(before), None).unwrap();
         assert_eq!(
             texts(&rows("x.txt", &lines, &crate::palette::Palette::default()).0),
             ["  1  a", "  2 -b", "  2 +B", "  3  c"]

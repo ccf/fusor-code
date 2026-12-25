@@ -205,18 +205,25 @@ impl ToolRows {
         id: &str,
         name: &str,
         mut input: Value,
-        (mut before, existing): (Option<String>, bool),
+        (before, existing): (Option<String>, bool),
         decision: &Decision,
         cwd: &Path,
     ) {
-        // Work only on the display copy. Scan before picking the first line
-        // or forming a diff, and again after normalising display characters.
+        // Check paths and arguments before shortening them. Keep source text
+        // intact until the diff has matched and numbered the original lines.
         let scanner = self.scanner.as_ref();
         if let Some(scanner) = scanner
             && !Self::is_delegation(name, &input)
         {
-            fusor_agent::scanning::redact_json(scanner, &mut input);
-            before = before.map(|s| scanner.redact(&s).text);
+            if diff::has_diff(name) {
+                for key in ["file_path", "path"] {
+                    if let Some(path) = input.get_mut(key) {
+                        fusor_agent::scanning::redact_json(scanner, path);
+                    }
+                }
+            } else {
+                fusor_agent::scanning::redact_json(scanner, &mut input);
+            }
         }
         let shown = |s: &str| redacted(&header_text(s), scanner);
         self.running.push(Running {
@@ -238,6 +245,13 @@ impl ToolRows {
         });
     }
 
+    pub(crate) fn delegate_input(&self, id: &str) -> Option<&Value> {
+        self.running
+            .iter()
+            .find(|c| c.id == id && c.name == "Delegate")
+            .map(|c| &c.input)
+    }
+
     pub fn delegation(&self, id: &str) -> bool {
         self.running
             .iter()
@@ -253,8 +267,14 @@ impl ToolRows {
         notice.draw(&self.colours, self.scanner.as_ref())
     }
 
-    pub fn permission(&self, req: &fusor_agent::ApprovalRequest, note: &str) -> Option<Row> {
-        delegation::Request::new(&req.tool, &req.input).map(|r| self.draw(r.permission(note)))
+    pub fn permission(
+        &self,
+        req: &fusor_agent::ApprovalRequest,
+        note: &str,
+        scanner: &Scanner,
+    ) -> Option<Row> {
+        delegation::Request::new(&req.tool, &req.input)
+            .map(|r| r.permission(note).draw(&self.colours, Some(scanner)))
     }
 
     pub fn unasked_name(&self, id: &str) -> Option<&str> {
@@ -317,9 +337,12 @@ impl ToolRows {
             call.existing,
         ) {
             vec![row]
-        } else if let Some((path, lines)) =
-            diff::for_call(&call.name, &call.input, call.before.as_deref())
-        {
+        } else if let Some((path, lines)) = diff::for_call(
+            &call.name,
+            &call.input,
+            call.before.as_deref(),
+            self.scanner.as_ref(),
+        ) {
             let mut lines = diff::compact(lines);
             call.describe_edit(&mut header, &mut lines, logged, &self.colours);
             for line in &mut lines {
@@ -362,6 +385,12 @@ impl ToolRows {
     /// Only a live call can leave a new promise for Ctrl+O. A short result
     /// leaves an earlier call's hidden lines available.
     fn omitted(&mut self, call: &Running, hidden: Vec<Row>, count: usize, logged: bool) -> Row {
+        // The count shares the output's bar, or the diff's plain margin.
+        let kind = if diff::has_diff(&call.name) {
+            Kind::Output
+        } else {
+            Kind::ToolDetail(count)
+        };
         let unit = if count == 1 { "line" } else { "lines" };
         let hint = if logged {
             "in the session log"
@@ -372,7 +401,7 @@ impl ToolRows {
             });
             "(Ctrl+O)"
         };
-        Row::new(Kind::Output, format!("    … {count} more {unit} {hint}"))
+        Row::new(kind, format!("    … {count} more {unit} {hint}"))
     }
 
     /// Ctrl+O: switches between collapsed and full output. Expanding also shows, once, what
@@ -452,7 +481,7 @@ fn output_rows(content: &str, scanner: Option<&Scanner>, error: bool) -> Vec<Row
         .map(|line| {
             let shown: String = words::drawn(line).collect();
             let text = redacted(&format!("    {shown}"), scanner);
-            Row::new(Kind::Output, text)
+            Row::new(Kind::ToolDetail(1), text)
         })
         .collect();
     // A styled row with no foreground uses the terminal's normal text colour.
@@ -679,6 +708,8 @@ mod tests {
         draw_lines(&rendered(&rows, 80), &mut buf);
         assert_eq!(buf[(4, 1)].fg, Color::Red);
         assert_eq!(buf[(4, 2)].fg, Color::Green);
+        assert_eq!(buf[(2, 1)].symbol(), "1");
+        assert_eq!(buf[(2, 2)].symbol(), "1");
     }
 
     #[test]
@@ -712,7 +743,32 @@ mod tests {
                 "    … 1 more line (Ctrl+O)",
             ]
         );
+        assert!(
+            rendered(&rows, 60)
+                .iter()
+                .all(|r| !r.to_string().contains('│'))
+        );
         assert_eq!(tools.toggle().last().unwrap().text, "  13 +thirteen");
+    }
+
+    #[test]
+    fn wide_output_keeps_its_text_as_the_bar_contracts() {
+        let rows = finished("Bash", json!({"command":"echo"}), false, "  日本語 output");
+        for width in [100, 60, 9, 6, 5, 4, 3, 2, 60] {
+            let lines = rendered(&rows[1..], width);
+            assert!(lines.iter().all(|l| l.width() <= usize::from(width)));
+            let mut text = String::new();
+            for line in lines {
+                let row = line.to_string();
+                if width >= 6 {
+                    assert!(row.starts_with("  │ "), "{row:?}");
+                } else if width > 2 {
+                    assert!(row.contains('│'), "{row:?}");
+                }
+                text.push_str(&row.replace([' ', '│'], ""));
+            }
+            assert_eq!(text, "日本語output");
+        }
     }
 
     #[test]

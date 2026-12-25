@@ -36,14 +36,22 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
-- Chat shows how many lines an edit adds and removes, with one line of
-  context around each change. Long command output keeps the first two and
-  last two lines in view. Press Ctrl+O to see the rest. Blocked commands
-  and failed commands now say which happened and why.
+- Chat counts changed lines even when their contents are hidden. Diffs
+  mark changes to tabs, trailing spaces and line endings that would
+  otherwise look the same. Each change has one line of context.
+- A thin bar marks command output and explanations in chat. Long output
+  keeps the first two and last two lines in view. Press Ctrl+O to see the
+  rest. Blocked commands and failed commands say which happened and why.
+  Chat masks secrets in refusal comments and shows the refusal once.
+  Reopening a long failure keeps its exit code and first diagnostics in view.
 - Answers in chat use bold headings and show code without fence marks.
   Inline code keeps its backticks when the terminal can't show a background
-  tint. A resting spark marks a finished turn. Chat leaves out times under
-  one second and suggests a close match when you mistype a slash command.
+  tint. Indented code keeps its backticks, and wrapping a code line adds
+  no spaces. Chat checks for secrets across lines after formatting.
+- Chat shows a resting spark and elapsed time once the lead finishes,
+  including any work it waits for. Turns under a second and turns without
+  a known duration have no closing row. A mistyped slash command suggests
+  a close match or points to `/help` and confirms that nothing was sent.
 - Before merging a sidekick's change, Fusor shows the task title, the
   edits to the files that need your approval and why each one needs it.
   It counts the other files in the merge and names them where they fit.

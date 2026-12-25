@@ -274,7 +274,10 @@ pub fn runs_extension(app: &App, line: &str) -> bool {
 }
 
 const UNKNOWN: &str = "There is no ";
-const SUGGEST: &str = ", so nothing was sent — try ";
+const SUGGEST: &str = ". Did you mean ";
+const UNSENT: &str = "? Nothing was sent.";
+const HELP: &str = ". Nothing was sent. ";
+const LISTS: &str = " lists the commands.";
 
 /// Why a line that is no command does nothing, with the nearest name.
 fn unknown(app: &App, name: &str) -> String {
@@ -291,25 +294,32 @@ fn unknown(app: &App, name: &str) -> String {
         let most = if typed.len() < 5 { 1 } else { 2 };
         near.filter(|(d, _)| *d <= most).min_by_key(|(d, _)| *d)
     });
-    let hint = near.as_ref().map_or("help", |(_, n)| n.as_str());
-    format!("{UNKNOWN}{name}{SUGGEST}/{hint}.")
+    match near {
+        Some((_, hint)) => format!("{UNKNOWN}{name}{SUGGEST}/{hint}{UNSENT}"),
+        None => format!("{UNKNOWN}{name}{HELP}/help{LISTS}"),
+    }
 }
 
 /// Style only the names in an unknown-command notice, after scanning the
 /// complete sentence. Redaction can span a name and its surrounding words.
 pub(crate) fn typo_line(text: &str, colours: Palette) -> Option<Line<'_>> {
     let rest = text.strip_prefix(UNKNOWN)?;
-    let Some((name, hint)) = rest.strip_suffix('.').and_then(|s| s.split_once(SUGGEST)) else {
-        return Some(Line::from(format!("  {text}")));
-    };
-    Some(Line::from(vec![
-        Span::raw("  "),
-        Span::raw(UNKNOWN),
-        Span::styled(name, colours.plain.add_modifier(Modifier::BOLD)),
-        Span::raw(SUGGEST),
-        Span::styled(hint, colours.act.add_modifier(Modifier::BOLD)),
-        Span::raw("."),
-    ]))
+    for (between, ending) in [(SUGGEST, UNSENT), (HELP, LISTS)] {
+        if let Some((name, hint)) = rest
+            .strip_suffix(ending)
+            .and_then(|s| s.split_once(between))
+        {
+            return Some(Line::from(vec![
+                Span::raw("  "),
+                Span::raw(UNKNOWN),
+                Span::styled(name, colours.plain.add_modifier(Modifier::BOLD)),
+                Span::raw(between),
+                Span::styled(hint, colours.act.add_modifier(Modifier::BOLD)),
+                Span::raw(ending),
+            ]));
+        }
+    }
+    Some(Line::from(format!("  {text}")))
 }
 
 /// The letters to add, drop or change to get from one name to the other.

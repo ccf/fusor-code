@@ -33,9 +33,9 @@ pub fn wrap_indented(line: &Line<'_>, width: u16, lead: usize) -> Vec<Line<'stat
     wrap_styled(line, width, Some(lead), false)
 }
 
-/// A space at a wrap in source code can be part of a string literal.
-pub fn wrap_code(line: &Line<'_>, width: u16, lead: usize) -> Vec<Line<'static>> {
-    wrap_styled(line, width, Some(lead), true)
+/// Preserve every space in a literal and never insert any at a wrap.
+pub fn wrap_code(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+    wrap_styled(line, width, None, true)
 }
 
 fn wrap_styled(
@@ -77,14 +77,19 @@ pub fn drawn(text: &str) -> impl Iterator<Item = char> {
     expanded_tabs(text).filter(|c| !c.is_control())
 }
 
-/// The terminal joins adjacent spans and expands tabs before display. Never
-/// let styling or dropping a control character split a match for the scanner.
-pub(crate) fn redact_line(mut line: Line<'static>, scanner: &Scanner) -> Line<'static> {
+pub(crate) fn drawn_line(mut line: Line<'static>) -> Line<'static> {
     for span in &mut line.spans {
         if span.content.contains(char::is_control) {
             span.content = drawn(&span.content).collect::<String>().into();
         }
     }
+    line
+}
+
+/// The terminal joins adjacent spans and expands tabs before display. Never
+/// let styling or dropping a control character split a match for the scanner.
+pub(crate) fn redact_line(line: Line<'static>, scanner: &Scanner) -> Line<'static> {
+    let line = drawn_line(line);
     let redacted = scanner.redact(&line.to_string());
     if redacted.hits.is_empty() {
         line
@@ -203,7 +208,8 @@ fn break_rows<T>(
         let mut previous = None;
         for (i, c) in text.iter().enumerate().skip(start) {
             let (space, w, fallback) = measure(c);
-            if used > least
+            if !keep_spaces
+                && used > least
                 && !space
                 && previous.is_some_and(|(gap, cols)| gap || (w == 2 && cols == 2))
             {

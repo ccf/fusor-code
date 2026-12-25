@@ -28,7 +28,9 @@ pub enum Kind {
     Delegation(NoticeKind),
     ToolOk,
     ToolErr,
-    /// A tool call's output or diff, under its row.
+    /// Output behind the bar and how many source lines the row represents.
+    ToolDetail(usize),
+    /// Diff rows and preview notices have their own gutter.
     Output,
     Note,
     /// A command result with a separate label column in its first span.
@@ -178,22 +180,35 @@ impl QuietRun {
 
 /// A preview uses a copy of this state so that the first visible line, including a
 /// held table header, gets exactly the mark it will have when committed.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct Answer {
     marked: bool,
+    /// Rendered rows that might start a multiline match.
+    held: Vec<Row>,
     /// Prose blanks wait for another line. Code blanks commit immediately.
     blanks: usize,
 }
 
+/// The scanner can safely commit through this newline, even if more follows.
+fn through_newline(scanner: &Scanner, source: &str) -> Option<String> {
+    let mut stream = scanner.stream_without_hits();
+    let mut safe = stream.push(source.as_bytes());
+    safe.extend(stream.finish_cut());
+    let safe = String::from_utf8(safe).ok()?;
+    (safe.ends_with('\n') && (safe == source || safe == scanner.redact(source).text))
+        .then_some(safe)
+}
+
 impl Answer {
-    fn rows(&mut self, lines: Vec<AnswerLine>, scanner: &Scanner) -> Vec<Row> {
-        let mut out = Vec::new();
+    fn rows(&mut self, lines: Vec<AnswerLine>, scanner: &Scanner, end: bool) -> Vec<Row> {
+        let mut out = std::mem::take(&mut self.held);
         for AnswerLine { mut line, code } in lines {
+            let marked = self.marked || !out.is_empty();
             if !code {
                 trim_end(&mut line);
             }
             if !code && line.spans.is_empty() {
-                if self.marked {
+                if marked {
                     self.blanks += 1;
                 }
                 continue;
@@ -201,21 +216,51 @@ impl Answer {
             for _ in 0..std::mem::take(&mut self.blanks) {
                 out.push(Row::new(Kind::Blank, ""));
             }
-            if self.marked {
+            // A block starting with code gets its mark above the source.
+            if code && !marked {
+                out.push(Row::styled(Kind::Assistant, Line::raw("●")));
+            }
+            if marked || code {
                 line.spans.insert(0, Span::raw("  "));
             } else {
                 line.spans.splice(..0, [Span::raw("●"), Span::raw(" ")]);
             }
-            // Removing delimiters, decoding entities, or expanding tabs can
-            // join text that did not match in the source. Scan across spans.
-            let line = crate::words::redact_line(line, scanner);
             out.push(Row::styled(
                 if code { Kind::Code } else { Kind::Assistant },
-                line,
+                crate::words::drawn_line(line),
             ));
-            self.marked = true;
         }
-        out
+        // Removing markup and adding indentation can create a match across
+        // rows even after the source scan. Preserve styles on unchanged rows.
+        let count = out.len();
+        let mut checked = Vec::new();
+        let mut text = String::new();
+        for (i, row) in out.into_iter().enumerate() {
+            text.push_str(&row.text);
+            text.push('\n');
+            self.held.push(row);
+            let shown = if end && i + 1 == count {
+                scanner.redact(&text).text
+            } else if let Some(safe) = through_newline(scanner, &text) {
+                safe
+            } else {
+                continue;
+            };
+            if shown == text {
+                checked.append(&mut self.held);
+            } else {
+                let kind = self.held[0].kind;
+                checked.extend(
+                    shown
+                        .lines()
+                        .map(|s| Row::styled(kind, Line::raw(s.to_owned()))),
+                );
+                self.held.clear();
+            }
+            text.clear();
+        }
+        self.marked |= !checked.is_empty();
+        checked
     }
 }
 
@@ -283,21 +328,16 @@ impl Transcript {
         let mut lines = Vec::new();
         for (end, _) in self.tail.match_indices('\n') {
             let source = &self.tail[consumed..=end];
-            let mut stream = scanner.stream_without_hits();
-            let mut safe = stream.push(source.as_bytes());
-            safe.extend(stream.finish_cut());
-            if !safe.ends_with(b"\n")
-                || (safe != source.as_bytes() && safe != scanner.redact(source).text.as_bytes())
-            {
+            let Some(safe) = through_newline(&scanner, source) else {
                 continue;
-            }
+            };
             consumed = end + 1;
-            for line in String::from_utf8_lossy(&safe).lines() {
+            for line in safe.lines() {
                 lines.extend(self.md.line(line));
             }
         }
         self.tail.drain(..consumed);
-        self.push_answer(lines);
+        self.push_answer(lines, false);
     }
 
     pub fn retrying(&mut self, class: &fusor_protocol::ErrorClass) {
@@ -346,7 +386,7 @@ impl Transcript {
             }
         }
         rows.extend(self.md.finish());
-        self.push_answer(rows);
+        self.push_answer(rows, true);
         self.answer = Answer::default();
     }
 
@@ -437,11 +477,16 @@ impl Transcript {
     pub fn completed(&mut self, times: Option<(Timestamp, Timestamp)>) {
         self.finish();
         self.attempt_done();
-        let seconds = times
-            .map(|(start, end)| (end - start).whole_seconds())
-            .unwrap_or(0);
+        let Some((start, end)) = times else { return };
+        let seconds = (end - start).whole_seconds();
+        // A busy test host must not change which rows fit in the PTY.
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        let seconds = std::env::var("FUSOR_RIG_TURN_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(seconds);
         let label = match seconds {
-            ..=0 => "Done".to_owned(),
+            ..=0 => return,
             1..60 => format!("Done in {seconds}s"),
             _ => format!("Done in {}m {:02}s", seconds / 60, seconds % 60),
         };
@@ -477,7 +522,10 @@ impl Transcript {
     }
 
     pub fn streaming(&self) -> bool {
-        !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0
+        !self.tail.is_empty()
+            || self.md.holding()
+            || !self.answer.held.is_empty()
+            || self.attempt_rows > 0
     }
 
     pub fn interrupted(&mut self) {
@@ -570,7 +618,7 @@ impl Transcript {
         if let Some(row) = self.quiet.summary() {
             return vec![row];
         }
-        let mut preview = self.answer;
+        let mut preview = self.answer.clone();
         let scanner = self.scanner();
         // A retained newline means the scanner is still deciding a match.
         let tail = if self.tail.contains('\n') {
@@ -578,12 +626,12 @@ impl Transcript {
         } else {
             scanner.redact(&self.tail).text
         };
-        preview.rows(self.md.preview(&tail), &scanner)
+        preview.rows(self.md.preview(&tail), &scanner, false)
     }
 
-    fn push_answer(&mut self, lines: Vec<AnswerLine>) {
+    fn push_answer(&mut self, lines: Vec<AnswerLine>, end: bool) {
         let first = !self.answer.marked;
-        let rows = self.answer.rows(lines, &self.scanner());
+        let rows = self.answer.rows(lines, &self.scanner(), end);
         self.attempt_rows += rows.len();
         if !rows.is_empty() {
             if first {
@@ -661,6 +709,47 @@ mod tests {
 
     fn texts(t: &mut Transcript) -> Vec<String> {
         t.take_pending().into_iter().map(|r| r.text).collect()
+    }
+
+    #[test]
+    fn markup_cannot_create_a_multiline_secret_in_the_answer() {
+        let scanner = Scanner::empty();
+        scanner.learn("LINES", "silver\n  birch");
+        let colours = Palette::new(
+            true,
+            true,
+            false,
+            crate::palette::Background::Light,
+            ratatui::style::Color::Reset,
+        );
+        for first in ["silver", "sil**ver**"] {
+            let mut t = Transcript::with_scanner(colours, Some(&scanner));
+            t.delta(&format!("{first}\n"));
+            assert!(t.take_pending().is_empty());
+            assert!(t.live_rows().is_empty());
+            t.delta("`birch`");
+            if first == "silver" {
+                // The source scanner still has a partial match.
+                assert!(t.live_rows().is_empty());
+            } else {
+                assert_eq!(t.live_rows()[0].text, "● [redacted: LINES]");
+            }
+            t.block_done();
+            assert_eq!(texts(&mut t), ["● [redacted: LINES]"]);
+
+            let mut t = Transcript::with_scanner(colours, Some(&scanner));
+            t.delta(&format!("{first}\n`birch`\nkept\n"));
+            assert_eq!(texts(&mut t), ["● [redacted: LINES]", "  kept"]);
+            t.block_done();
+            assert!(t.take_pending().is_empty());
+        }
+        let mut t = Transcript::with_scanner(colours, Some(&scanner));
+        t.delta("sil**ver**\n");
+        t.delta("unrelated\n");
+        assert_eq!(texts(&mut t), ["● silver", "  unrelated"]);
+        t.delta("sil**ver**\n");
+        t.block_done();
+        assert_eq!(texts(&mut t), ["  silver"]);
     }
 
     #[test]

@@ -17,6 +17,65 @@ fn call(tools: &mut ToolRows, command: &str) {
 }
 
 #[test]
+fn a_redacted_replacement_keeps_both_changed_lines() {
+    let scanner = Scanner::empty();
+    let mut tools = ToolRows::new(Palette::default(), Some(&scanner));
+    let key = |c: &str| format!("key=ghp_{}\n", c.repeat(36));
+    for name in ["Write", "Edit"] {
+        let input = if name == "Write" {
+            json!({"file_path":"x", "content": key("b")})
+        } else {
+            json!({"file_path":"x", "old_string": key("a"), "new_string": key("b")})
+        };
+        tools.call(
+            "t",
+            name,
+            input,
+            (Some(key("a")), true),
+            false,
+            Path::new("."),
+        );
+        let rows = tools.result("t", false, "");
+        assert_eq!(rows[0].text, format!("✓ {name} x  +1 -1"));
+        assert_eq!(
+            text(&rows)[1..],
+            [
+                "  1 -key=[redacted: github_token]",
+                "  1 +key=[redacted: github_token]"
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_multiline_secret_keeps_its_line_numbers_even_across_a_preview_cut() {
+    let scanner = Scanner::empty();
+    scanner.learn("PIN", "silver\nbirch\norchard");
+    let mut tools = ToolRows::new(Palette::default(), Some(&scanner));
+    let content = format!("{}silver\nbirch\norchard\nend\n", "safe\n".repeat(11));
+    tools.call(
+        "t",
+        "Write",
+        json!({"file_path":"x", "content":content}),
+        (None, false),
+        false,
+        Path::new("."),
+    );
+    let rows = tools.result("t", false, "");
+    assert_eq!(rows[0].text, "✓ Write x  +15 -0");
+    assert_eq!(rows[12].text, "  12 +[redacted: PIN]");
+    assert_eq!(rows[13].text, "    … 3 more lines (Ctrl+O)");
+    assert_eq!(
+        text(&tools.toggle())[2..],
+        [
+            "  13 +[redacted: PIN]",
+            "  14 +[redacted: PIN]",
+            "  15 +end"
+        ]
+    );
+}
+
+#[test]
 fn edit_trims_context_and_counts_all_changes() {
     let mut tools = ToolRows::default();
     tools.call(
