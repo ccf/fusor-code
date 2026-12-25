@@ -54,6 +54,15 @@ pub(crate) struct Palette {
 impl Palette {
     pub const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 
+    /// Inline and fenced code share a tint only on a measured true-colour background.
+    pub fn code_background(&self) -> Option<Color> {
+        match self.background {
+            Background::Dark => Some(Color::Rgb(23, 29, 38)),
+            Background::Light => Some(Color::Rgb(243, 245, 248)),
+            Background::Unknown => None,
+        }
+    }
+
     /// Text that remains dim even with colours off. Labels in `dim` go plain then.
     pub fn muted(&self) -> Style {
         match self.background {

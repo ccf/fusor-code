@@ -4,14 +4,16 @@
 use std::path::Path;
 use std::time::Duration;
 
+use fusor_protocol::Timestamp;
+use fusor_secrets::Scanner;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::delegation::NoticeKind;
-use crate::markdown::{Markdown, trim_end};
-use crate::palette::Palette;
-use crate::tool_rows::{ToolRows, output_rows};
+use crate::markdown::{AnswerLine, Markdown, trim_end};
+use crate::palette::{Code, Palette};
+use crate::tool_rows::ToolRows;
 
 /// What a row is, which sets how it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,7 @@ pub enum Kind {
     /// A local command, drawn like a sent message but kept on one line.
     Command,
     Assistant,
+    Code,
     /// A successful addition, folded into its neighbours before commitment.
     Planned,
     Delegation(NoticeKind),
@@ -178,17 +181,18 @@ impl QuietRun {
 #[derive(Debug, Default, Clone, Copy)]
 struct Answer {
     marked: bool,
-    /// Blank lines held until we know another line follows in this block. Every one is
-    /// kept: inside a code fence they are part of the code.
+    /// Prose blanks wait for another line. Code blanks commit immediately.
     blanks: usize,
 }
 
 impl Answer {
-    fn rows(&mut self, lines: Vec<Line<'static>>) -> Vec<Row> {
+    fn rows(&mut self, lines: Vec<AnswerLine>, scanner: &Scanner) -> Vec<Row> {
         let mut out = Vec::new();
-        for mut line in lines {
-            trim_end(&mut line);
-            if line.spans.is_empty() {
+        for AnswerLine { mut line, code } in lines {
+            if !code {
+                trim_end(&mut line);
+            }
+            if !code && line.spans.is_empty() {
                 if self.marked {
                     self.blanks += 1;
                 }
@@ -202,7 +206,13 @@ impl Answer {
             } else {
                 line.spans.splice(..0, [Span::raw("●"), Span::raw(" ")]);
             }
-            out.push(Row::styled(Kind::Assistant, line));
+            // Removing delimiters, decoding entities, or expanding tabs can
+            // join text that did not match in the source. Scan across spans.
+            let line = crate::words::redact_line(line, scanner);
+            out.push(Row::styled(
+                if code { Kind::Code } else { Kind::Assistant },
+                line,
+            ));
             self.marked = true;
         }
         out
@@ -214,6 +224,7 @@ pub struct Transcript {
     pending: Vec<Row>,
     tail: String,
     md: Markdown,
+    scanner: Option<Scanner>,
     answer: Answer,
     quiet: QuietRun,
     colours: Palette,
@@ -235,6 +246,17 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn with_scanner(colours: Palette, scanner: Option<&Scanner>) -> Self {
+        Self {
+            scanner: scanner.cloned(),
+            ..Self::new(colours)
+        }
+    }
+
+    fn scanner(&self) -> Scanner {
+        self.scanner.clone().unwrap_or_else(Scanner::empty)
+    }
+
     pub fn user(&mut self, text: &str) {
         self.finish();
         self.attempt_rows = 0;
@@ -251,11 +273,31 @@ impl Transcript {
             self.close_run();
         }
         self.tail.push_str(text);
-        while let Some(i) = self.tail.find('\n') {
-            let line: String = self.tail.drain(..=i).collect();
-            let rows = self.md.line(line.trim_end_matches('\n'));
-            self.push_answer(rows);
+        if !text.contains('\n') {
+            return;
         }
+        // A known value (or a private key) can cross a newline. Only commit
+        // complete lines whose redaction cannot change with the next piece.
+        let scanner = self.scanner();
+        let mut consumed = 0;
+        let mut lines = Vec::new();
+        for (end, _) in self.tail.match_indices('\n') {
+            let source = &self.tail[consumed..=end];
+            let mut stream = scanner.stream_without_hits();
+            let mut safe = stream.push(source.as_bytes());
+            safe.extend(stream.finish_cut());
+            if !safe.ends_with(b"\n")
+                || (safe != source.as_bytes() && safe != scanner.redact(source).text.as_bytes())
+            {
+                continue;
+            }
+            consumed = end + 1;
+            for line in String::from_utf8_lossy(&safe).lines() {
+                lines.extend(self.md.line(line));
+            }
+        }
+        self.tail.drain(..consumed);
+        self.push_answer(lines);
     }
 
     pub fn retrying(&mut self, class: &fusor_protocol::ErrorClass) {
@@ -297,7 +339,11 @@ impl Transcript {
     pub fn block_done(&mut self) {
         let mut rows = Vec::new();
         if !self.tail.is_empty() {
-            rows = self.md.line(&std::mem::take(&mut self.tail));
+            let tail = self.scanner().redact(&self.tail).text;
+            self.tail.clear();
+            for line in tail.lines() {
+                rows.extend(self.md.line(line));
+            }
         }
         rows.extend(self.md.finish());
         self.push_answer(rows);
@@ -375,7 +421,7 @@ impl Transcript {
             self.block([Row::note(format!("the calls in \"{summary}\":"))]);
         }
         for (header, content) in std::mem::take(&mut self.quiet.calls) {
-            self.block(std::iter::once(header).chain(output_rows(&content)));
+            self.block(std::iter::once(header).chain(tools.output_rows(&content)));
         }
     }
 
@@ -384,6 +430,32 @@ impl Transcript {
         self.close_plan();
         self.block_done();
         self.close_run();
+    }
+
+    /// Only a successful stop closes the person's turn. A provider's own
+    /// duration covers just one request, possibly one of many.
+    pub fn completed(&mut self, times: Option<(Timestamp, Timestamp)>) {
+        self.finish();
+        self.attempt_done();
+        let seconds = times
+            .map(|(start, end)| (end - start).whole_seconds())
+            .unwrap_or(0);
+        let label = match seconds {
+            ..=0 => "Done".to_owned(),
+            1..60 => format!("Done in {seconds}s"),
+            _ => format!("Done in {}m {:02}s", seconds / 60, seconds % 60),
+        };
+        let dim = self.colours.muted();
+        let star = if self.colours.code == Code::Dark {
+            Style::new().fg(crate::banner::spark(Duration::ZERO).1)
+        } else {
+            dim
+        };
+        let line = Line::from(vec![
+            Span::styled("✦", star),
+            Span::styled(format!(" {label}"), dim),
+        ]);
+        self.block([Row::styled(Kind::Note, line)]);
     }
 
     pub fn unfinished(&mut self, tools: &mut ToolRows) {
@@ -499,12 +571,19 @@ impl Transcript {
             return vec![row];
         }
         let mut preview = self.answer;
-        preview.rows(self.md.preview(&self.tail))
+        let scanner = self.scanner();
+        // A retained newline means the scanner is still deciding a match.
+        let tail = if self.tail.contains('\n') {
+            String::new()
+        } else {
+            scanner.redact(&self.tail).text
+        };
+        preview.rows(self.md.preview(&tail), &scanner)
     }
 
-    fn push_answer(&mut self, lines: Vec<Line<'static>>) {
+    fn push_answer(&mut self, lines: Vec<AnswerLine>) {
         let first = !self.answer.marked;
-        let rows = self.answer.rows(lines);
+        let rows = self.answer.rows(lines, &self.scanner());
         self.attempt_rows += rows.len();
         if !rows.is_empty() {
             if first {
@@ -603,7 +682,7 @@ mod tests {
         t.delta("# Title\nsee `x`\n| a | b |\n|---|---|\n| 1 |");
         let rows = t.take_pending();
         let shown: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(shown, ["● # Title", "  see `x`"]);
+        assert_eq!(shown, ["● Title", "  see `x`"]);
         assert!(rows.iter().all(|r| r.line.is_some()));
         // The table and the half-typed row are live, not committed.
         let live: Vec<String> = t
@@ -629,18 +708,14 @@ mod tests {
                 .next()
                 .unwrap()
                 .to_string()
-                .rsplit_once(" · ")
-                .expect("running duration")
-                .0
-                .to_owned()
         };
         assert_eq!(
             tool_label("Read", &json!({"file_path": "/repo/src/lib.rs"}), cwd),
-            "⋅ Read(src/lib.rs)"
+            "⋅ Read src/lib.rs"
         );
         assert_eq!(
             tool_label("Bash", &json!({"command": "cargo test\necho"}), cwd),
-            "⋅ Bash(cargo test)"
+            "⋅ Bash cargo test"
         );
         assert_eq!(tool_label("Task", &json!({}), cwd), "⋅ Task");
     }

@@ -16,12 +16,15 @@ use fusor_provider::models::{parse_model_ref, same_model};
 use fusor_provider::{Destination, Provider};
 use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
 
 use crate::app::App;
 use crate::effort::{self, use_effort};
 use crate::models::{
     Board, CriticChange, Focus, Menu, PICKER_FLOOR, Role, RoleChanges, Warning, shorten,
 };
+use crate::palette::Palette;
 use crate::resume::LastSidekick;
 use crate::sidekick::{Made, SidekickTo, keep_sidekick, use_no_sidekick, use_sidekick};
 use crate::{
@@ -270,6 +273,9 @@ pub fn runs_extension(app: &App, line: &str) -> bool {
     view(app).is_some_and(|v| v.typable.iter().any(|t| t.name == name))
 }
 
+const UNKNOWN: &str = "There is no ";
+const SUGGEST: &str = ", so nothing was sent — try ";
+
 /// Why a line that is no command does nothing, with the nearest name.
 fn unknown(app: &App, name: &str) -> String {
     let typed = name.trim_start_matches('/');
@@ -285,8 +291,25 @@ fn unknown(app: &App, name: &str) -> String {
         let most = if typed.len() < 5 { 1 } else { 2 };
         near.filter(|(d, _)| *d <= most).min_by_key(|(d, _)| *d)
     });
-    let hint = near.map_or_else(String::new, |(_, n)| format!(" did you mean /{n}?"));
-    format!("unknown command {name};{hint} /help lists the commands. Nothing was sent")
+    let hint = near.as_ref().map_or("help", |(_, n)| n.as_str());
+    format!("{UNKNOWN}{name}{SUGGEST}/{hint}.")
+}
+
+/// Style only the names in an unknown-command notice, after scanning the
+/// complete sentence. Redaction can span a name and its surrounding words.
+pub(crate) fn typo_line(text: &str, colours: Palette) -> Option<Line<'_>> {
+    let rest = text.strip_prefix(UNKNOWN)?;
+    let Some((name, hint)) = rest.strip_suffix('.').and_then(|s| s.split_once(SUGGEST)) else {
+        return Some(Line::from(format!("  {text}")));
+    };
+    Some(Line::from(vec![
+        Span::raw("  "),
+        Span::raw(UNKNOWN),
+        Span::styled(name, colours.plain.add_modifier(Modifier::BOLD)),
+        Span::raw(SUGGEST),
+        Span::styled(hint, colours.act.add_modifier(Modifier::BOLD)),
+        Span::raw("."),
+    ]))
 }
 
 /// The letters to add, drop or change to get from one name to the other.
@@ -364,7 +387,9 @@ pub fn run(app: &mut App, line: &str) {
              settings that turn it on (sandbox.enabled: true) are refused at launch",
         ),
         _ => {
-            app.notice = Some(unknown(app, name));
+            app.notice = Some(
+                crate::words::Typed::Command.show(&unknown(app, name), app.scanner.as_deref()),
+            );
         }
     }
     let landing_question = name == "/land" && app.landings.offers_actions();

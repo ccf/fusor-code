@@ -13,8 +13,7 @@ use crate::markdown::trim_end;
 use crate::palette::{Background, Palette};
 use crate::transcript::{Kind, Row};
 
-/// The most diff lines shown before approving a change. Finished calls use the
-/// same preview length as other tool output and can be expanded with Ctrl+O.
+/// The most diff lines shown before approving a change.
 pub const DIFF_CAP: usize = 200;
 
 /// The line a V4A diff may end a hunk with, which the patch tool skips.
@@ -136,6 +135,55 @@ pub fn for_call(
     }
 }
 
+/// Keep one line either side of each change in chat. This works for both
+/// numbered diffs and patches, where the supplied context can be arbitrary.
+/// Overlapping context appears once. Never put a gap at either outer edge.
+pub fn compact(lines: Vec<DiffLine>) -> Vec<DiffLine> {
+    let mut out = Vec::new();
+    let mut gap = false;
+    let mut after_change = false;
+    let mut lines = lines.into_iter().peekable();
+    while let Some(line) = lines.next() {
+        let changed = matches!(line.change, Change::Added | Change::Removed);
+        let adjacent = after_change
+            || lines
+                .peek()
+                .is_some_and(|l| matches!(l.change, Change::Added | Change::Removed));
+        after_change = changed;
+        if line.change == Change::Gap || (line.change == Change::Context && !adjacent) {
+            gap = !out.is_empty();
+            continue;
+        }
+        if gap {
+            out.push(DiffLine {
+                change: Change::Gap,
+                old: None,
+                new: None,
+                text: String::new(),
+            });
+            gap = false;
+        }
+        out.push(line);
+    }
+    out
+}
+
+pub fn counts(header: &mut Line<'static>, lines: &[DiffLine], c: &Palette) {
+    if !lines.is_empty() {
+        let count = |change| lines.iter().filter(|l| l.change == change).count();
+        header.push_span("  ");
+        header.push_span(Span::styled(
+            format!("+{}", count(Change::Added)),
+            colours(Change::Added, c.background).0,
+        ));
+        header.push_span(" ");
+        header.push_span(Span::styled(
+            format!("-{}", count(Change::Removed)),
+            colours(Change::Removed, c.background).0,
+        ));
+    }
+}
+
 /// A snapshot taken once as the question is first drawn. Counts
 /// cover the whole diff, even when the preview itself reaches its cap.
 pub struct Preview {
@@ -197,19 +245,7 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
     }
     // An unreadable or oversized deletion has no original text. The empty
     // diff then tells us nothing about how many lines will be removed.
-    if !lines.is_empty() {
-        let count = |change| lines.iter().filter(|l| l.change == change).count();
-        header.push_span("  ");
-        header.push_span(Span::styled(
-            format!("+{}", count(Change::Added)),
-            colours(Change::Added, c.background).0,
-        ));
-        header.push_span(" ");
-        header.push_span(Span::styled(
-            format!("-{}", count(Change::Removed)),
-            colours(Change::Removed, c.background).0,
-        ));
-    }
+    counts(&mut header, &lines, c);
     let (mut shown, rest) = rows(&path, &lines, c);
     shown.insert(0, Row::styled(Kind::Prompt, header));
     if !rest.is_empty() {
@@ -425,7 +461,7 @@ pub struct Gutter {
 
 /// The sign's foreground and the row's tint. The terminal's own red and
 /// green are the fallback when the background is unknown.
-fn colours(change: Change, background: Background) -> (Style, Option<Color>) {
+pub(crate) fn colours(change: Change, background: Background) -> (Style, Option<Color>) {
     use Color::Rgb;
     let (ink, tint) = match (change, background) {
         (Change::Added, Background::Dark) => (Rgb(63, 185, 80), Some(Rgb(18, 40, 29))),

@@ -13,11 +13,23 @@
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
 
 use crate::highlight::Highlighter;
-use crate::palette::{Code, Palette};
+use crate::palette::Palette;
 use crate::words;
+
+/// Keep code distinct through wrapping, even blank lines and uncoloured code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerLine {
+    pub line: Line<'static>,
+    pub code: bool,
+}
+
+impl AnswerLine {
+    fn prose(line: Line<'static>) -> Self {
+        Self { line, code: false }
+    }
+}
 
 /// One block of markdown being rendered as it streams.
 #[derive(Debug, Default)]
@@ -49,14 +61,13 @@ impl Markdown {
 
     /// A complete source line: the rows it commits, which may be none while a table is held,
     /// or several when it ends one.
-    pub fn line(&mut self, src: &str) -> Vec<Line<'static>> {
+    pub fn line(&mut self, src: &str) -> Vec<AnswerLine> {
+        let src = src.strip_suffix('\r').unwrap_or(src);
         let mut out = Vec::new();
         if !self.held.is_empty() {
             let keep = if self.table {
                 // A line that starts another block ends the table, pipe or not.
-                src.contains('|')
-                    && kind(src) == Block::Paragraph
-                    && opens(src, Code::Plain).is_none()
+                src.contains('|') && kind(src) == Block::Paragraph && opening(src).is_none()
             } else {
                 is_delimiter_row(src, cells(&self.held[0]).len())
             };
@@ -70,24 +81,26 @@ impl Markdown {
         if let Some(f) = &mut self.fence {
             if closes(f, src) {
                 self.fence = None;
-                out.push(styled(src.to_owned(), self.colours.muted()));
             } else {
-                out.push(code_line(&mut f.hl, src));
+                out.push(code_line(&mut f.hl, src, &self.colours));
             }
-        } else if let Some(f) = opens(src, self.colours.code) {
-            self.fence = Some(f);
-            out.push(styled(src.to_owned(), self.colours.muted()));
+        } else if let Some((ch, len, lang)) = opening(src) {
+            self.fence = Some(Fence {
+                ch,
+                len,
+                hl: Highlighter::for_lang(lang, self.colours.code),
+            });
         } else if src.contains('|') && kind(src) == Block::Paragraph {
             // It may be a table's header: the next line says.
             self.held.push(src.to_owned());
         } else {
-            out.push(block_line(src, &self.colours));
+            out.push(AnswerLine::prose(block_line(src, &self.colours)));
         }
         out
     }
 
     /// The block ended: what was held, rendered, and any fence left open closed.
-    pub fn finish(&mut self) -> Vec<Line<'static>> {
+    pub fn finish(&mut self) -> Vec<AnswerLine> {
         self.fence = None;
         self.flush()
     }
@@ -104,8 +117,35 @@ impl Markdown {
 
     /// What the live region shows: the held lines, then the unfinished `tail` as it would
     /// render now. Nothing changes; the rows commit when their lines are complete.
-    pub fn preview(&self, tail: &str) -> Vec<Line<'static>> {
-        let mut out = if self.table {
+    pub fn preview(&self, tail: &str) -> Vec<AnswerLine> {
+        let tail = tail.strip_suffix('\r').unwrap_or(tail);
+        let mut out = self.held_lines();
+        if tail.is_empty() {
+            return out;
+        }
+        // A split delimiter must never put up a row that disappears when the
+        // next chunk arrives. Literal lookalikes appear once disambiguated.
+        if let Some(f) = &self.fence {
+            if !closes(f, tail) && !indented(tail).is_some_and(|t| t.chars().all(|c| c == f.ch)) {
+                out.push(code_line(&mut f.hl.clone(), tail, &self.colours));
+            }
+        } else if !pending_marker(tail) {
+            let line = if self.table && kind(tail) == Block::Paragraph && tail.contains('|') {
+                Line::raw(tail.to_owned())
+            } else {
+                let preview = self
+                    .colours
+                    .code_background()
+                    .and_then(|_| preview_code(tail));
+                block_line(preview.as_deref().unwrap_or(tail), &self.colours)
+            };
+            out.push(AnswerLine::prose(line));
+        }
+        out
+    }
+
+    fn held_lines(&self) -> Vec<AnswerLine> {
+        let lines = if self.table {
             table(&self.held, &self.colours)
         } else {
             self.held
@@ -113,43 +153,71 @@ impl Markdown {
                 .map(|l| block_line(l, &self.colours))
                 .collect()
         };
-        if !tail.is_empty() {
-            out.push(match &self.fence {
-                // Plain until it is complete, since the highlighter's state moves on with
-                // each line it is given.
-                Some(f) if !closes(f, tail) => Line::raw(tail.to_owned()),
-                Some(_) => styled(tail.to_owned(), self.colours.muted()),
-                None if self.table => Line::raw(tail.to_owned()),
-                None => block_line(tail, &self.colours),
-            });
-        }
-        out
+        lines.into_iter().map(AnswerLine::prose).collect()
     }
 
-    fn flush(&mut self) -> Vec<Line<'static>> {
-        let held = std::mem::take(&mut self.held);
-        if std::mem::take(&mut self.table) {
-            table(&held, &self.colours)
-        } else {
-            held.iter().map(|l| block_line(l, &self.colours)).collect()
-        }
+    fn flush(&mut self) -> Vec<AnswerLine> {
+        let lines = self.held_lines();
+        self.held.clear();
+        self.table = false;
+        lines
     }
 }
 
 /// A complete line of a fenced code block, highlighted by the block's language; plain for
 /// a language it does not know, or none.
-fn code_line(hl: &mut Highlighter, src: &str) -> Line<'static> {
-    let spans: Vec<Span<'static>> = hl
-        .line(src)
-        .into_iter()
-        .map(|(style, text)| Span::styled(text, style))
-        .collect();
-    Line::from(spans)
+fn code_line(hl: &mut Highlighter, src: &str, colours: &Palette) -> AnswerLine {
+    let mut line = Line::default();
+    let mut tint = Style::new();
+    if let Some(bg) = colours.code_background() {
+        tint = tint.bg(bg);
+        line.push_span(Span::styled(" ", tint));
+    }
+    for (style, text) in hl.line(src) {
+        line.push_span(Span::styled(text, style.patch(tint)));
+    }
+    AnswerLine { line, code: true }
+}
+
+/// Wait for a heading's first word, a definite opening fence, or literal text.
+fn pending_marker(src: &str) -> bool {
+    indented(src).is_some_and(|t| {
+        let trimmed = t.trim_end_matches([' ', '\t']);
+        (trimmed.len() <= 6 && trimmed.chars().all(|c| c == '#'))
+            || matches!(t, "`" | "``" | "~" | "~~")
+            || opening(src).is_some()
+    })
+}
+
+/// In a tinted sentence, preview an incomplete code span as code. This keeps
+/// the same width when its closing backticks arrive. A completed source line
+/// always goes through the unmodified parser, preserving unmatched backticks.
+fn preview_code(src: &str) -> Option<String> {
+    if !src.contains('`') {
+        return None;
+    }
+    for (event, range) in Parser::new_ext(src, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+        // The parser emits unmatched delimiters as text, distinct from
+        // complete code spans, escapes and character references.
+        let ticks = &src[range.clone()];
+        if matches!(event, Event::Text(_))
+            && !ticks.is_empty()
+            && ticks.bytes().all(|b| b == b'`')
+            && !src[..range.start].ends_with('\\')
+        {
+            if range.end == src.len() {
+                return Some(src[..range.start].to_owned());
+            }
+            let closing = src.len() - src.trim_end_matches('`').len();
+            return (closing < ticks.len()).then(|| format!("{src}{}", &ticks[closing..]));
+        }
+    }
+    None
 }
 
 /// The fence `src` opens: up to three spaces, then three or more backticks or tildes, then
 /// the language.
-fn opens(src: &str, code: Code) -> Option<Fence> {
+fn opening(src: &str) -> Option<(char, usize, &str)> {
     let t = indented(src)?;
     let ch = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let len = t.chars().take_while(|c| *c == ch).count();
@@ -158,16 +226,12 @@ fn opens(src: &str, code: Code) -> Option<Fence> {
         return None;
     }
     let lang = info.split_whitespace().next().unwrap_or("");
-    Some(Fence {
-        ch,
-        len,
-        hl: Highlighter::for_lang(lang, code),
-    })
+    Some((ch, len, lang))
 }
 
 fn closes(f: &Fence, src: &str) -> bool {
     indented(src).is_some_and(|t| {
-        let t = t.trim_end();
+        let t = t.trim_end_matches([' ', '\t']);
         t.chars().count() >= f.len && t.chars().all(|c| c == f.ch)
     })
 }
@@ -182,11 +246,7 @@ fn indented(src: &str) -> Option<&str> {
 enum Block<'a> {
     Blank,
     Rule,
-    Heading {
-        level: usize,
-        marker: &'a str,
-        text: &'a str,
-    },
+    Heading(&'a str),
     Quote {
         depth: usize,
         text: &'a str,
@@ -214,12 +274,17 @@ fn kind(src: &str) -> Block<'_> {
             return Block::Rule;
         }
         let level = t.chars().take_while(|c| *c == '#').count();
-        if (1..=6).contains(&level) && (t.len() == level || t[level..].starts_with(' ')) {
-            return Block::Heading {
-                level,
-                marker: &t[..level],
-                text: t[level..].trim(),
+        if (1..=6).contains(&level) && t[level..].starts_with([' ', '\t']) {
+            // A closing run of hashes needs its own space. Keep C#, escapes
+            // and hashes in the heading text, including numbered headings.
+            let body = t[level..].trim_end_matches([' ', '\t']);
+            let before = body.trim_end_matches('#');
+            let text = if before.ends_with([' ', '\t']) {
+                before
+            } else {
+                body
             };
+            return Block::Heading(text.trim_matches([' ', '\t']));
         }
         if t.starts_with('>') {
             let mut rest = t;
@@ -243,7 +308,7 @@ fn kind(src: &str) -> Block<'_> {
     };
     if marker_len > 0 {
         let rest = &body[marker_len..];
-        if rest.is_empty() || rest.starts_with(' ') {
+        if rest.is_empty() || rest.starts_with([' ', '\t']) {
             return Block::Item {
                 indent,
                 marker: &body[..marker_len],
@@ -259,21 +324,8 @@ fn block_line(src: &str, c: &Palette) -> Line<'static> {
     match kind(src) {
         Block::Blank => Line::default(),
         Block::Rule => styled("─".repeat(24), c.muted()),
-        Block::Heading {
-            level,
-            marker,
-            text,
-        } => {
-            let style = match level {
-                1 => Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                2 => Style::new().add_modifier(Modifier::BOLD),
-                _ => Style::new().add_modifier(Modifier::BOLD | Modifier::ITALIC),
-            };
-            // The marker is not underlined with the text.
-            let marker_style = style.remove_modifier(Modifier::UNDERLINED);
-            let mut spans = vec![Span::styled(format!("{marker} "), marker_style)];
-            spans.extend(inline(text, style, c));
-            Line::from(spans)
+        Block::Heading(text) => {
+            Line::from(inline(text, Style::new().add_modifier(Modifier::BOLD), c))
         }
         Block::Quote { depth, text } => {
             let mut spans = vec![Span::styled("│ ".repeat(depth), c.muted())];
@@ -285,8 +337,12 @@ fn block_line(src: &str, c: &Palette) -> Line<'static> {
             marker,
             text,
         } => {
-            let shown = if marker.len() == 1 { "•" } else { marker };
-            let mut spans = vec![Span::raw(indent.to_owned()), Span::raw(format!("{shown} "))];
+            let marker = if marker.len() == 1 {
+                Span::styled("• ", c.muted())
+            } else {
+                Span::raw(format!("{marker} "))
+            };
+            let mut spans = vec![Span::raw(indent.to_owned()), marker];
             spans.extend(inline(text, Style::new(), c));
             Line::from(spans)
         }
@@ -299,14 +355,6 @@ fn block_line(src: &str, c: &Palette) -> Line<'static> {
     }
 }
 
-/// Code in a sentence, between backticks, which tell it apart without a colour. Code that
-/// holds backticks gets more of them.
-fn quoted(code: &str) -> String {
-    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let ticks = "`".repeat(longest + 1);
-    format!("{ticks}{code}{ticks}")
-}
-
 /// The text of one line with its emphasis and links styled and their markup dropped.
 /// A link shows its target after it unless the text is the target.
 fn inline(text: &str, base: Style, c: &Palette) -> Vec<Span<'static>> {
@@ -317,7 +365,7 @@ fn inline(text: &str, base: Style, c: &Palette) -> Vec<Span<'static>> {
     let mut shown = String::new();
     let top = |styles: &Vec<Style>| *styles.last().unwrap_or(&base);
     let escaped = escape_block_marker(text);
-    for ev in Parser::new_ext(&escaped, Options::ENABLE_STRIKETHROUGH) {
+    for (ev, range) in Parser::new_ext(&escaped, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
         match ev {
             Event::Start(tag) => {
                 let add = match tag {
@@ -355,7 +403,15 @@ fn inline(text: &str, base: Style, c: &Palette) -> Vec<Span<'static>> {
             Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
                 push(&mut spans, &mut shown, &t, top(&styles));
             }
-            Event::Code(t) => push(&mut spans, &mut shown, &quoted(&t), top(&styles)),
+            Event::Code(t) => {
+                if let Some(bg) = c.code_background() {
+                    push(&mut spans, &mut shown, &t, top(&styles).bg(bg));
+                } else {
+                    // Keep the original delimiters and any padding that
+                    // separates them from backticks inside the code.
+                    push(&mut spans, &mut shown, &escaped[range], top(&styles));
+                }
+            }
             Event::SoftBreak | Event::HardBreak => push(&mut spans, &mut shown, " ", top(&styles)),
             _ => {}
         }
@@ -458,7 +514,12 @@ fn table(lines: &[String], colours: &Palette) -> Vec<Line<'static>> {
             cells(l).iter().map(|c| inline(c, base, colours)).collect()
         })
         .collect();
-    let width = |spans: &[Span<'_>]| spans.iter().map(|s| s.content.width()).sum::<usize>();
+    let width = |spans: &[Span<'_>]| {
+        spans
+            .iter()
+            .map(|s| words::width(&words::drawn(&s.content).collect::<String>()))
+            .sum::<usize>()
+    };
     let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..ncols)
         .map(|c| {
@@ -549,6 +610,7 @@ pub fn wrap_line(line: &Line<'_>, width: u16, lead: usize) -> Vec<Line<'static>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::Background;
     use ratatui::style::Color;
 
     fn dark() -> Markdown {
@@ -561,20 +623,152 @@ mod tests {
         ))
     }
 
-    fn plain(l: &Line<'_>) -> String {
-        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    fn plain(l: &AnswerLine) -> String {
+        l.line.to_string()
     }
 
     /// The span holding `text` in `l`, which must be there.
-    fn span<'a>(l: &'a Line<'_>, text: &str) -> &'a Span<'a> {
-        l.spans
+    fn span<'a>(l: &'a AnswerLine, text: &str) -> &'a Span<'a> {
+        l.line
+            .spans
             .iter()
             .find(|s| s.content.contains(text))
             .unwrap_or_else(|| panic!("no span with {text:?} in {l:?}"))
     }
 
-    fn feed(md: &mut Markdown, src: &str) -> Vec<Line<'static>> {
+    fn feed(md: &mut Markdown, src: &str) -> Vec<AnswerLine> {
         src.lines().flat_map(|l| md.line(l)).collect()
+    }
+
+    #[test]
+    fn code_background_requires_true_colour_and_a_measured_background() {
+        use Background::{Dark, Light, Unknown};
+        for (enabled, rgb, background, tint) in [
+            (true, true, Dark, Some(Color::Rgb(23, 29, 38))),
+            (true, true, Light, Some(Color::Rgb(243, 245, 248))),
+            (true, true, Unknown, None),
+            (true, false, Light, None),
+            (false, true, Dark, None),
+        ] {
+            let mut md = Markdown::new(Palette::new(enabled, rgb, false, background, Color::Reset));
+            let inline = md.line("Use ``x`` and `` a`b ``.");
+            let shown = if tint.is_some() {
+                "Use x and a`b."
+            } else {
+                "Use ``x`` and `` a`b ``."
+            };
+            assert_eq!(plain(&inline[0]), shown);
+            assert_eq!(span(&inline[0], "Use").style.bg, None);
+            assert_eq!(span(&inline[0], "a`b").style.bg, tint);
+            assert!(md.line("~~~rust").is_empty());
+            let code = "    let 計 = \"**literal**\";  ";
+            let live = md.preview(code);
+            let done = md.line(code);
+            assert_eq!(live, done);
+            for row in [&live[0], &done[0]] {
+                assert_eq!(
+                    plain(row),
+                    format!("{}{code}", if tint.is_some() { " " } else { "" })
+                );
+                assert!(row.code && row.line.spans.iter().all(|s| s.style.bg == tint));
+            }
+            assert!(md.line("~~~").is_empty());
+        }
+    }
+
+    #[test]
+    fn split_delimiters_never_preview_a_row_that_will_disappear() {
+        let mut md = Markdown::default();
+        for partial in ["#", "##", "## "] {
+            assert!(md.preview(partial).is_empty(), "{partial:?}");
+        }
+        for partial in ["## Name", "## Name #", "## Name ##"] {
+            assert_eq!(plain(&md.preview(partial)[0]), "Name");
+        }
+        assert_eq!(plain(&md.line("## Name ##")[0]), "Name");
+        for partial in ["`", "``", "```", "````rust"] {
+            assert!(md.preview(partial).is_empty(), "{partial:?}");
+        }
+        assert!(md.line("````rust").is_empty());
+        for partial in ["`", "``", "```", "````", "   ````` "] {
+            assert!(md.preview(partial).is_empty(), "{partial:?}");
+        }
+        for literal in ["```", "```` suffix", "    ````", "~~~", "# text"] {
+            assert_eq!(plain(&md.line(literal)[0]), literal);
+        }
+        assert!(md.line("````").is_empty());
+        assert_eq!(plain(&md.line("## End")[0]), "End");
+    }
+
+    #[test]
+    fn a_heading_with_inline_code_keeps_its_width_as_it_closes() {
+        let mut md = Markdown::new(Palette::new(
+            true,
+            true,
+            false,
+            Background::Dark,
+            Color::Reset,
+        ));
+        let partial = md.preview("## Last `word");
+        assert_eq!(partial, md.preview("## Last `word`"));
+        assert_eq!(partial, md.line("## Last `word` ##"));
+        assert_eq!(plain(&partial[0]), "Last word");
+        assert_eq!(plain(&md.preview(r"A \``")[0]), "A ``");
+        assert_eq!(plain(&md.line("A `literal")[0]), "A `literal");
+    }
+
+    #[test]
+    fn nested_lists_and_tables_measure_the_visible_code() {
+        let colours = Palette::new(true, true, false, Background::Light, Color::Reset);
+        let mut md = Markdown::new(colours);
+        let start = feed(
+            &mut md,
+            "1. item\n   - [`file`](https://x.dev)\n     * child",
+        );
+        assert_eq!(
+            start.iter().map(plain).collect::<Vec<_>>(),
+            ["1. item", "   • file (https://x.dev)", "     • child"]
+        );
+        assert_eq!(span(&start[1], "•").style, colours.muted());
+        assert_eq!(span(&start[1], "file").style.bg, colours.code_background());
+        assert!(feed(&mut md, "| key | value |\n|--|--|\n| `a\t界` | b |").is_empty());
+        let table = md.finish();
+        assert_eq!(plain(&table[0]), "key     │ value");
+        let row = words::drawn(&plain(&table[2])).collect::<String>();
+        assert_eq!(row, "a    界 │ b");
+        assert_eq!(span(&table[2], "界").style.bg, colours.code_background());
+    }
+
+    #[test]
+    fn only_heading_syntax_disappears() {
+        let mut md = Markdown::default();
+        let out = feed(
+            &mut md,
+            "## C#\n#\tHead\t###\n### A \\#\n    # literal\n##issue\n####### keep\n## 1. [docs](https://x.dev)",
+        );
+        assert_eq!(
+            out.iter().map(plain).collect::<Vec<_>>(),
+            [
+                "C#",
+                "Head",
+                "A #",
+                "    # literal",
+                "##issue",
+                "####### keep",
+                "1. docs (https://x.dev)"
+            ]
+        );
+        for i in [0, 1, 2, 6] {
+            assert!(
+                out[i]
+                    .line
+                    .spans
+                    .iter()
+                    .all(|s| s.style.add_modifier.contains(Modifier::BOLD)),
+                "{:?}",
+                out[i]
+            );
+        }
     }
 
     #[test]
@@ -588,7 +782,7 @@ mod tests {
         assert_eq!(
             text,
             [
-                "# Plan",
+                "Plan",
                 "Some bold, soft and `code`.",
                 "• first docs (https://x.dev)",
                 "  2. nested",
@@ -601,8 +795,7 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
-        let h1_marker = span(&out[0], "#").style.add_modifier;
-        assert!(h1_marker.contains(Modifier::BOLD) && !h1_marker.contains(Modifier::UNDERLINED));
+        assert_eq!(span(&out[0], "Plan").style.add_modifier, Modifier::BOLD);
         assert!(
             span(&out[1], "bold")
                 .style
@@ -634,8 +827,8 @@ mod tests {
         assert_eq!(
             text[..4],
             [
-                "## 1. Overview",
-                "### 2) Setup",
+                "1. Overview",
+                "2) Setup",
                 "│ - quoted item",
                 "│ 1. quoted step"
             ]
@@ -648,23 +841,18 @@ mod tests {
         let mut md = dark();
         let out = feed(&mut md, "```rust\nlet **x** = 1;\n```\nafter *it*");
         let text: Vec<String> = out.iter().map(plain).collect();
-        // The code is shown as written, markdown in it left alone, between its fences.
-        assert_eq!(text, ["```rust", "let **x** = 1;", "```", "after it"]);
+        // The code is shown as written, markdown in it left alone, without fences.
+        assert_eq!(text, ["let **x** = 1;", "after it"]);
         // Highlighted by its language, a block over two lines coloured across them.
-        assert!(out[1].spans.len() > 1, "{:?}", out[1]);
+        assert!(out[0].line.spans.len() > 1, "{:?}", out[0]);
         assert!(
-            matches!(span(&out[1], "let").style.fg, Some(Color::Rgb(..))),
+            matches!(span(&out[0], "let").style.fg, Some(Color::Rgb(..))),
             "{:?}",
-            out[1]
+            out[0]
         );
+        assert!(out[0].code && !out[1].code);
         assert!(
-            span(&out[0], "rust")
-                .style
-                .add_modifier
-                .contains(Modifier::DIM)
-        );
-        assert!(
-            span(&out[3], "it")
+            span(&out[1], "it")
                 .style
                 .add_modifier
                 .contains(Modifier::ITALIC)
@@ -672,20 +860,20 @@ mod tests {
         let mut md = dark();
         let comment = feed(&mut md, "```rust\n/* a\nb */ let x = 1;\n```");
         let fg = |l: usize, t: &str| span(&comment[l], t).style.fg;
-        assert_eq!(fg(2, "b"), fg(1, "a"));
-        assert_ne!(fg(2, "let"), fg(2, "b"));
+        assert_eq!(fg(1, "b"), fg(0, "a"));
+        assert_ne!(fg(1, "let"), fg(1, "b"));
         // A language it does not know, or none, is plain.
         let mut md = dark();
         let unknown = feed(&mut md, "```zzqq\nlet x\n```");
-        assert_eq!(unknown[1].spans.len(), 1);
-        assert_eq!(unknown[1].spans[0].style, Style::new());
+        assert_eq!(unknown[0].line.spans.len(), 1);
+        assert_eq!(unknown[0].line.spans[0].style, Style::new());
 
         // Still streaming: inside an unclosed fence, the half-typed line is code too.
         let mut md = Markdown::default();
-        assert_eq!(feed(&mut md, "```\nfn a() {").len(), 2);
+        assert_eq!(feed(&mut md, "```\nfn a() {").len(), 1);
         let live = md.preview("    *b");
         assert_eq!(plain(&live[0]), "    *b");
-        assert_eq!(live[0].spans.len(), 1);
+        assert_eq!(live[0].line.spans.len(), 1);
         // The block ends with the fence still open: what came is kept, and the next block
         // starts outside it.
         assert!(md.finish().is_empty());
@@ -774,7 +962,7 @@ mod tests {
                 "a │ b",
                 "──┼──",
                 "1 │ 2",
-                "# Left | Right",
+                "Left | Right",
                 "c │ d",
                 "──┼──",
                 "• one | two"
@@ -788,7 +976,7 @@ mod tests {
         let mut md = Markdown::default();
         let out = feed(&mut md, "# ## title\n| h |\n|---|\n| ### cell |\n");
         let text: Vec<String> = [out, md.finish()].concat().iter().map(plain).collect();
-        assert_eq!(text, ["# ## title", "h", "────────", "### cell"]);
+        assert_eq!(text, ["## title", "h", "────────", "### cell"]);
     }
 
     #[test]
@@ -798,7 +986,7 @@ mod tests {
             Span::styled("cdef", Style::new().fg(Color::Cyan)),
         ]);
         let rows = wrap_line(&line, 3, 0);
-        let text: Vec<String> = rows.iter().map(plain).collect();
+        let text: Vec<String> = rows.iter().map(Line::to_string).collect();
         assert_eq!(text, ["abc", "def"]);
         assert_eq!(rows[1].spans[0].style.fg, Some(Color::Cyan));
         assert_eq!(wrap_line(&Line::default(), 3, 0).len(), 1);

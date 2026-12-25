@@ -1379,6 +1379,82 @@ fn a_command_stays_on_one_row_without_finishing_the_leads_answer() {
 }
 
 #[test]
+fn a_slash_typo_is_quiet_and_only_the_suggestion_is_blue() {
+    use crate::palette::Background::{Dark, Light, Unknown};
+    use ratatui::style::{Color, Modifier};
+
+    let (mut a, mut rx) = app(Status::default());
+    type_into(&mut a, "/modle now");
+    key(&mut a, KeyCode::Enter);
+    let expected = "  There is no /modle, so nothing was sent — try /model.";
+    for (width, bg, enabled, rgb) in [
+        (100, Dark, true, true),
+        (60, Light, true, true),
+        (60, Unknown, true, true),
+        (60, Light, true, false),
+        (60, Dark, false, false),
+    ] {
+        a.background = bg;
+        a.set_colours(enabled, rgb, false);
+        let mut term = ratatui::Terminal::new(TestBackend::new(width, 14)).unwrap();
+        term.draw(|f| crate::render::render(&a, f)).unwrap();
+        let buf = term.backend().buffer();
+        let rows = crate::tests::rows(buf);
+        let y = rows.iter().position(|s| s == expected).expect("typo row") as u16;
+        for (x, ch) in expected.chars().enumerate() {
+            let cell = &buf[(x as u16, y)];
+            let guess = (48..54).contains(&x);
+            let bold = guess || (14..20).contains(&x);
+            assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{x} {ch}");
+            let fg = if guess { a.palette().act.fg } else { None };
+            assert_eq!(cell.fg, fg.unwrap_or(Color::Reset), "{x} {ch}");
+        }
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_wide_slash_name_survives_wrapping_in_a_narrow_chat() {
+    let (mut a, mut rx) = app(Status::default());
+    type_into(&mut a, "/東京 sample");
+    key(&mut a, KeyCode::Enter);
+    let mut term = ratatui::Terminal::new(TestBackend::new(16, 14)).unwrap();
+    term.draw(|f| crate::render::render(&a, f)).unwrap();
+    // Drop wrapping indents and the second cell of each wide glyph.
+    let screen = crate::tests::rows(term.backend().buffer())
+        .join("")
+        .replace(' ', "");
+    assert!(
+        screen.contains("Thereisno/東京,sonothingwassent—try/help."),
+        "{screen}"
+    );
+    assert!(!screen.contains("sample"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_slash_typo_checks_the_whole_displayed_sentence_for_secrets() {
+    let (mut a, mut rx) = app(Status::default());
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("NAME", "private-word");
+    scanner.learn("DRAWN", "control?word");
+    scanner.learn("SUGGESTION", "try /model");
+    a.scanner = Some(scanner);
+    for (name, label) in [
+        ("/private-word", "NAME"),
+        ("/control\u{200b}word", "DRAWN"),
+        ("/modle", "SUGGESTION"),
+    ] {
+        super::run(&mut a, name);
+        let notice = a.notice.as_deref().unwrap();
+        assert!(notice.contains(&format!("[redacted: {label}]")), "{notice}");
+        assert!(!notice.contains("private-word") && !notice.contains("control?word"));
+        assert!(!notice.contains("try /model"));
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn compact_and_sandbox_say_not_available() {
     let (mut a, mut rx) = app(Status::default());
     for (cmd, says) in [
@@ -1398,9 +1474,9 @@ fn compact_and_sandbox_say_not_available() {
     type_into(&mut a, "/frobnicate now");
     key(&mut a, KeyCode::Enter);
     let notice = a.notice.clone().unwrap_or_default();
-    assert!(
-        notice.contains("unknown command /frobnicate") && notice.contains("/help"),
-        "{notice}"
+    assert_eq!(
+        notice,
+        "There is no /frobnicate, so nothing was sent — try /help."
     );
     assert!(rx.try_recv().is_err());
     assert!(a.transcript.take_pending().is_empty());
@@ -1550,7 +1626,7 @@ async fn key_help_and_completion_are_unchanged() {
         assert_eq!(
             a.notice,
             Some(format!(
-                "unknown command {name}; /help lists the commands. Nothing was sent"
+                "There is no {name}, so nothing was sent — try /help."
             ))
         );
     }

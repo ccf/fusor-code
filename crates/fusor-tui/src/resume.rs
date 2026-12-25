@@ -151,11 +151,14 @@ pub(crate) fn replay(
     // Use each stream's own order. Timestamps place journal rows among the
     // conversation, never decide who approved or accepted a change.
     let mut notes = Timeline::new(notes);
-    let mut t = Transcript::new(*colours);
+    let mut t = Transcript::with_scanner(*colours, Some(scanner));
     let mut tools = ToolRows::new(*colours, Some(scanner));
     let mut draft = None;
+    let mut started = None;
+    let mut checking = false;
+    let mut progress = false;
     let legacy_first = legacy_first_user(records);
-    for row in fusor_agent::classify_compactions(records) {
+    for (index, row) in fusor_agent::classify_compactions(records).enumerate() {
         let Ok((record, info)) = row else {
             // Session::resume reports the corrupt link before the first frame.
             return Vec::new();
@@ -181,8 +184,12 @@ pub(crate) fn replay(
                 message,
                 typed,
                 instructions,
+                review: feedback,
                 ..
             } => {
+                // Once the lead is checking feedback, releasing this old
+                // draft is recovery from a stop, not a finished turn.
+                checking |= draft.is_some() && feedback.is_some();
                 if let Some(typed) = typed
                     && message.role == Role::User
                 {
@@ -196,20 +203,56 @@ pub(crate) fn replay(
                     }
                 }
                 for text in user_text(record, legacy_first) {
+                    // A fresh prompt can replace an interrupted stream with
+                    // no stop record. Steering arrives with the preceding
+                    // call's results or immediately after released progress.
+                    let steering = progress
+                        || message
+                            .content
+                            .iter()
+                            .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+                    if !steering {
+                        started = Some(record.ts);
+                    }
                     t.user(&Typed::Sent.show(text, Some(scanner)));
                 }
+                progress = false;
             }
             LogEvent::CompactionStarted { .. } if !info.background => t.close_run(),
             LogEvent::ProviderError { .. } => t.close_run(),
-            LogEvent::SessionEnded { .. } => t.finish(),
+            LogEvent::SessionEnded { .. } | LogEvent::SessionResumed { .. } => {
+                started = None;
+                draft = None;
+                progress = false;
+                if matches!(record.event, LogEvent::SessionResumed { .. }) {
+                    t.note("resumed");
+                } else {
+                    t.finish();
+                }
+            }
             LogEvent::HistoryReplaced { .. } => t.note("Conversation compacted"),
             // Only a release supplies display text. Rebuilding the lead's
             // history may need the private blob, but replay never opens it.
-            LogEvent::ModelTurn { draft: Some(_), .. } => draft = Some(record.seq),
-            LogEvent::ReplyReleased { turn, text, .. } if draft == Some(*turn) => {
+            LogEvent::ModelTurn { draft: Some(_), .. } => {
+                draft = Some(record.seq);
+                checking = false;
+            }
+            LogEvent::ReplyReleased {
+                turn,
+                text,
+                progress: more,
+            } if draft == Some(*turn) => {
                 draft = None;
+                progress = *more;
                 t.delta(&scanner.redact(text).text);
-                t.finish();
+                if !progress && !checking && !stopped(&records[index + 1..]) {
+                    t.completed(started.take().map(|start| (start, record.ts)));
+                } else {
+                    t.finish();
+                    if !progress {
+                        started = None;
+                    }
+                }
             }
             LogEvent::ModelTurn { message, stop, .. } => {
                 for b in &message.content {
@@ -222,7 +265,13 @@ pub(crate) fn replay(
                 // draft available for release if the lead cannot finish.
                 if *stop == fusor_protocol::StopReason::EndTurn {
                     draft = None;
-                    t.finish();
+                    if stopped(&records[index + 1..]) {
+                        t.finish();
+                    } else {
+                        t.completed(started.take().map(|start| (start, record.ts)));
+                    }
+                } else if draft.is_some() {
+                    checking = true;
                 }
             }
             LogEvent::ToolCall {
@@ -233,22 +282,7 @@ pub(crate) fn replay(
             } => {
                 let asked = matches!(decision, fusor_protocol::Decision::Ask { .. });
                 t.tool_started(name, asked);
-                // Delegation scans its final message after decoding diagnostics.
-                // Other tools split or shorten their input as they build rows.
-                let mut input = input.clone();
-                if ToolRows::is_delegation(name, &input) {
-                    tools.call(id, name, input, (None, false), asked, cwd);
-                } else {
-                    fusor_agent::scanning::redact_json(scanner, &mut input);
-                    tools.call(
-                        id,
-                        &scanner.redact(name).text,
-                        input,
-                        (None, false),
-                        asked,
-                        cwd,
-                    );
-                }
+                tools.start(id, name, input.clone(), (None, false), decision, cwd);
             }
             LogEvent::ToolResult {
                 id,
@@ -265,7 +299,6 @@ pub(crate) fn replay(
                 };
                 t.tool_result(&mut tools, id, *is_error, content, took);
             }
-            LogEvent::SessionResumed { .. } => t.note("resumed"),
             _ => {}
         }
     }
@@ -313,6 +346,25 @@ pub(crate) fn replay(
     rows
 }
 
+/// The log has no pause event. A stop can still overtake a response
+/// between its recording and the lead handing control back to the user.
+fn stopped(after: &[LogRecord]) -> bool {
+    for record in after {
+        match &record.event {
+            LogEvent::SessionEnded { outcome } => {
+                return *outcome != fusor_protocol::SessionOutcome::Completed;
+            }
+            LogEvent::HistoryMessage { .. }
+            | LogEvent::SessionResumed { .. }
+            | LogEvent::ModelTurn {
+                compaction: None, ..
+            } => break,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Keep the rows for a resume or resize replay and return how many were omitted.
 pub(crate) fn retain_tail(rows: &mut Vec<Row>) -> usize {
     let cut = rows.len().saturating_sub(TAIL_LINES);
@@ -322,7 +374,7 @@ pub(crate) fn retain_tail(rows: &mut Vec<Row>) -> usize {
     rows.drain(..cut);
     // A cut can leave only a continuation of an answer, possibly after a blank.
     if let Some(first) = rows.iter_mut().find(|r| r.kind != Kind::Blank)
-        && first.kind == Kind::Assistant
+        && matches!(first.kind, Kind::Assistant | Kind::Code)
         && let Some(line) = &mut first.line
         && line.spans.first().is_some_and(|s| s.content == "  ")
     {

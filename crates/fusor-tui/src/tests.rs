@@ -586,7 +586,10 @@ async fn check_released_answer(height: u16) {
     c.on_live(LiveEvent::Resumed);
     c.on_live(LiveEvent::Paused(Pause::Interrupted));
     c.draw().unwrap();
-    assert_eq!(c.committed(), ["● Reviewed answer", "", "  interrupted"]);
+    assert_eq!(
+        c.committed(),
+        ["● Reviewed answer", "", "✦ Done", "", "  interrupted"]
+    );
     c.quit().await;
 }
 
@@ -1349,14 +1352,10 @@ async fn tool_call_shows_one_row() {
     let calls: Vec<_> = c
         .committed()
         .into_iter()
-        .filter(|l| l.contains("Read(src/lib.rs)"))
+        .filter(|l| l.contains("Read src/lib.rs"))
         .collect();
     assert_eq!(calls.len(), 1);
-    assert!(
-        calls[0].starts_with("✓ Read(src/lib.rs) · "),
-        "{}",
-        calls[0]
-    );
+    assert!(calls[0] == "✓ Read src/lib.rs", "{}", calls[0]);
     c.quit().await;
 }
 
@@ -1603,7 +1602,7 @@ async fn completion_follows_the_tools_working_directory() {
     held.release();
     held.release();
     c.idle().await;
-    assert!(has(&c.committed(), "✓ Bash(cd src) · "), "{}", c.screen());
+    assert!(has(&c.committed(), "✓ Bash cd src"), "{}", c.screen());
     c.on_event(key(KeyCode::Tab));
     assert_eq!(c.app.editor.take(), "@../README.md");
 
@@ -2083,7 +2082,7 @@ async fn enter_while_busy_arrives_at_the_next_tool_boundary() {
     assert!(order.is_sorted(), "{}", c.screen());
     c.on_event(ctrl('o'));
     c.draw().unwrap();
-    assert!(has(&c.committed(), "✓ Read(a.txt) · "), "{}", c.screen());
+    assert!(has(&c.committed(), "✓ Read a.txt"), "{}", c.screen());
     c.quit().await;
 }
 
@@ -2751,7 +2750,7 @@ async fn write_diff_uses_the_file_before_the_call() {
     );
     let at = rows
         .iter()
-        .position(|r| r.starts_with("✓ Write(notes.txt) · "))
+        .position(|r| r == "✓ Write notes.txt  +1 -1")
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert_eq!(
         rows[at + 1..at + 4],
@@ -2816,7 +2815,7 @@ async fn edit_prompt_shows_the_diff() {
         "fn a() {}\nfn c() {}\n"
     );
     let lines = c.committed();
-    assert!(has(&lines, "✓ Edit(src/nested"), "{}", c.screen());
+    assert!(has(&lines, "✓ Edit src/nested"), "{}", c.screen());
     assert_eq!(
         lines.iter().filter(|l| l.contains("+fn c() {}")).count(),
         1,
@@ -2826,9 +2825,9 @@ async fn edit_prompt_shows_the_diff() {
     c.quit().await;
 }
 
-/// A long command output shows five lines and a count; Ctrl+O then shows the rest.
+/// A long result keeps both ends. Ctrl+O reveals the missing middle once.
 #[tokio::test]
-async fn long_output_shows_five_lines_until_ctrl_o() {
+async fn long_output_shows_both_ends_until_ctrl_o() {
     let e = env();
     let bash = tool("b1", "Bash", json!({"command": "seq 1 12"}));
     let fake = Arc::new(FakeProvider::new(vec![
@@ -2847,16 +2846,29 @@ async fn long_output_shows_five_lines_until_ctrl_o() {
     c.send("count");
     c.idle().await;
     let lines = c.committed();
-    assert!(has(&lines, "    … 7 more lines (Ctrl+O)"), "{}", c.screen());
-    assert!(
-        lines.iter().any(|l| l == "    5") && !lines.iter().any(|l| l == "    6"),
-        "{}",
-        c.screen()
+    let at = lines.iter().position(|l| l == "    1").unwrap();
+    assert_eq!(
+        lines[at..at + 5],
+        [
+            "    1",
+            "    2",
+            "    … 8 more lines (Ctrl+O)",
+            "    11",
+            "    12"
+        ]
     );
+    assert!(!lines.iter().any(|l| l == "    6"));
     c.on_event(ctrl('o'));
     c.draw().unwrap();
     let lines = c.committed();
-    assert!(lines.iter().any(|l| l == "    12"), "{}", c.screen());
+    for n in 1..=12 {
+        assert_eq!(
+            lines.iter().filter(|l| **l == format!("    {n}")).count(),
+            1,
+            "{}",
+            c.screen()
+        );
+    }
     c.quit().await;
 }
 
@@ -2919,22 +2931,17 @@ fn answer_text_and_tool_rows_keep_their_order() {
     let rows = rows_and_code(&mut a);
     let text: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(
-        text[..6],
-        [
-            "● a │ b",
-            "  ──┼──",
-            "  1 │ 2",
-            "  then",
-            "  ```rust",
-            "  let x"
-        ]
+        text[..5],
+        ["● a │ b", "  ──┼──", "  1 │ 2", "  then", "  let x"]
     );
-    assert!(rows[5].1, "{rows:?}");
-    assert_eq!(text[6], "");
-    assert!(text[7].starts_with("✓ Bash(echo hi) · "), "{rows:?}");
-    assert_eq!(text[8..], ["  └ hi", "", "● after `y`"], "{rows:?}");
+    assert!(rows[4].1, "{rows:?}");
+    assert_eq!(
+        text[5..],
+        ["", "✓ Bash echo hi", "    hi", "", "● after `y`"],
+        "{rows:?}"
+    );
     // The fence closed with its block: `after` is markdown.
-    assert!(!rows[10].1, "{rows:?}");
+    assert!(!rows[9].1, "{rows:?}");
 }
 
 /// A retry drops the failed attempt's open fence: the retried answer is not code.
@@ -2974,8 +2981,7 @@ fn interrupt_resets_the_markdown_and_the_running_row() {
     a.on_live(delta("let next\n"));
     let rows = rows_and_code(&mut a);
     assert!(
-        rows.iter()
-            .any(|(t, _)| t.starts_with("✗ Bash(sleep 9) · ")),
+        rows.iter().any(|(t, _)| t == "✗ Bash sleep 9 · failed"),
         "{rows:?}"
     );
     assert_eq!(
@@ -3002,15 +3008,15 @@ fn ctrl_o_mid_line_keeps_the_answer_line_whole() {
     let rows = rows_and_code(&mut a);
     let at = rows
         .iter()
-        .position(|(t, _)| t == "  let half line")
+        .position(|(t, _)| t == "● let half line")
         .unwrap_or_else(|| panic!("{rows:?}"));
     assert!(
         rows[at].1 && rows[at + 1] == ("  let next".to_owned(), true),
         "{rows:?}"
     );
     // The rest of the output came before it.
-    let twelve = rows.iter().position(|(t, _)| t == "    12").unwrap();
-    assert!(twelve < at, "{rows:?}");
+    let ten = rows.iter().position(|(t, _)| t == "    10").unwrap();
+    assert!(ten < at, "{rows:?}");
 }
 
 #[tokio::test]

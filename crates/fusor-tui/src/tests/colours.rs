@@ -379,16 +379,18 @@ fn a_reported_background_sets_the_accents_and_all_dim_text() {
         a.on_live(delta(ANSWER));
         a.on_live(LiveEvent::BlockDone);
         a.on_live(call("r", "Bash", json!({"command": "pwd"})));
-        a.on_live(result("r", "some output", false));
+        a.on_live(result("r", "some output\nlast line", false));
         let history = committed(&mut a, 100);
         let muted = drawn_in(&history, grey);
-        for text in ["(https://example.com)", "│", "```rust", "some output"] {
+        for text in ["(https://example.com)", "│", "some output"] {
             assert!(
                 muted.iter().any(|s| s.contains(text)),
                 "{text} in {muted:?}"
             );
         }
-        assert!(muted.iter().any(|s| s.starts_with('·')));
+        assert!(!rows(&history).iter().any(|s| s.contains("```")));
+        assert!(rows(&history).iter().any(|s| s == "    last line"));
+        assert!(!muted.iter().any(|s| s.contains("last line")));
         a.update_notice = Some("update available".to_owned());
         for buf in [&history, &live(&a, 100)] {
             assert!(!drawn_in(buf, grey).is_empty());
@@ -428,12 +430,13 @@ fn dim_rows_queued_before_the_background_was_known_use_the_drawn_palette() {
     a.on_live(delta("see [the docs](https://example.com)\n"));
     a.on_live(LiveEvent::BlockDone);
     a.on_live(call("r", "Bash", json!({"command": "pwd"})));
-    a.on_live(result("r", "result", false));
+    a.on_live(result("r", "checking\nresult", false));
     a.background = Background::Light;
     let history = committed(&mut a, 100);
     let grey = drawn_in(&history, Color::Rgb(89, 99, 110));
     assert!(grey.iter().any(|s| s.contains("(https://example.com)")));
-    assert!(grey.iter().any(|s| s.starts_with('·')));
+    assert!(grey.iter().any(|s| s == "checking"));
+    assert!(!grey.iter().any(|s| s == "result"));
     assert!(
         history
             .content()

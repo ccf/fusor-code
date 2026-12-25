@@ -181,6 +181,8 @@ async fn a_notice_read_during_lookahead_waits_for_the_newly_queued_turn() {
         cost_usd: Decimal::ZERO,
     })
     .unwrap();
+    b.tx.send(LiveEvent::Paused(fusor_agent::Pause::EndTurn))
+        .unwrap();
     b.tx.send(LiveEvent::HumanSent {
         ts: b.prompt("next"),
         texts: vec!["next".into()],
@@ -188,7 +190,8 @@ async fn a_notice_read_during_lookahead_waits_for_the_newly_queued_turn() {
     .unwrap();
     b.blocked();
     b.chat.poll_tasks();
-    b.check(&["● done", "", "› next", "", BLOCKED]).await;
+    b.check(&["● done", "", "✦ Done", "", "› next", "", BLOCKED])
+        .await;
 }
 
 #[tokio::test]
@@ -207,7 +210,9 @@ async fn a_complete_queued_reply_follows_even_an_unpolled_task_move() {
         cost_usd: Decimal::ZERO,
     })
     .unwrap();
-    b.check(&[BLOCKED, "", "● done"]).await;
+    b.tx.send(LiveEvent::Paused(fusor_agent::Pause::EndTurn))
+        .unwrap();
+    b.check(&[BLOCKED, "", "● done", "", "✦ Done"]).await;
 }
 
 #[tokio::test]
@@ -221,9 +226,11 @@ async fn a_released_answer_precedes_a_later_move_even_at_the_end_of_the_queue() 
     })
     .unwrap();
     b.tx.send(LiveEvent::BlockDone).unwrap();
+    b.tx.send(LiveEvent::Paused(fusor_agent::Pause::EndTurn))
+        .unwrap();
     b.blocked();
     b.chat.poll_tasks();
-    b.check(&["● done", "", BLOCKED]).await;
+    b.check(&["● done", "", "✦ Done", "", BLOCKED]).await;
 }
 
 #[tokio::test]
@@ -238,8 +245,8 @@ async fn an_ordinary_result_polls_for_an_earlier_task_move() {
     b.chat.draw().unwrap();
     let rows = b.chat.committed();
     assert_eq!(rows.first().map(String::as_str), Some(BLOCKED), "{rows:?}");
-    assert!(rows[2].starts_with("✓ Bash(echo done) · "), "{rows:?}");
-    assert_eq!(rows[3], "  └ done");
+    assert!(rows[2] == "✓ Bash echo done", "{rows:?}");
+    assert_eq!(rows[3], "    done");
     b.chat.quit().await;
 }
 
@@ -703,6 +710,8 @@ async fn a_lead_sentence_between_plan_and_handoff_stays_between_them() {
             "→ t1  read the docs",
             "",
             "● looking",
+            "",
+            "✦ Done",
         ],
     );
     c.quit().await;
@@ -744,11 +753,15 @@ async fn a_queued_prompt_precedes_a_later_task_move_live_and_on_replay() {
             "",
             "● ready",
             "",
+            "✦ Done",
+            "",
             "› next",
             "",
             "→ t1  The sidekick is blocked, waiting for the lead",
             "",
             "● noted",
+            "",
+            "✦ Done",
         ],
     );
     c.quit().await;

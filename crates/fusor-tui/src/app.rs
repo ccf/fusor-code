@@ -10,7 +10,7 @@ use fusor_agent::extensions::{Typable, typed_command};
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
-use fusor_protocol::{CompactionReason, Decision, ErrorClass, ModelRef};
+use fusor_protocol::{CompactionReason, Decision, ErrorClass, ModelRef, Timestamp};
 use fusor_provider::Destination;
 use fusor_secrets::Scanner;
 use ratatui::style::Color;
@@ -83,6 +83,10 @@ pub struct App {
     pub update_notice: Option<String>,
     /// Whether the lead is working on a message.
     pub busy: bool,
+    /// A turn can span several model responses, tool calls and a review.
+    /// Keep their record times even if the event queue falls behind.
+    turn_started: Option<Timestamp>,
+    last_response: Option<Timestamp>,
     /// The current pulse frame, shared by status layout and drawing.
     pub spark: (char, Color),
     pub true_colour: bool,
@@ -194,7 +198,7 @@ impl App {
         let background = crate::background::current();
         let colours = Palette::new(enabled, true_colour, light, background, spark.1);
         Self {
-            transcript: Transcript::new(colours),
+            transcript: Transcript::with_scanner(colours, scanner.as_deref()),
             tools: ToolRows::new(colours, scanner.as_deref()),
             editor: Editor::default(),
             files: Files::default(),
@@ -202,6 +206,8 @@ impl App {
             notice: None,
             update_notice: None,
             busy: false,
+            turn_started: None,
+            last_response: None,
             spark,
             true_colour,
             colour_enabled: enabled,
@@ -587,10 +593,14 @@ impl App {
     /// Sends `text` to the idle lead. The first message, the session's prompt, shows at once;
     /// every later one shows when the request that carries it is built.
     fn send(&mut self, text: String) -> bool {
+        let sent = Timestamp::now();
         if self.user.send(UserInput::Message(text.clone())).is_err() {
             self.notice = Some("the session has ended".into());
             return false;
         }
+        // The initial plain prompt has no HumanSent echo.
+        self.turn_started = Some(sent);
+        self.last_response = None;
         // A skill or command can still be refused. Wait for its sent echo.
         if !std::mem::replace(&mut self.started, true) && typed_command(&text).is_none() {
             self.show_sent(&text);
@@ -1062,7 +1072,8 @@ impl App {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),
             // A reviewed block can arrive after its TurnDone.
-            LiveEvent::Released { text, .. } => {
+            LiveEvent::Released { text, ts } => {
+                self.last_response = Some(ts);
                 self.transcript.delta(&text);
                 self.transcript.block_done();
                 self.transcript.attempt_done();
@@ -1082,7 +1093,7 @@ impl App {
                 let asked = matches!(decision, Decision::Ask { .. });
                 self.transcript.tool_started(&name, asked);
                 self.tools
-                    .call(&id, &name, input, (before, existing), asked, &self.cwd);
+                    .start(&id, &name, input, (before, existing), &decision, &self.cwd);
             }
             LiveEvent::ToolResult {
                 id,
@@ -1115,14 +1126,21 @@ impl App {
             LiveEvent::Context(reading) => self.status.context = Some(reading),
             // This accounts for a model response before its tools execute. Only
             // the end of the person's turn closes a run of tool-only responses.
-            LiveEvent::TurnDone { .. } => {
+            LiveEvent::TurnDone { ts, .. } => {
+                self.last_response = Some(ts);
                 self.has_answered = true;
                 self.transcript.attempt_done();
             }
             // "Would stop here": the lead is idle unless a message is already waiting for it.
-            // Nothing is drawn for the pause itself, since most pauses end the run at once.
             LiveEvent::Paused(why @ (Pause::EndTurn | Pause::PlanStopped(_))) => {
-                self.transcript.finish();
+                if why == Pause::EndTurn
+                    && (self.last_response.is_some() || self.transcript.streaming())
+                {
+                    let times = self.turn_started.take().zip(self.last_response.take());
+                    self.transcript.completed(times);
+                } else {
+                    self.transcript.finish();
+                }
                 self.interrupting = false;
                 if let Some(text) = self.send_after.take() {
                     // The turn ended before the send-now's interrupt reached it: that fire
@@ -1141,7 +1159,11 @@ impl App {
             }
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
-            LiveEvent::HumanSent { texts, .. } => {
+            LiveEvent::HumanSent { texts, ts } => {
+                // Steering in the middle of a tool run belongs to that turn.
+                if self.last_response.is_none() {
+                    self.turn_started = Some(ts);
+                }
                 for text in texts {
                     self.show_sent(&text);
                 }
@@ -1149,6 +1171,8 @@ impl App {
                 self.busy = true;
             }
             LiveEvent::Paused(Pause::Interrupted) if self.delegating => {
+                self.turn_started = None;
+                self.last_response = None;
                 self.transcript.interrupted();
                 self.interrupting = false;
                 self.interrupt.clear();
@@ -1160,6 +1184,8 @@ impl App {
                 self.busy = self.steer.will_resume();
             }
             LiveEvent::Paused(Pause::Interrupted) => {
+                self.turn_started = None;
+                self.last_response = None;
                 self.transcript.interrupted();
                 self.busy = false;
                 self.interrupting = false;
@@ -1181,6 +1207,8 @@ impl App {
             LiveEvent::Paused(_) => self.transcript.block_done(),
             // A new turn: the person's messages, or a task's result, resumed the lead.
             LiveEvent::Resumed => {
+                self.turn_started.get_or_insert_with(Timestamp::now);
+                self.last_response = None;
                 if let Some(cause) = self.plan_prompt.lead_paused()
                     && self.notice == Some(self.plan_prompt.notice(cause))
                 {
@@ -1209,6 +1237,8 @@ impl App {
                     self.steer.resumed();
                 }
                 if waiting {
+                    self.turn_started = None;
+                    self.last_response = None;
                     self.interrupting = false;
                     self.interrupt.clear();
                     self.busy = self.steer.will_resume();
@@ -1475,7 +1505,7 @@ impl App {
         self.true_colour = true_colour;
         self.light_background = light;
         let colours = self.palette();
-        self.transcript = Transcript::new(colours);
+        self.transcript = Transcript::with_scanner(colours, self.scanner.as_deref());
         self.tools = ToolRows::new(colours, self.scanner.as_deref());
     }
 
