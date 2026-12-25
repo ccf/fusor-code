@@ -1761,8 +1761,15 @@ async fn file_popup_takes_tab_after_approval_and_before_a_held_landing() {
     c.on_event(key(KeyCode::Tab));
     assert_eq!(c.app.editor.text(), "@demo.rs");
     c.on_event(key(KeyCode::Tab));
-    assert!(c.app.landings.row().unwrap().contains("[Esc]"));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("▌ Esc  Back to typing"));
     c.on_event(ctrl('u'));
+    assert_eq!(c.app.editor.text(), "@demo.rs");
+    c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("› @demo.rs"));
+    c.on_event(ctrl('u'));
+    assert!(c.app.editor.is_empty());
     c.quit().await;
 }
 

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Display;
+use std::time::{Duration, Instant};
 
 use fusor_protocol::Timestamp;
 use fusor_protocol::journal::{
@@ -125,6 +126,8 @@ pub(crate) enum NoticeKind {
     Label,
     Evidence(TaskId),
     Restart(TaskId),
+    Waiting(LandingId),
+    Settled(LandingId),
 }
 
 /// Keep the task id separate from free text until after redaction.
@@ -135,6 +138,7 @@ pub(crate) struct Notice {
     id: String,
     text: String,
     resolution: Option<(LandingId, Reported)>,
+    hold: Option<Box<HoldReason>>,
 }
 
 impl Notice {
@@ -151,6 +155,7 @@ impl Notice {
             id: id.to_string(),
             text: text.into(),
             resolution: None,
+            hold: None,
         }
     }
 
@@ -170,7 +175,13 @@ impl Notice {
     pub fn register(&mut self, landings: &mut crate::landings::LandingView) -> bool {
         self.resolution
             .take()
-            .is_none_or(|(id, what)| landings.show_report(id, what))
+            .is_none_or(|(id, what)| landings.show_report(id, what, self.hold.as_deref()))
+    }
+
+    /// The journal can be one poll ahead of the landing list.
+    pub(crate) fn awaiting_reminder(&self, view: &crate::landings::LandingView) -> bool {
+        !self.id.is_empty()
+            && matches!(self.resolution, Some((id, Reported::Held)) if view.awaiting_hold(id))
     }
 
     pub(crate) fn restart(task: TaskId, state: TaskState) -> Self {
@@ -188,7 +199,10 @@ impl Notice {
     }
 
     pub(crate) fn draw(&self, c: &Palette, scanner: Option<&Scanner>) -> Row {
-        let text = if matches!(self.kind, NoticeKind::Label) {
+        let text = if let Some(reason) = self.hold.as_deref() {
+            let why = hold_text(reason, scanner);
+            shown_text(&format!("{}: {why}", self.text), scanner)
+        } else if matches!(self.kind, NoticeKind::Label) {
             let title = task_title(&self.text, scanner);
             if title.is_empty() {
                 "Task queued".into()
@@ -259,6 +273,16 @@ enum Checks {
     Inherited,
 }
 
+/// How long a queue may stand still before the chat says so. A sound write
+/// can take seconds on a busy machine, and a failure is told at once.
+pub(crate) struct Patience(pub(crate) Duration);
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self(Duration::from_secs(5))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Progress {
     pub queries: crate::QueryProgress,
@@ -269,6 +293,11 @@ pub(crate) struct Progress {
     approved: BTreeMap<TaskId, AnswerSource>,
     checks: BTreeMap<TaskId, Checks>,
     landings: BTreeMap<LandingId, String>,
+    // A queued change usually gets its own outcome on the next safe point.
+    // Keep its place only while the queue is making progress.
+    queued: BTreeMap<LandingId, (u64, Timestamp, Notice)>,
+    waiting_since: Option<Instant>,
+    pub(crate) patience: Patience,
     files: BTreeMap<LandingId, Vec<std::path::PathBuf>>,
     held: BTreeSet<LandingId>,
 }
@@ -278,6 +307,16 @@ impl Progress {
         &mut self,
         records: &[JournalRecord],
         replay: bool,
+    ) -> Vec<(Timestamp, Notice)> {
+        self.notes_at(records, replay, Instant::now(), || None)
+    }
+
+    pub(crate) fn notes_at(
+        &mut self,
+        records: &[JournalRecord],
+        replay: bool,
+        now: Instant,
+        failed_head: impl FnOnce() -> Option<LandingId>,
     ) -> Vec<(Timestamp, Notice)> {
         let mut notes = Vec::new();
         let mut pending = std::mem::take(&mut self.cancelled);
@@ -320,7 +359,19 @@ impl Progress {
                 {
                     note.kind = NoticeKind::Evidence(*task);
                 }
-                notes.push((r.seq, r.ts, note));
+                if let JournalEntry::LandingQueued { landing, kind } = &r.entry
+                    && !matches!(kind, LandingKind::Revert { .. })
+                {
+                    self.queued.insert(*landing, (r.seq, r.ts, note));
+                } else {
+                    if let Some((id, Reported::Held | Reported::Landed | Reported::Reverted)) =
+                        note.resolution
+                    {
+                        self.queued.remove(&id);
+                        self.waiting_since = None;
+                    }
+                    notes.push((r.seq, r.ts, note));
+                }
             }
             for line in evidence {
                 let mut note = Notice::literal(' ', "", line);
@@ -342,13 +393,28 @@ impl Progress {
         if replay {
             pending.append(&mut self.cancelled);
         }
-        if !pending.is_empty() {
+        let blocked = self.held.first().copied();
+        let flush = replay
+            || self.queued.first_key_value().is_some_and(|(&next, _)| {
+                let since = *self.waiting_since.get_or_insert(now);
+                now.duration_since(since) >= self.patience.0
+                    || failed_head().is_some_and(|id| id <= next)
+            });
+        if !pending.is_empty() || (!self.queued.is_empty() && (flush || blocked.is_some())) {
+            notes.extend(
+                self.queued
+                    .extract_if(.., |id, _| flush || blocked.is_some_and(|b| b < *id))
+                    .map(|(_, n)| n),
+            );
             notes.extend(
                 pending
                     .into_iter()
                     .map(|(id, (seq, ts))| (seq, ts, Notice::new('✗', id, "Cancelled"))),
             );
             notes.sort_by_key(|(seq, ..)| *seq);
+        }
+        if self.queued.is_empty() {
+            self.waiting_since = None;
         }
         notes.into_iter().map(|(_, ts, n)| (ts, n)).collect()
     }
@@ -538,9 +604,15 @@ impl Progress {
                     }
                 };
                 self.landings.insert(*landing, ids);
-                self.landing('→', *landing, format!("Queued {landing} for your folder"))
+                let mut note =
+                    self.landing('→', *landing, format!("Queued {landing} for your folder"));
+                note.kind = NoticeKind::Waiting(*landing);
+                note
             }
             LandingIntent { landing, files, .. } => {
+                if self.queued.contains_key(landing) {
+                    self.waiting_since = None;
+                }
                 self.files
                     .insert(*landing, files.iter().map(|f| f.path.clone()).collect());
                 return None;
@@ -561,11 +633,9 @@ impl Progress {
                     _ if again => "still held",
                     _ => "held",
                 };
-                self.landing(
-                    '?',
-                    *landing,
-                    format!("{landing} {state}: {}", hold_text(reason)),
-                )
+                let mut note = self.landing('?', *landing, format!("{landing} {state}"));
+                note.hold = Some(Box::new(reason.clone()));
+                note
             }
             LandingApproved { landing, .. } => self.landing(
                 '→',
@@ -577,6 +647,7 @@ impl Progress {
                 not_landed,
                 ..
             } => {
+                self.held.remove(landing);
                 let files = self.files.remove(landing).unwrap_or_default();
                 let mut text = if !files.is_empty() {
                     format!("{landing} applied in your folder: {}", paths(&files))
@@ -600,6 +671,7 @@ impl Progress {
                 error,
                 ..
             } => {
+                self.held.remove(landing);
                 let mut text = format!("{landing} reverted in Fusor's private copy");
                 if let Some(e) = error {
                     text.push_str(&format!(", restore failed: {}", file_error(e, unrestored)));
@@ -646,6 +718,13 @@ impl Progress {
             RevertAbandoned { landing, .. } => Some((*landing, Reported::Abandoned)),
             _ => None,
         };
+        match note.resolution {
+            Some((id, Reported::Held)) => note.kind = NoticeKind::Waiting(id),
+            Some((id, Reported::Landed | Reported::Reverted)) => {
+                note.kind = NoticeKind::Settled(id)
+            }
+            _ => {}
+        }
         Some(note)
     }
 }
@@ -715,13 +794,11 @@ fn pause_reason(reason: &str) -> &str {
     }
 }
 
-pub(crate) fn hold_text(r: &HoldReason) -> String {
+fn hold_text(r: &HoldReason, scanner: Option<&Scanner>) -> String {
     match r {
-        HoldReason::Flagged(f) => format!(
-            "{} {} to review",
-            f.len(),
-            if f.len() == 1 { "flag" } else { "flags" }
-        ),
+        HoldReason::Flagged(_) | HoldReason::Reconciled { .. } => {
+            crate::landings::shown_reason(r, scanner)
+        }
         HoldReason::GateOverride => "its checks were overridden".into(),
         HoldReason::TreeMoved { paths: changed, .. } => {
             format!("files changed in your folder: {}", paths(changed))
@@ -732,10 +809,6 @@ pub(crate) fn hold_text(r: &HoldReason) -> String {
         HoldReason::SnapshotFailed { reason } => format!("the snapshot failed: {}", plain(reason)),
         HoldReason::BranchChanged { .. } => "your branch changed".into(),
         HoldReason::Requested => "held as requested".into(),
-        HoldReason::Reconciled { not_landed, .. } => format!(
-            "recovered after {}",
-            fusor_supervisor::events::not_landed(*not_landed)
-        ),
     }
 }
 

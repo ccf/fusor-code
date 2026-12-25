@@ -1217,23 +1217,20 @@ impl<B: Backend + Clone> Chat<B> {
 
     /// Reads the supervisor's task rows and its journal's new entries into the app.
     fn poll_tasks(&mut self) {
-        self.poll_tasks_with(landings::Driver::list);
+        self.poll_tasks_with(landings::Driver::list_for_chat);
     }
 
-    fn poll_tasks_with(
-        &mut self,
-        list: impl FnOnce(&landings::Driver) -> Vec<fusor_supervisor::landing::LandingInfo>,
-    ) {
+    fn poll_tasks_with(&mut self, list: impl FnOnce(&landings::Driver) -> landings::DisplayList) {
         // The supervisor journals a hold before publishing it. Read in reverse order
         // so a prompt's first hold note is seen before an apply can suppress a repeat.
         if let Some(d) = &self.landings {
-            self.app.on_landings(list(d));
+            self.show_landings(list(d));
         }
         // A plan stop closes delegation. Read first, its prompt never shows beside a status
         // that still has delegation open.
         let stops = self.sup.as_ref().map(|sup| sup.plan_stops());
         if let (Some(sup), Some(journal)) = (&self.sup, &mut self.journal) {
-            journal.collect(&mut self.app.landings);
+            journal.collect(&mut self.app.landings, Some(sup));
             // Check after reading. A live event may have arrived during the poll.
             let notes = if self.live.is_empty() {
                 journal.through(None)
@@ -1247,6 +1244,17 @@ impl<B: Backend + Clone> Chat<B> {
         if let Some(stops) = stops {
             self.app.on_plan_stops(stops);
         }
+    }
+
+    fn show_landings(&mut self, (list, files): landings::DisplayList) {
+        let view = &mut self.app.landings;
+        if let Some(l) = view.current()
+            && view.files.get(&l.id) != files.get(&l.id)
+        {
+            view.draw_failed();
+        }
+        view.files = files;
+        self.app.on_landings(list);
     }
 
     fn final_poll(&mut self) {
@@ -1271,7 +1279,7 @@ impl<B: Backend + Clone> Chat<B> {
         }
         if let Some(journal) = &mut self.journal {
             if let Some(ts) = ev.record_time() {
-                journal.collect(&mut self.app.landings);
+                journal.collect(&mut self.app.landings, None);
                 self.app.task_notes(journal.through(Some(ts)));
             } else if matches!(ev, LiveEvent::TextDelta(_))
                 || !self.queued_text.is_empty()
@@ -1356,6 +1364,17 @@ impl<B: Backend + Clone> Chat<B> {
                 {
                     self.drain_before_prompt(Self::on_live);
                 }
+                // A merge can join the queue between the last poll and an
+                // answer. Refresh the open card before testing its draw time.
+                if self.app.landings.open()
+                    && let Some(d) = &self.landings
+                    && let Some(current) = self.app.landings.current()
+                {
+                    let snapshot = d.list_for_chat();
+                    if snapshot.0.contains(current) {
+                        self.show_landings(snapshot);
+                    }
+                }
                 self.app.on_key_at(k, read);
                 // A second Ctrl+C while the run ends after Park: the tasks are cancelled
                 // instead, and the merge queue the end waits on empties (Ruling T13).
@@ -1366,7 +1385,7 @@ impl<B: Backend + Clone> Chat<B> {
                     self.cancelling = Some(tokio::spawn(async move { sup.cancel_tasks().await }));
                 }
                 if let Some(d) = &mut self.landings
-                    && let Some(r) = self.app.landings.take_request()
+                    && let Some(r) = self.app.landings.take_shown_request()
                 {
                     d.start(r);
                 }
@@ -1399,7 +1418,9 @@ impl<B: Backend + Clone> Chat<B> {
             warning.before_draw();
         }
         let result = self.draw_frame();
-        if result.is_ok() {
+        if result.is_err() {
+            self.app.card_draw_failed();
+        } else {
             let area = self.term.get_frame().area();
             if !render::can_draw(area) {
                 // A blank frame clears the landing but doesn't reveal the draft.
@@ -1600,7 +1621,7 @@ impl<B: Backend + Clone> Chat<B> {
             self.app.notice = Some(format!("the picker closed: {e}"));
         }
         let area = self.term.get_frame().area();
-        if self.app.approvals.current().is_some() {
+        if self.app.showing_card() {
             if render::can_draw(area) {
                 self.app.prepare_preview();
                 self.app
@@ -1622,7 +1643,7 @@ impl<B: Backend + Clone> Chat<B> {
             || self.replay_at.is_some() && self.recent.iter().any(transcript::Row::is_evidence))
             && let Some(journal) = &mut self.journal
         {
-            journal.collect(&mut self.app.landings);
+            journal.collect(&mut self.app.landings, None);
             if self.live.is_empty() {
                 self.app.task_notes(journal.through(None));
             }

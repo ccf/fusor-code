@@ -5,7 +5,7 @@
 //! session's journal, which reads only the entries written since the last poll: the journal
 //! carries no per-task model or spend, and the supervisor has no event bus.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -44,7 +44,7 @@ pub struct Panel {
     rows: Vec<Row>,
     pub scouts: usize,
     /// Ended tasks taken off after a prompt, never shown again.
-    gone: BTreeSet<TaskId>,
+    gone: BTreeMap<TaskId, String>,
 }
 
 impl Panel {
@@ -53,6 +53,8 @@ impl Panel {
             .iter()
             .find(|r| r.task.id == id)
             .map(|r| r.task.title.as_str())
+            // A held change can outlast its task row.
+            .or_else(|| self.gone.get(&id).map(String::as_str))
     }
 
     /// Takes the supervisor's rows as they are now. Returns whether a task has just ended or
@@ -61,7 +63,7 @@ impl Panel {
         let mut rang = false;
         let mut next = Vec::with_capacity(rows.len());
         for task in rows {
-            if self.gone.contains(&task.id) {
+            if self.gone.contains_key(&task.id) {
                 continue;
             }
             let before = self.rows.iter().find(|r| r.task.id == task.id);
@@ -126,7 +128,7 @@ impl Panel {
     fn dismiss(&mut self, before_prompt: impl Fn(&TaskRow) -> bool) {
         self.rows.retain(|row| {
             if row.task.state.is_terminal() && before_prompt(&row.task) {
-                self.gone.insert(row.task.id);
+                self.gone.insert(row.task.id, row.task.title.clone());
                 return false;
             }
             true
@@ -502,6 +504,7 @@ pub struct JournalCursor {
     id: SessionId,
     offset: u64,
     pub timeline: Timeline,
+    awaiting: Vec<(Timestamp, Notice)>,
     /// An unreadable journal cannot confirm that queued evidence still stands.
     pub read_failed: bool,
     pub progress: Progress,
@@ -514,6 +517,7 @@ impl JournalCursor {
             id,
             offset: 0,
             timeline: Timeline::default(),
+            awaiting: Vec::new(),
             read_failed: false,
             progress: Progress::default(),
         }
@@ -521,9 +525,31 @@ impl JournalCursor {
 
     /// Register outcomes as soon as they arrive, even when an earlier
     /// live event is still queued ahead of the notice.
-    pub fn collect(&mut self, landings: &mut crate::landings::LandingView) {
-        for (ts, mut note) in self.poll() {
-            if note.register(landings) {
+    pub fn collect(
+        &mut self,
+        landings: &mut crate::landings::LandingView,
+        refreshed: Option<&fusor_supervisor::Supervisor>,
+    ) {
+        // An event read between polls can predate publication of the hold.
+        // Give the next landing snapshot a chance to supply its reminder.
+        let notes = if let Some(sup) = refreshed {
+            for (ts, mut note) in self.awaiting.drain(..) {
+                if note.register(landings) {
+                    self.timeline.push(ts, note);
+                }
+            }
+            let records = self.read();
+            self.progress
+                .notes_at(&records, false, std::time::Instant::now(), || {
+                    sup.landings().failed_queue_head()
+                })
+        } else {
+            self.poll()
+        };
+        for (ts, mut note) in notes {
+            if note.awaiting_reminder(landings) {
+                self.awaiting.push((ts, note));
+            } else if note.register(landings) {
                 self.timeline.push(ts, note);
             }
         }
@@ -544,6 +570,9 @@ impl JournalCursor {
     /// A cancellation normally waits one batch for its reason or a
     /// replacement. At shutdown there will be no next batch.
     pub fn finish(&mut self) -> Vec<Notice> {
+        for (ts, note) in self.awaiting.drain(..) {
+            self.timeline.push(ts, note);
+        }
         for (ts, note) in self.progress.notes(&[], true) {
             self.timeline.push(ts, note);
         }

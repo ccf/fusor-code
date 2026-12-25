@@ -51,8 +51,12 @@ async fn a_key_session_never_shows_the_row() {
     held(&mut c);
     press(&mut c, Tab);
     c.draw().unwrap();
-    assert!(c.live_region().contains("[l]ater [Esc]"));
+    assert!(c.live_region().contains("▌ l    Later."));
+    assert!(c.live_region().contains("▌ Esc  Back to typing"));
     assert!(!c.screen().contains("ChatGPT"));
+    press(&mut c, Esc);
+    c.draw().unwrap();
+    assert!(!c.app.landings.open());
     c.quit().await;
 }
 
@@ -517,7 +521,8 @@ async fn the_plan_row_has_the_tab_before_a_held_landing() {
     assert!(c.app.plan_prompt.in_front());
     press(&mut c, Esc);
     press(&mut c, Tab);
-    assert!(c.app.landings.row().unwrap().contains("[Esc]"));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("▌ Esc  Back to typing"));
 }
 
 #[tokio::test]
@@ -526,12 +531,18 @@ async fn an_open_revert_confirmation_keeps_tab_and_n_when_a_plan_stop_arrives() 
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
     held(&mut c);
     press(&mut c, Tab);
+    c.draw().unwrap();
     press(&mut c, Char('r'));
-    assert!(c.app.landings.row().unwrap().contains("[y]es [n]o"));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("▌ y    Yes, revert it"));
+    assert!(c.live_region().contains("▌ n    No. Esc does the same."));
     c.app.on_plan_stops(stops(&[PlanLimit]));
     press(&mut c, Tab);
     press(&mut c, Char('n'));
-    assert!(c.app.landings.row().unwrap().contains("Tab: [v]iew"));
+    assert!(c.app.folder_reminder(80).iter().any(|line| {
+        line.to_string()
+            .contains("Tab to answer: view, apply, revert or later")
+    }));
     assert!(e.store.read_journal(&c.id).unwrap().is_empty());
     assert_eq!(c.app.plan_prompt.row(), pending().row());
     press(&mut c, Tab);

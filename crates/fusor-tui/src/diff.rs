@@ -45,7 +45,11 @@ pub struct DiffLine {
 
 /// The unified diff from `old` to `new`, with [`CONTEXT`] lines around each change.
 pub fn unified(old: &str, new: &str) -> Vec<DiffLine> {
-    let diff = TextDiff::from_lines(old, new);
+    unified_lines(&TextDiff::from_lines(old, new), usize::MAX)
+}
+
+/// Stop as soon as one line beyond the preview limit proves it won't fit.
+fn unified_lines(diff: &TextDiff<'_, '_, str>, limit: usize) -> Vec<DiffLine> {
     let mut out = Vec::new();
     for (i, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
         if i > 0 {
@@ -58,6 +62,9 @@ pub fn unified(old: &str, new: &str) -> Vec<DiffLine> {
         }
         for op in group {
             for c in diff.iter_changes(op) {
+                if out.len() > limit {
+                    return out;
+                }
                 out.push(DiffLine {
                     change: match c.tag() {
                         ChangeTag::Equal => Change::Context,
@@ -216,6 +223,136 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
         available: !lines.is_empty(),
         rows: shown,
     }
+}
+
+/// Preview only the objects supplied with the request. In particular an absent
+/// side is not an invitation to read the path in the person's checkout.
+pub fn for_merge<'a>(
+    merge: Option<&fusor_agent::approval::MergeDetails>,
+    paths: impl Iterator<Item = &'a str>,
+    scanner: Option<&fusor_secrets::Scanner>,
+    c: &Palette,
+) -> Preview {
+    use crate::delegation::shown_text;
+    let mut rows = Vec::new();
+    let mut left = DIFF_CAP;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let header = |path: &str| {
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(shown_text(path, scanner), ratatui::style::Modifier::BOLD),
+        ])
+    };
+    if let Some(details) = merge {
+        for file in &details.files {
+            let mut title = header(&file.path);
+            let body = merge_file(file, &mut title, &mut left, deadline, scanner, c);
+            rows.push(Row::styled(Kind::Prompt, title));
+            rows.extend(body);
+        }
+    } else {
+        for path in paths {
+            let mut title = header(path);
+            title.push_span("  Fusor could not read the diff.");
+            rows.push(Row::styled(Kind::Prompt, title));
+        }
+    }
+    Preview {
+        verb: "merge",
+        available: merge.is_some(),
+        rows,
+    }
+}
+
+fn merge_file(
+    file: &fusor_agent::approval::MergeFile,
+    header: &mut Line<'static>,
+    left: &mut usize,
+    deadline: std::time::Instant,
+    scanner: Option<&fusor_secrets::Scanner>,
+    c: &Palette,
+) -> Vec<Row> {
+    use crate::delegation::{redacted, shown_text};
+    use fusor_agent::approval::MergeDiff;
+
+    let mut lines = Vec::new();
+    let note = match &file.diff {
+        MergeDiff::Unavailable => "Fusor could not read the diff.",
+        MergeDiff::Binary => "This file is binary. No text diff is available.",
+        MergeDiff::TooLarge => "The diff is too large to show.",
+        MergeDiff::Withheld => "Fusor withheld this diff to protect private content.",
+        MergeDiff::Text { before, after } => {
+            let before = redacted(before, scanner);
+            let after = redacted(after, scanner);
+            // Avoid building an enormous list of changes for a large file
+            // addition or deletion. Keep each file whole or say why we can't.
+            if before.lines().count().abs_diff(after.lines().count()) > *left {
+                "The diff is too large to show."
+            } else {
+                // As in file review, count only LF as a line break. A
+                // deadline bounds the search for a minimal diff. A larger
+                // replacement still describes every changed line.
+                let old = before.split_inclusive('\n').collect::<Vec<_>>();
+                let new = after.split_inclusive('\n').collect::<Vec<_>>();
+                let diff = TextDiff::configure()
+                    .deadline(deadline)
+                    .newline_terminated(true)
+                    .diff_slices(&old, &new);
+                lines = unified_lines(&diff, *left);
+                if lines.len() > *left {
+                    lines.clear();
+                    "The diff is too large to show."
+                } else if lines.is_empty() && file.before_mode == file.after_mode {
+                    "The change is hidden by redaction."
+                } else {
+                    *left -= lines.len();
+                    for line in &mut lines {
+                        line.text = redacted(&crate::ask::shown_code(&line.text), scanner);
+                    }
+                    if !before.is_empty()
+                        && !after.is_empty()
+                        && before.ends_with('\n') != after.ends_with('\n')
+                    {
+                        if after.ends_with('\n') {
+                            "Adds a final newline"
+                        } else {
+                            "Removes the final newline"
+                        }
+                    } else {
+                        ""
+                    }
+                }
+            }
+        }
+    };
+    let mut gap = "  ";
+    for (kind, sign) in [(Change::Added, "+"), (Change::Removed, "-")] {
+        let count = lines.iter().filter(|l| l.change == kind).count();
+        if count > 0 {
+            header.push_span(gap);
+            gap = " ";
+            header.push_span(Span::styled(
+                format!("{sign}{count}"),
+                colours(kind, c.background).0,
+            ));
+        }
+    }
+    let mode = match (file.before_mode, file.after_mode) {
+        (Some(_), None) => "Deletes the file",
+        (_, Some(0o120000)) if file.before_mode != file.after_mode => "Creates a symbolic link",
+        (_, Some(0o100755)) if file.before_mode != file.after_mode => "Becomes executable",
+        (Some(0o100755), Some(0o100644)) => "Stops being executable",
+        (Some(0o120000), Some(0o100644)) => "Replaces a symbolic link with a file",
+        (None, Some(_)) if lines.is_empty() && note.is_empty() => "Creates an empty file",
+        _ => "",
+    };
+    if !mode.is_empty() {
+        header.push_span(format!("  {mode}"));
+    }
+    if !note.is_empty() {
+        header.push_span(Span::styled(format!("  {note}"), c.muted()));
+    }
+    all_rows(&shown_text(&file.path, scanner), &lines, c)
 }
 
 /// For a call that replaces a whole file which exists but is too large (or not text) to

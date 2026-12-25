@@ -1072,6 +1072,11 @@ async fn apply_after_user_resolves_lands_and_next_proceeds() {
     safe_point(&h).await;
     assert_eq!(state(&h, 2), LandingState::Queued);
     // The user approves L1's flags: it lands, and L2 after it.
+    let (_, files) = h.sup.landings().list_for_chat();
+    assert_eq!(
+        files[&LandingId(2)].comparison.as_ref().unwrap()[0].path,
+        Path::new("b.txt")
+    );
     let out = h
         .sup
         .landings()
@@ -1317,6 +1322,53 @@ async fn partial_landing_is_journalled_and_reverts_its_landed_files() {
     assert_eq!(user_file(&h, "a.txt"), None);
     assert_eq!(state(&h, 2), LandingState::Landed);
     assert_eq!(user_file(&h, "z.txt").as_deref(), Some("z\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_keeps_the_whole_comparison_when_a_failed_plan_skips_a_matching_file() {
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n"), ("b.txt", "b\n")]).await;
+    fs::write(h.repo.user.join("a.txt"), "a\n").unwrap();
+    let landings = h.sup.landings();
+    landings.set_write_fault_for_tests(Some(WriteFault::Temp(0)));
+    safe_point(&h).await;
+    let id = LandingId(1);
+    assert!(matches!(held(&h, 1), HoldReason::WriteFailed { paths, .. }
+        if paths == [PathBuf::from("b.txt")]));
+    let check = |sup: &Supervisor| {
+        let (_, files) = sup.landings().list_for_chat();
+        let names: Vec<_> = files[&id]
+            .comparison
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.path.as_path())
+            .collect();
+        let plan = files[&id].plan.as_ref().unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].path, Path::new("b.txt"));
+        assert_eq!(names, [Path::new("a.txt"), Path::new("b.txt")]);
+    };
+    check(&h.sup);
+    let d = deps(
+        &h.repo,
+        &mut Opts::default(),
+        &h.router,
+        &h.approver,
+        &h.lead,
+    )
+    .0;
+    let journal = h.repo.store.read_journal(h.lead.id()).unwrap();
+    let (resumed, _) = Supervisor::resume(d, &journal).await.unwrap();
+    check(&resumed);
+    fs::remove_file(h.repo.user.join("a.txt")).unwrap();
+    resumed
+        .landings()
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert_eq!(user_file(&h, "a.txt").as_deref(), Some("a\n"));
+    assert_eq!(user_file(&h, "b.txt").as_deref(), Some("b\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2865,9 +2917,11 @@ async fn a_landing_that_cannot_run_tells_the_lead_once() {
         holds: Vec::new(),
     };
     h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
+    assert_eq!(h.sup.landings().failed_queue_head(), None);
     let mut all = String::new();
     for _ in 0..3 {
         all.push_str(&safe_point(&h).await);
+        assert_eq!(h.sup.landings().failed_queue_head(), Some(LandingId(1)));
     }
     assert_eq!(all.matches("could not run").count(), 1, "{all}");
     assert!(all.contains("landing=\"L1\""), "{all}");

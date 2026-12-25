@@ -713,3 +713,140 @@ fn an_override_without_check_results_does_not_claim_failed_checks() {
         .unwrap();
     assert_eq!(note.text, "The lead overrode the gate: capture unavailable");
 }
+
+#[test]
+fn a_stalled_queue_is_reported_once_while_the_chat_is_live() {
+    let queued = JournalRecord {
+        seq: 1,
+        ts: Timestamp::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        entry: JournalEntry::LandingQueued {
+            landing: LandingId(1),
+            kind: LandingKind::Merge {
+                task: TaskId(9),
+                commit: GitSha::parse(&"a".repeat(40)).unwrap(),
+            },
+        },
+    };
+    for failed in [None, Some(LandingId(1))] {
+        let mut progress = Progress::default();
+        let start = Instant::now();
+        let mut poll = |records: &[JournalRecord], ms, failed| {
+            progress.notes_at(records, false, start + Duration::from_millis(ms), || failed)
+        };
+        assert!(poll(std::slice::from_ref(&queued), 0, None).is_empty());
+        // The supervisor can be ahead of the journal read. Failure of L2
+        // is no reason to print L1 just before its outcome arrives.
+        assert!(poll(&[], 100, Some(LandingId(2))).is_empty());
+        assert!(poll(&[], 4900, None).is_empty());
+        let notes = poll(&[], if failed.is_some() { 100 } else { 5000 }, failed);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].1.draw(&Palette::default(), None).text,
+            "→ t9  Queued L1 for your folder"
+        );
+        assert!(poll(&[], 10_100, failed).is_empty());
+        assert!(progress.notes(&[], true).is_empty());
+    }
+}
+
+#[test]
+fn a_queue_line_survives_only_without_an_outcome_even_across_polls() {
+    use fusor_protocol::task::{Flag, ProtectedClass};
+    let record = |seq, entry| JournalRecord {
+        seq,
+        ts: Timestamp::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        entry,
+    };
+    let queued = |n| {
+        record(
+            n as u64,
+            JournalEntry::LandingQueued {
+                landing: LandingId(n),
+                kind: LandingKind::Merge {
+                    task: TaskId(n),
+                    commit: GitSha::parse(&"a".repeat(40)).unwrap(),
+                },
+            },
+        )
+    };
+    let records = [
+        queued(1),
+        queued(2),
+        queued(3),
+        record(
+            4,
+            JournalEntry::Landed {
+                landing: LandingId(1),
+                fallback: vec![],
+                stage_kept: None,
+                not_landed: vec![],
+            },
+        ),
+        record(
+            5,
+            JournalEntry::LandingHeld {
+                landing: LandingId(2),
+                reason: HoldReason::Flagged(vec![Flag::ProtectedPath {
+                    path: "Makefile".into(),
+                    class: ProtectedClass::BuildScripts,
+                }]),
+                stage_kept: None,
+            },
+        ),
+    ];
+    for split in 0..=records.len() {
+        let mut progress = Progress::default();
+        let mut notes = progress.notes(&records[..split], false);
+        notes.extend(progress.notes(&records[split..], true));
+        let text = notes
+            .into_iter()
+            .map(|(_, n)| n.draw(&Palette::default(), None).text)
+            .collect::<Vec<_>>();
+        assert_eq!(text.len(), 3, "split {split}: {text:?}");
+        for row in [
+            "✓ t1  L1 applied in your folder",
+            "? t2  L2 held: Makefile is a protected file.",
+            "→ t3  Queued L3 for your folder",
+        ] {
+            assert!(text.iter().any(|n| n == row), "{text:?}");
+        }
+    }
+    // An outcome for the first landing gives the next one its own wait.
+    let mut progress = Progress::default();
+    let start = Instant::now();
+    let mut poll = |records: &[JournalRecord], ms| {
+        progress.notes_at(records, false, start + Duration::from_millis(ms), || None)
+    };
+    assert!(poll(&records[..3], 0).is_empty());
+    assert_eq!(poll(&records[3..4], 4900).len(), 1);
+    assert!(poll(&[], 5000).is_empty());
+    assert_eq!(poll(&records[4..], 5100).len(), 2);
+    assert!(poll(&[], 10_200).is_empty());
+
+    // Starting the write is also progress. A missing outcome after the
+    // intent must still leave a line in live chat.
+    let intent = record(
+        2,
+        JournalEntry::LandingIntent {
+            landing: LandingId(1),
+            kind: LandingKind::Merge {
+                task: TaskId(1),
+                commit: GitSha::parse(&"a".repeat(40)).unwrap(),
+            },
+            files: vec![],
+            stage: "stage".into(),
+            stage_nonce: "test".into(),
+            branch: fusor_protocol::journal::BranchState::Branch("main".into()),
+        },
+    );
+    let mut progress = Progress::default();
+    let mut poll = |records: &[JournalRecord], ms| {
+        progress.notes_at(records, false, start + Duration::from_millis(ms), || None)
+    };
+    assert!(poll(&records[..1], 0).is_empty());
+    assert!(poll(&[intent], 4900).is_empty());
+    assert!(poll(&[], 5000).is_empty());
+    assert_eq!(poll(&[], 9900).len(), 1);
+}

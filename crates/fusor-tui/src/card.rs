@@ -18,6 +18,8 @@ pub(crate) struct Card {
     /// One line per hard break, with any underlining already applied.
     pub command: Rows,
     pub facts: Vec<(&'static str, Line<'static>)>,
+    /// Count every other path covered by the merge. Show whole names as space permits.
+    pub other_files: Vec<String>,
     pub answers: Vec<Choice>,
     pub scopes: Option<(String, String)>,
     pub scope_title: Option<String>,
@@ -27,6 +29,16 @@ pub(crate) struct Choice {
     pub key: &'static str,
     pub text: String,
     pub packed: String,
+}
+
+impl Choice {
+    pub fn new(key: &'static str, text: impl Into<String>, packed: impl Into<String>) -> Self {
+        Self {
+            key,
+            text: text.into(),
+            packed: packed.into(),
+        }
+    }
 }
 
 pub(crate) struct Layout {
@@ -396,12 +408,29 @@ impl Card {
                 for (name, value) in &self.facts {
                     facts.extend(page.rows(Some(Span::styled(*name, c.dim)), 10, value.clone()));
                 }
-                for answer in &self.answers {
-                    answers.extend(page.rows(
-                        Some(page.key(answer.key)),
-                        7,
-                        Line::from(Span::raw(answer.text.clone())),
+                if !self.other_files.is_empty() {
+                    let text =
+                        crate::approvals::other_files(&self.other_files, width.saturating_sub(10));
+                    let safe = crate::delegation::shown_text(&text, app.scanner.as_deref());
+                    facts.extend(page.rows(
+                        Some(Span::styled("Also", c.dim)),
+                        10,
+                        Line::from(safe),
                     ));
+                }
+                for answer in &self.answers {
+                    let text = if answer.key == "n"
+                        && let Some((before, after)) = answer.text.split_once(" Esc ")
+                    {
+                        Line::from(vec![
+                            Span::raw(format!("{before} ")),
+                            page.key("Esc"),
+                            Span::raw(format!(" {after}")),
+                        ])
+                    } else {
+                        Line::from(Span::raw(answer.text.clone()))
+                    };
+                    answers.extend(page.rows(Some(page.key(answer.key)), 7, text));
                 }
             }
         }

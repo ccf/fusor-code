@@ -45,12 +45,27 @@ pub enum PromptInput {
     Lasting { session: bool },
 }
 
-/// An Enter typed behind the last card cannot submit the hidden draft,
-/// even if its delivery waits until after the next draw.
+/// A key read behind a card may arrive after the next draw.
 enum AfterAnswer {
     None,
     WaitingForFrame,
     Drawn(Instant),
+}
+
+impl AfterAnswer {
+    fn blocks(&self, read: Instant) -> bool {
+        match self {
+            Self::None => false,
+            Self::WaitingForFrame => true,
+            Self::Drawn(at) => read < *at,
+        }
+    }
+
+    fn drawn(&mut self) {
+        if matches!(self, Self::WaitingForFrame) {
+            *self = Self::Drawn(Instant::now());
+        }
+    }
 }
 
 /// The chat's state.
@@ -87,7 +102,7 @@ pub struct App {
     chord: bool,
     /// The first message was sent: it is the session's prompt.
     started: bool,
-    /// Ctrl+C was pressed on an empty, idle editor: a second one quits.
+    /// Ctrl+C was pressed with an empty or hidden draft while idle.
     quit_armed: bool,
     /// The messages sent in this repo, for Up and Down.
     history: History,
@@ -135,6 +150,8 @@ pub struct App {
     /// Esc must show the changed answer choices before they take keys.
     callers_changed_in_comment: bool,
     after_answer: AfterAnswer,
+    /// A folder question hides the draft from every edit, including paste.
+    after_folder: AfterAnswer,
     /// When the person last pressed a key.
     last_key: Option<Instant>,
     /// Set when a prompt appears while the person types: until they pause for [`PAUSE`]
@@ -219,6 +236,7 @@ impl App {
             scope_from: None,
             callers_changed_in_comment: false,
             after_answer: AfterAnswer::None,
+            after_folder: AfterAnswer::None,
             last_key: None,
             guard: None,
             keys_back: None,
@@ -419,9 +437,9 @@ impl App {
             if matches!(self.prompt, PromptInput::Lasting { .. }) {
                 return;
             }
-            // Restart the pause, but never type into a draft hidden by the picker.
+            // A key for the picker or the previous folder card is not draft text.
             self.guard = Some(now);
-            if self.overlay_open() {
+            if self.overlay_open() || self.after_folder.blocks(read) {
                 return;
             }
             self.files.close();
@@ -471,8 +489,11 @@ impl App {
             // The key only sent the plan prompt back, and what it covered returns.
             return;
         }
+        if self.notice.as_deref() == Some(QUIT_AGAIN) {
+            self.notice = None;
+        }
         if !ctrl && !completing && self.landings.takes_key(&key, now) {
-            let (took, lines) = self.landings.on_key(key);
+            let (took, lines) = self.landings.on_key_at(key, read);
             if !lines.is_empty() {
                 self.transcript.aside_note(&lines.join("\n"));
             }
@@ -480,13 +501,10 @@ impl App {
                 return;
             }
         }
-        self.landings.clear_focus();
-        if self.notice.as_deref() == Some(QUIT_AGAIN) {
-            self.notice = None;
-        }
+        let hidden = self.landings.open() || self.after_folder.blocks(read);
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                if !self.editor.is_empty() {
+                if !hidden && !self.editor.is_empty() {
                     self.editor.take();
                     self.notice = None;
                 } else if armed {
@@ -495,7 +513,13 @@ impl App {
                     self.quit_armed = true;
                     self.notice = Some(QUIT_AGAIN.into());
                 }
+                return;
             }
+            KeyCode::BackTab => {
+                self.landings.clear_focus();
+                commands::cycle_mode(self);
+            }
+            _ if hidden => return,
             KeyCode::Char('d') if ctrl => {
                 if self.editor.is_empty() {
                     crate::quit::request(self, crate::quit::After::Quit);
@@ -515,7 +539,6 @@ impl App {
                     self.editor.set(&t);
                 }
             }
-            KeyCode::BackTab => commands::cycle_mode(self),
             // Where the terminal reports it.
             KeyCode::Enter => self.submit(ctrl),
             KeyCode::Esc if self.busy => self.interrupt(),
@@ -773,17 +796,16 @@ impl App {
     }
 
     pub(crate) fn approval_enter_blocked(&self, read: Instant) -> bool {
-        match self.after_answer {
-            AfterAnswer::None => false,
-            AfterAnswer::WaitingForFrame => true,
-            AfterAnswer::Drawn(at) => read < at,
-        }
+        self.after_answer.blocks(read) || self.after_folder.blocks(read)
     }
 
     /// The frame just drawn reached the terminal: the question it shows can be answered.
     pub fn frame_drawn(&mut self) {
-        if matches!(self.after_answer, AfterAnswer::WaitingForFrame) {
-            self.after_answer = AfterAnswer::Drawn(Instant::now());
+        self.after_answer.drawn();
+        if self.landings.open() && self.showing_card() {
+            self.after_folder = AfterAnswer::WaitingForFrame;
+        } else {
+            self.after_folder.drawn();
         }
         self.approvals.drawn();
         if matches!(self.prompt, PromptInput::Lasting { .. }) && !self.approvals.scope_clipped.get()
@@ -802,6 +824,7 @@ impl App {
     /// The window changed size or could not be drawn in: the questions that cost money or
     /// send code somewhere new are answered only after they are drawn again.
     pub fn disarm(&mut self) {
+        self.landings.disarm();
         self.scope_from = None;
         self.plan_prompt.confirm_drawn = false;
         if let Some(warning) = &mut self.warning {
@@ -988,6 +1011,9 @@ impl App {
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
         let now = Instant::now();
         self.last_key = Some(now);
+        if self.landings.open() || self.after_folder.blocks(read) {
+            return;
+        }
         // Input arrives in read order, so an open reason still belongs to the
         // question the paste was read on, even across a blank frame.
         let commenting = matches!(self.prompt, PromptInput::Comment(_));
@@ -1000,7 +1026,6 @@ impl App {
             }
         }
         self.plan_prompt.leave_front();
-        self.landings.clear_focus();
         if self.overlay_open() && !commenting {
             return;
         }
@@ -1478,6 +1503,18 @@ impl App {
         commands::popup_extensions(self, most)
     }
 
+    pub(crate) fn showing_card(&self) -> bool {
+        self.approvals.current().is_some()
+            || (self.landings.open() && self.quit_dialog.is_none() && self.overlay_rows().is_none())
+    }
+
+    pub(crate) fn live_card(&self) -> Option<crate::card::Card> {
+        if !self.showing_card() {
+            return None;
+        }
+        self.card().or_else(|| self.folder_card())
+    }
+
     /// State and keyboard hints that replace the lead's status and spark.
     pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
@@ -1546,6 +1583,9 @@ impl App {
         if let Some(s) = crate::quit::state(self) {
             return Some(s);
         }
+        if self.landings.open() {
+            return Some(&[("Waiting for your answer", &[]), ("Waiting", &[])]);
+        }
         if self.plan_prompt.in_front() {
             return Some(&[
                 (
@@ -1590,15 +1630,16 @@ impl App {
     pub(crate) fn asking(&self) -> bool {
         self.approvals.current().is_some()
             || self.quit_dialog.is_some()
+            || self.landings.open()
             || (self.end_choice.is_none() && self.plan_prompt.in_front())
     }
 
     pub fn shows_spark(&self) -> bool {
-        self.busy && self.status_hints().is_none()
+        self.busy && self.status_hints().is_none() && self.landings.waiting().next().is_none()
     }
 }
 
-/// What a first Ctrl+C on an empty, idle editor says.
+/// What a first Ctrl+C on an empty or hidden draft says while idle.
 const QUIT_AGAIN: &str = "press Ctrl+C again to quit";
 
 fn first_line(s: &str) -> &str {

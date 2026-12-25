@@ -138,6 +138,7 @@ impl App {
     fn state(&self, width: usize, exhausted: bool, c: &Palette) -> Line<'static> {
         let prompt = self.status_hints();
         let mut needed = false;
+        let count = self.landings.waiting().count();
         let choices: &[Hint] = match (prompt, self.quitting, self.busy) {
             (Some(hints), _, _) => {
                 needed = self.asking();
@@ -148,18 +149,19 @@ impl App {
             (None, false, true) if self.interrupting => {
                 &[("Interrupting…", &[]), ("Interrupting", &[])]
             }
-            (None, false, true) if self.landings.confirming_revert() => &[
-                ("Working", &[("", SEP), ("Esc", " back")]),
-                ("Working", &[]),
-            ],
-            (None, false, true) if self.landings.owns_escape() => &[
-                (
-                    "Working",
-                    &[("", SEP), ("Esc", " back · "), ("Enter", " queues")],
-                ),
-                ("Working", &[("", SEP), ("Esc", " back")]),
-                ("Working", &[]),
-            ],
+            (None, false, _) if count > 0 => {
+                let state = if count == 1 {
+                    "1 change waits for you".to_owned()
+                } else {
+                    format!("{count} changes wait for you")
+                };
+                let state = if cells(&state) <= width {
+                    state
+                } else {
+                    format!("{count} waiting")
+                };
+                return Line::from(Span::styled(state, c.need.add_modifier(Modifier::BOLD)));
+            }
             (None, false, true) => &[
                 (
                     "Working",

@@ -9,6 +9,7 @@ use fusor_policy::{
     denied_class, evaluate, is_read_only, resolve_links, split_commands,
 };
 use fusor_protocol::Decision;
+use fusor_protocol::task::ProtectedClass;
 use fusor_secrets::Scanner;
 use serde_json::json;
 
@@ -26,6 +27,8 @@ pub struct ApprovalDetails {
     /// A grant can help the session, but would change nothing for this task alone.
     pub session_only: bool,
     pub skill: Option<SkillCommand>,
+    /// Only for the runtime's question about a private merge.
+    pub merge: Option<MergeDetails>,
     /// Original input for a live skill question. The UI redacts it when drawing the line.
     pub typed: Option<String>,
     /// A sidekick in the root of its own working copy.
@@ -34,6 +37,42 @@ pub struct ApprovalDetails {
     pub acceptance: bool,
     /// A policy question inside a larger question, without its outer explanation.
     pub policy_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeDetails {
+    pub title: String,
+    /// In approval order, including paths whose preview is unavailable.
+    pub files: Vec<MergeFile>,
+    /// Remaining paths in that comparison. Never part of the approval key.
+    pub other_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeFile {
+    pub path: String,
+    pub causes: Vec<MergeCause>,
+    pub before_mode: Option<u32>,
+    pub after_mode: Option<u32>,
+    pub diff: MergeDiff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCause {
+    Protected(ProtectedClass),
+    /// The Git setting whose program path covers the file.
+    InTreeProgram(String),
+}
+
+/// Both sides of the reviewed change, for the same rendering as a file edit.
+/// The modes distinguish an absent file from an empty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeDiff {
+    Text { before: String, after: String },
+    Binary,
+    TooLarge,
+    Unavailable,
+    Withheld,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,6 +141,25 @@ impl ApprovalDetails {
             clean(&mut skill.written);
             for placeholder in &mut skill.placeholders {
                 clean(placeholder);
+            }
+        }
+        if let Some(merge) = &mut self.merge {
+            clean(&mut merge.title);
+            for path in &mut merge.other_files {
+                clean(path);
+            }
+            for file in &mut merge.files {
+                clean(&mut file.path);
+                for cause in &mut file.causes {
+                    if let MergeCause::InTreeProgram(setting) = cause {
+                        clean(setting);
+                    }
+                }
+                // Scan whole sides before the terminal cuts hunks or adds line marks.
+                if let MergeDiff::Text { before, after } = &mut file.diff {
+                    clean(before);
+                    clean(after);
+                }
             }
         }
         if let Some(why) = &mut self.policy_reason {
