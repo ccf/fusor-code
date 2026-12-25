@@ -51,7 +51,7 @@ use crate::changes::{self, Tracker};
 use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::critic::task_of;
 use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
-use crate::live::{ContextReading, InputId, LiveEvent, SwitchDrop};
+use crate::live::{ContextReading, LiveEvent, SwitchDrop};
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
 use crate::rebuild::{Replay, replace_history};
@@ -771,9 +771,6 @@ pub struct Session {
     pending_system: Vec<(String, InstructionPlacement)>,
     /// What the person's messages in `events` ran, to follow them into history.
     typed: Vec<(SkillPlacement, String)>,
-    /// Live input numbers are independent of the recorded invocation count.
-    next_input: u64,
-    checking: Option<InputId>,
     /// The start of the next request, once a command of its message, or of one refused
     /// before it, has run.
     early: Option<skill_shell::EarlyStart>,
@@ -1116,8 +1113,6 @@ impl Session {
             events: Vec::new(),
             pending_system: Vec::new(),
             typed: Vec::new(),
-            next_input: 0,
-            checking: None,
             early: None,
             accepted: false,
             approver: deps.approver,
@@ -2446,7 +2441,7 @@ impl Session {
             }
             if ev.human {
                 typed.push(content.len());
-                human.push(ev.live_message());
+                human.push(ev.text.clone());
             }
             content.push(text(ev.text));
         }
@@ -2985,7 +2980,7 @@ impl Session {
         call: ToolCall<'_>,
         reason: String,
         class: AskClass,
-        mut details: ApprovalDetails,
+        details: ApprovalDetails,
         cancel: &CancellationToken,
     ) -> Option<Answered> {
         let ToolCall {
@@ -2993,7 +2988,6 @@ impl Session {
             input,
             cwd,
         } = call;
-        details.typed = self.checking;
         let req = ApprovalRequest {
             details,
             tool: name.to_owned(),

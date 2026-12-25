@@ -2,7 +2,7 @@
 //! body or supporting-file I/O. Both the operation and the selected file must pass the
 //! live policy before use.
 
-use super::skill_shell::{Stopped, starts_request};
+use super::skill_shell::{Invocation, Stopped, starts_request};
 use super::*;
 use crate::changes::TYPED_PREFIX;
 use crate::extensions::{Extensions, safe, typed_command};
@@ -762,7 +762,7 @@ impl Session {
         // Provider call ids can repeat. Log sequence numbers are unique
         // across all turns of the session, including after a restart.
         let id = format!("skill-{call_seq}");
-        let expanded = self.expand_skill(&skill, &arguments, id, false, cancel);
+        let expanded = self.expand_skill(&skill, &arguments, id, Invocation::default(), cancel);
         Ok(Some(match expanded.await? {
             Ok((placement, body)) => {
                 self.queue_skill(placement, body);
@@ -870,18 +870,18 @@ impl Session {
     }
 
     /// Read and expand a body that passed the policy, and put its tool lists in force
-    /// once all its commands have run. `starts`: a new request begins with it.
+    /// once all its commands have run.
     async fn expand_skill(
         &mut self,
         skill: &Skill,
         arguments: &str,
         id: String,
-        starts: bool,
+        invocation: Invocation<'_>,
         cancel: &CancellationToken,
     ) -> Result<Result<(SkillPlacement, String), Stopped>, StoreError> {
         let body = match self.expansion(skill, arguments) {
             Ok(expansion) => {
-                let run = self.fill_in(skill, expansion, &id, starts, cancel);
+                let run = self.fill_in(skill, expansion, &id, invocation, cancel);
                 match run.await? {
                     Ok(body) => body,
                     Err(stopped) => return Ok(Err(stopped)),
@@ -965,6 +965,10 @@ impl Session {
             Ok(call) => call,
             Err(why) => return refused(&self.scanner.redact(&why).text),
         };
+        let invocation = Invocation {
+            typed: (self.live.is_some() && !policy.unattended).then_some(text),
+            starts,
+        };
         let mut decision = self.skill_decision(&call, &policy, &cwd, &input);
         if let Decision::Ask { reason, .. } | Decision::Deny { reason } = &mut decision {
             if let Some(rule) = unclear {
@@ -997,7 +1001,8 @@ impl Session {
                     input: &input,
                     cwd: &cwd,
                 };
-                let details = ApprovalDetails::for_call(&policy, &tool, &reason);
+                let mut details = ApprovalDetails::for_call(&policy, &tool, &reason);
+                details.typed = invocation.typed.map(str::to_owned);
                 let asked = self.ask_person(tool, reason, class, details, &cancel);
                 let Some(answered) = asked.await else {
                     return refused("interrupted");
@@ -1019,7 +1024,7 @@ impl Session {
         }
         // Counted over the whole session, compacted and resumed parts included.
         let id = format!("{TYPED_PREFIX}{}", 1 + self.invocations());
-        let expanded = self.expand_skill(&skill, arguments, id, starts, &cancel);
+        let expanded = self.expand_skill(&skill, arguments, id, invocation, &cancel);
         Ok(match expanded.await? {
             Ok((placement, body)) => Typed::Ran(placement, body),
             Err(stopped) => return refused(&self.scanner.redact(&stopped.line()).text),
@@ -1040,53 +1045,20 @@ impl Session {
             .count()
     }
 
-    /// A question can bring earlier accepted messages forward, including
-    /// those from a previous batch awaiting the same flush. Send each line
-    /// to the display once. The request and the log keep the original text.
-    fn stage_inputs(&mut self, events: &mut [LeadEvent]) {
-        let Some(live) = &self.live else { return };
-        if self.policy.unattended
-            || !events
-                .iter()
-                .any(|e| e.human && typed_command(&e.text).is_some())
-        {
-            return;
-        }
-        for e in self.events.iter_mut().chain(events) {
-            if e.human && e.display.is_none() {
-                self.next_input += 1;
-                let id = InputId(self.next_input);
-                e.display = Some(id);
-                let _ = live.send(LiveEvent::PendingInput {
-                    id,
-                    text: e.text.clone(),
-                });
-            }
-        }
-    }
-
     /// Run what the person's messages among `events` name, and take out those that cannot
     /// run: they go back to the person with the reason. `pause`: what the session waits for,
     /// and may go on waiting for, see [`still_waits`].
     pub(super) async fn run_typed_events(
         &mut self,
-        mut events: Vec<LeadEvent>,
+        events: Vec<LeadEvent>,
         pause: Option<&Pause>,
     ) -> Result<Vec<LeadEvent>, StoreError> {
         let mut kept = Vec::new();
         let mut refused = Vec::new();
-        self.stage_inputs(&mut events);
         for event in events {
             let typed = if event.human {
                 let starts = starts_request(pause, &event);
-                self.checking = event.display;
-                let result = self.run_typed(&event.text, starts).await;
-                if let Some(id) = self.checking.take()
-                    && matches!(result, Err(_) | Ok(Typed::Refused(_)))
-                {
-                    self.show(LiveEvent::SkillDropped(id));
-                }
-                result?
+                self.run_typed(&event.text, starts).await?
             } else {
                 Typed::Message
             };
@@ -1145,12 +1117,7 @@ impl Session {
     pub(super) async fn check_prompt(&mut self, prompt: &str) -> bool {
         let events = vec![LeadEvent::human(prompt)];
         match self.run_typed_events(events, Some(&Pause::EndTurn)).await {
-            Ok(kept) => {
-                if let Some(first) = kept.first().filter(|e| e.display.is_some()) {
-                    self.show(LiveEvent::HumanSent(vec![first.live_message()]));
-                }
-                !kept.is_empty()
-            }
+            Ok(kept) => !kept.is_empty(),
             Err(e) => {
                 tracing::error!(error = %e, "writing the session log failed");
                 self.show(LiveEvent::Refused {

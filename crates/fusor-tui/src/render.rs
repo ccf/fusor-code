@@ -511,9 +511,15 @@ pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
     let card = app.card()?;
     let below = footer(app, area, &card);
     let room = usize::from(area.height.saturating_sub(below));
-    let full = card.layout(app, area.width, usize::MAX).lines.len();
+    let full = card.full_height(app, area.width);
     let height = if full <= room {
-        full + usize::from(app.panel.height() > 0 && full < room)
+        let height = full + usize::from(app.panel.height() > 0 && full < room);
+        // Only add the invocation if the entire uncompressed card still fits.
+        if height + 2 <= room && app.approvals.typed().is_some() {
+            height + 2
+        } else {
+            height
+        }
     } else {
         let budget = room
             .saturating_sub(4)
@@ -625,17 +631,23 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
             continue;
         }
         let line = match row.kind {
-            Kind::User | Kind::Command => {
-                let (mark, colour, body) = ("›", c.act, Style::new().add_modifier(Modifier::BOLD));
+            Kind::User | Kind::Command | Kind::Prompt => {
+                let mark = "›";
+                let body = Style::new().add_modifier(Modifier::BOLD);
+                let colour = if row.kind == Kind::Prompt {
+                    c.act.add_modifier(Modifier::BOLD)
+                } else {
+                    c.act
+                };
                 if let Some(text) = row.text.strip_prefix(mark) {
                     let text = text.strip_prefix(' ').unwrap_or(text);
                     let mark = Span::styled(mark, colour);
-                    if row.kind == Kind::Command && width <= 2 {
+                    if row.kind != Kind::User && width <= 2 {
                         out.push(Line::from(mark));
                         continue;
                     }
                     let prefix = Line::from(vec![mark, Span::raw(" ")]);
-                    if row.kind == Kind::Command {
+                    if row.kind != Kind::User {
                         let shown = crate::models::shorten(text, usize::from(width - 2));
                         out.push(prefix + Span::styled(shown, body));
                         continue;

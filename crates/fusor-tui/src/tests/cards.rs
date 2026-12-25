@@ -666,6 +666,66 @@ async fn a_resize_that_overflows_a_card_writes_its_full_copy_once() {
     c.quit().await;
 }
 
+#[tokio::test]
+async fn an_overflowing_skill_keeps_one_redacted_prompt_row_on_resize() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("PRIVATE", "orchard moonlight");
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), Some(scanner)));
+    let mut req = command("make");
+    req.details.typed = Some("/ship orchard\nmoonlight and the rest of the release".into());
+    let (tx, rx) = oneshot::channel();
+    c.on_request(req, tx);
+    c.app.announce_prompt(24, true);
+    let card = c.app.transcript.take_pending();
+    assert!(
+        card.iter()
+            .all(|r| r.kind == crate::transcript::Kind::Prompt)
+    );
+    for width in [16, 24, 100] {
+        let lines = row_lines(&card, width, &c.app);
+        let text = lines[0].to_string();
+        if width == 100 {
+            assert_eq!(
+                text,
+                "› /ship [redacted: PRIVATE] and the rest of the release"
+            );
+        } else {
+            assert!(text.ends_with('…'), "{text}");
+        }
+        assert!(lines[1].to_string().is_empty());
+        assert!(lines[2].to_string().starts_with('▌'));
+    }
+    drop(rx);
+    c.app.withdraw();
+    c.quit().await;
+}
+
+#[test]
+fn the_typed_line_never_costs_a_card_any_of_its_rows_or_spacing() {
+    let (mut a, _rx) = app(&env());
+    let mut req = command("make");
+    req.details.typed = Some("/ship".into());
+    let (tx, _rx) = oneshot::channel();
+    a.on_request(req, tx);
+    for width in [100, 60] {
+        let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        let mut draw = |height| {
+            term.backend_mut().resize(width, height);
+            term.draw(|frame| render(&a, frame)).unwrap();
+            rows(term.backend().buffer())
+        };
+        let full = draw(30);
+        let start = full.iter().position(|r| r == "› /ship").unwrap();
+        let required = (full.len() - start + 1) as u16;
+        for height in 4..required {
+            let rows = draw(height);
+            assert!(!has(&rows, "› /ship"), "{width}×{height}: {rows:?}");
+        }
+        assert_eq!(draw(required), full[start - 1..]);
+    }
+}
+
 #[test]
 fn why_underlines_the_command_even_when_it_starts_the_word_fusor() {
     let (mut a, _rx) = app(&env());

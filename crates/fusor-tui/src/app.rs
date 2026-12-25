@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_agent::extensions::{Typable, typed_command};
-use fusor_agent::live::LiveMessage;
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
@@ -573,7 +572,7 @@ impl App {
             self.notice = Some("the session has ended".into());
             return false;
         }
-        // A typed skill appears at its first question or when sent.
+        // A skill or command can still be refused. Wait for its sent echo.
         if !std::mem::replace(&mut self.started, true) && typed_command(&text).is_none() {
             self.show_sent(&text);
         }
@@ -675,6 +674,11 @@ impl App {
     /// prompt appears and the person has not typed for a while; one that appears while they
     /// type waits for them to pause.
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
+        // The lead reached a tool boundary. Show any completed quiet calls
+        // above the question, even while its next messages are still unsent.
+        if req.details.typed.is_some() {
+            self.transcript.close_run();
+        }
         match self.approvals.push(req, waiter) {
             QueueChange::Front => self.prompt_shown(Instant::now()),
             QueueChange::Callers => self.callers_changed(),
@@ -685,7 +689,6 @@ impl App {
     /// A key may now answer different callers or grant a different scope.
     /// The refusal field still owns exactly the same editing keys.
     fn callers_changed(&mut self) {
-        self.show_skill_prompt();
         match self.prompt {
             PromptInput::Comment(_) => self.callers_changed_in_comment = true,
             PromptInput::Choosing if self.approvals.unread() => {}
@@ -800,7 +803,6 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
-        self.show_skill_prompt();
         // A key for the plan row can already be on its way to this prompt.
         if self.plan_prompt.in_front() || typing(self.last_key, now) {
             self.guard = Some(now);
@@ -1038,12 +1040,6 @@ impl App {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
-            LiveEvent::PendingInput { id, text } => {
-                self.approvals.inputs.insert(id, text);
-            }
-            LiveEvent::SkillDropped(id) => {
-                self.approvals.inputs.remove(&id);
-            }
             LiveEvent::SkillActive { name, tools } => {
                 let text = format!("{name}, without asking: {tools}");
                 self.transcript.under(text);
@@ -1086,14 +1082,8 @@ impl App {
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
             LiveEvent::HumanSent(texts) => {
-                for message in texts {
-                    let text = match message {
-                        LiveMessage::Text(text) => Some(text),
-                        LiveMessage::Pending(id) => self.approvals.inputs.remove(&id),
-                    };
-                    if let Some(text) = text {
-                        self.show_sent(&text);
-                    }
+                for text in texts {
+                    self.show_sent(&text);
                 }
                 self.steer.resumed();
                 self.busy = true;
@@ -1338,19 +1328,16 @@ impl App {
         self.sendable(text)
     }
 
-    fn show_skill_prompt(&mut self) {
-        if let Some((before, text)) = self.approvals.take_skill() {
-            for line in before {
-                self.show_sent(&line);
-            }
-            self.transcript.finish();
-            self.transcript.block([self.command_row(&text)]);
-        }
-    }
-
     pub(crate) fn command_row(&self, line: &str) -> Row {
         let text = Typed::Command.show(line, self.scanner.as_deref());
         Row::new(Kind::Command, format!("› {text}"))
+    }
+
+    pub(crate) fn skill_row(&self, line: &str) -> Row {
+        Row {
+            kind: Kind::Prompt,
+            ..self.command_row(line)
+        }
     }
 
     fn sendable(&mut self, text: String) -> Option<String> {

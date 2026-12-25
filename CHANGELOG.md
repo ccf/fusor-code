@@ -42,11 +42,12 @@ Entries are written for people who use Fusor or script against it.
   ready. A command entered during a resize and its report each appear
   once. These rows stay out of the model's input and resumed chats.
 - When a skill or project command asks permission, the line you typed
-  appears once when its first question comes to the front, even if you
-  say no. Earlier activity and messages stay above it. Sent commands
-  keep their order in live and resumed chats, even when you queue the
-  same command twice or resize the window. Fusor checks for secrets
-  before and after formatting text in chat, the queue and the resume list.
+  appears above each question while you answer. In a short window the
+  question takes priority. If you decline or interrupt, or if the command
+  fails, your draft returns to the input. Messages enter chat only when
+  sent, in the same order you see on resume, even after a critic review.
+  Fusor checks for secrets before and after formatting text in chat, the
+  queue and the resume list.
 - The two status rows keep the current action and its keys on the left and
   the session cost on the right. The second row names the mode and sidekick.
   It shows pending lead changes when space allows. Keys dim while temporarily

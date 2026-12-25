@@ -52,15 +52,18 @@ changes a permission, a request, an account, a charge or a stored record.
 - Leave out this live row for built-ins that open a screen, ask a question
   (including a held landing offered by /land), set a notice outside chat or
   end the session. Show /land when it only lists results.
-- For a typed skill or project command, show its single redacted line above
-  its first question, as in `› /changelog v1.4.0`. Give each invocation its
-  own live identity. Carry the line with the waiting asker until that card
-  comes to the front, even if another card is withdrawn. Finish earlier
-  activity and show earlier accepted inputs first. Keep the line on approval,
-  refusal, failure or interruption. Match outcomes by identity, even when
-  the same command was queued twice. Without a question, keep the usual
-  delivery order. Accepted messages appear once in the same order live and
-  on resume. Keep display identities out of requests and records.
+- For a typed skill or project command, show one redacted line above each
+  live question, as in `› /changelog v1.4.0` in picture 03c. Leave one blank
+  row between the line and the card. Carry the original text in the approval
+  display details. Keep it with the waiting asker, even on a shared card.
+  Exclude this display field from grouping, grants, model requests and records.
+  Drop the line before shortening the card. If the card needs a full copy
+  in scrollback, include the line in that copy once per card.
+- Show completed activity above the question. Leave unsent messages out
+  of chat history, including earlier messages in the same batch. When the
+  question closes, its live line goes with it. Return a refused, failed or
+  interrupted command to the draft. Show each sent message once, in the
+  same order live and on resume, including after a critic releases an answer.
 - Models gives effort, payer and the setting shown at launch. Carry the resolved
   source through resume, changes and undo. Omit missing sources. Include a
   pending lead, the reason for disabled delegation and critic depth or the
@@ -116,6 +119,16 @@ Also defer the second part of finding 5 in the second review. A truncated
 scout log with a surviving end record but no start can make the model
 subtotal look complete even when a checkpoint shows more spend.
 
+The review of `abf79068` (rev11e) also leaves three separate issues.
+
+- Formatting can expose secrets in approval arguments and tool
+  headers, including on replay. Invalid built-in arguments can also appear
+  in notices without a final check (finding 1).
+- If a scout has metadata but has yet to write its session start when the
+  worker reads it, `/cost` can count its receipt as missing (finding 4).
+- Multiple refusals restore drafts in reverse order and leave only the last
+  explanation visible (finding 5).
+
 ## Files
 
 - In fusor-tui, update status.rs, hint definitions in app.rs and quit.rs, and
@@ -128,7 +141,8 @@ subtotal look complete even when a checkpoint shows more spend.
 - In fusor-store, list logs whose metadata is missing separately. For /cost
   only, use the logged session start to match a child to its parent and task.
 - In fusor-agent, carry the display flag for unknown charges on the meter
-  and identify the typed skill being checked on the live UI channel.
+  and pass the typed line with each skill and shell question. Keep
+  `HumanSent` a list of plain texts at the usual delivery point.
   In fusor-supervisor, expose the existing policy reload state for /status.
 - Update the status rows and input lines in docs/assets/fusor-startup.svg
   and describe the visible changes under Unreleased in CHANGELOG.md.
@@ -147,11 +161,15 @@ Damage a child log and check cumulative checkpoints across steps.
 Check the gateway with credentials and IPv6. Preserve existing behavioural
 checks and the startup picture comparison. Check command spacing and style,
 redaction before and after flattening, recall, a pending resize replay and a
-report during a streaming answer. Check a typed skill before its first
-question, after it ends and on resume. Queue identical commands with one
-refused. Check a sidekick question answered or withdrawn ahead of a skill,
-an interruption behind that question, an earlier queued message under a
-Skill ask rule and a quiet Read before the question. Resize before sending
+report during a streaming answer. Check a typed skill on both its Skill
+and Bash questions, after it ends and on resume. Queue identical commands
+with one refused. Check a sidekick question answered or withdrawn ahead of
+a skill, an interruption behind it, shared callers and a quiet Read before
+the question. Queue `first`, `/ship`, `last` under a Skill ask rule. Interrupt
+at the question, discard the draft, clear and resume. With a critic, allow
+the command and compare the released answer and batch order live and on
+resume. Check the line gives way to the card at 14 rows and goes with a
+full copy above a compact card only once. Resize before sending
 a skill that needs no question. Check a shared scout model across a start
 after the cutoff. Check the /cost row before releasing
 a delayed read and the result after another command. Check the skill

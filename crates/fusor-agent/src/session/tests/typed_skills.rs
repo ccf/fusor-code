@@ -182,6 +182,25 @@ async fn a_typed_command_follows_the_message_once_and_keeps_the_prefix() {
 }
 
 #[tokio::test]
+async fn human_sent_carries_the_queued_texts_together_and_excludes_the_first_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Ship it now.");
+    let script = Script::default();
+    let batch = ["first", "/ship", "last"];
+    guard(&script.waits).push_back(batch.map(LeadEvent::human).into());
+    let mut chat = Chat::new(root, 2, script);
+    chat.run("/ship").await;
+    let mut sent = Vec::new();
+    while let Ok(event) = chat.live.try_recv() {
+        if matches!(event, LiveEvent::HumanSent(_)) {
+            sent.push(event);
+        }
+    }
+    assert_eq!(sent, [LiveEvent::HumanSent(batch.map(Into::into).into())]);
+}
+
+#[tokio::test]
 async fn a_refused_command_sends_nothing_and_the_session_waits() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);

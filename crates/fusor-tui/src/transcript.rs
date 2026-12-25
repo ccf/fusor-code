@@ -395,12 +395,12 @@ impl Transcript {
 
     /// Keep a question that did not fit together, including blank bar rows.
     /// A sidekick's question must not close an unfinished answer or quiet run.
-    pub fn prompt_card(&mut self, lines: Vec<Line<'static>>) {
-        self.block(
-            lines
-                .into_iter()
-                .map(|line| Row::styled(Kind::Prompt, line)),
-        );
+    pub fn prompt_card(&mut self, typed: Option<Row>, lines: Vec<Line<'static>>) {
+        // Keep the redacted invocation at its original length for a resize.
+        let card = lines
+            .into_iter()
+            .map(|line| Row::styled(Kind::Prompt, line));
+        self.block(typed.into_iter().chain(card));
     }
 
     /// The banner can finish before a message arrives or after replay was queued.

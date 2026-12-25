@@ -388,6 +388,7 @@ async fn a_message_after_a_refused_first_command_is_sent_and_shown() {
     c.idle().await;
     assert_eq!(c.app.editor.text(), "/ship");
     let shown = c.committed();
+    assert!(!has(&shown, "› /ship"));
     for text in ["› first of two", "› second of two"] {
         assert!(has(&shown, text), "{shown:#?}");
     }
@@ -407,6 +408,13 @@ fn card_text(c: &mut Chat<TestBackend>) -> String {
         .join(" ")
 }
 
+fn assert_skill_line(c: &mut Chat<TestBackend>, line: &str) {
+    let live = c.live_region();
+    assert_eq!(live.matches(line).count(), 1, "{live}");
+    assert!(live.contains(&format!("{line}\n\n▌ ")), "{live}");
+    assert!(!has(&c.committed(), line), "{}", c.screen());
+}
+
 #[tokio::test]
 async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
     for cols in [100, 60] {
@@ -418,6 +426,19 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
         c.send("/review docs");
         c.pump_until(|c| c.app.approvals.current().is_some()).await;
         let screen = card_text(&mut c);
+        assert_skill_line(&mut c, "› /review docs");
+        let buf = c.term.backend().buffer();
+        let y = crate::tests::rows(buf)
+            .iter()
+            .position(|r| r == "› /review docs")
+            .unwrap() as u16;
+        for x in [0, 2] {
+            assert!(
+                buf[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            );
+        }
         for part in [
             "The review command wants to run a command",
             "git log --oneline -5 'docs'",
@@ -438,6 +459,7 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
         assert!(c.app.approvals.is_empty());
         c.idle().await;
         assert_eq!(c.app.editor.text(), "/review docs");
+        assert!(!has(&c.committed(), "› /review docs"));
         let notice = c.app.notice.clone().unwrap();
         assert!(
             notice.contains("did not run, denied by the user"),
@@ -528,6 +550,11 @@ async fn a_compact_skill_card_writes_the_full_scrubbed_offer_above() {
     let mut c = chat_sized(l, 40, 14);
     let card = invoke(&mut c, "/release", true).await;
     assert!(card.contains("shown in full above"), "{card}");
+    assert!(!c.live_region().contains("› /release"));
+    assert!(c.committed().join("\n").contains("› /release\n\n▌ "));
+    c.app.notice = Some("Check the new notice.".into());
+    c.draw().unwrap();
+    assert_eq!(prompts(&mut c), ["› /release"]);
     let above = c
         .committed()
         .join("")
@@ -602,7 +629,7 @@ async fn a_queued_command_without_a_question_keeps_its_place() {
     c.quit().await;
 }
 
-fn asking_ship(e: &Env, held: Arc<HeldProvider>) -> Chat<TestBackend> {
+fn ship_launch(e: &Env, held: Arc<HeldProvider>) -> TuiLaunch {
     put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
     let mut l = with_skills(e, held);
     let origin = RuleOrigin {
@@ -610,7 +637,21 @@ fn asking_ship(e: &Env, held: Arc<HeldProvider>) -> Chat<TestBackend> {
         base_dir: e.base.join("home"),
     };
     l.deps.policy.ask.push(parse_rule("Skill", origin).unwrap());
-    chat_sized(l, 100, 30)
+    l
+}
+
+fn asking_ship(e: &Env, held: Arc<HeldProvider>) -> Chat<TestBackend> {
+    chat_sized(ship_launch(e, held), 100, 30)
+}
+
+fn reopen(e: &Env, id: &fusor_store::SessionId) -> Chat<TestBackend> {
+    let mut l = launch(e, Arc::new(FakeProvider::default()), None);
+    let session = CreatedSession::reopen(&e.store, id).unwrap();
+    l.deps.session = Some(session.with_skills(catalog(e)));
+    l.resume = Some(Default::default());
+    let mut c = chat_sized(l, 100, 30);
+    c.draw().unwrap();
+    c
 }
 
 fn prompts(c: &mut Chat<TestBackend>) -> Vec<String> {
@@ -620,11 +661,14 @@ fn prompts(c: &mut Chat<TestBackend>) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-async fn a_queued_skill_with_an_ask_rule_follows_earlier_messages_live_and_on_resume() {
-    let e = env();
-    let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
-    let mut c = asking_ship(&e, held.clone());
+async fn queued_batch(e: &Env, critic: bool) -> (Chat<TestBackend>, Arc<HeldProvider>) {
+    let held = Arc::new(HeldProvider::new(vec![end("ALPHA"), end("two")]));
+    let mut l = ship_launch(e, held.clone());
+    if critic {
+        crate::tests::with_critic(e, &mut l, Arc::new(FakeProvider::default()));
+        l.deps.session = l.deps.session.take().map(|s| s.with_skills(catalog(e)));
+    }
+    let mut c = chat_sized(l, 100, 30);
     c.send("start");
     held.wait_for(0).await;
     c.send("first");
@@ -633,20 +677,61 @@ async fn a_queued_skill_with_an_ask_rule_follows_earlier_messages_live_and_on_re
     held.release();
     c.pump_until(|c| !c.app.approvals.is_empty()).await;
     assert!(card_text(&mut c).contains("you typed /ship"));
-    assert_eq!(prompts(&mut c), ["› start", "› first", "› /ship"]);
+    (c, held)
+}
+
+#[tokio::test]
+async fn interrupting_a_skill_then_clearing_leaves_no_unsent_rows_live_or_on_resume() {
+    let e = env();
+    let (mut c, held) = queued_batch(&e, false).await;
+    c.on_event(crate::tests::ctrl('c'));
+    c.idle().await;
+    assert_eq!(c.app.editor.take(), "/ship");
+    let live = prompts(&mut c);
+    c.send("/clear");
+    let ended = crate::tests::run_to_end(c).await;
+    assert!(ended.cleared);
+    assert_eq!(held.requests().len(), 1);
+    let mut c = reopen(&e, &ended.id);
+    assert_eq!(prompts(&mut c), ["› start"]);
+    assert_eq!(live, ["› start"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_critic_held_answer_precedes_the_whole_batch_live_and_on_resume() {
+    let e = env();
+    let (mut c, held) = queued_batch(&e, true).await;
+    assert!(!has(&c.committed(), "ALPHA"));
+    press(&mut c, KeyCode::Char('y'));
+    held.release();
+    c.idle().await;
+    let conversation = |c: &mut Chat<TestBackend>| {
+        c.committed()
+            .into_iter()
+            .filter(|r| r.starts_with('›') || r.contains("ALPHA"))
+            .collect::<Vec<_>>()
+    };
+    let live = conversation(&mut c);
+    let mut c = reopen(&e, &c.quit().await.id);
+    let expected = ["› start", "● ALPHA", "› first", "› /ship", "› last"];
+    assert_eq!(conversation(&mut c), expected);
+    assert_eq!(live, expected);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_queued_skill_with_an_ask_rule_follows_earlier_messages_live_and_on_resume() {
+    let e = env();
+    let (mut c, held) = queued_batch(&e, false).await;
+    assert_eq!(prompts(&mut c), ["› start"]);
+    assert_skill_line(&mut c, "› /ship");
     press(&mut c, KeyCode::Char('y'));
     held.release();
     c.idle().await;
     let expected = ["› start", "› first", "› /ship", "› last"];
     assert_eq!(prompts(&mut c), expected);
-    let id = c.quit().await.id;
-
-    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    let session = CreatedSession::reopen(&e.store, &id).unwrap();
-    l.deps.session = Some(session.with_skills(catalog(&e)));
-    l.resume = Some(Default::default());
-    let mut c = chat_sized(l, 100, 30);
-    c.draw().unwrap();
+    let mut c = reopen(&e, &c.quit().await.id);
     assert_eq!(prompts(&mut c), expected);
     c.quit().await;
 }
@@ -667,10 +752,8 @@ async fn a_queued_skill_question_follows_the_quiet_read_at_a_tool_boundary() {
     held.release();
     c.pump_until(|c| !c.app.approvals.is_empty()).await;
     assert!(card_text(&mut c).contains("you typed /ship"));
-    assert_eq!(
-        c.committed(),
-        ["› start", "", "  Read 1 file", "", "› /ship"]
-    );
+    assert_eq!(c.committed(), ["› start", "", "  Read 1 file"]);
+    assert_skill_line(&mut c, "› /ship");
     press(&mut c, KeyCode::Char('y'));
     held.release();
     c.idle().await;
@@ -711,6 +794,7 @@ async fn a_queued_skill_waits_for_the_sidekicks_question_to_leave_the_front() {
         held.release();
         c.pump_until(|c| c.app.approvals.waiting() == 2).await;
         assert!(card_text(&mut c).contains("make"));
+        assert!(!c.live_region().contains("› /ship"));
         assert_eq!(prompts(&mut c), ["› start"]);
         match end_card {
             End::Answer => {
@@ -735,10 +819,67 @@ async fn a_queued_skill_waits_for_the_sidekicks_question_to_leave_the_front() {
             }
         }
         assert!(card_text(&mut c).contains("you typed /ship"));
-        assert_eq!(c.committed().last().unwrap(), "› /ship");
+        assert_skill_line(&mut c, "› /ship");
         press(&mut c, KeyCode::Char('y'));
         held.release();
         c.idle().await;
+        assert_eq!(prompts(&mut c), ["› start", "› /ship"]);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_grouped_question_shows_the_typed_line_only_while_its_asker_waits() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![]));
+    let mut c = asking_ship(&e, held);
+    c.send("/ship");
+    let (req, lead) = crate::recv(&mut c.requests).await.unwrap();
+    let mut other = req.clone();
+    other.details.typed = None;
+    other.asker = fusor_agent::Asker::Sidekick {
+        task: fusor_protocol::task::TaskId(1),
+        model: "helper".into(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    c.on_request(other, tx);
+    c.on_request(req, lead);
+    assert_eq!(c.app.approvals.position(), Some((1, 1)));
+    assert!(card_text(&mut c).contains("also applies"));
+    assert_skill_line(&mut c, "› /ship");
+    c.on_event(crate::tests::ctrl('c'));
+    c.pump_until(|c| c.app.approvals.waiting() == 1 && !c.app.busy)
+        .await;
+    assert!(!c.screen().contains("› /ship"), "{}", c.screen());
+    assert_eq!(c.app.editor.take(), "/ship");
+    drop(rx);
+    assert!(c.app.withdraw());
+    c.draw().unwrap();
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn two_equal_queued_questions_with_one_no_send_just_one_message() {
+    for answers in [['n', 'y'], ['y', 'n']] {
+        let e = env();
+        let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+        let mut c = asking_ship(&e, held.clone());
+        c.send("start");
+        held.wait_for(0).await;
+        c.send("/ship");
+        c.send("/ship");
+        held.release();
+        for answer in answers {
+            c.pump_until(|c| !c.app.approvals.is_empty()).await;
+            assert!(card_text(&mut c).contains("you typed /ship"));
+            assert_skill_line(&mut c, "› /ship");
+            press(&mut c, KeyCode::Char(answer));
+        }
+        held.release();
+        c.idle().await;
+        assert_eq!(c.app.editor.take(), "/ship");
+        assert_eq!(prompts(&mut c), ["› start", "› /ship"]);
+        let mut c = reopen(&e, &c.quit().await.id);
         assert_eq!(prompts(&mut c), ["› start", "› /ship"]);
         c.quit().await;
     }
@@ -770,7 +911,8 @@ async fn a_queued_skill_refusal_cannot_consume_an_equal_accepted_invocation() {
     held.release();
     c.pump_until(|c| !c.app.approvals.is_empty()).await;
     assert!(card_text(&mut c).contains("mkdir stamp"));
-    assert_eq!(prompts(&mut c), ["› start", "› /stamp"]);
+    assert_skill_line(&mut c, "› /stamp");
+    assert_eq!(prompts(&mut c), ["› start"]);
     press(&mut c, KeyCode::Char('y'));
     held.release();
     c.idle().await;
@@ -884,7 +1026,7 @@ async fn invoke(c: &mut Chat<TestBackend>, message: &str, asks: bool) -> String 
 }
 
 #[tokio::test]
-async fn a_typed_skill_precedes_its_questions_once_and_replays_at_the_recorded_message() {
+async fn a_typed_skill_precedes_both_questions_then_follows_the_tool_live_and_on_resume() {
     let e = env();
     put(
         &e.base,
@@ -903,36 +1045,31 @@ async fn a_typed_skill_precedes_its_questions_once_and_replays_at_the_recorded_m
     let line = "› /changelog v1.4.0";
     let first = invoke(&mut c, "/changelog v1.4.0", true).await;
     assert!(first.contains("you typed /changelog"), "{first}");
-    assert_eq!(c.committed(), [line]);
+    assert_skill_line(&mut c, line);
     press(&mut c, KeyCode::Char('y'));
     c.pump_until(|c| !c.app.approvals.is_empty()).await;
     assert!(card_text(&mut c).contains("The changelog skill wants to run a command"));
-    assert_eq!(c.committed().join("\n").matches(line).count(), 1);
+    assert_skill_line(&mut c, line);
     assert!(fake.requests().is_empty());
     press(&mut c, KeyCode::Char('y'));
     c.idle().await;
-    assert_eq!(c.committed().join("\n").matches(line).count(), 1);
+    let check = |text: String| {
+        assert_eq!(text.matches(line).count(), 1, "{text}");
+        let (before, after) = text.split_once(line).unwrap();
+        assert!(
+            before.contains("Bash(cat notes)") && after.contains("listed"),
+            "{text}"
+        );
+    };
+    check(c.committed().join("\n"));
     assert_eq!(fake.requests().len(), 1);
-    let id = c.quit().await.id;
-
-    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    let session = CreatedSession::reopen(&e.store, &id).unwrap();
-    l.deps.session = Some(session.with_skills(catalog(&e)));
-    l.resume = Some(Default::default());
-    let mut c = chat_sized(l, 100, 30);
-    c.draw().unwrap();
-    let replay = c.committed().join("\n");
-    assert_eq!(replay.matches(line).count(), 1, "{replay}");
-    let (before, after) = replay.split_once(line).unwrap();
-    assert!(
-        before.contains("Bash(cat notes)") && after.contains("listed"),
-        "{replay}"
-    );
+    let mut c = reopen(&e, &c.quit().await.id);
+    check(c.committed().join("\n"));
     c.quit().await;
 }
 
 #[tokio::test]
-async fn a_typed_command_stays_redacted_once_when_refused_failed_or_interrupted() {
+async fn a_redacted_command_leaves_with_the_card_when_refused_failed_or_interrupted() {
     for (key, why) in [('n', "denied"), ('y', "failed"), ('c', "interrupted")] {
         let e = env();
         put(
@@ -954,7 +1091,7 @@ async fn a_typed_command_stays_redacted_once_when_refused_failed_or_interrupted(
         c.pump_until(|c| !c.app.approvals.is_empty()).await;
         assert!(card_text(&mut c).contains("The review command wants to run a command"));
         let line = "› /review [redacted: PRIVATE]";
-        assert_eq!(c.committed().last().unwrap(), line);
+        assert_skill_line(&mut c, line);
         if key == 'c' {
             c.app
                 .on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -969,7 +1106,7 @@ async fn a_typed_command_stays_redacted_once_when_refused_failed_or_interrupted(
         );
         assert_eq!(c.app.editor.text(), typed);
         let shown = c.committed().join("\n");
-        assert_eq!(shown.matches("› /review").count(), 1, "{shown}");
+        assert!(!shown.contains("› /review"), "{shown}");
         assert!(!shown.contains("orchard") && !shown.contains("moonlight"));
         assert_eq!(fake.requests().len(), 1);
         c.app.editor.take();
@@ -1038,6 +1175,42 @@ async fn sort_warns_about_other_values_before_an_output_option_asks_again() {
     assert_eq!(fake.requests().len(), 1);
     c.app.editor.take();
     c.quit().await;
+}
+
+#[tokio::test]
+async fn the_line_yields_before_the_card_at_14_rows() {
+    for width in [100, 60] {
+        let e = env();
+        put(
+            &e.base,
+            "project/.claude/skills/changelog/SKILL.md",
+            "!`cat $0`",
+        );
+        let mut c = chat_sized(
+            with_skills(&e, Arc::new(FakeProvider::default())),
+            width,
+            14,
+        );
+        let shown = invoke(&mut c, "/changelog v1.4.0", true).await;
+        for part in [
+            "The changelog skill",
+            "cat 'v1.4.0'",
+            "Why",
+            "From",
+            "As cat $0",
+            "Folder",
+            "Other values of $0 may still ask.",
+            "Tab no, and why",
+        ] {
+            assert!(shown.contains(part), "{part}: {}", c.screen());
+        }
+        assert!(!c.screen().contains("› /changelog"), "{}", c.screen());
+        press(&mut c, KeyCode::Char('n'));
+        c.idle().await;
+        assert_eq!(c.app.editor.take(), "/changelog v1.4.0");
+        assert!(prompts(&mut c).is_empty());
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

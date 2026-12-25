@@ -272,6 +272,32 @@ async fn one_question_covers_the_approval_and_the_call() {
 }
 
 #[tokio::test]
+async fn the_original_line_accompanies_both_the_skill_and_its_shell_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    command(root, "ship", "Check !`echo ready`");
+    let line = "/ship  'a\tb'";
+    let mut asks = None;
+    let mut chat = Chat::with(root, 1, Script::default(), |d| {
+        d.policy.ask.push(rule(root, "Skill"));
+        asks = Some(asking(d));
+    });
+    let mut asks = asks.unwrap();
+    let run = async {
+        chat.run(line).await;
+        chat.session.approver = Arc::new(crate::DenyAll);
+    };
+    let ((), seen) = tokio::join!(run, answering(&mut asks, Answer::Yes));
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].tool, "Skill");
+    assert_eq!(seen[1].tool, "Bash");
+    assert_eq!(seen[1].input, json!({"command":"echo ready"}));
+    for request in seen {
+        assert_eq!(request.details.typed.as_deref(), Some(line));
+    }
+}
+
+#[tokio::test]
 async fn a_typed_projects_command_asks_one_question_and_runs_nothing_before_it() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
@@ -1556,6 +1582,7 @@ async fn a_temporary_permission_cannot_promise_another_literal_command() {
     let (_, second) = typed(root, "/notes", &[]).await;
     assert_eq!(first.len(), 1);
     assert_eq!(second.len(), 1);
+    assert!(first[0].details.typed.is_none(), "the lead invoked notes");
     assert_eq!(first[0].details.cause, crate::ApprovalCause::Project);
     assert_eq!(second[0].details.cause, crate::ApprovalCause::Uncovered);
     assert!(!first[0].details.skill.as_ref().unwrap().lasts);

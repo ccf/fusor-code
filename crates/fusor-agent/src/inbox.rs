@@ -21,18 +21,9 @@ pub struct LeadEvent {
     pub review: Option<u64>,
     /// A runtime-generated notice for the person, separate from model text.
     pub critic_notice: Option<String>,
-    /// Only for matching a live approval to its eventual echo.
-    pub(crate) display: Option<crate::live::InputId>,
 }
 
 impl LeadEvent {
-    pub(crate) fn live_message(&self) -> crate::live::LiveMessage {
-        self.display.map_or_else(
-            || self.text.as_str().into(),
-            crate::live::LiveMessage::Pending,
-        )
-    }
-
     /// A runtime event.
     pub fn runtime(text: impl Into<String>) -> Self {
         Self {
@@ -41,7 +32,6 @@ impl LeadEvent {
             steering: false,
             review: None,
             critic_notice: None,
-            display: None,
         }
     }
 
@@ -61,7 +51,6 @@ impl LeadEvent {
             steering: false,
             review: None,
             critic_notice: None,
-            display: None,
         }
     }
 }

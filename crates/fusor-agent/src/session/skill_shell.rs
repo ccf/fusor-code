@@ -62,6 +62,13 @@ impl Stopped {
     }
 }
 
+/// A model call has neither a typed line nor a new request to start.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Invocation<'a> {
+    pub(super) typed: Option<&'a str>,
+    pub(super) starts: bool,
+}
+
 /// A body ready to run.
 pub(super) struct Expansion {
     pieces: Vec<Piece>,
@@ -307,7 +314,7 @@ impl Session {
         skill: &Skill,
         expansion: Expansion,
         id: &str,
-        starts: bool,
+        invocation: Invocation<'_>,
         cancel: &CancellationToken,
     ) -> Result<Result<String, Stopped>, StoreError> {
         let mut text = String::new();
@@ -325,7 +332,7 @@ impl Session {
                     let id = format!("{id}:{commands}");
                     self.ctx.cap_chars = room.max(MIN_OUTPUT_CHARS).min(self.cfg.cap_chars);
                     let body = &expansion.body;
-                    let run = self.run_command(skill, body, command, &id, starts, cancel);
+                    let run = self.run_command(skill, body, command, &id, invocation, cancel);
                     let run = run.await;
                     self.ctx.cap_chars = self.cfg.cap_chars;
                     match run? {
@@ -350,7 +357,7 @@ impl Session {
         body: &str,
         command: &Command,
         id: &str,
-        starts: bool,
+        invocation: Invocation<'_>,
         cancel: &CancellationToken,
     ) -> Result<Result<String, Stopped>, StoreError> {
         let name = shown(&command.run);
@@ -393,6 +400,7 @@ impl Session {
                 input: &input,
                 cwd: &cwd,
             };
+            details.typed = invocation.typed.map(str::to_owned);
             let asked = self.ask_person(call, reason.clone(), *class, details, cancel);
             match asked.await {
                 None => out = Some(None),
@@ -410,7 +418,7 @@ impl Session {
         let out = match out {
             Some(out) => out,
             None => {
-                if starts {
+                if invocation.starts {
                     self.start_early().await;
                 }
                 let input = (&input, cwd.as_path());

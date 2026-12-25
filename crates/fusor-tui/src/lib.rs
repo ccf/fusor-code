@@ -1160,10 +1160,9 @@ impl<B: Backend + Clone> Chat<B> {
                 refused = true;
                 first = inbox.next_first(&c).await?;
             }
-            // The chat showed the original plain prompt. The session echoes
-            // typed invocations with their own live identity.
-            if refused && typed_command(&first).is_none() {
-                let _ = said.send(LiveEvent::HumanSent(vec![first.as_str().into()]));
+            // The chat has shown any other first message.
+            if refused || typed_command(&first).is_some() {
+                let _ = said.send(LiveEvent::HumanSent(vec![first.clone()]));
             }
             Some(session.run(first, c).await)
         });
