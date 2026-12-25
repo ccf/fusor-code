@@ -141,8 +141,8 @@ pub(crate) fn transcript_tail(
 struct Handoffs(std::collections::BTreeSet<TaskId>);
 
 impl Handoffs {
-    /// EndTurn precedes the inbox wait. A runtime-only wake or a further
-    /// response continues the same prompt. Ignore background compactions.
+    /// EndTurn precedes the inbox wait. Even a typed message can have
+    /// been queued while the lead was still busy.
     fn settled(&self, after: &[LogRecord]) -> bool {
         if !self.0.is_empty() {
             return false;
@@ -152,8 +152,8 @@ impl Handoffs {
                 LogEvent::SessionEnded { outcome } => {
                     return *outcome == fusor_protocol::SessionOutcome::Completed;
                 }
-                LogEvent::HistoryMessage { message, typed, .. } if message.role == Role::User => {
-                    return typed.as_ref().is_some_and(|indices| !indices.is_empty());
+                LogEvent::HistoryMessage { message, .. } if message.role == Role::User => {
+                    return false;
                 }
                 LogEvent::UndeliveredEvents { .. }
                 | LogEvent::SessionResumed { .. }
@@ -200,6 +200,14 @@ impl Handoffs {
     }
 }
 
+/// History records which blocks were typed, but only a progress release
+/// explicitly records steering across an answer.
+enum NextPrompt {
+    Fresh,
+    Steering,
+    Unknown,
+}
+
 /// The transcript of a session's log, as the chat showed it, cut to its last
 /// [`TAIL_LINES`] rows, with a note above them saying how many were left out.
 ///
@@ -222,7 +230,7 @@ pub(crate) fn replay(
     let mut started = None;
     let mut handoffs = Handoffs::default();
     let mut checking = false;
-    let mut progress = false;
+    let mut next = NextPrompt::Fresh;
     let legacy_first = legacy_first_user(records);
     for (index, row) in fusor_agent::classify_compactions(records).enumerate() {
         let Ok((record, info)) = row else {
@@ -269,9 +277,9 @@ pub(crate) fn replay(
                         }
                     }
                 }
-                // A stopped tool and its replacement prompt share one
-                // history message. Only ordinary results carry steering.
-                let mut steering = progress;
+                // A successful result can still be waiting for the history
+                // flush when Esc arrives. Only an explicit interruption
+                // identifies a replacement beside the results.
                 for block in &message.content {
                     let ContentBlock::ToolResult {
                         is_error, content, ..
@@ -288,20 +296,26 @@ pub(crate) fn replay(
                         )
                     {
                         started = None;
-                        steering = false;
+                        next = NextPrompt::Fresh;
                         break;
                     }
-                    steering = true;
+                    next = NextPrompt::Unknown;
                 }
                 for text in user_text(record, legacy_first) {
                     // Legacy records may show runtime text as a prompt.
-                    if !steering {
-                        started = typed.as_ref().map(|_| record.ts);
-                        handoffs = Handoffs::default();
+                    match next {
+                        NextPrompt::Fresh => {
+                            started = typed.as_ref().map(|_| record.ts);
+                            handoffs = Handoffs::default();
+                        }
+                        NextPrompt::Steering => {}
+                        NextPrompt::Unknown => started = None,
                     }
                     t.user(&Typed::Sent.show(text, Some(scanner)));
                 }
-                progress = false;
+                if message.role == Role::User {
+                    next = NextPrompt::Fresh;
+                }
             }
             LogEvent::CompactionStarted { .. } if !info.background => t.close_run(),
             LogEvent::ProviderError { class, .. } => {
@@ -309,6 +323,7 @@ pub(crate) fn replay(
                 // retry without a fresh prompt has no recorded start.
                 if fusor_protocol::journal::PlanCause::of(class).is_some() {
                     started = None;
+                    next = NextPrompt::Fresh;
                 }
                 t.close_run();
             }
@@ -316,7 +331,7 @@ pub(crate) fn replay(
                 started = None;
                 handoffs = Handoffs::default();
                 draft = None;
-                progress = false;
+                next = NextPrompt::Fresh;
                 if matches!(record.event, LogEvent::SessionResumed { .. }) {
                     t.note("resumed");
                 } else {
@@ -336,9 +351,15 @@ pub(crate) fn replay(
                 progress: more,
             } if draft == Some(*turn) => {
                 draft = None;
-                progress = *more;
+                next = if *more {
+                    NextPrompt::Steering
+                } else if checking {
+                    NextPrompt::Fresh
+                } else {
+                    NextPrompt::Unknown
+                };
                 t.delta(&scanner.redact(text).text);
-                if !progress && !checking && handoffs.settled(&records[index + 1..]) {
+                if !more && !checking && handoffs.settled(&records[index + 1..]) {
                     t.completed(started.take().map(|start| (start, record.ts)));
                 } else {
                     t.finish();
@@ -358,6 +379,7 @@ pub(crate) fn replay(
                 // draft available for release if the lead cannot finish.
                 if *stop == fusor_protocol::StopReason::EndTurn {
                     draft = None;
+                    next = NextPrompt::Unknown;
                     if handoffs.settled(&records[index + 1..]) {
                         t.completed(started.take().map(|start| (start, record.ts)));
                     } else {

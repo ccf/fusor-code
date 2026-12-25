@@ -1111,6 +1111,40 @@ fn refusal_comment_is_masked_and_reported_once() {
 }
 
 #[test]
+fn delegation_refusal_comment_is_shown_once_with_the_result() {
+    let (mut a, _rx) = app(&env());
+    a.scanner = Some(Arc::new(Scanner::empty()));
+    a.set_colours(false, false, false);
+    a.on_live(call("d", "Delegate", json!({"action":"start","step":"s1"})));
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(command("make test"), tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Tab));
+    let note = format!("Limit is 512 MiB  for {}", "f".repeat(40));
+    let comment = format!("{note} ghp_{}", "a".repeat(36));
+    a.on_paste(&comment);
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No {
+            comment: Some(comment.clone())
+        }
+    );
+    let why = "acceptance command `make test` was not approved";
+    a.on_live(result(
+        "d",
+        &format!("Delegate start refused: {why}: {comment}"),
+        true,
+    ));
+    let rows = a.transcript.take_pending();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].text,
+        format!("✗ s1  Handing over a task failed · {why}: {note} [redacted: github_token]")
+    );
+}
+
+#[test]
 fn refusal_comment_in_a_sidekick_note_is_scanned_after_formatting() {
     let (mut a, _rx) = app(&env());
     let scanner = Scanner::empty();

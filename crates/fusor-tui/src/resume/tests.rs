@@ -2701,6 +2701,134 @@ fn history(content: Vec<ContentBlock>, typed: Vec<usize>) -> LogEvent {
 }
 
 #[tokio::test]
+async fn closing_row_replay_omits_both_guesses_for_queued_text() {
+    let e = env();
+    let lead = Arc::new(HeldProvider::new(vec![
+        end("first"),
+        end("second"),
+        end("third"),
+    ]));
+    let mut c = chat(launch(&e, lead.clone(), None));
+    c.send("start");
+    lead.wait_for(0).await;
+    c.send("one more thing");
+    lead.release();
+    lead.wait_for(1).await;
+    c.send("and another");
+    lead.release();
+    lead.release();
+    c.idle().await;
+    let mut log = e.store.read_log(&c.quit().await.id).unwrap();
+    // Each answer took long enough for a closing row. The log does not
+    // say whether either follow-up arrived before or after a stop.
+    let start = log[0].ts;
+    for (i, record) in log.iter_mut().enumerate() {
+        record.ts = start + time::SignedDuration::seconds(i as i64);
+    }
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    assert_eq!(
+        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+        [
+            "› start",
+            "",
+            "● first",
+            "",
+            "› one more thing",
+            "",
+            "● second",
+            "",
+            "› and another",
+            "",
+            "● third"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn closing_row_replay_cannot_time_a_prompt_beside_a_successful_result() {
+    let e = env();
+    let id = one_exchange(&e, "answer").await;
+    let mut log = e.store.read_log(&id).unwrap();
+    let start = log[0].ts;
+    let mut replaced = false;
+    for record in &mut log {
+        if let LogEvent::HistoryMessage {
+            message,
+            typed: Some(typed),
+            ..
+        } = &mut record.event
+            && matches!(
+                message.content.first(),
+                Some(ContentBlock::ToolResult {
+                    is_error: false,
+                    ..
+                })
+            )
+        {
+            // Esc can arrive after the successful result but before it
+            // reaches history. This could also be ordinary steering.
+            typed.push(message.content.len());
+            message.content.push(text("replacement"));
+            replaced = true;
+        }
+        record.ts = start
+            + time::SignedDuration::seconds(if !replaced {
+                0
+            } else if matches!(record.event, LogEvent::HistoryMessage { .. }) {
+                1800
+            } else {
+                1803
+            });
+    }
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    assert!(rows.iter().any(|r| r.text == "› replacement"));
+    assert_eq!(rows.last().unwrap().text, "● answer");
+}
+
+#[tokio::test]
+async fn closing_row_replay_keeps_the_start_after_recorded_progress() {
+    let e = env();
+    let answer = logged_turn(&e, &quarter_dollar_session(&e).await);
+    let mut draft = answer.clone();
+    if let LogEvent::ModelTurn { draft, .. } = &mut draft {
+        *draft = Some(fusor_protocol::BlobRef {
+            sha256: "a".repeat(64),
+            len: 4,
+        });
+    }
+    let mut log = records(vec![
+        history(vec![text("start")], vec![0]),
+        draft,
+        LogEvent::ReplyReleased {
+            turn: 2,
+            text: "first".into(),
+            progress: true,
+        },
+        history(vec![text("one more thing")], vec![0]),
+        answer,
+    ]);
+    let start = log[0].ts;
+    for (record, sec) in log.iter_mut().zip([0, 2, 3, 4, 8]) {
+        record.ts = start + time::SignedDuration::seconds(sec);
+    }
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    assert_eq!(
+        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+        [
+            "› start",
+            "",
+            "● first",
+            "",
+            "› one more thing",
+            "",
+            "● done",
+            "",
+            "✦ Done in 8s"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn closing_row_replay_keeps_the_prompt_across_a_task_wake() {
     let e = env();
     let answer = logged_turn(&e, &quarter_dollar_session(&e).await);
@@ -2709,20 +2837,32 @@ async fn closing_row_replay_keeps_the_prompt_across_a_task_wake() {
         answer.clone(),
         history(vec![text("task completed")], vec![]),
         answer.clone(),
+        LogEvent::SessionEnded {
+            outcome: fusor_protocol::SessionOutcome::Completed,
+        },
+        LogEvent::SessionResumed {
+            model: start().model,
+            fusor_version: "test".into(),
+        },
         history(vec![text("next")], vec![0]),
         answer,
     ]);
     let start = log[0].ts;
-    for (record, sec) in log.iter_mut().zip([0, 2, 5, 8, 100, 103]) {
+    for (record, sec) in log.iter_mut().zip([0, 2, 5, 8, 9, 99, 100, 103]) {
         record.ts = start + time::SignedDuration::seconds(sec);
     }
-    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
-    let done: Vec<_> = rows
-        .iter()
-        .filter(|row| row.text.starts_with('✦'))
-        .map(|row| row.text.as_str())
-        .collect();
-    assert_eq!(done, ["✦ Done in 8s", "✦ Done in 3s"]);
+    let done = |log: &[LogRecord]| {
+        transcript_tail(log, &e.root, &Scanner::empty(), &Palette::default())
+            .into_iter()
+            .filter(|row| row.text.starts_with('✦'))
+            .map(|row| row.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(done(&log[..4]), ["✦ Done in 8s"]);
+    assert_eq!(done(&log), ["✦ Done in 8s", "✦ Done in 3s"]);
+    // Even a long gap before "next" cannot establish two separate turns.
+    log.drain(4..6);
+    assert!(done(&log).is_empty());
 }
 
 #[tokio::test]

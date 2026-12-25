@@ -44,6 +44,7 @@ pub struct DiffLine {
     pub new: Option<usize>,
     pub text: String,
     ending: &'static str,
+    marks: String,
 }
 
 /// Scan a whole source, including context outside the preview. A hit that
@@ -69,6 +70,14 @@ fn masks(source: &str, scanner: Option<&Scanner>) -> impl Fn(&str) -> Option<Str
         shown.push_str(&source[pos..range.end]);
         shown.truncate(shown.trim_end_matches(['\r', '\n']).len());
         Some(shown)
+    }
+}
+
+/// Context may have different private fragments on the two sides.
+fn combine_masks(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) if a != b => Some("[redacted]".to_owned()),
+        (a, b) => a.or(b),
     }
 }
 
@@ -104,6 +113,7 @@ fn unified_lines(
                 new: None,
                 text: String::new(),
                 ending: "",
+                marks: String::new(),
             });
         }
         for op in group {
@@ -120,11 +130,7 @@ fn unified_lines(
                 };
                 let old_mask = c.old_index().and_then(|n| mask_old(old[n]));
                 let new_mask = c.new_index().and_then(|n| mask_new(new[n]));
-                let text = match (old_mask, new_mask) {
-                    (Some(a), Some(b)) if a != b => "[redacted]".to_owned(),
-                    (Some(mask), _) | (_, Some(mask)) => mask,
-                    _ => text.to_owned(),
-                };
+                let text = combine_masks(old_mask, new_mask).unwrap_or_else(|| text.to_owned());
                 out.push(DiffLine {
                     change: match c.tag() {
                         ChangeTag::Equal => Change::Context,
@@ -135,6 +141,7 @@ fn unified_lines(
                     new: c.new_index().map(|n| n + 1),
                     text,
                     ending,
+                    marks: String::new(),
                 });
             }
         }
@@ -143,17 +150,13 @@ fn unified_lines(
     out
 }
 
-/// Compare whitespace by the space it occupies. When that loses a change,
-/// show the characters instead, including non-breaking and other spaces.
-fn whitespace(text: &str, visible: bool) -> String {
-    let body = text.trim_end();
+/// Compare whitespace by the space it occupies after rendering.
+fn whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for (i, ch) in (if visible { text } else { body }).char_indices() {
+    for ch in text.trim_end().chars() {
         match ch {
-            '\t' => out.push_str(if visible { "→" } else { "    " }),
-            ' ' if i >= body.len() => out.push('·'),
+            '\t' => out.push_str("    "),
             ' ' => out.push(' '),
-            c if c.is_whitespace() && visible => out.extend(c.escape_unicode()),
             c if c.is_whitespace() => {
                 let cells = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
                 out.extend(std::iter::repeat_n(' ', cells));
@@ -169,7 +172,7 @@ fn whitespace(text: &str, visible: bool) -> String {
 /// Match by displayed text so an extra insertion cannot shift the pairs.
 fn mark_whitespace(lines: &mut [DiffLine]) {
     let changed = |l: &DiffLine| matches!(l.change, Change::Added | Change::Removed);
-    let key = |l: &DiffLine| whitespace(&l.text, false);
+    let key = |l: &DiffLine| whitespace(&l.text);
     for group in lines.chunk_by_mut(|a, b| changed(a) && changed(b)) {
         if !group.iter().any(|l| l.change == Change::Added)
             || !group.iter().any(|l| l.change == Change::Removed)
@@ -189,11 +192,34 @@ fn mark_whitespace(lines: &mut [DiffLine]) {
             if !both {
                 continue;
             }
-            let mut marked = whitespace(&line.text, true);
-            if mixed {
-                marked.push_str(&format!(" [{}]", line.ending));
+            // Put marks before the sign so literal arrows, dots and ending
+            // labels in the source stay distinct even without colour.
+            let mut marks = Vec::new();
+            let body = line.text.trim_end();
+            for (i, ch) in body.chars().enumerate() {
+                if ch == '\t' {
+                    marks.push(format!("→@{}", i + 1));
+                } else if ch != ' ' && ch.is_whitespace() {
+                    marks.push(format!("{}@{}", ch.escape_unicode(), i + 1));
+                }
             }
-            line.text = marked;
+            let mut tail = String::new();
+            for ch in line.text[body.len()..].chars() {
+                match ch {
+                    '\t' => tail.push('→'),
+                    ' ' => tail.push('·'),
+                    _ => tail.extend(ch.escape_unicode()),
+                }
+            }
+            if !tail.is_empty() {
+                marks.push(tail);
+            }
+            if mixed {
+                marks.push(line.ending.into());
+            }
+            if !marks.is_empty() {
+                line.marks = format!("[{}] ", marks.join(" "));
+            }
         }
     }
 }
@@ -281,6 +307,7 @@ pub fn compact(lines: Vec<DiffLine>) -> Vec<DiffLine> {
                 new: None,
                 text: String::new(),
                 ending: "",
+                marks: String::new(),
             });
             gap = false;
         }
@@ -313,7 +340,16 @@ pub struct Preview {
     pub rows: Vec<Row>,
 }
 
+#[cfg(test)]
 pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
+    for_approval(req, None, c)
+}
+
+pub fn for_approval(
+    req: &fusor_agent::ApprovalRequest,
+    scanner: Option<&Scanner>,
+    c: &Palette,
+) -> Preview {
     let path = crate::approvals::subject(req);
     let file = req.cwd.join(&path);
     let meta = std::fs::symlink_metadata(&file);
@@ -354,7 +390,8 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
             )],
         };
     }
-    let Some((path, mut lines)) = for_call(&req.tool, &req.input, before.as_deref(), None) else {
+    let Some((path, mut lines)) = for_call(&req.tool, &req.input, before.as_deref(), scanner)
+    else {
         return Preview {
             verb,
             available: false,
@@ -362,7 +399,7 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest, c: &Palette) -> Preview {
         };
     };
     for line in &mut lines {
-        line.text = crate::ask::shown_code(&line.text);
+        line.text = crate::delegation::redacted(&crate::ask::shown_code(&line.text), scanner);
     }
     // An unreadable or oversized deletion has no original text. The empty
     // diff then tells us nothing about how many lines will be removed.
@@ -527,9 +564,24 @@ pub fn has_diff(tool: &str) -> bool {
 /// An `update_file` V4A diff's lines as they are written: hunks of ` `, `-` and `+` lines,
 /// each started by an `@@` line. It carries no line numbers.
 fn v4a(diff: &str, scanner: Option<&Scanner>) -> Vec<DiffLine> {
+    // The patch signs can split a known value. Scan both supplied sides
+    // as well as the original patch, keeping context on each side.
+    let patch = diff
+        .split_inclusive('\n')
+        .filter(|raw| raw.lines().next() != Some(EOF_MARKER));
+    let side = |omit: char| -> String {
+        patch
+            .clone()
+            .filter(|l| !l.starts_with(omit) && !l.starts_with("@@"))
+            .map(|l| l.strip_prefix([' ', '+', '-']).unwrap_or(l))
+            .collect()
+    };
+    let (before, after) = (side('+'), side('-'));
+    let mut old = before.split_inclusive('\n').map(masks(&before, scanner));
+    let mut new = after.split_inclusive('\n').map(masks(&after, scanner));
     let mask = masks(diff, scanner);
     let mut out = Vec::new();
-    for raw in diff.split_inclusive('\n') {
+    for raw in patch {
         // An update preserves the file's line endings. Label the
         // difference in the patch itself when its separators vary.
         let (l, ending) = if let Some(l) = raw.strip_suffix("\r\n") {
@@ -539,30 +591,35 @@ fn v4a(diff: &str, scanner: Option<&Scanner>) -> Vec<DiffLine> {
         } else {
             (raw, "no newline in patch")
         };
-        if l == EOF_MARKER {
-            continue;
-        }
         let line = |change, text: &str| DiffLine {
             change,
             old: None,
             new: None,
             text: text.to_owned(),
             ending,
+            marks: String::new(),
         };
-        let masked = mask(l);
-        let shown = masked.as_deref().unwrap_or(l);
-        let body = |sign| shown.strip_prefix(sign).unwrap_or(shown);
         if l.starts_with("@@") {
             if !out.is_empty() {
                 out.push(line(Change::Gap, ""));
             }
-        } else if l.starts_with('+') {
-            out.push(line(Change::Added, body('+')));
-        } else if l.starts_with('-') {
-            out.push(line(Change::Removed, body('-')));
-        } else if !out.is_empty() || !l.trim().is_empty() {
-            out.push(line(Change::Context, body(' ')));
+            continue;
         }
+        let (change, side_mask) = match l.as_bytes().first() {
+            Some(b'+') => (Change::Added, new.next().flatten()),
+            Some(b'-') => (Change::Removed, old.next().flatten()),
+            _ => (
+                Change::Context,
+                combine_masks(old.next().flatten(), new.next().flatten()),
+            ),
+        };
+        if change == Change::Context && out.is_empty() && l.trim().is_empty() {
+            continue;
+        }
+        let signed = mask(l).map(|s| s.strip_prefix([' ', '+', '-']).unwrap_or(&s).to_owned());
+        let masked = combine_masks(signed, side_mask);
+        let body = l.strip_prefix([' ', '+', '-']).unwrap_or(l);
+        out.push(line(change, masked.as_deref().unwrap_or(body)));
     }
     // Blank context has no line number here. Keep it only between visible rows.
     while out
@@ -625,7 +682,7 @@ pub fn all_rows(path: &str, lines: &[DiffLine], c: &Palette) -> Vec<Row> {
             let space = if width > 0 { " " } else { "" };
             let mut line = Line::from(vec![
                 Span::raw("  "),
-                Span::styled(format!("{num}{space}"), dim),
+                Span::styled(format!("{num}{space}{}", l.marks), dim),
             ]);
             match l.change {
                 Change::Gap => line.push_span(Span::styled("⋮", dim)),
@@ -795,19 +852,118 @@ mod tests {
     }
 
     #[test]
+    fn approval_and_merge_mask_both_sources_before_showing_the_question() {
+        use fusor_agent::approval::{MergeDetails, MergeDiff, MergeFile};
+        let env = crate::tests::env();
+        let before = format!(
+            "-----BEGIN {0}-----\nold body\n-----END {0}-----\nsafe\n",
+            "PRIVATE KEY"
+        );
+        let after = "silver\nbirch\norchard\nsafe\n";
+        std::fs::write(env.root.join("config"), &before).unwrap();
+        let mut merge = request("Merge", json!({"paths":["config"]}), &env.root);
+        merge.details.merge = Some(MergeDetails {
+            title: "Change config".into(),
+            files: vec![MergeFile {
+                path: "config".into(),
+                causes: vec![],
+                before_mode: Some(0o100644),
+                after_mode: Some(0o100644),
+                diff: MergeDiff::Text {
+                    before: before.clone(),
+                    after: after.into(),
+                },
+            }],
+            other_files: vec![],
+        });
+        for req in [
+            merge,
+            request(
+                "Write",
+                json!({"file_path":"config", "content":after}),
+                &env.root,
+            ),
+            request(
+                "Edit",
+                json!({"file_path":"config", "old_string":before, "new_string":after}),
+                &env.root,
+            ),
+        ] {
+            let (mut app, _rx) = crate::tests::app(&env);
+            let scanner = Scanner::empty();
+            scanner.learn("PIN", "silver\nbirch\norchard");
+            app.scanner = Some(scanner.into());
+            let (tx, _answer) = tokio::sync::oneshot::channel();
+            app.on_request(req, tx);
+            app.announce_prompt(60, false);
+            let rows = app.transcript.take_pending();
+            assert_eq!(
+                texts(&rows),
+                [
+                    "  config  +3 -3",
+                    "  1 -[redacted: private_key]",
+                    "  2 -[redacted: private_key]",
+                    "  3 -[redacted: private_key]",
+                    "  1 +[redacted: PIN]",
+                    "  2 +[redacted: PIN]",
+                    "  3 +[redacted: PIN]",
+                    "  4  safe",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn patch_signs_do_not_split_a_multiline_secret_on_either_side() {
+        let scanner = Scanner::empty();
+        scanner.learn("old", "silver\nbirch");
+        scanner.learn("new", "oak\norchard");
+        let patch = "@@\n silver\n-birch\n+oak\n orchard\n safe\n";
+        let lines = v4a(patch, Some(&scanner));
+        assert_eq!(
+            texts(&all_rows("config", &lines, &Palette::default())),
+            [
+                "   [redacted: old]",
+                "  -[redacted: old]",
+                "  +[redacted: new]",
+                "   [redacted: new]",
+                "   safe",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_whitespace_mark_cannot_be_mistaken_for_literal_text_without_colour() {
+        let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+        app.set_colours(false, false, false);
+        for (before, changed, literal) in [
+            ("x\n", "x \n", "x·\n"),
+            ("    x\n", "\tx\n", "→x\n"),
+            ("x\n", "x\u{a0}\n", "x\\u{a0}\n"),
+            ("x\n", "x", "x [no newline]\n"),
+        ] {
+            let added = |after| {
+                let rows = all_rows("a.rs", &unified(before, after), &app.palette());
+                row_lines(&rows, 60, &app).last().unwrap().to_string()
+            };
+            assert_ne!(added(changed), added(literal));
+        }
+    }
+
+    #[test]
     fn otherwise_invisible_changes_survive_trimming_and_tab_expansion() {
         for (old, new, minus, plus) in [
-            ("\tx\n", "    x\n", "→x", "    x"),
-            ("x\n", "x  \n", "x", "x··"),
-            ("x \n", "x\u{a0}\n", "x·", "x\\u{a0}"),
-            ("x y\n", "x\u{a0}y\n", "x y", "x\\u{a0}y"),
-            ("x\r\n", "x\n", "x [CRLF]", "x [LF]"),
-            ("x\n", "x", "x [LF]", "x [no newline]"),
+            ("\tx\n", "    x\n", "[→@1] -    x", "+    x"),
+            ("x\n", "x  \n", "-x", "[··] +x"),
+            ("x \n", "x\u{a0}\n", "[·] -x", "[\\u{a0}] +x"),
+            ("x y\n", "x\u{a0}y\n", "-x y", "[\\u{a0}@2] +x\u{a0}y"),
+            ("x\r\n", "x\n", "[CRLF] -x", "[LF] +x"),
+            ("x\n", "x", "[LF] -x", "[no newline] +x"),
         ] {
             let rows = all_rows("x", &unified(old, new), &Palette::default());
             for width in [60, 100] {
                 let lines: Vec<_> = drawn(&rows, width).iter().map(Line::to_string).collect();
-                assert_eq!(lines, [format!("  1 -{minus}"), format!("  1 +{plus}")]);
+                assert_eq!(lines, [format!("  1 {minus}"), format!("  1 {plus}")]);
             }
         }
     }
@@ -827,8 +983,8 @@ mod tests {
             texts(&shown.rows),
             [
                 "  x  +3 -2",
-                "  -→a",
-                "  -b·",
+                "  [→@1] -    a",
+                "  [·] -b",
                 "  +extra",
                 "  +    a",
                 "  +b"
@@ -837,7 +993,7 @@ mod tests {
         let mixed = v4a("@@\n-same\r\n+same\n", None);
         assert_eq!(
             texts(&all_rows("x", &mixed, &c)),
-            ["  -same [CRLF in patch]", "  +same [LF in patch]"]
+            ["  [CRLF in patch] -same", "  [LF in patch] +same"]
         );
         let file = MergeFile {
             path: "x".into(),
@@ -858,7 +1014,7 @@ mod tests {
             None,
             &c,
         );
-        assert_eq!(texts(&shown), ["  1 -a [CRLF]", "  1 +a [LF]"]);
+        assert_eq!(texts(&shown), ["  1 [CRLF] -a", "  1 [LF] +a"]);
     }
 
     #[test]

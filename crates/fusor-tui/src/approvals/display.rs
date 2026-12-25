@@ -258,7 +258,7 @@ impl App {
                     &palette,
                 ));
             } else if diff::has_diff(&req.tool) {
-                p.preview = Some(diff::for_request(req, &palette));
+                p.preview = Some(diff::for_approval(req, self.scanner.as_deref(), &palette));
             }
         }
     }
