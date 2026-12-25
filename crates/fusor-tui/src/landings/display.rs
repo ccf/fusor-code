@@ -763,7 +763,8 @@ impl App {
                 card.facts
                     .push((label, if safe == text { line } else { Line::from(safe) }));
             }
-            if !paths.is_empty() {
+            let listed = !paths.is_empty();
+            if listed {
                 let text = paths
                     .into_keys()
                     .map(|p| name(p, scanner))
@@ -773,6 +774,12 @@ impl App {
             }
             if different {
                 card.facts.push(("", Line::from(RECHECK)));
+            } else if listed {
+                // A hold can come before the plan that looks for renames.
+                card.facts.push((
+                    "",
+                    Line::from("The change follows a file that you renamed."),
+                ));
             }
             let apply = if matches!(l.kind, LandingKind::Final { .. })
                 && matches!(

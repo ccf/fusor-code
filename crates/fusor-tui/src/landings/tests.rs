@@ -2516,6 +2516,37 @@ fn a_folder_conflict_names_the_files_and_only_known_prerequisites() {
 }
 
 #[test]
+fn a_change_held_before_planning_says_that_it_follows_a_rename() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    let flag = Flag::ProtectedPath {
+        path: "AGENTS.md".into(),
+        class: ProtectedClass::Instructions,
+    };
+    let mut held = info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![flag.clone()])),
+    );
+    held.flags.push(flag);
+    a.on_landings(vec![held]);
+    a.landings.files.insert(
+        LandingId(1),
+        vec![chat_file("AGENTS.md"), chat_file("src/old.rs")].into(),
+    );
+    a.landings.focused = true;
+    let facts = a.folder_card().unwrap().facts;
+    let at = facts
+        .iter()
+        .position(|(label, _)| *label == "Files")
+        .unwrap();
+    assert_eq!(facts[at].1.to_string(), "AGENTS.md, src/old.rs");
+    assert_eq!(
+        facts[at + 1].1.to_string(),
+        "The change follows a file that you renamed."
+    );
+}
+
+#[test]
 fn a_retry_keeps_the_comparison_plan_and_unconfirmed_folder_name_visible() {
     let (mut a, _rx) = crate::tests::app(&env());
     let mut held = info(

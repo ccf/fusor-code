@@ -118,3 +118,9 @@ lint configurations and the offline suites for all changed crates.
   outside this display change.
 - Finding 7, distinguishing whitespace and line endings in the shared
   diff renderer, belongs to the separate renderer work.
+- An answer names one landing, and only that landing is compared again
+  before it counts. If an earlier hold clears, or a merge arrives while
+  the answer runs, a queued change that the card did not name can follow it.
+- Quitting while an answer still writes reads the journal once before the
+  writing ends. A queued change that lands after that is in the folder and
+  the journal, but its last line in the chat says that it is queued.
