@@ -992,9 +992,10 @@ fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
     let screen = rig.trimmed_screen();
     let line = "permission mode acceptEdits comes from .claude/settings.json in this folder.";
     assert_eq!(screen.matches(line).count(), 1, "{screen}");
-    rig.assert_launch_row("Lead Opus 5.5 built-in default Anthropic API key");
+    rig.assert_launch_row("Lead Opus 5.5 Anthropic API key");
     assert!(!screen.contains("Sonnet"), "{screen}");
     rig.assert_mode("acceptEdits");
+    rig.check_status(&["Anthropic API key, built-in default"]);
     rig.quit();
 }
 
@@ -1059,11 +1060,12 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
     rig.send("\r");
     rig.see(READY);
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
-    rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.assert_launch_row("Lead Opus 5.5 Anthropic API key");
     rig.ready_with("Opus 5.5 · medium effort");
     assert!(rig.output.contains(WITHOUT));
     rig.check_status(&[
         NO_TRUST,
+        "Anthropic API key, set in ~/.fusor/settings.json",
         "Delegation Off this folder's files are not loaded",
     ]);
     // /clear must carry the choice even when the folder has since gained a rule.
@@ -1371,7 +1373,7 @@ fn both_fusor_files_ask_again_for_a_new_rule_but_not_for_a_model_change() {
 
         write("sonnet", &["Bash(ls)"]);
         let mut again = Rig::bare(home.clone(), &project, &[], &[KEY], READY);
-        again.assert_launch_row(&format!("Lead Sonnet 5.5 {file} Anthropic API key"));
+        again.assert_launch_row(&format!("Lead Sonnet 5.5 Anthropic API key {file}"));
         again.ready_with("Sonnet 5.5");
         again.quit();
 

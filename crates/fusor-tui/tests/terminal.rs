@@ -152,11 +152,14 @@ fn only_the_chat_status_signals_readiness() {
 const TAGLINE: &str = "a lead plans  ·  sidekicks do the legwork";
 const LAST_LINE: &str = "╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝";
 const TAG_COLOUR: vt100::Color = vt100::Color::Rgb(140, 140, 148);
-const SOLO_LAUNCH: [&str; 4] = [
-    "Lead      Opus 5.5  --model           Anthropic API key",
-    "Sidekick  None      --no-delegate",
-    "Critic    None      built-in default",
-    "sending code to anthropic (lead claude-opus-5-5)",
+const EMPTY_INPUT: &str = "› Ask for a change, or type / for commands";
+const SOLO_LAUNCH: [&str; 6] = [
+    "  Lead      Opus 5.5  Anthropic API key  --model",
+    "  Sidekick  None      --no-delegate",
+    "  Critic    None",
+    "",
+    "  Your code goes to Anthropic.",
+    "  0 skills and 0 commands are on: /extensions",
 ];
 
 fn banner_home(setting: &str) -> Arc<TempDir> {
@@ -210,35 +213,35 @@ fn the_banner_shows_the_version_and_the_working_directory() {
     let project = rig.project.strip_prefix(rig.home.path()).unwrap();
     let screen = rig.screen();
     let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
-    // At 24 rows the separator, four launch lines and live region
-    // leave nine rows of the eleven-row banner on screen.
+    // At 24 rows the separator, six launch lines and live region
+    // leave seven rows of the ten-row banner on screen.
     assert_eq!(
-        &rows[5..9],
+        &rows[4..7],
         [
             format!("  {TAGLINE}"),
             String::new(),
-            format!("  Fusor Code v{version}"),
-            format!("  ~/{}", project.display()),
+            format!("  Fusor Code v{version}  ~/{}", project.display()),
         ],
         "{screen}"
     );
-    assert_eq!(rows[9], "");
-    assert_eq!(&rows[10..14], SOLO_LAUNCH.map(|line| format!("  {line}")));
+    assert_eq!(rows[7], "");
+    assert_eq!(&rows[8..14], SOLO_LAUNCH);
     let screen = rig.parser.screen();
-    let name = screen.cell(7, 2).unwrap();
-    assert_eq!(name.fgcolor(), vt100::Color::Idx(15));
+    let name = screen.cell(6, 2).unwrap();
+    assert_eq!(name.fgcolor(), vt100::Color::Default);
     assert!(name.bold());
-    let number = screen.cell(7, 13).unwrap();
+    let number = screen.cell(6, 13).unwrap();
     assert_eq!(number.fgcolor(), vt100::Color::Default);
     assert!(!number.bold() && !number.dim());
-    assert!(screen.cell(8, 2).unwrap().dim());
+    let folder = screen.cell(6, 16 + version.len() as u16).unwrap();
+    assert_eq!(folder.contents(), "~");
+    assert!(folder.dim());
     rig.quit();
 }
 
 #[test]
 fn the_chat_starts_on_a_clear_screen_at_the_top() {
-    // Leave room for the whole banner, live region and both sets of
-    // launch lines so the last logo row stays visible after /clear.
+    // Leave room for the whole banner, launch lines, separator and live region.
     let mut rig = Rig::launch(
         open_size(100, 30),
         false,
@@ -256,11 +259,11 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
         assert_eq!(history.matches(line).count(), 1, "{history}");
     }
     // A later chat in the same process does not clear what the first one left.
-    rig.send("/clear\r");
-    rig.see("starting a new session");
-    rig.see(READY);
+    rig.clear_chat();
     let history = rig.screen_with_history();
     assert_eq!(history.matches(LAST_LINE).count(), 1);
+    assert_eq!(history.matches(SOLO_LAUNCH[0]).count(), 1, "{history}");
+    assert_eq!(history.matches(SOLO_LAUNCH[4]).count(), 1, "{history}");
     assert!(!history.contains("› /clear"), "{history}");
     assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
     rig.quit();
@@ -303,7 +306,7 @@ fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
     let mut rig = delegating_chat(80, 24, vec![]);
     let first = rig.parser.callbacks().first_frame.as_deref().unwrap();
     let rows: Vec<_> = first.trim_end().lines().map(str::trim_end).collect();
-    let editor = rows.iter().position(|&row| row == "›").unwrap();
+    let editor = rows.iter().position(|&row| row == EMPTY_INPUT).unwrap();
     assert_eq!(rows[editor + 1], "─".repeat(80));
     assert_eq!(
         &rows[editor + 2..],
@@ -391,7 +394,7 @@ fn a_sidekick_waits_above_the_status_rows_and_leaves_on_the_next_prompt() {
     rig.see("delivered");
     let completed = rig.screen();
     let rows: Vec<_> = completed.trim_end().lines().map(str::trim_end).collect();
-    let [.., "›", rule, task, "", state, _] = rows.as_slice() else {
+    let [.., EMPTY_INPUT, rule, task, "", state, _] = rows.as_slice() else {
         panic!("{completed}");
     };
     assert!(rule.starts_with('─'), "{completed}");
@@ -461,7 +464,7 @@ fn a_live_scout_asks_in_place_and_shows_its_checked_evidence_with_or_without_git
             ],
             READY,
         );
-        rig.see("Your sidekick scouts in this folder.");
+        rig.see("The sidekick edits in a private copy.");
         if repo != "commit" {
             rig.see("This folder has no Git history.");
         }
@@ -1182,8 +1185,9 @@ fn no_color_shows_a_plain_banner() {
         }
         // Check the actual glyphs, so a shifted banner cannot pass this
         // assertion by leaving unstyled space at the old coordinates.
-        for (y, x, ch) in [(7, 2, "F"), (7, 13, "v"), (8, 2, "~")] {
-            let cell = rig.parser.screen().cell(y, x).unwrap();
+        let folder = 16 + env!("CARGO_PKG_VERSION").len() as u16;
+        for (x, ch) in [(2, "F"), (13, "v"), (folder, "~")] {
+            let cell = rig.parser.screen().cell(6, x).unwrap();
             assert_eq!(cell.contents(), ch);
             assert!(!cell.bold() && !cell.dim());
         }
@@ -1194,7 +1198,12 @@ fn no_color_shows_a_plain_banner() {
 #[test]
 fn a_narrow_terminal_gets_no_banner() {
     let home = banner_home("static");
-    for (cols, rows, shown) in [(45, 21, true), (44, 21, false), (45, 20, false)] {
+    for (cols, rows, shown) in [
+        (45, 21, true),
+        (44, 21, false),
+        (45, 20, false),
+        (45, 19, false),
+    ] {
         let mut rig = Rig::spawn_in(open_size(cols, rows), false, home.clone(), &[]);
         let screen = rig.screen();
         assert_eq!(rig.output.contains('█'), shown, "{screen}");
@@ -1239,10 +1248,10 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
             for text in ["Fusor Code v", "~/project"] {
                 assert_eq!(screen.matches(text).count(), 1, "{screen}");
             }
-            // At 20 rows the wordmark has just left the screen.
+            // Below 22 rows the wordmark has left the screen.
             assert_eq!(
                 screen.matches(LAST_LINE).count(),
-                usize::from(rows > 20),
+                usize::from(rows >= 22),
                 "{screen}"
             );
             assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
@@ -1253,16 +1262,15 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
 
 #[test]
 fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
-    // The separator, four launch lines and live region take 15 rows.
-    // Exercise the last logo line, tagline at the top, and tagline scrolled off.
-    for height in [22, 20, 19, 17] {
+    // The separator, six launch lines and live region take 17 rows.
+    // Exercise each of the wordmark, tagline and folder going into scrollback.
+    for height in [23, 22, 21, 20, 19, 18, 17] {
         let mut rig = animating_banner();
         // Shrink after the sides meet so a second copy is detectable in scrollback.
         rig.see(LAST_LINE);
         assert!(!rig.screen().contains(TAGLINE));
         rig.resize(100, height);
-        rig.see(SOLO_LAUNCH[3]);
-        rig.see("~/project");
+        rig.see(SOLO_LAUNCH[5]);
         assert_eq!(rig.foreground_with_history(TAGLINE), Some(TAG_COLOUR));
         let history = rig.screen_with_history();
         for text in [LAST_LINE, TAGLINE, "Fusor Code v", "~/project"] {
@@ -1270,25 +1278,28 @@ fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
         }
         let screen = rig.screen();
         let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
-        if height == 22 {
-            assert_eq!(rows[1].trim(), LAST_LINE);
+        let height = usize::from(height);
+        if height >= 22 {
+            assert_eq!(rows[height - 22].trim(), LAST_LINE);
         } else {
             assert!(!screen.contains(LAST_LINE));
         }
-        let directory = usize::from(height) - 16;
-        if height >= 19 {
-            assert_eq!(rows[directory - 3].trim(), TAGLINE);
-            assert_eq!(rows[directory - 2], "");
+        if height >= 20 {
+            assert_eq!(rows[height - 20].trim(), TAGLINE);
+            assert_eq!(rows[height - 19], "");
         } else {
             assert!(!screen.contains(TAGLINE));
         }
-        assert!(rows[directory - 1].starts_with("  Fusor Code v"));
-        assert_eq!(rows[directory], "  ~/project");
-        assert_eq!(rows[directory + 1], "");
-        assert_eq!(
-            &rows[directory + 2..directory + 6],
-            SOLO_LAUNCH.map(|line| format!("  {line}"))
-        );
+        if height >= 18 {
+            assert_eq!(
+                rows[height - 18],
+                format!("  Fusor Code v{}  ~/project", env!("CARGO_PKG_VERSION"))
+            );
+        } else {
+            assert!(!screen.contains("Fusor Code") && !screen.contains("~/project"));
+        }
+        assert_eq!(rows[height - 17], "");
+        assert_eq!(&rows[height - 16..height - 10], SOLO_LAUNCH);
         rig.quit();
     }
 }
@@ -1323,11 +1334,7 @@ fn the_banner_is_not_shown_again_after_clear() {
     let mut rig = Rig::spawn_in(open(100), false, banner_home("static"), &[]);
     assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
     rig.output.clear();
-    rig.send("/clear\r");
-    rig.wait_for("a new session", |r| {
-        r.output.contains("starting a new session")
-    });
-    rig.see(READY);
+    rig.clear_chat();
     rig.assert_no_banner();
     rig.quit();
 }
@@ -1422,16 +1429,19 @@ fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
         .join("\n");
     assert!(plain.contains(&logo), "{history}");
     let mut rows = history.lines();
+    let header = format!("  Fusor Code v{}  ~/project", env!("CARGO_PKG_VERSION"));
+    for text in ["Fusor Code v", "~/project"] {
+        assert_eq!(history.matches(text).count(), 1, "{history}");
+    }
     for text in [
         LAST_LINE,
         TAGLINE,
-        "Fusor Code v",
-        "~/project",
+        &header,
         "earlier prompt",
         "earlier reply",
     ]
     .into_iter()
-    .chain(SOLO_LAUNCH)
+    .chain(SOLO_LAUNCH.into_iter().filter(|line| !line.is_empty()))
     .chain(["resumed session"])
     {
         assert_eq!(history.matches(text).count(), 1, "{history}");
@@ -2006,11 +2016,7 @@ fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     rig.see("firstReply");
     rig.see(READY);
     rig.output.clear();
-    rig.send("/clear\r");
-    rig.wait_for("a new session", |r| {
-        r.output.contains("starting a new session")
-    });
-    rig.see(READY);
+    rig.clear_chat();
     // The script starts over for the new session.
     rig.send("two\r");
     rig.wait_for("the new session's reply", |r| {
@@ -2077,7 +2083,7 @@ fn a_line_typed_between_chats_is_not_sent() {
     rig.send("/clear\r");
     rig.see("[rig between]");
     rig.send("typed between\r");
-    rig.see("starting a new session");
+    rig.see("── New chat ─");
     rig.see(READY);
     // The cooked newline should be Ctrl+J in the new draft. Add a second
     // line so we can distinguish it from the tty's echo and the transcript.
@@ -2104,9 +2110,7 @@ fn after_clear_with_parked_work() -> (Rig, fusor_store::SessionId) {
     rig.see(READY);
     let store = SessionStore::open(&rig.home.path().join(".fusor")).unwrap();
     let id = store.latest_lead().unwrap().unwrap();
-    rig.send("/clear\r");
-    rig.see("starting a new session");
-    rig.see(READY);
+    rig.clear_chat();
     // The rig runs without delegation. Give the closed session a recorded park
     // before reopening it, then switch away from it again.
     let lock = store.lock_session(&id).unwrap().unwrap();
@@ -2146,12 +2150,8 @@ fn after_clear_with_parked_work() -> (Rig, fusor_store::SessionId) {
     rig.see("resumed session");
     rig.see(READY);
     rig.output.clear();
-    rig.send("/clear\r");
-    rig.wait_for("a new chat", |r| {
-        r.output.contains("starting a new session")
-    });
+    rig.clear_chat();
     rig.see(&format!("fusor --resume {id}"));
-    rig.see(READY);
     (rig, id)
 }
 
@@ -2345,11 +2345,7 @@ fn a_clear_does_not_start_looser_than_a_stricter_setting() {
     );
     rig.assert_mode("acceptEdits");
     rig.output.clear();
-    rig.send("/clear\r");
-    rig.wait_for("a new session", |r| {
-        r.output.contains("starting a new session")
-    });
-    rig.see(READY);
+    rig.clear_chat();
     rig.assert_mode("plan");
     rig.quit();
 }
@@ -2358,11 +2354,7 @@ fn a_clear_does_not_start_looser_than_a_stricter_setting() {
 fn a_clear_keeps_the_current_mode_not_the_launch_flag() {
     let mut rig = switch_from_launch_flag();
     rig.output.clear();
-    rig.send("/clear\r");
-    rig.wait_for("a new session", |r| {
-        r.output.contains("starting a new session")
-    });
-    rig.see(READY);
+    rig.clear_chat();
     rig.assert_mode("plan");
     rig.send("second prompt\r");
     rig.wait_for("the new session's reply", |r| r.output.contains("done"));
@@ -3568,10 +3560,12 @@ impl Rig {
     }
 
     fn clear_chat(&mut self) {
-        let start = self.output.len();
+        let width = usize::from(self.parser.screen().size().1.get());
+        let rule = format!("{:─<width$}", "── New chat ");
+        let before = self.screen_with_history().matches(&rule).count();
         self.send("/clear\r");
-        self.wait_for("the second chat", |rig| {
-            rig.output[start..].contains("cleared; starting a new session") && ready(&rig.screen())
+        self.wait_for("the next chat", |rig| {
+            ready(&rig.screen()) && rig.screen_with_history().matches(&rule).count() == before + 1
         });
     }
 

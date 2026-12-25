@@ -19,8 +19,16 @@ use crate::words;
 /// Eight rows for the chat, editor and status, plus the two input rules.
 pub const LIVE_HEIGHT: u16 = 10;
 
+/// A gap, two rules, the empty editor and two status rows.
+pub const START_FOOTER: u16 = 6;
+
 fn input_border(app: &App, area: Rect) -> u16 {
-    u16::from(!app.showing_card() && area.height >= LIVE_HEIGHT + app.panel.height())
+    let height = if app.start_rows > 0 && app.rows >= START_FOOTER + 2 {
+        START_FOOTER
+    } else {
+        LIVE_HEIGHT
+    };
+    u16::from(!app.showing_card() && area.height >= height + app.panel.height())
 }
 
 /// Size the whole footer once. The editor (or approval) and both status
@@ -88,6 +96,7 @@ fn render_status(
 }
 
 const PROMPT: &str = "› ";
+const INPUT_HINT: &str = "Ask for a change, or type / for commands";
 
 /// The most rows the editor takes; a longer message scrolls to keep the cursor's line shown.
 const EDITOR_ROWS: usize = 3;
@@ -306,6 +315,23 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
         return None;
     }
+    // The hint is paint only. Live output, questions and their controls take
+    // precedence, including while a sidekick works after the lead has stopped.
+    let show_hint = draft.is_empty()
+        && !app.busy
+        && !app.quitting
+        && !app.ending
+        && !app.asking()
+        && chat.is_empty()
+        && lines.is_empty()
+        && extra == 0
+        && app.panel.live() == 0
+        && app.panel.scouts == 0
+        && 2 + words::width(INPUT_HINT) <= usize::from(area.width)
+        && app
+            .scanner
+            .as_ref()
+            .is_none_or(|scanner| scanner.scan(&format!("{PROMPT}{INPUT_HINT}")).is_empty());
     // A confirmation keeps the draft and has priority over other controls.
     let confirm_height = confirm.len() as u16;
     available -= confirm_height;
@@ -486,7 +512,11 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         frame.render_widget(
             Line::from(vec![
                 Span::styled(label, c.act.add_modifier(Modifier::BOLD)),
-                Span::raw(visible),
+                if show_hint {
+                    Span::styled(INPUT_HINT, dim)
+                } else {
+                    Span::raw(visible)
+                },
             ]),
             Rect {
                 y,
@@ -715,6 +745,13 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for block in rows.chunk_by(|a, b| a.diff.is_some() && b.diff.is_some_and(|d| !d.first)) {
         let row = &block[0];
+        if matches!(
+            row.kind,
+            Kind::Start(_) | Kind::StartTitle { .. } | Kind::NewChat
+        ) {
+            out.extend(crate::start::lines(row, width, c, app.scanner.as_deref()));
+            continue;
+        }
         if matches!(
             row.kind,
             Kind::Assistant
@@ -1176,6 +1213,125 @@ mod tests {
         assert_eq!(rows(draw(&a, 2).backend().buffer())[0], "› draft");
     }
 
+    const HINT_ROW: &str = "› Ask for a change, or type / for commands";
+
+    #[test]
+    fn the_empty_editor_hint_is_quiet_and_keeps_the_cursor_on_its_first_cell() {
+        use crate::palette::Background::{Dark, Light, Unknown};
+
+        let (mut a, _rx) = app(&env());
+        let mut term = draw_at(&a, 100, 14);
+        for (bg, enabled, rgb, fg, modifier) in [
+            (
+                Dark,
+                true,
+                true,
+                Color::Rgb(139, 148, 158),
+                Modifier::empty(),
+            ),
+            (
+                Light,
+                true,
+                true,
+                Color::Rgb(89, 99, 110),
+                Modifier::empty(),
+            ),
+            (Unknown, true, true, Color::Reset, Modifier::DIM),
+            (Dark, true, false, Color::Reset, Modifier::DIM),
+            (Light, false, false, Color::Reset, Modifier::DIM),
+        ] {
+            a.background = bg;
+            a.set_colours(enabled, rgb, false);
+            let fit = HINT_ROW.width() as u16;
+            for width in [100, 60, fit, fit - 1, 4, 60] {
+                term.backend_mut().resize(width, 14);
+                term.draw(|f| render(&a, f)).unwrap();
+                let pos = term.backend().cursor_position();
+                assert_eq!(pos.x, 2);
+                let buf = term.backend().buffer();
+                let row = &rows(buf)[usize::from(pos.y)];
+                if width < fit {
+                    assert_eq!(row, "›");
+                    continue;
+                }
+                assert_eq!(row, HINT_ROW);
+                for x in 2..fit {
+                    assert_eq!(buf[(x, pos.y)].fg, fg);
+                    assert_eq!(buf[(x, pos.y)].modifier, modifier);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_empty_editor_hint_never_enters_the_draft_history_or_message() {
+        use crate::chat_inbox::UserInput;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use fusor_agent::{LiveEvent, Pause};
+
+        let e = env();
+        let (mut a, mut rx) = app(&e);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut term = draw_at(&a, 60, 14);
+        let mut editor = |a: &App| {
+            // The test backend can retain an old symbol in the covered
+            // half of a wide glyph. Read the complete rendered frame.
+            let screen = rows(term.draw(|f| render(a, f)).unwrap().buffer);
+            let pos = term.backend().cursor_position();
+            (screen[usize::from(pos.y)].clone(), pos.x)
+        };
+        assert_eq!(editor(&a), (HINT_ROW.into(), 2));
+        a.on_key(key(KeyCode::Enter));
+        a.on_key(key(KeyCode::Up));
+        assert!(rx.try_recv().is_err());
+        assert!(a.editor.is_empty());
+        a.on_key(key(KeyCode::Char(' ')));
+        assert_eq!(editor(&a), ("›".into(), 3));
+        a.on_key(key(KeyCode::Backspace));
+        assert_eq!(editor(&a), (HINT_ROW.into(), 2));
+        a.on_key(key(KeyCode::Char('界')));
+        assert_eq!(editor(&a), ("› 界".into(), 4));
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), UserInput::Message("界".into()));
+        assert_eq!(editor(&a), ("›".into(), 2));
+        a.on_live(LiveEvent::Paused(Pause::EndTurn));
+        assert_eq!(editor(&a), (HINT_ROW.into(), 2));
+        a.on_key(key(KeyCode::Up));
+        assert_eq!(a.editor.text(), "界");
+        a.on_key(key(KeyCode::Down));
+        assert!(a.editor.is_empty());
+    }
+
+    #[test]
+    fn the_empty_editor_hint_checks_the_whole_displayed_row() {
+        let (mut a, _rx) = app(&env());
+        let scanner = Arc::new(fusor_secrets::Scanner::empty());
+        a.scanner = Some(scanner.clone());
+        let mut term = draw_at(&a, 60, 14);
+        let pos = term.backend().cursor_position();
+        assert_eq!(rows(term.backend().buffer())[usize::from(pos.y)], HINT_ROW);
+        scanner.learn("TOKEN", "› Ask for a change");
+        term.draw(|f| render(&a, f)).unwrap();
+        assert_eq!(rows(term.backend().buffer())[usize::from(pos.y)], "›");
+        assert_eq!(term.backend().cursor_position(), pos);
+    }
+
+    #[test]
+    fn the_empty_editor_hint_yields_to_work_and_questions() {
+        use crate::panel::tests::full_panel;
+        use fusor_protocol::journal::PlanCause;
+
+        let hint = |app: &App| has(&rows(draw_at(app, 60, 14).backend().buffer()), HINT_ROW);
+        let (mut a, _rx) = app(&env());
+        assert!(hint(&a));
+        a.on_tasks(full_panel(), vec![]);
+        assert!(!hint(&a));
+        a.on_tasks(vec![], vec![]);
+        a.plan_prompt.on_lead_stop(PlanCause::PlanLimit, None);
+        assert!(!hint(&a));
+        assert!(!hint(&confirming(0, false)));
+    }
+
     #[test]
     fn the_editor_is_framed_by_two_rules() {
         let (mut a, _rx) = app(&env());
@@ -1183,7 +1339,8 @@ mod tests {
             a.busy = busy;
             let term = draw(&a, LIVE_HEIGHT);
             let screen = rows(term.backend().buffer());
-            let i = screen.iter().position(|r| r == "›").unwrap();
+            let expected = if busy { "›" } else { HINT_ROW };
+            let i = screen.iter().position(|r| r == expected).unwrap();
             assert_eq!(screen[i - 1], "─".repeat(80));
             assert_eq!(screen[i + 1], "─".repeat(80));
             assert_eq!(screen[i + 2..], a.status_rows(80));

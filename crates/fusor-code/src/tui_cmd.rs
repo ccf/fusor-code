@@ -382,7 +382,8 @@ async fn chat(
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
     let personal = policy.fusor_dir.clone();
-    launch.first_run.notes.push(launch.role_lines);
+    let after_clear = !pre.first_chat && resume.is_none();
+    launch.first_run.begin(&mut pre.last_start, after_clear);
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -415,7 +416,7 @@ async fn chat(
         delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
         fresh_screen: pre.first_chat,
         version: env!("CARGO_PKG_VERSION"),
-        banner: if pre.first_chat {
+        banner: if pre.first_chat || after_clear {
             banner(launch.launch_banner)
         } else {
             None
@@ -482,9 +483,6 @@ async fn chat(
         for line in lines {
             let _ = writeln!(err, "fusor: {line}");
         }
-    }
-    if matches!(next, Some(Target::New)) {
-        let _ = writeln!(err, "fusor: cleared; starting a new session");
     }
     headless::finish_plan(plan).await;
     (end.code, next)

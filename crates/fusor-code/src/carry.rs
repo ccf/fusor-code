@@ -872,7 +872,7 @@ fn has(file: &Value, key: &str) -> bool {
     }
 }
 
-fn model_alias(name: &str) -> Option<&'static str> {
+pub(crate) fn model_alias(name: &str) -> Option<&'static str> {
     let name = name.strip_prefix("anthropic:").unwrap_or(name);
     let name = name
         .strip_suffix("[1m]")

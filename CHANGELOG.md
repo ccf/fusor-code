@@ -36,6 +36,12 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- At the start of a chat, see which models are working, who pays, where
+  your code goes and how many skills and commands are on. Use `/status`
+  for the source of each model setting. Project choices and explicit
+  overrides still appear at startup. The empty prompt suggests how to begin.
+- `/clear` marks the new chat with a single line. The startup details
+  appear again only if they changed.
 - Chat counts changed lines even when their contents are hidden. Approval
   previews mask secrets that span lines on either side of a change, and the
   question says so when the whole change is masked. Code that only names a

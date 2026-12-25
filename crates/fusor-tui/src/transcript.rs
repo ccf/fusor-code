@@ -34,6 +34,14 @@ pub enum Kind {
     /// Diff rows and preview notices have their own gutter.
     Output,
     Note,
+    /// Startup text, with the preferred hanging indent in cells.
+    Start(usize),
+    /// Repeated on a changed clear, without reserving space for a logo.
+    StartTitle {
+        version: &'static str,
+        plain: bool,
+    },
+    NewChat,
     /// A command result with a separate label column in its first span.
     Report,
     /// A note that breaks between words, under the row it belongs to.
@@ -561,8 +569,9 @@ impl Transcript {
         self.block(typed.into_iter().chain(card));
     }
 
-    /// The banner can finish before a message arrives or after replay was queued.
-    pub fn after_banner(&mut self) {
+    /// Separate this chat from a banner or earlier chat already in scrollback.
+    /// Replay may already have queued rows for the first draw.
+    pub fn after_scrollback(&mut self) {
         if !self.pending.is_empty() {
             self.pending.insert(0, Row::new(Kind::Blank, ""));
         }

@@ -282,12 +282,22 @@ fn copy(process: &Process) -> Process {
     }
 }
 
+/// Only the host and optional port belong in the chat, including before
+/// the supervisor restarts a task on resume.
+pub(crate) fn gateway(
+    settings: &MergedSettings,
+    provider: ProviderId,
+    scanner: &Scanner,
+) -> Option<String> {
+    use url::Position::{AfterPort, BeforeHost};
+
+    let url = settings.base_url(provider.as_str())?;
+    Some(safe_line(&url[BeforeHost..AfterPort], scanner))
+}
+
 impl ModelRoles for ChatRoles {
     fn gateway(&self, provider: ProviderId) -> Option<String> {
-        use url::Position::{AfterPort, BeforeHost};
-
-        let url = self.settings.base_url(provider.as_str())?;
-        Some(self.safe(&url[BeforeHost..AfterPort]))
+        gateway(&self.settings, provider, &self.scanner)
     }
 
     fn fixed(&self) -> Option<String> {

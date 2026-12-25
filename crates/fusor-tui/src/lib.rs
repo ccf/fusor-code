@@ -31,6 +31,7 @@ mod render;
 pub mod resume;
 mod scout;
 mod sidekick;
+mod start;
 mod status;
 mod tool_rows;
 mod transcript;
@@ -82,6 +83,7 @@ use crate::render::render;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, row_lines};
 pub use crate::resume::Resumed;
 pub use crate::scout::QueryProgress;
+pub use crate::start::Start;
 use crate::status::Status;
 pub use extensions::SwitchExtension;
 
@@ -242,6 +244,11 @@ pub struct LeadProviders {
 /// The trust decision for /status and the lines left by the question.
 #[derive(Default)]
 pub struct FirstRun {
+    /// Displayed role and routing details, omitted on an unchanged clear.
+    pub start: Option<Start>,
+    pub after_clear: bool,
+    /// Launch diagnostics independent of the recurring block.
+    pub role_notes: String,
     pub trust: String,
     pub notes: Vec<String>,
     /// The resolved, redacted setting labels from the opening block.
@@ -346,7 +353,7 @@ pub struct TuiLaunch {
     pub update_notice: Option<String>,
     /// The fusor-code package version shown in the launch banner.
     pub version: &'static str,
-    /// Present only on the first chat of this process.
+    /// The first chat may show the logo. A changed clear can reuse its heading.
     pub banner: Option<Banner>,
     /// Start on a clear screen, at the top: set for the first chat of this process.
     pub fresh_screen: bool,
@@ -836,6 +843,13 @@ impl Ended {
 
 fn live_height(rows: u16, app: &App) -> u16 {
     let tasks = app.panel.height();
+    // On a short screen use the spare streaming rows for the opening.
+    // Keep the editor at the same height when the first key restores them.
+    if app.start_rows > 0 && tasks == 0 && rows >= render::START_FOOTER + 2 {
+        return rows
+            .saturating_sub(app.start_rows)
+            .clamp(render::START_FOOTER, LIVE_HEIGHT);
+    }
     let mut height = LIVE_HEIGHT + tasks + u16::from(tasks > 0);
     // Lend a streaming answer all three extra rows together, even
     // between lines. A task changing state does not resize the area.
@@ -1018,9 +1032,36 @@ impl<B: Backend + Clone> Chat<B> {
         app.update_notice = update_notice;
         // A resumed session's earlier conversation goes into the scrollback first.
         let resumed = resume.is_some();
+        let banner = banner.map(|mode| {
+            banner::Opening::new(
+                mode,
+                version,
+                &deps.cwd,
+                &deps.policy.home,
+                deps.scanner.as_deref(),
+            )
+        });
         let launch_notes = |app: &mut App| {
-            for line in first_run.notes.iter().chain(&cache_note) {
-                app.transcript.note(line);
+            if first_run.after_clear {
+                app.transcript.after_scrollback();
+                app.transcript
+                    .block([transcript::Row::new(transcript::Kind::NewChat, "New chat")]);
+                if first_run.start.is_some()
+                    && let Some(opening) = &banner
+                {
+                    app.transcript.block([opening.heading()]);
+                }
+            }
+            if let Some(start) = &first_run.start {
+                app.transcript.block(start.rows(app.palette()));
+            }
+            for line in first_run
+                .notes
+                .iter()
+                .chain([&first_run.role_notes])
+                .chain(&cache_note)
+            {
+                app.start_note(line);
             }
         };
         let mut last_sidekick = None;
@@ -1065,35 +1106,34 @@ impl<B: Backend + Clone> Chat<B> {
             app.transcript.block(tail);
             launch_notes(&mut app);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
-                app.transcript.note(&scanner.redact(&line).text);
+                app.start_note(&line);
             }
             if let Some(line) = &r.unfinished {
-                app.transcript.note(line);
+                app.start_note(line);
             }
             if let Some(sup) = &sup {
                 app.status.delegating = sup.accepting_tasks();
                 app.transcript.block(reminders);
                 app.landings.restore(sup, &id);
                 if let Some(note) = app.landings.resume_note() {
-                    app.transcript.note(&note);
+                    app.start_note(&note);
                 }
             } else {
                 for line in landings::held_notes(&deps.store, &id) {
-                    app.transcript.note(&scanner.redact(&line).text);
+                    app.start_note(&line);
                 }
             }
-            app.transcript.note(&format!(
+            app.start_note(&format!(
                 "resumed session {} · the lead has its full history",
                 id.tag()
             ));
             if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
-                app.transcript.note(&note);
+                app.start_note(&note);
             }
         } else {
             launch_notes(&mut app);
         }
-        let banner =
-            banner.map(|mode| banner::Opening::new(mode, version, &deps.cwd, &deps.policy.home));
+        let banner = banner.filter(|_| !first_run.after_clear);
         let made = if resumed {
             Session::resume(deps, cfg)
         } else {
@@ -1107,7 +1147,7 @@ impl<B: Backend + Clone> Chat<B> {
             (code, e.to_string())
         })?;
         for notice in session.reviews().interruption_notices() {
-            app.transcript.note(&notice);
+            app.start_note(&notice);
         }
         // The resumed session has rebuilt its prefix and repaired unanswered calls.
         app.status.context = session.context();
@@ -1116,7 +1156,7 @@ impl<B: Backend + Clone> Chat<B> {
         let id = *session.id();
         if plan_hooks.is_some() && (key_before || resumed && plan_prompt::moved_before(&store, &id))
         {
-            app.transcript.note(
+            app.start_note(
                 "This session was moved to your OpenAI API key before; this launch uses your ChatGPT plan again.",
             );
         }
@@ -1172,10 +1212,14 @@ impl<B: Backend + Clone> Chat<B> {
         let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
         let size = backend.size().map_err(cannot_draw)?;
         app.set_rows(size.height);
+        if !resumed && let Some(start) = &first_run.start {
+            let lines = row_lines(&start.rows(app.palette()), size.width, &app);
+            app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        }
         let height = live_height(size.height, &app);
         let banner = if let Some(mut opening) = banner
             && size.width >= banner::MIN_WIDTH
-            && size.height >= LIVE_HEIGHT + banner::HEIGHT
+            && size.height >= banner::MIN_HEIGHT
         {
             // Only animate when the whole banner can be repainted above the live region.
             if size.height < height + banner::HEIGHT {
@@ -1350,6 +1394,9 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn on_event_at(&mut self, ev: Event, read: Instant) {
+        if matches!(ev, Event::Key(_) | Event::Paste(_)) {
+            self.app.start_rows = 0;
+        }
         self.app.close_if_idle(&self.live);
         self.finish_banner();
         match ev {
@@ -1595,6 +1642,10 @@ impl<B: Backend + Clone> Chat<B> {
                 self.term.resize(size.into()).map_err(io)?;
             }
             self.last_size = size;
+            if self.app.start_rows > 0 && old.width != size.width && !self.recent.is_empty() {
+                let lines = row_lines(&self.recent, size.width, &self.app);
+                self.app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+            }
             let narrowest = self.moved.take().unwrap_or(size.width);
             // Changing only the height can postpone a replay, but never starts one.
             // Back at the old width, only rows that did not fit in between are replayed: some
@@ -1724,7 +1775,7 @@ impl<B: Backend + Clone> Chat<B> {
             }
             self.banner = None;
             if width >= banner::MIN_WIDTH {
-                self.app.transcript.after_banner();
+                self.app.transcript.after_scrollback();
             }
         }
         let lines = self.take_lines(width, true);

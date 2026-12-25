@@ -1442,7 +1442,8 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         resumed,
         reconciled: _,
         first_run: _,
-        role_lines: _,
+        #[cfg(test)]
+            role_lines: _,
         critic: _,
         roles: _,
         fixed: _,

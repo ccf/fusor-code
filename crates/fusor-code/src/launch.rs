@@ -4,6 +4,7 @@
 //! holds delegated edits by default. The interactive session lands as the person decides and
 //! answers approvals through the receiver it keeps.
 
+mod origins;
 mod skills;
 pub(crate) use skills::{discover_roles, discover_skills};
 
@@ -110,7 +111,7 @@ fn skipped_line(
     safe_line(&format!("{reason} Using {name} from {file}."), scanner)
 }
 
-/// One block in the opening chat and the same rows on stderr in print mode.
+/// The detailed disclosure on stderr in print mode.
 /// Size both columns to the longest of the three choices.
 /// A missing choice means resolution failed. An explicit off still has a source.
 fn role_lines(
@@ -527,7 +528,8 @@ pub(crate) struct Launch {
     pub recoverable: Option<String>,
     /// The line that names them.
     pub unfinished_note: Option<String>,
-    /// The opening chat's model and access rows, also written to stderr in print mode.
+    /// Keep the full disclosure for resolution and print-output assertions.
+    #[cfg(test)]
     pub role_lines: String,
     pub critic: fusor_tui::CriticChoice,
     /// Checks and builds what `/model critic` and `/model save` choose.
@@ -1904,15 +1906,33 @@ async fn assemble(
         LaunchMode::Interactive => Some(requests),
     };
 
+    let start = |models: &crate::headless::Models, private_edits, counts| {
+        let paid = |m: &ModelRef| selection.payer(m.provider);
+        fusor_tui::Start::new(
+            [
+                Some((&models.lead.model, paid(&models.lead.model))),
+                models.sidekick.as_ref().map(|m| (m, paid(m))),
+                critic.model().map(|m| (m, paid(m))),
+            ],
+            origins::labels(&launch, &settings, args, models, &critic, &scanner),
+            |provider| critic::chat::gateway(&settings, provider, &scanner),
+            private_edits,
+            counts,
+            &scanner,
+        )
+    };
+
     // A resumed supervisor can start a waiting sidekick immediately. Disclose
     // its destination before handing it the session, then keep the final rows
     // in the opening chat even if recovery leaves the lead working alone.
     let disclose_before_restart = resume.is_some() && models.sidekick.is_some();
     if disclose_before_restart {
-        show_roles(
-            &role_lines(&models, Some(&critic), paths, &selection, &scanner),
-            print,
-        );
+        let lines = if print {
+            role_lines(&models, Some(&critic), paths, &selection, &scanner)
+        } else {
+            start(&models, false, (0, 0)).disclosure(&scanner)
+        };
+        show_roles(&lines, print);
     }
     let attribution = settings.attribution();
     let new_critic = {
@@ -2022,6 +2042,7 @@ async fn assemble(
         }
     }
     let block_len = role_lines.len();
+    let mut notices = Vec::new();
     let mut copy_note = discovered.and_then(Result::err);
     if let Some(on) = &delegation.on {
         if on.sup.private_unavailable() && copy_note.is_none() {
@@ -2029,14 +2050,17 @@ async fn assemble(
                 "This session's private copy could not be reopened. Your sidekick can scout and the lead can make edits.",
             );
         }
-        role_lines.push('\n');
-        role_lines.push_str(copy_note.unwrap_or(PRIVATE_EDITS));
-        if copy_note.is_none() && user_repo.as_ref().is_some_and(UserRepo::is_private) {
+        if let Some(note) = copy_note {
+            notices.push(note.to_owned());
+        } else {
             role_lines.push('\n');
-            role_lines.push_str(NO_HISTORY);
+            role_lines.push_str(PRIVATE_EDITS);
+            if user_repo.as_ref().is_some_and(UserRepo::is_private) {
+                notices.push(NO_HISTORY.to_owned());
+            }
         }
         if print && args.land.is_none() && copy_note.is_none() {
-            role_lines.push_str("\nDelegated edits will be held for you. Use --land in-place to apply them automatically.");
+            notices.push("Delegated edits will be held for you. Use --land in-place to apply them automatically.".into());
         }
     } else if loaded && !args.no_delegate && settings_off.is_none() && solo_note.is_none() {
         // The chat clears pre-launch stderr. Put a failed scout's reason
@@ -2044,25 +2068,47 @@ async fn assemble(
         let reason = delegation.status.trim_start_matches("off: ");
         let reason = safe_line(&reason.replace(['\n', '\t'], " "), &scanner);
         delegation.status = format!("off: {reason}");
-        role_lines.push_str(&format!(
-            "\nThe sidekick is unavailable ({}), so the lead works alone.",
+        notices.push(format!(
+            "The sidekick is unavailable ({}), so the lead works alone.",
             reason.trim_end_matches('.')
         ));
     }
     // The chat clears what launch printed, and nothing asks about this sidekick again.
     if let Some(line) = lost.as_ref().filter(|_| !print) {
+        notices.push(line.clone());
+    }
+    for line in &notices {
         role_lines.push('\n');
         role_lines.push_str(line);
     }
-    skills::report(&skills.catalog(), &policy, &scanner, &mut role_lines);
+    let mut warnings = String::new();
+    let counts = {
+        let catalog = skills.catalog();
+        skills::found(&catalog, &mut role_lines);
+        skills::warnings(&catalog, &policy, &scanner, &mut warnings);
+        (!print).then(|| skills::enabled(&catalog))
+    };
+    role_lines.push_str(&warnings);
     if print {
         show_roles(role_lines[block_len..].trim_start_matches('\n'), true);
     }
-    // The opening chat clears pre-launch stderr, so keep the explanations
-    // with the role rows for the transcript without printing them twice.
-    let role_lines = skipped
+    let skipped = skipped
         .reasons()
         .map(|(role, reason)| skipped_line(role, reason, Some(&models), paths, &scanner))
+        .collect::<Vec<_>>();
+    if let Some(counts) = counts {
+        first_run.start = Some(start(&models, copy_note.is_none(), counts));
+        first_run.role_notes = skipped
+            .iter()
+            .chain(&notices)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        first_run.role_notes.push_str(&warnings);
+    }
+    #[cfg(test)]
+    let role_lines = skipped
+        .into_iter()
         .chain(std::iter::once(role_lines))
         .collect::<Vec<_>>()
         .join("\n");
@@ -2086,7 +2132,12 @@ async fn assemble(
         );
     }
     if let Some((_, note)) = settings_off {
-        eprintln!("fusor: {note}");
+        if print || first_chat {
+            eprintln!("fusor: {note}");
+        }
+        if !print {
+            first_run.notes.push(note);
+        }
     } else if let Some((_, note)) = solo_note.filter(|_| print || lost.is_none()) {
         eprintln!("fusor: {note}");
     }
@@ -2396,6 +2447,7 @@ async fn assemble(
         recoverable: none_held(&recoverable, flag_delegates),
         unfinished,
         unfinished_note,
+        #[cfg(test)]
         role_lines,
         pair,
         cache_note,
@@ -3285,6 +3337,7 @@ pub(crate) mod tests {
         assert_eq!(io.questions.len(), 1);
         assert_eq!(run.sidekick().as_ref().unwrap().model, "claude-sonnet-5-5");
         let notice = "claude-unpriced from .fusor/settings.local.json has no price. Using Sonnet 5.5 from .fusor/settings.json.";
+        assert_eq!(run.first_run.role_notes.matches(notice).count(), 1);
         assert_eq!(
             run.role_lines.matches(notice).count(),
             1,
@@ -5126,6 +5179,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn chat_keeps_the_launch_warnings_outside_the_recurring_roles() {
+        let f = history_fixture("none");
+        let flags = args(&["--trust"]);
+        let run = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(run.first_run.start.is_some());
+        assert!(run.first_run.role_notes.contains(NO_HISTORY));
+        assert!(!run.first_run.role_notes.contains(PRIVATE_EDITS));
+        assert!(!run.first_run.role_notes.contains("sending code"));
+        run.cancel.cancel();
+        drop(run);
+
+        let f = cost_fixture(json!({}), json!({"lead":{"model":"astra"}}));
+        let run = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(
+            run.first_run.role_notes.contains("no OpenAI API key"),
+            "{}",
+            run.first_run.role_notes
+        );
+        assert!(run.first_run.role_notes.contains(".fusor/settings.json"));
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn trusted_astra_chat_discloses_the_route_on_start_and_resume() {
         let f = Fixture::new();
         let (id, store) = started(&f, "--trust").await;
@@ -5144,6 +5224,16 @@ pub(crate) mod tests {
             let run = prepare_resuming(p, &flags, LaunchMode::Interactive, resume)
                 .await
                 .unwrap();
+            let opening = run
+                .first_run
+                .start
+                .as_ref()
+                .unwrap()
+                .disclosure(&Scanner::empty());
+            assert_eq!(
+                opening,
+                "  Lead      Opus 5.5       Anthropic API key  --model\n  Sidekick  None           --no-delegate\n  Critic    GPT-6.3 Astra  OpenAI API key  .fusor/settings.json\n\n  Your code goes to Anthropic and OpenAI."
+            );
             assert!(run.role_lines.contains("Lead      Opus 5.5       --model               Anthropic API key\nSidekick  None           --no-delegate\nCritic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key\nsending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"), "{}", run.role_lines);
             assert_eq!(store.read_log(&id).unwrap(), log);
             run.cancel.cancel();
@@ -5159,6 +5249,16 @@ pub(crate) mod tests {
             let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, resume)
                 .await
                 .unwrap();
+            let opening = run
+                .first_run
+                .start
+                .as_ref()
+                .unwrap()
+                .disclosure(&Scanner::empty());
+            assert_eq!(
+                opening,
+                "  Lead      Opus 5.5  Anthropic API key\n  Sidekick  None      --no-delegate\n  Critic    None\n\n  Your code goes to Anthropic."
+            );
             assert!(run.role_lines.contains("Critic    None      built-in default\nsending code to anthropic (lead claude-opus-5-5)"),"{}",run.role_lines);
             run.cancel.cancel();
         }

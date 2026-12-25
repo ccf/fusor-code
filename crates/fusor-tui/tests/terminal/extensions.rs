@@ -23,7 +23,7 @@ fn a_skill_and_a_command_run_from_the_menu() {
         "Check the links.\nLook in $ARGUMENTS.",
     );
     let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
-    rig.see("Found 1 skill and 1 command.");
+    rig.see("1 skill and 1 command are on: /extensions");
     rig.send("/rel");
     rig.see("[day] Write the release notes.");
     rig.send("\t");
@@ -93,7 +93,7 @@ fn a_projects_shell_substitution_asks_once_and_fills_in_the_request() {
     put("project/list.txt", "first $0 line\nsecond line\n");
     put(".claude/commands/broken.md", "Now !`cat missing-file`.");
     let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
-    rig.see("Found 0 skills and 2 commands.");
+    rig.see("0 skills and 2 commands are on: /extensions");
     rig.send("/look list.txt\r");
     rig.see("The look command wants to run a command");
     rig.see("cat 'list.txt'");
@@ -203,7 +203,7 @@ fn a_sidekick_loads_the_skill_its_brief_names() {
         ],
         READY,
     );
-    rig.see("Found 2 skills.");
+    rig.see("2 skills and 0 commands are on: /extensions");
     rig.send("check it\r");
     // No rule allows it, so it is a question of the task.
     rig.see("Waiting for your answer");
