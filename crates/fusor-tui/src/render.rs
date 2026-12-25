@@ -246,6 +246,7 @@ pub fn live_frame(
     activity: &mut Activity,
 ) -> Option<u16> {
     *activity = Activity::default();
+    app.dimmed.borrow_mut().clear();
     let area = frame.area();
     let c = app.palette();
     app.landings.before_draw();

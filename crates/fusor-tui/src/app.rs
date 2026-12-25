@@ -1,6 +1,7 @@
 //! The chat's state: the transcript, the editor and the status, changed by keys and by the
 //! session's live events.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,7 +98,7 @@ pub struct App {
     pub background: Background,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
-    steer: Arc<Steering>,
+    pub(crate) steer: Arc<Steering>,
     /// Ends the lead's turn in progress (Ruling T6).
     interrupt: Arc<TurnInterrupt>,
     /// An interrupt was asked for and the lead has not stopped yet.
@@ -135,6 +136,8 @@ pub struct App {
     /// the quit, and a doubled Enter neither chooses the row the picker opens on nor sends
     /// the draft after a pick.
     closed_by: Option<(Instant, KeyCode, bool)>,
+    /// The keys that the last frame's status row dims because they do not work yet.
+    pub(crate) dimmed: RefCell<Vec<&'static str>>,
     /// Terminal rows, including the space above the live area.
     pub rows: u16,
     /// `/clear` ended the session: `fusor` starts a new one (Ruling T12).
@@ -240,6 +243,7 @@ impl App {
             menu: None,
             extensions: None,
             closed_by: None,
+            dimmed: RefCell::default(),
             rows: u16::MAX,
             cleared: false,
             quit_dialog: None,
@@ -342,6 +346,20 @@ impl App {
     pub(crate) fn repeat_blocked(&self, key: KeyCode, ctrl: bool, now: Instant) -> bool {
         self.closed_by
             .is_some_and(|(at, code, c)| (code, c) == (key, ctrl) && typing(Some(at), now))
+    }
+
+    /// When the wait of a dimmed key ends by itself.
+    pub(crate) fn repeat_ends(&self) -> Option<Instant> {
+        let (at, code, ctrl) = self.closed_by?;
+        let key = match code {
+            KeyCode::Esc => "Esc",
+            KeyCode::Enter => "Enter",
+            _ => return None,
+        };
+        let dimmed = !ctrl && self.dimmed.borrow().contains(&key);
+        // One already over must not wake the chat again for a key that waits
+        // for something else.
+        Some(at + PAUSE).filter(|end| dimmed && *end > Instant::now())
     }
 
     pub fn set_rows(&mut self, rows: u16) {
@@ -1141,10 +1159,14 @@ impl App {
 
     /// A task can wake the lead after EndTurn. The inbox can also be
     /// ahead of the screen, so check for queued live events last.
-    pub(crate) fn close_if_idle(&mut self, live: &mpsc::UnboundedReceiver<LiveEvent>) {
-        if !self.busy && self.last_response.is_some() && self.steer.idle() && live.is_empty() {
+    /// Returns whether it closed a turn, so the screen changes.
+    pub(crate) fn close_if_idle(&mut self, live: &mpsc::UnboundedReceiver<LiveEvent>) -> bool {
+        let over =
+            !self.busy && self.last_response.is_some() && self.steer.idle() && live.is_empty();
+        if over {
             self.close_turn();
         }
+        over
     }
 
     fn close_turn(&mut self) {

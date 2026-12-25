@@ -846,12 +846,15 @@ async fn the_slash_menu_gap_follows_the_held_change_and_yields_to_it() {
 async fn motion_needs_only_one_refresh_when_the_quit_keys_become_ready() {
     let e = env();
     let mut c = chat_with_held_row(&e);
-    c.app.set_colours(true, true, false);
-    crate::quit::request(&mut c.app, crate::quit::After::Quit);
-    assert!(c.redraw(&mut 0));
-    assert!(!c.redraw(&mut 0));
-    assert!(!c.activity.spark && c.activity.clock.is_none());
-    c.on_event(key(KeyCode::Esc));
+    // Without colour a key that works is bold.
+    for colours in [true, false] {
+        c.app.set_colours(colours, true, false);
+        crate::quit::request(&mut c.app, crate::quit::After::Quit);
+        assert!(c.redraw(&mut 0));
+        assert!(!c.redraw(&mut 0));
+        assert!(!c.activity.spark && c.activity.clock.is_none());
+        c.on_event(key(KeyCode::Esc));
+    }
     c.app.on_landings(vec![]);
     c.quit().await;
 }

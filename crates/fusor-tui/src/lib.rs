@@ -959,6 +959,8 @@ struct Chat<B: Backend> {
     banner: Option<banner::Opening>,
     bar: motion::Bar,
     activity: motion::Activity,
+    /// The cost as last polled. A critic can add to it with no change to a task.
+    cost: (String, bool),
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
     /// The rows last written right above the area, at most a screen of them. Empty when a
@@ -1296,6 +1298,7 @@ impl<B: Backend + Clone> Chat<B> {
             banner,
             bar,
             activity: motion::Activity::default(),
+            cost: Default::default(),
             recent: Vec::new(),
             above: Vec::new(),
             covered: None,
@@ -1364,6 +1367,9 @@ impl<B: Backend + Clone> Chat<B> {
             self.app.panel.scouts = scouts;
             self.app.status.delegating = delegating;
             self.app.on_tasks(rows, notes);
+            let cost = self.app.status.cost();
+            changed |= self.cost != cost;
+            self.cost = cost;
         }
         if let Some(stops) = stops {
             self.app.on_plan_stops(stops);
@@ -1617,7 +1623,6 @@ impl<B: Backend + Clone> Chat<B> {
     /// failures in a row it waits for the next event, so a terminal that never answers does
     /// not keep the loop asking. A window that is changing size is not drawn in.
     fn redraw(&mut self, failed: &mut u8) -> bool {
-        let quit_waiting = self.app.quit_dialog.as_ref().is_some_and(|d| !d.drawn);
         let resizing = self.resizing();
         if !matches!(resizing, Ok(false)) {
             self.app.disarm();
@@ -1637,11 +1642,10 @@ impl<B: Backend + Clone> Chat<B> {
         };
         if drawn.is_ok() {
             *failed = 0;
-            // The first successful frame arms the quit keys. Show their
-            // active style once, even if the task list never changes.
-            return quit_waiting
-                && self.app.colour_enabled
-                && self.app.quit_dialog.as_ref().is_some_and(|d| d.drawn);
+            // Keys wait for the frame that shows what they answer, or for a
+            // pause. Draw them as working once they do, with no other event.
+            self.activity.refresh_at(self.app.repeat_ends());
+            return self.app.dims_a_working_key();
         }
         self.bar.finish();
         *failed = failed.saturating_add(1);
@@ -2072,6 +2076,7 @@ impl<B: Backend + Clone> Chat<B> {
         // The session's end, kept while the supervisor ends the run.
         let mut joined = None;
         let mut ending: Option<JoinHandle<RunReport>> = None;
+        let steer = self.app.steer.clone();
         let (joined, report) = loop {
             let retry = failed < DRAW_RETRIES;
             let scheduled = self.replay_at.is_some() || self.banner.is_some() || self.bar.active();
@@ -2090,6 +2095,7 @@ impl<B: Backend + Clone> Chat<B> {
                     self.on_live(ev);
                     dirty = true;
                 }
+                () = steer.became_idle() => dirty |= self.app.close_if_idle(&self.live),
                 () = receive_note(&mut self.told, &mut self.app.transcript) => dirty = true,
                 Some((req, tx)) = recv(&mut self.requests) => {
                     self.on_request(req, tx);

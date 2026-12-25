@@ -5,7 +5,7 @@ use fusor_agent::{ApprovalCause, ApprovalCoverage, ApprovalDetails, Asker, Skill
 use fusor_protocol::{AskClass, task::TaskId};
 use ratatui::style::Modifier;
 
-fn command(text: &str) -> ApprovalRequest {
+pub(super) fn command(text: &str) -> ApprovalRequest {
     ApprovalRequest {
         tool: "Bash".into(),
         input: json!({"command": text}),

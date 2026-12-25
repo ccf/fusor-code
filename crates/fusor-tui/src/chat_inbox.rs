@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Steering {
     queue: std::sync::Mutex<Queue>,
     added: Notify,
+    /// The closing line may be due, with no event of its own to draw it.
+    idled: Notify,
     /// Only the inner inbox knows whether a task can still wake the lead.
     pub(crate) supervised: bool,
 }
@@ -65,6 +67,18 @@ impl Steering {
 
     pub(crate) fn idle(&self) -> bool {
         self.lock().idle
+    }
+
+    pub(crate) fn set_idle(&self, idle: bool) {
+        self.lock().idle = idle;
+        if idle {
+            self.idled.notify_one();
+        }
+    }
+
+    /// Returns once for each time the lead became idle, however late it is asked.
+    pub(crate) async fn became_idle(&self) {
+        self.idled.notified().await;
     }
 
     /// The app saw the resume through: the lead sent the messages, or its turn was
@@ -539,9 +553,9 @@ impl Inbox for ChatInbox {
         }
         // The lead's EndTurn event preceded the supervisor's wait. Only
         // here do we know that the next request needs a person.
-        self.steer.lock().idle = !cancel.is_cancelled();
+        self.steer.set_idle(!cancel.is_cancelled());
         let texts = self.next_or_queued(cancel).await;
-        self.steer.lock().idle = false;
+        self.steer.set_idle(false);
         self.resume_end(texts?, cancel).await
     }
 }
