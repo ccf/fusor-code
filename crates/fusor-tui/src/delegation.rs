@@ -273,6 +273,16 @@ enum Checks {
     Inherited,
 }
 
+/// How long a queue may stand still before the chat says so. A sound write
+/// can take seconds on a busy machine, and a failure is told at once.
+pub(crate) struct Patience(pub(crate) Duration);
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self(Duration::from_secs(5))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Progress {
     pub queries: crate::QueryProgress,
@@ -287,6 +297,7 @@ pub(crate) struct Progress {
     // Keep its place only while the queue is making progress.
     queued: BTreeMap<LandingId, (u64, Timestamp, Notice)>,
     waiting_since: Option<Instant>,
+    pub(crate) patience: Patience,
     files: BTreeMap<LandingId, Vec<std::path::PathBuf>>,
     held: BTreeSet<LandingId>,
 }
@@ -386,7 +397,7 @@ impl Progress {
         let flush = replay
             || self.queued.first_key_value().is_some_and(|(&next, _)| {
                 let since = *self.waiting_since.get_or_insert(now);
-                now.duration_since(since) >= Duration::from_secs(1)
+                now.duration_since(since) >= self.patience.0
                     || failed_head().is_some_and(|id| id <= next)
             });
         if !pending.is_empty() || (!self.queued.is_empty() && (flush || blocked.is_some())) {

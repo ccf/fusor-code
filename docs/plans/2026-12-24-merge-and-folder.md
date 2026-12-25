@@ -65,7 +65,7 @@ to models, charges, journal records and noninteractive output.
   queue or plan needs a fresh draw. In smaller windows use a compact
   confirmation only if it can carry every fact and both answers.
 - Keep the merge result in chat. Omit a queue notice when the outcome
-  accounts for it right away. Show the notice after a second without
+  accounts for it right away. Show the notice after five seconds without
   progress, or as soon as a poll detects a failed landing. Let the
   live reminder explain a hold once. On replay and in a read-only chat,
   explain outstanding holds even when the original line fell outside

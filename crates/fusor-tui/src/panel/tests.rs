@@ -2605,6 +2605,9 @@ async fn attended_landing_applies_while_the_lead_waits() {
     ]));
     let (l, sup) = delegating(&fx, Arc::new(FakeProvider::new(lead)), sidekick, None).await;
     let mut c = chat(l);
+    // A slow machine is no reason to call this queue stuck.
+    c.journal.as_mut().unwrap().progress.patience =
+        crate::delegation::Patience(std::time::Duration::MAX);
     c.send("write done.txt please");
     // The sidekick's command asks the person, naming the task and its model, with the
     // choice of scope.

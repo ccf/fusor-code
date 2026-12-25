@@ -57,7 +57,7 @@ Entries are written for people who use Fusor or script against it.
 - Chat leaves room around the reminder above the input and skips repeated
   queue and hold notices. Resumed and read-only chats explain why each
   change is waiting. Changes still in the queue get a line in live chat
-  after about a second without progress, or as soon as a failure is detected.
+  after about five seconds without progress, or as soon as a failure is detected.
 - In chat, the task list now starts just under the input rule or one row
   below a question. It takes space only while tasks are listed, so enabling
   delegation leaves startup notes in view. A bold question mark shows

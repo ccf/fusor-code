@@ -738,13 +738,14 @@ fn a_stalled_queue_is_reported_once_while_the_chat_is_live() {
         // The supervisor can be ahead of the journal read. Failure of L2
         // is no reason to print L1 just before its outcome arrives.
         assert!(poll(&[], 100, Some(LandingId(2))).is_empty());
-        let notes = poll(&[], if failed.is_some() { 100 } else { 1000 }, failed);
+        assert!(poll(&[], 4900, None).is_empty());
+        let notes = poll(&[], if failed.is_some() { 100 } else { 5000 }, failed);
         assert_eq!(notes.len(), 1);
         assert_eq!(
             notes[0].1.draw(&Palette::default(), None).text,
             "→ t9  Queued L1 for your folder"
         );
-        assert!(poll(&[], 2100, failed).is_empty());
+        assert!(poll(&[], 10_100, failed).is_empty());
         assert!(progress.notes(&[], true).is_empty());
     }
 }
@@ -812,17 +813,17 @@ fn a_queue_line_survives_only_without_an_outcome_even_across_polls() {
             assert!(text.iter().any(|n| n == row), "{text:?}");
         }
     }
-    // An outcome for the first landing gives the next one its own second.
+    // An outcome for the first landing gives the next one its own wait.
     let mut progress = Progress::default();
     let start = Instant::now();
     let mut poll = |records: &[JournalRecord], ms| {
         progress.notes_at(records, false, start + Duration::from_millis(ms), || None)
     };
     assert!(poll(&records[..3], 0).is_empty());
-    assert_eq!(poll(&records[3..4], 900).len(), 1);
-    assert!(poll(&[], 1000).is_empty());
-    assert_eq!(poll(&records[4..], 1100).len(), 2);
-    assert!(poll(&[], 2200).is_empty());
+    assert_eq!(poll(&records[3..4], 4900).len(), 1);
+    assert!(poll(&[], 5000).is_empty());
+    assert_eq!(poll(&records[4..], 5100).len(), 2);
+    assert!(poll(&[], 10_200).is_empty());
 
     // Starting the write is also progress. A missing outcome after the
     // intent must still leave a line in live chat.
@@ -845,7 +846,7 @@ fn a_queue_line_survives_only_without_an_outcome_even_across_polls() {
         progress.notes_at(records, false, start + Duration::from_millis(ms), || None)
     };
     assert!(poll(&records[..1], 0).is_empty());
-    assert!(poll(&[intent], 900).is_empty());
-    assert!(poll(&[], 1000).is_empty());
-    assert_eq!(poll(&[], 1900).len(), 1);
+    assert!(poll(&[intent], 4900).is_empty());
+    assert!(poll(&[], 5000).is_empty());
+    assert_eq!(poll(&[], 9900).len(), 1);
 }
