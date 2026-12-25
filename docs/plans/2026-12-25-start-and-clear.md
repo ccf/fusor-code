@@ -118,3 +118,11 @@ and check formatting and both lint configurations.
 - Interactive startup requires a terminal on stdin and stdout but writes
   advance disclosures to stderr. With stderr redirected, paid sidekick work
   can resume before the chat shows the roles, destinations and costs.
+- Shrinking a new chat to 11 rows before the first key can hide the Lead
+  row although it would fit.
+- Shrinking until the notices move above the roles, then growing the window
+  a lot before the first key, can show the opening twice in a terminal that
+  gives its history back.
+- `Starting a new chat…` is erased before the last steps of the launch. If
+  those are slow or fail, it is already gone. It can also stay behind when
+  the window gets narrower during a slow launch.
