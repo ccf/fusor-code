@@ -465,7 +465,7 @@ fn close_picker(c: &mut Chat<TestBackend>) {
 #[tokio::test]
 async fn the_picker_takes_its_rows_and_gives_them_back() {
     for delegating in [false, true] {
-        let (usual, picker) = (10, 17);
+        let (usual, picker) = (10, 16);
         let e = env();
         let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
         let mut c = chat(launch(&e, fake, None));
@@ -484,7 +484,7 @@ async fn the_picker_takes_its_rows_and_gives_them_back() {
         assert_eq!(area(&mut c, usual), original);
         let screen = rows(c.term.backend().buffer());
         let bottom = usize::from(original.bottom());
-        assert_eq!(screen[bottom..bottom + 7], [""; 7]);
+        assert_eq!(screen[bottom..bottom + 6], [""; 6]);
         assert_eq!(c.live_region().matches(&"─".repeat(80)).count(), 2);
         assert_eq!(c.committed(), before);
         c.quit().await;
@@ -541,7 +541,7 @@ async fn a_short_terminal_that_grows_gets_the_usual_height_back() {
 
     let mut c = start(30);
     c.send("/model");
-    area(&mut c, 17);
+    area(&mut c, 16);
     resize(&mut c, 9);
     area(&mut c, 9);
     assert!(c.app.picker.is_none());
@@ -589,7 +589,7 @@ async fn a_resize_under_an_open_picker_re_creates_its_rows_and_closes_it_under_1
     c.send("/model");
     resize(&mut c, 20);
     assert!(c.app.picker.is_some());
-    assert_eq!(area(&mut c, 17).y, 0);
+    assert_eq!(area(&mut c, 16).y, 0);
     assert!(!has(&c.committed(), "Choose models"));
     assert_eq!(c.live_region().matches("Choose models").count(), 1);
     resize(&mut c, 9);
@@ -626,7 +626,7 @@ async fn the_task_panel_stays_above_the_open_picker() {
     c.app.delegating = true;
     c.app.on_tasks(vec![task(1, "first task")], vec![]);
     c.send("/model");
-    area(&mut c, 18);
+    area(&mut c, 17);
     let live = c.live_region();
     assert!(live.lines().next().unwrap().contains("first task"));
     assert_eq!(live.lines().nth(1), Some(""));
@@ -644,7 +644,7 @@ async fn the_task_panel_stays_above_the_open_picker() {
     c.app
         .on_tasks((1..=6).map(|id| task(id, "task")).collect(), vec![]);
     c.draw().unwrap();
-    area(&mut c, 23);
+    area(&mut c, 22);
     let mut term = ratatui::Terminal::new(TestBackend::new(80, 10)).unwrap();
     term.draw(|f| crate::render(&c.app, f)).unwrap();
     let screen = rows(term.backend().buffer());
@@ -665,10 +665,10 @@ async fn closing_the_picker_over_a_full_chat_returns_only_its_extra_rows() {
     c.draw().unwrap();
     let before = c.committed();
     c.send("/model");
-    assert_eq!(area(&mut c, 17).bottom(), 24);
+    assert_eq!(area(&mut c, 16).bottom(), 24);
     close_picker(&mut c);
     assert_eq!(c.committed(), before);
-    assert_eq!(24 - c.term.get_frame().area().bottom(), 7);
+    assert_eq!(24 - c.term.get_frame().area().bottom(), 6);
     c.quit().await;
 }
 
@@ -841,7 +841,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     silent.store(true, Ordering::Relaxed);
     assert!(c.draw().is_err());
     assert_eq!(screen(&c), open);
-    assert_eq!(c.height, 17);
+    assert_eq!(c.height, 16);
     silent.store(false, Ordering::Relaxed);
     c.draw().unwrap();
     assert_eq!(c.height, 10);
@@ -1013,7 +1013,7 @@ async fn a_shrink_with_the_cursor_reported_off_the_screen_is_left_to_the_library
         c.send("first");
         c.idle().await;
         c.send("/model");
-        area(&mut c, 17);
+        area(&mut c, 16);
         // The picker parks the cursor on its top row, so the report is the top itself.
         assert_eq!(c.cursor_row, 0);
         let term = c.term.backend_mut();

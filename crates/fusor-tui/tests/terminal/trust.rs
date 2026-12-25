@@ -1265,7 +1265,7 @@ fn narrowing_the_resume_picker_keeps_every_row_and_the_refusal_on_screen() {
     rig.wait_for("the picker at 100 columns again", &whole);
     // The keys sent while it was short moved nothing: the first row is still the marked one.
     let screen = rig.screen();
-    let marked = screen.lines().find(|l| l.starts_with('›')).unwrap();
+    let marked = screen.lines().find(|l| l.starts_with('❯')).unwrap();
     let first = screen.lines().find(|l| l.contains("prompt-")).unwrap();
     assert_eq!(marked, first, "{screen}");
     rig.send("\x1b");
