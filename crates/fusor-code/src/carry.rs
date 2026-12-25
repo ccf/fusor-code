@@ -997,7 +997,7 @@ impl Proposal {
             resuming: false,
         }
         .propose(settings, available, !non_interactive, |_| Ok(()))?;
-        proposal.report_skips(&scanner, None);
+        proposal.report_skips(&scanner, None, |line| eprintln!("fusor: {line}"));
         Ok(proposal)
     }
 
@@ -1090,12 +1090,17 @@ impl Proposal {
         Ok(())
     }
 
-    pub fn report_skips(&self, scanner: &Scanner, reported: Option<&str>) {
+    pub fn report_skips(
+        &self,
+        scanner: &Scanner,
+        reported: Option<&str>,
+        mut say: impl FnMut(String),
+    ) {
         for line in &self.diagnostics.warnings {
             if reported.is_some_and(|reason| reason.contains(line)) {
                 continue;
             }
-            eprintln!("fusor: {}", shown_safely(&scanner.redact(line).text));
+            say(shown_safely(&scanner.redact(line).text));
         }
     }
 
@@ -1504,14 +1509,23 @@ impl Proposal {
         }
     }
 
-    /// Return the opening notices and whether the import was saved.
+    #[cfg(test)]
     pub fn upgrade(&self, scanner: &Scanner) -> (Vec<String>, bool) {
+        self.upgrade_with(scanner, |line| eprintln!("fusor: {line}"))
+    }
+
+    /// Return the opening notices and whether the import was saved.
+    pub fn upgrade_with(
+        &self,
+        scanner: &Scanner,
+        mut say: impl FnMut(&str),
+    ) -> (Vec<String>, bool) {
         let safe = |s: &str| shown_safely(&scanner.redact(s).text);
         let mut lines = Vec::new();
         let mut saved = Vec::new();
         for notice in &self.diagnostics.notices {
             let line = safe(notice);
-            eprintln!("fusor: {line}");
+            say(&line);
             lines.push(line);
         }
         for c in &self.changes {
@@ -1533,7 +1547,7 @@ impl Proposal {
                 c.file(&self.paths),
                 c.key
             ));
-            eprintln!("fusor: {line}");
+            say(&line);
             lines.push(line);
             saved.push(c.destination(&self.paths));
         }
@@ -1561,7 +1575,7 @@ impl Proposal {
             }
         };
         let result = safe(&result);
-        eprintln!("fusor: {result}");
+        say(&result);
         lines.push(result);
         (lines, wrote)
     }

@@ -747,7 +747,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         let row = &block[0];
         if matches!(
             row.kind,
-            Kind::Start(_) | Kind::StartTitle { .. } | Kind::NewChat
+            Kind::Start(_) | Kind::StartDiagnostic | Kind::StartTitle { .. } | Kind::NewChat
         ) {
             out.extend(crate::start::lines(row, width, c, app.scanner.as_deref()));
             continue;

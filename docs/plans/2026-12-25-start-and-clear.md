@@ -13,13 +13,28 @@ width, wrap between words and give up padding before losing information.
   Leave ordinary setting sources, the path supplied with `--settings`
   and detailed model routes in `/status`. Keep the flag itself beside the role.
 - Name distinct recipients in role order, including the critic and any
-  gateway host. Use normal text for that sentence. Keep the private-copy
-  explanation quiet and only say it when edits can use one. Count enabled
-  skills and commands, with a blue `/extensions` link. Check sensitive
-  text again as displayed, including joined and shortened text.
+  gateway host. A custom endpoint replaces the provider URL. Name the host
+  and port first and identify the configured service in parentheses. Fusor
+  cannot tell where the gateway forwards a request. Use normal text for the
+  sentence. Keep the private-copy explanation quiet and only say it when
+  edits can use one.
+- Count enabled skills and commands, leaving out empty categories. Hide the
+  row when neither is on, unless an extension was skipped or needs attention.
+  Then say `Check /extensions` and keep the reason. A personal off switch
+  alone needs no warning.
+- Check text for secrets after formatting, joining, shortening and wrapping.
+  Replace terminal controls and direction marks in notices. Give launch
+  diagnostics a quiet vertical line on every wrapped row so a rejected
+  value cannot pass for a role or a destination. If long diagnostics would
+  push the roles off screen, put them above the roles in scrollback.
 - Preserve launch questions, trust, plan and key notices, folder overrides,
   unavailable roles, missing history, cache warnings and resume reminders.
   Keep them separate from the comparison of the recurring start details.
+  Remember each informational notice across the run. On `/clear` show only
+  new wording, even when the roles change. Always show questions, answers,
+  current-session limits, recovery reports and outstanding work. Keep
+  repeated notices out of the output between chats. If launch fails, retain
+  the explanations that would otherwise have appeared in the chat.
 - Draw the hint in an empty idle composer after launch or an answer. Let
   the real editor alone determine cursor position, messages and history.
   Drop the hint when space runs out or a question or work takes over.
@@ -35,6 +50,9 @@ width, wrap between words and give up padding before losing information.
 
 - In `crates/fusor-code/src`, separate interactive start facts from the
   print report in `launch.rs`, `launch/origins.rs` and `launch/skills.rs`.
+  Route early warnings through `launch/notices.rs`. Keep rejected critic
+  values separate from the session report in `critic.rs` and its test
+  fixture in `launch_plan.rs`.
   Share the alias and host lookups from `carry.rs` and `critic/chat.rs`.
   Connect the successive chats in `tui_cmd.rs` and `prechat.rs`. Keep the
   detailed report available to the existing tests of both launch modes.
@@ -42,7 +60,8 @@ width, wrap between words and give up padding before losing information.
   block and rule in `start.rs` and `transcript.rs`, and paint the hint in
   `render.rs`. Use `lib.rs` and `app.rs` for opening and sizing the chat.
 - Update `docs/assets/fusor-startup.svg`, its display expectations,
-  affected terminal fixtures and the unreleased section of `CHANGELOG.md`.
+  affected terminal fixtures, the launch and rendering tests and the
+  unreleased section of `CHANGELOG.md`.
 
 ## Tests
 
@@ -53,6 +72,9 @@ picture against actual rows and retain the checks for a self-contained image.
 Exercise overrides, key and plan accounts, repeated and distinct destinations,
 gateways, private copies, extension counts, redaction and retained notices.
 Check empty input, typing, work, questions, draft, history and cursor.
-Exercise repeated clears, a changed block and a resume. Run both affected
-suites offline, compile terminal cases, and check formatting and both lint
-configurations. Leave the terminal runs for a real terminal.
+Exercise single and mixed counts, an empty catalog, skipped files,
+repeated clears, changed notices, a changed block and a resume. Check
+saved and temporary model changes, a refused project endpoint and
+oversized project diagnostics. Run both affected suites offline, compile
+terminal cases, and check formatting and both lint configurations. Leave
+the terminal runs for a real terminal.

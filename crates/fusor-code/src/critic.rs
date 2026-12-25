@@ -305,7 +305,7 @@ impl Interactive<'_> {
         (keys, scanner): (&ProviderKeys, &Scanner),
         refused_alias: impl Fn(&str) -> Option<String>,
         io: Option<&mut impl Prompts>,
-        notes: &mut Vec<String>,
+        (diagnostics, notes): (&mut Vec<String>, &mut Vec<String>),
     ) -> Result<Choice, String> {
         let available = self.selection.available(keys);
         let check = |model: &ModelRef| self.check_folder(model, &available);
@@ -325,7 +325,9 @@ impl Interactive<'_> {
             refused_alias,
             &mut skipped,
         );
-        notes.extend(skipped.iter().map(|s| safe_line(s, scanner)));
+        // These lines start with arbitrary text supplied by a folder.
+        // Keep them apart from explanations of the actual critic choice.
+        diagnostics.extend(skipped.iter().map(|s| safe_line(s, scanner)));
         let (model, source, automatic) = match result {
             Ok((choice, automatic)) => (choice.model, choice.source, automatic),
             Err(refused) => {

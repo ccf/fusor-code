@@ -679,7 +679,7 @@ mod tests {
         assert_eq!(svg.matches("Fusor Code").count(), 1);
 
         assert_eq!(
-            rows[18..20]
+            rows[17..19]
                 .iter()
                 .map(|s| s.trim())
                 .collect::<Vec<_>>()
@@ -687,14 +687,13 @@ mod tests {
             "Trusted /Users/you/src/app. Fusor asks again only if its settings change. fusor trust --forget undoes it."
         );
         assert_eq!(
-            rows[11..17],
+            rows[11..16],
             [
                 "  Lead      Opus 5.5   Anthropic API key",
                 "  Sidekick  Haiku 5.5  Anthropic API key",
                 "  Critic    None",
                 "",
                 "  Your code goes to Anthropic. The sidekick edits in a private copy.",
-                "  0 skills and 0 commands are on: /extensions",
             ]
         );
         let e = env();
@@ -723,7 +722,7 @@ mod tests {
         c.app.colour_enabled = true;
         c.app.true_colour = true;
         c.draw().unwrap();
-        assert_eq!(rows[11..20], c.committed());
+        assert_eq!(rows[11..19], c.committed());
         let backend = c.term.backend();
         let editor = backend.cursor_position().y;
         let screen = crate::tests::rows(backend.buffer());

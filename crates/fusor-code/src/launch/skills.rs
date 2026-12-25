@@ -45,7 +45,7 @@ fn header_check(launch: &Process, policy: &Policy, overlay: Arc<PolicyOverlay>) 
     })
 }
 
-pub(super) fn enabled(catalog: &SkillCatalog) -> (usize, usize) {
+pub(super) fn enabled(catalog: &SkillCatalog) -> ((usize, usize), bool) {
     let entries = catalog.listing();
     let count = |kind| {
         entries
@@ -53,7 +53,10 @@ pub(super) fn enabled(catalog: &SkillCatalog) -> (usize, usize) {
             .filter(|s| s.kind == kind && s.state == fusor_config::skills::State::On)
             .count()
     };
-    (count(Kind::Skill), count(Kind::Command))
+    let skipped = entries
+        .iter()
+        .any(|e| matches!(e.state, fusor_config::skills::State::Skipped(_)));
+    ((count(Kind::Skill), count(Kind::Command)), skipped)
 }
 
 pub(super) fn found(catalog: &SkillCatalog, lines: &mut String) {

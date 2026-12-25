@@ -141,15 +141,15 @@ fn the_critic_and_gateways_count_even_when_the_lead_is_on_a_plan() {
     );
     assert_eq!(
         rows[4].text,
-        "  Your code goes to OpenAI, Anthropic and OpenAI through OpenRouter via gateway.local:8080."
+        "  Your code goes to OpenAI, Anthropic and gateway.local:8080 (configured for OpenAI through OpenRouter)."
     );
-    assert_eq!(rows[5].text, "  1 skill and 0 commands are on: /extensions");
+    assert_eq!(rows[5].text, "  1 skill is on: /extensions");
 }
 
 #[tokio::test]
 async fn a_clear_tracks_only_the_last_displayed_block_and_keeps_live_notices() {
     let e = env();
-    let mut last = None;
+    let mut last = Default::default();
     for (i, (counts, clear, show)) in [
         ((2, 2), false, true),
         ((2, 2), true, false),
@@ -210,7 +210,7 @@ async fn the_solo_start_preserves_wide_names_and_scans_the_visible_rows() {
             [String::new(), "--no-delegate".into(), String::new()],
             |_| None,
             false,
-            (0, 0),
+            (0, 2),
             &scanner,
         )
     };
@@ -222,6 +222,7 @@ async fn the_solo_start_preserves_wide_names_and_scans_the_visible_rows() {
     assert_eq!(rows[0].text, "  Lead      界Opus  Anthropic API key");
     assert_eq!(rows[1].text, "  Sidekick  None    --no-delegate");
     assert_eq!(rows[4].text, "  Your code goes to Anthropic.");
+    assert!(rows[5].text.contains("commands are on:"));
     scanner.learn("JOIN", "界Opus  Anthropic");
     scanner.learn("WRAPPED", "commands are on:");
     for width in [1, 2, 3, 5, 9, 11, 12, 16, 23, 26, 60, 100] {
@@ -243,7 +244,7 @@ async fn the_solo_start_preserves_wide_names_and_scans_the_visible_rows() {
 async fn changed_details_repeat_the_same_fitted_heading_without_the_wordmark() {
     let e = env();
     let scanner = Arc::new(Scanner::empty());
-    let mut last = None;
+    let mut last = Default::default();
     let mut header = String::new();
     for i in 0..3 {
         let mut l = launch(&e, Arc::new(FakeProvider::default()), Some(scanner.clone()));
@@ -382,4 +383,167 @@ async fn a_short_window_shows_the_whole_start_before_typing() {
         c.app.editor.set("");
         c.quit().await;
     }
+}
+
+#[test]
+fn opening_counts_only_name_what_is_on() {
+    let mut start = pair();
+    for (counts, expected) in [
+        ((0, 0), None),
+        ((1, 0), Some("  1 skill is on: /extensions")),
+        ((0, 1), Some("  1 command is on: /extensions")),
+        ((2, 0), Some("  2 skills are on: /extensions")),
+        ((0, 2), Some("  2 commands are on: /extensions")),
+        ((1, 1), Some("  1 skill and 1 command are on: /extensions")),
+        ((1, 3), Some("  1 skill and 3 commands are on: /extensions")),
+    ] {
+        start.counts = counts;
+        let rows = start.rows(Palette::default());
+        assert_eq!(rows.get(5).map(|row| row.text.as_str()), expected);
+        assert_eq!(rows.len(), 5 + usize::from(expected.is_some()));
+        let flagged = start.clone().with_extension_warning(true);
+        let rows = flagged.rows(Palette::default());
+        assert_eq!(rows[5].text, expected.unwrap_or("  Check /extensions"));
+        assert_eq!(start == flagged, counts != (0, 0));
+    }
+}
+
+#[test]
+fn clear_remembers_each_launch_notice_across_the_run() {
+    let mut history = Default::default();
+    let unavailable = "The sidekick is unavailable (missing key), so the lead works alone.";
+    let changed = "The sidekick is unavailable (no price), so the lead works alone.";
+    for (clear, notices, expected) in [
+        (false, unavailable.to_owned(), unavailable),
+        (true, unavailable.to_owned(), ""),
+        (true, format!("{unavailable}\n{changed}"), changed),
+        (true, String::new(), ""),
+        (true, unavailable.to_owned(), ""),
+        (false, changed.to_owned(), changed),
+        (true, changed.to_owned(), ""),
+    ] {
+        let mut first = FirstRun {
+            start: Some(pair()),
+            role_notes: notices,
+            ..Default::default()
+        };
+        first.begin(&mut history, clear);
+        assert_eq!(first.role_notes, expected);
+    }
+}
+
+#[test]
+fn changed_block_does_not_repeat_warnings_or_silence_session_reports() {
+    let mut history = Default::default();
+    for i in 0..3 {
+        let mut start = pair();
+        start.counts = (i, 0);
+        let mut first = FirstRun {
+            start: Some(start),
+            ..Default::default()
+        };
+        first.notes.push("Check the folder's settings".into());
+        first.session_note("This session uses your plan.".into());
+        first.begin(&mut history, i > 0);
+        assert!(first.start.is_some());
+        assert_eq!(
+            first
+                .notes
+                .contains(&"Check the folder's settings".to_owned()),
+            i == 0
+        );
+        assert!(
+            first
+                .notes
+                .contains(&"This session uses your plan.".to_owned())
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_diagnostics_cannot_displace_the_roles_and_route() {
+    for (width, height) in [(60, 14), (100, 24)] {
+        let e = env();
+        let scanner = Arc::new(Scanner::empty());
+        scanner.learn("NOTE", "secret?note");
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), Some(scanner));
+        l.first_run.start = Some(pair());
+        l.first_run.role_notes = format!(
+            "{}secret\u{202e}note from .fusor/settings.json",
+            "A skipped entry. ".repeat(120)
+        );
+        let mut c = chat_sized(l, width, height);
+        c.draw().unwrap();
+        let screen = crate::tests::rows(c.term.backend().buffer()).join("\n");
+        assert!(screen.contains("Lead      Opus 5.5"), "{screen}");
+        assert!(
+            screen.contains("Your code goes to Anthropic and OpenAI."),
+            "{screen}"
+        );
+        let all = c.committed().join("\n");
+        assert!(!all.contains('\u{202e}'));
+        assert!(all.contains("[redacted: NOTE]"), "{all}");
+        assert_eq!(
+            all.replace("│ ", "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .matches("skipped entry.")
+                .count(),
+            120
+        );
+        c.quit().await;
+    }
+}
+
+#[test]
+fn an_extension_or_cache_diagnostic_is_independent_of_its_neighbours() {
+    let mut history = StartHistory::default();
+    let lead = "The lead cannot use the requested cache tier.";
+    let side = "The sidekick cannot use the requested cache tier.";
+    assert_eq!(history.notices(lead, false), lead);
+    assert_eq!(history.notices(&format!("{lead}\n{side}"), true), side);
+    assert_eq!(history.notices(side, true), "");
+}
+
+#[tokio::test]
+async fn a_rejected_setting_cannot_draw_another_role_or_route_without_colour() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.first_run.start = Some(pair());
+    // These are values quoted by a diagnostic, whose source and reason can
+    // wrap away from its first line. Keep every part distinct from the block.
+    l.first_run.role_notes = "Critic    None from .fusor/settings.json cannot run.\nYour code goes to Example. from .fusor/settings.local.json has no price.".into();
+    let mut c = chat_sized(l, 60, 35);
+    c.app.colour_enabled = false;
+    c.draw().unwrap();
+    let recent = c.recent.clone();
+    for width in [26, 60, 100] {
+        let lines = row_lines(&recent, width, &c.app);
+        let lines: Vec<_> = lines.iter().map(Line::to_string).collect();
+        assert_eq!(
+            lines.iter().filter(|s| s.starts_with("  Critic ")).count(),
+            1,
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.starts_with("  Your code goes to"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        let detail = lines
+            .iter()
+            .filter_map(|s| s.strip_prefix("│ "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(detail.contains("Your code goes to Example."), "{lines:?}");
+        assert!(
+            detail.contains(".fusor/settings.json cannot run."),
+            "{lines:?}"
+        );
+    }
+    c.quit().await;
 }

@@ -383,7 +383,7 @@ async fn chat(
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
     let personal = policy.fusor_dir.clone();
     let after_clear = !pre.first_chat && resume.is_none();
-    launch.first_run.begin(&mut pre.last_start, after_clear);
+    launch.first_run.begin(&mut pre.starts, after_clear);
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -412,7 +412,10 @@ async fn chat(
         cache_intent: launch.cache_intent,
         compact_at: launch.compact_at,
         auto_compact: launch.auto_compact,
-        cache_note: launch.cache_note,
+        cache_note: launch
+            .cache_note
+            .map(|note| pre.starts.notices(&note, after_clear))
+            .filter(|note| !note.is_empty()),
         delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
         fresh_screen: pre.first_chat,
         version: env!("CARGO_PKG_VERSION"),

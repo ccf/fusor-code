@@ -569,9 +569,8 @@
 <text class="k43 z" y="265">  <tspan x="57.6" textLength="67.2" fill="#8b949e">Sidekick</tspan>  <tspan x="141.6" textLength="75.6">Haiku 5.5</tspan>  <tspan x="234" textLength="142.8" fill="#8b949e">Anthropic API key</tspan></text>
 <text class="k43 z" y="282">  <tspan x="57.6" textLength="117.6" fill="#8b949e">Critic    None</tspan></text>
 <text class="k43 z" y="316">  <tspan x="57.6" textLength="235.2">Your code goes to Anthropic.</tspan> <tspan x="301.2" textLength="310.8" fill="#8b949e">The sidekick edits in a private copy.</tspan></text>
-<text class="k43 z" y="333">  <tspan x="57.6" textLength="260.4" fill="#8b949e">0 skills and 0 commands are on:</tspan> <tspan x="326.4" textLength="92.4" fill="#3b9dff">/extensions</tspan></text>
-<text class="k43 z" y="367">  <tspan x="57.6" textLength="613.2" fill="#8b949e">Trusted /Users/you/src/app. Fusor asks again only if its settings change.</tspan></text>
-<text class="k43 z" y="384">  <tspan x="57.6" textLength="260.4" fill="#8b949e">fusor trust --forget undoes it.</tspan></text>
+<text class="k43 z" y="350">  <tspan x="57.6" textLength="613.2" fill="#8b949e">Trusted /Users/you/src/app. Fusor asks again only if its settings change.</tspan></text>
+<text class="k43 z" y="367">  <tspan x="57.6" textLength="260.4" fill="#8b949e">fusor trust --forget undoes it.</tspan></text>
 <rect class="k0" x="57.6" y="48" width="8.4" height="17" fill="#c9d1d9"/>
 <rect class="k1" x="66" y="48" width="8.4" height="17" fill="#c9d1d9"/>
 <rect class="k2" x="74.4" y="48" width="8.4" height="17" fill="#c9d1d9"/>

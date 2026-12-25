@@ -2535,7 +2535,7 @@ mod tests {
                 recorded_sidekick: None,
                 draws: self.draws,
             };
-            let mut notes = vec![];
+            let (mut skipped, mut notes) = (vec![], vec![]);
             let result = ctx
                 .critic(
                     &lead,
@@ -2543,9 +2543,10 @@ mod tests {
                     (&self.access.0, &self.access.1),
                     |_| None,
                     Some(&mut self.io),
-                    &mut notes,
+                    (&mut skipped, &mut notes),
                 )
                 .await;
+            self.io.lines.extend(skipped);
             self.io.lines.extend(notes);
             result
         }

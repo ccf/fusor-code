@@ -847,6 +847,7 @@ async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
     // The settled artwork can straddle the scrollback and the screen.
     let committed = c.committed();
     assert_eq!(&committed[..resting.len()], &resting);
+    assert!(!has(&committed, "/extensions"));
     for text in [
         "earlier prompt",
         "earlier reply",
@@ -854,7 +855,6 @@ async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
         "Sidekick  None      --no-delegate",
         "Critic    None",
         "Your code goes to Anthropic.",
-        "0 skills and 0 commands are on: /extensions",
         "resumed session",
     ] {
         assert_eq!(

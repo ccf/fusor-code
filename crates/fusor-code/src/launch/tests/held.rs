@@ -757,3 +757,49 @@ async fn a_saved_critic_that_is_a_resumed_sessions_lead_is_asked_about() {
     assert_ne!(started(&run).2, NONE);
     run.cancel.cancel();
 }
+
+#[tokio::test]
+async fn a_clear_uses_the_routes_of_the_next_run_including_saved_role_changes() {
+    let f = Fixture::new();
+    save(&f, earlier());
+    let mut io = Screen::new(unexpected_login);
+    let mut history = fusor_tui::StartHistory::default();
+    for i in 0..4 {
+        let mut run = asked_with(both_keys(&f), &[], None, &mut io).await.unwrap();
+        let text = run
+            .first_run
+            .start
+            .as_ref()
+            .unwrap()
+            .disclosure(&Scanner::empty());
+        if i < 2 {
+            assert!(text.contains("Your code goes to Anthropic."), "{text}");
+        } else {
+            assert!(
+                text.contains("Your code goes to Anthropic and OpenAI."),
+                "{text}"
+            );
+            assert!(text.contains("GPT-6 Luna") && text.contains("OpenAI API key"));
+        }
+        run.first_run.begin(&mut history, i > 0);
+        assert_eq!(run.first_run.start.is_some(), i == 0 || i == 2);
+        if i == 0 {
+            // An unsaved /model sidekick none ends with this chat.
+            run.sup.as_ref().unwrap().choose_no_sidekick().unwrap();
+        } else if i == 1 {
+            save_these(
+                &run,
+                FOR_ME,
+                &fusor_tui::InUse {
+                    lead: run.cfg.model.clone(),
+                    sidekick: Some(LUNA.into()),
+                    critic: Some(OPUS.into()),
+                    effort: None,
+                },
+            )
+            .unwrap();
+        }
+        io.first = false;
+        begin(run).await;
+    }
+}

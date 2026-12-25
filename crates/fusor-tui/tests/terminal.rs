@@ -153,13 +153,12 @@ const TAGLINE: &str = "a lead plans  ·  sidekicks do the legwork";
 const LAST_LINE: &str = "╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝";
 const TAG_COLOUR: vt100::Color = vt100::Color::Rgb(140, 140, 148);
 const EMPTY_INPUT: &str = "› Ask for a change, or type / for commands";
-const SOLO_LAUNCH: [&str; 6] = [
+const SOLO_LAUNCH: [&str; 5] = [
     "  Lead      Opus 5.5  Anthropic API key  --model",
     "  Sidekick  None      --no-delegate",
     "  Critic    None",
     "",
     "  Your code goes to Anthropic.",
-    "  0 skills and 0 commands are on: /extensions",
 ];
 
 fn banner_home(setting: &str) -> Arc<TempDir> {
@@ -213,10 +212,10 @@ fn the_banner_shows_the_version_and_the_working_directory() {
     let project = rig.project.strip_prefix(rig.home.path()).unwrap();
     let screen = rig.screen();
     let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
-    // At 24 rows the separator, six launch lines and live region
-    // leave seven rows of the ten-row banner on screen.
+    // At 24 rows the separator, five launch lines and live region
+    // leave eight rows of the ten-row banner on screen.
     assert_eq!(
-        &rows[4..7],
+        &rows[5..8],
         [
             format!("  {TAGLINE}"),
             String::new(),
@@ -224,16 +223,17 @@ fn the_banner_shows_the_version_and_the_working_directory() {
         ],
         "{screen}"
     );
-    assert_eq!(rows[7], "");
-    assert_eq!(&rows[8..14], SOLO_LAUNCH);
+    assert_eq!(rows[8], "");
+    assert_eq!(&rows[9..14], SOLO_LAUNCH);
+    assert!(!screen.contains("/extensions"), "{screen}");
     let screen = rig.parser.screen();
-    let name = screen.cell(6, 2).unwrap();
+    let name = screen.cell(7, 2).unwrap();
     assert_eq!(name.fgcolor(), vt100::Color::Default);
     assert!(name.bold());
-    let number = screen.cell(6, 13).unwrap();
+    let number = screen.cell(7, 13).unwrap();
     assert_eq!(number.fgcolor(), vt100::Color::Default);
     assert!(!number.bold() && !number.dim());
-    let folder = screen.cell(6, 16 + version.len() as u16).unwrap();
+    let folder = screen.cell(7, 16 + version.len() as u16).unwrap();
     assert_eq!(folder.contents(), "~");
     assert!(folder.dim());
     rig.quit();
@@ -1187,7 +1187,7 @@ fn no_color_shows_a_plain_banner() {
         // assertion by leaving unstyled space at the old coordinates.
         let folder = 16 + env!("CARGO_PKG_VERSION").len() as u16;
         for (x, ch) in [(2, "F"), (13, "v"), (folder, "~")] {
-            let cell = rig.parser.screen().cell(6, x).unwrap();
+            let cell = rig.parser.screen().cell(7, x).unwrap();
             assert_eq!(cell.contents(), ch);
             assert!(!cell.bold() && !cell.dim());
         }
@@ -1248,10 +1248,10 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
             for text in ["Fusor Code v", "~/project"] {
                 assert_eq!(screen.matches(text).count(), 1, "{screen}");
             }
-            // Below 22 rows the wordmark has left the screen.
+            // Below 21 rows the wordmark has left the screen.
             assert_eq!(
                 screen.matches(LAST_LINE).count(),
-                usize::from(rows >= 22),
+                usize::from(rows >= 21),
                 "{screen}"
             );
             assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
@@ -1262,15 +1262,15 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
 
 #[test]
 fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
-    // The separator, six launch lines and live region take 17 rows.
+    // The separator, five launch lines and live region take 16 rows.
     // Exercise each of the wordmark, tagline and folder going into scrollback.
-    for height in [23, 22, 21, 20, 19, 18, 17] {
+    for height in [23, 22, 21, 20, 19, 18, 17, 16] {
         let mut rig = animating_banner();
         // Shrink after the sides meet so a second copy is detectable in scrollback.
         rig.see(LAST_LINE);
         assert!(!rig.screen().contains(TAGLINE));
         rig.resize(100, height);
-        rig.see(SOLO_LAUNCH[5]);
+        rig.see(SOLO_LAUNCH[4]);
         assert_eq!(rig.foreground_with_history(TAGLINE), Some(TAG_COLOUR));
         let history = rig.screen_with_history();
         for text in [LAST_LINE, TAGLINE, "Fusor Code v", "~/project"] {
@@ -1279,27 +1279,27 @@ fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
         let screen = rig.screen();
         let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
         let height = usize::from(height);
-        if height >= 22 {
-            assert_eq!(rows[height - 22].trim(), LAST_LINE);
+        if height >= 21 {
+            assert_eq!(rows[height - 21].trim(), LAST_LINE);
         } else {
             assert!(!screen.contains(LAST_LINE));
         }
-        if height >= 20 {
-            assert_eq!(rows[height - 20].trim(), TAGLINE);
-            assert_eq!(rows[height - 19], "");
+        if height >= 19 {
+            assert_eq!(rows[height - 19].trim(), TAGLINE);
+            assert_eq!(rows[height - 18], "");
         } else {
             assert!(!screen.contains(TAGLINE));
         }
-        if height >= 18 {
+        if height >= 17 {
             assert_eq!(
-                rows[height - 18],
+                rows[height - 17],
                 format!("  Fusor Code v{}  ~/project", env!("CARGO_PKG_VERSION"))
             );
         } else {
             assert!(!screen.contains("Fusor Code") && !screen.contains("~/project"));
         }
-        assert_eq!(rows[height - 17], "");
-        assert_eq!(&rows[height - 16..height - 10], SOLO_LAUNCH);
+        assert_eq!(rows[height - 16], "");
+        assert_eq!(&rows[height - 15..height - 10], SOLO_LAUNCH);
         rig.quit();
     }
 }

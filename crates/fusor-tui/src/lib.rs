@@ -83,7 +83,7 @@ use crate::render::render;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, row_lines};
 pub use crate::resume::Resumed;
 pub use crate::scout::QueryProgress;
-pub use crate::start::Start;
+pub use crate::start::{Start, StartHistory};
 use crate::status::Status;
 pub use extensions::SwitchExtension;
 
@@ -251,6 +251,8 @@ pub struct FirstRun {
     pub role_notes: String,
     pub trust: String,
     pub notes: Vec<String>,
+    /// Indices of notices about this specific session.
+    pub session_notes: std::collections::BTreeSet<usize>,
     /// The resolved, redacted setting labels from the opening block.
     pub lead_source: Option<String>,
     pub sidekick_source: Option<String>,
@@ -1041,28 +1043,10 @@ impl<B: Backend + Clone> Chat<B> {
                 deps.scanner.as_deref(),
             )
         });
+        let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
+        let size = backend.size().map_err(cannot_draw)?;
         let launch_notes = |app: &mut App| {
-            if first_run.after_clear {
-                app.transcript.after_scrollback();
-                app.transcript
-                    .block([transcript::Row::new(transcript::Kind::NewChat, "New chat")]);
-                if first_run.start.is_some()
-                    && let Some(opening) = &banner
-                {
-                    app.transcript.block([opening.heading()]);
-                }
-            }
-            if let Some(start) = &first_run.start {
-                app.transcript.block(start.rows(app.palette()));
-            }
-            for line in first_run
-                .notes
-                .iter()
-                .chain([&first_run.role_notes])
-                .chain(&cache_note)
-            {
-                app.start_note(line);
-            }
+            app.show_start(&first_run, banner.as_ref(), cache_note.as_deref(), size);
         };
         let mut last_sidekick = None;
         let recoverable = resume.as_ref().and_then(|r| r.recoverable.clone());
@@ -1209,8 +1193,6 @@ impl<B: Backend + Clone> Chat<B> {
             }
             Some(session.run(first, c).await)
         });
-        let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
-        let size = backend.size().map_err(cannot_draw)?;
         app.set_rows(size.height);
         if !resumed && let Some(start) = &first_run.start {
             let lines = row_lines(&start.rows(app.palette()), size.width, &app);

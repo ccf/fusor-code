@@ -36,6 +36,8 @@ pub enum Kind {
     Note,
     /// Startup text, with the preferred hanging indent in cells.
     Start(usize),
+    /// A diagnostic can quote a rejected project value. Mark every line.
+    StartDiagnostic,
     /// Repeated on a changed clear, without reserving space for a logo.
     StartTitle {
         version: &'static str,

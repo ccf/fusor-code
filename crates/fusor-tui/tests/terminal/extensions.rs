@@ -2,6 +2,37 @@ use super::*;
 use fusor_agent::rebuild_requests;
 use fusor_store::SessionStore;
 
+#[test]
+fn clear_shows_a_changed_extension_count_once_and_keeps_the_original_warning() {
+    let home = Rig::home(false, vec![]);
+    let dir = home.path().join("project/.claude/commands");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("bad name.md"), "Not loaded.").unwrap();
+    let mut rig = Rig::spawn_in(open(100), false, home, &[]);
+    rig.assert_launch_row("Check /extensions");
+    rig.clear_chat();
+    fs::write(dir.join("notes.md"), "Prepare notes.").unwrap();
+    rig.clear_chat();
+    rig.assert_launch_row("1 command is on: /extensions");
+    rig.clear_chat();
+    let history = rig.screen_with_history();
+    let text = history
+        .replace("│ ", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for line in [
+        "Check /extensions",
+        "invalid command name",
+        "1 command is on: /extensions",
+    ] {
+        assert_eq!(text.matches(line).count(), 1, "{line} in {history}");
+    }
+    assert_eq!(text.matches("Your code goes to Anthropic.").count(), 2);
+    assert!(!text.contains("0 skills") && !text.contains("0 commands"));
+    rig.quit();
+}
+
 /// From the files on disk to the request that the model receives.
 #[test]
 fn a_skill_and_a_command_run_from_the_menu() {
@@ -93,7 +124,7 @@ fn a_projects_shell_substitution_asks_once_and_fills_in_the_request() {
     put("project/list.txt", "first $0 line\nsecond line\n");
     put(".claude/commands/broken.md", "Now !`cat missing-file`.");
     let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
-    rig.see("0 skills and 2 commands are on: /extensions");
+    rig.assert_launch_row("2 commands are on: /extensions");
     rig.send("/look list.txt\r");
     rig.see("The look command wants to run a command");
     rig.see("cat 'list.txt'");
@@ -203,7 +234,7 @@ fn a_sidekick_loads_the_skill_its_brief_names() {
         ],
         READY,
     );
-    rig.see("2 skills and 0 commands are on: /extensions");
+    rig.assert_launch_row("2 skills are on: /extensions");
     rig.send("check it\r");
     // No rule allows it, so it is a question of the task.
     rig.see("Waiting for your answer");

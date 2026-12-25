@@ -4,6 +4,7 @@
 //! holds delegated edits by default. The interactive session lands as the person decides and
 //! answers approvals through the receiver it keeps.
 
+mod notices;
 mod origins;
 mod skills;
 pub(crate) use skills::{discover_roles, discover_skills};
@@ -285,13 +286,17 @@ fn folder_mode_in_force(
 
 /// Says it, and gives the line for the chat's first notes: the chat's first screen clears
 /// what was printed before it.
-fn say_folder_mode(file: Option<&str>, mode: PermissionMode) -> Option<String> {
+fn say_folder_mode(
+    file: Option<&str>,
+    mode: PermissionMode,
+    output: &mut notices::Notices,
+) -> Option<String> {
     let line = format!(
         "permission mode {} comes from {} in this folder.",
         mode.name(),
         file?
     );
-    eprintln!("fusor: {line}");
+    output.echo(&line);
     Some(line)
 }
 
@@ -365,17 +370,21 @@ fn unknown_own_mode(settings: &MergedSettings) -> Option<&str> {
 }
 
 /// Explain a refused mode before any later error can hide it.
-fn say_folder_refusals(settings: &MergedSettings, flagged: bool) -> (Option<String>, bool) {
+fn say_folder_refusals(
+    settings: &MergedSettings,
+    flagged: bool,
+    output: &mut notices::Notices,
+) -> (Option<String>, bool) {
     let (setting, refused_mode) = settings_mode(settings);
     if let Some(file) = refused_mode {
-        eprintln!(
-            "fusor: permissions.defaultMode in {file} is not used: a folder's settings cannot \
+        output.warn(format!(
+            "permissions.defaultMode in {file} is not used: a folder's settings cannot \
              loosen your permission mode."
-        );
+        ));
     }
     let unknown = unknown_own_mode(settings).filter(|_| !flagged);
     if let Some(own) = unknown {
-        eprintln!("fusor: ignoring unknown permissions.defaultMode {own:?}");
+        output.warn(format!("ignoring unknown permissions.defaultMode {own:?}"));
     }
     (setting, unknown.is_some())
 }
@@ -951,7 +960,10 @@ async fn assemble(
         accepted.as_deref(),
     )
     .map_err(|e| fail(e.to_string()))?;
-    let (setting, said_unknown_mode) = say_folder_refusals(&settings, flag_mode.is_some());
+    let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
+    let mut output = notices::Notices::new(&launch, print, first_chat);
+    let (setting, said_unknown_mode) =
+        say_folder_refusals(&settings, flag_mode.is_some(), &mut output);
     if let Some(flag) = &args.settings {
         let flag = paths.cwd.join(flag);
         if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
@@ -1012,25 +1024,27 @@ async fn assemble(
         ));
     }
     for line in &left_out {
-        eprintln!("fusor: {line}");
+        output.echo(line);
     }
     // The keys decide the default pairing, so they are found first: the environment's,
     // then the credentials file's (Ruling P8).
     let mut access = keys_and_scanner(&launch);
+    output.use_scanner(&access.1);
     let selection = select(&launch, &settings, &access.0, &access.1);
     if let Ok(selected) = &selection
         && let Some(warning) = selected.settings_warning(paths)
     {
-        eprintln!("fusor: {warning}");
+        output.warn(warning);
         // Keep the summary for any other problems.
         let file = paths.fusor_dir.join("settings.json");
         report.file_errors.retain(|(path, _)| *path != file);
     }
     report.merge(skipped);
     if !report.is_empty() {
-        eprintln!(
-            "fusor: some config was skipped or is not supported yet; run `fusor config report` \
+        output.warn(
+            "some config was skipped or is not supported yet; run `fusor config report` \
              for details"
+                .into(),
         );
     }
 
@@ -1086,7 +1100,6 @@ async fn assemble(
     // Use one price table throughout planning and launch.
     let prices = stats::prices(&paths.fusor_dir);
     let mut asker = asker;
-    let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
     let held = asker.as_ref().map(|a| a.models().clone());
     let held = held.unwrap_or_default();
     let mut model_flag = args.model.as_deref();
@@ -1341,7 +1354,9 @@ async fn assemble(
         }
         alias_failure = Some(refusal.message);
     }
-    proposal.report_skips(&access.1, alias_failure.as_deref());
+    proposal.report_skips(&access.1, alias_failure.as_deref(), |line| {
+        output.warn(line)
+    });
     let carried = proposal.skip_defaults();
     let reviewed = proposal.asks();
     let mut saved = false;
@@ -1366,12 +1381,12 @@ async fn assemble(
     let mut skipped = Skipped::default();
     let mut reported = std::collections::HashSet::new();
     let launch_scanner = access.1.clone();
-    let mut report_skipped = |skipped: &Skipped, replacement: Option<&crate::headless::Models>| {
+    let mut report_skipped = |skipped: &Skipped| {
         for (role, reason) in skipped.reasons() {
             if reported.insert((role, reason.to_owned())) {
                 eprintln!(
                     "fusor: {}",
-                    skipped_line(role, reason, replacement, paths, &launch_scanner)
+                    skipped_line(role, reason, None, paths, &launch_scanner)
                 );
             }
         }
@@ -1396,7 +1411,7 @@ async fn assemble(
         // On success, wait for the save before crediting the fallback.
         let ready = matches!(&result, Ok(crate::launch_plan::Plan::Run(_)));
         if !ready {
-            report_skipped(&skipped, None);
+            report_skipped(&skipped);
         }
         result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
@@ -1472,13 +1487,23 @@ async fn assemble(
     };
     let (keys, scanner) = access;
     if !reviewed && can_save {
-        let (notices, committed) = proposal.upgrade(&scanner);
+        let (notices, committed) = proposal.upgrade_with(&scanner, |line| output.echo(line));
         saved = committed;
         left_out.extend(notices);
     }
     let refused_alias = proposal.refusals();
     proposal.credit_unsaved_lead(&mut models.lead_source, saved);
-    report_skipped(&skipped, Some(&models));
+    for (role, reason) in skipped.reasons() {
+        if reported.insert((role, reason.to_owned())) {
+            output.echo(&skipped_line(
+                role,
+                reason,
+                Some(&models),
+                paths,
+                &launch_scanner,
+            ));
+        }
+    }
     if resume.is_some() && model_flag.is_none() && !settings.managed_lead() {
         models.lead_source = ModelSource::Session;
     }
@@ -1553,11 +1578,11 @@ async fn assemble(
             .is_none_or(|s| s.scope != Scope::Managed);
     let lead = &models.lead;
     if let Some(note) = &lead.unsupported {
-        eprintln!("fusor: {note}");
+        output.warn(note.clone());
     }
     if lead.one_m {
-        eprintln!(
-            "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
+        output.warn(
+            "1M context was asked for; Fusor uses the model's standard window for now".into(),
         );
     }
     let model = lead.model.clone();
@@ -1581,7 +1606,7 @@ async fn assemble(
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
-    let mut critic_notes = Vec::new();
+    let (mut critic_skips, mut critic_notes) = (Vec::new(), Vec::new());
     // Held for a new chat, so it comes before the flag as well.
     let picked_critic = picked_critic
         .as_deref()
@@ -1593,11 +1618,14 @@ async fn assemble(
             (&keys, &scanner),
             |name| proposal.refused_alias(name),
             asker.as_mut(),
-            &mut critic_notes,
+            (&mut critic_skips, &mut critic_notes),
         )
         .await;
+    for note in critic_skips {
+        output.warn(note);
+    }
     for note in &critic_notes {
-        eprintln!("fusor: {note}");
+        output.echo(note);
     }
     left_out.extend(critic_notes);
     let critic = critic.map_err(|reason| {
@@ -1638,7 +1666,7 @@ async fn assemble(
         models.sidekick.is_some() && picked_effort.is_none(),
     );
     for line in &cost_lines {
-        eprintln!("fusor: {line}");
+        output.echo(line);
     }
     let (mut mode, mode_origin) = match (flag_mode, setting.as_deref()) {
         (Some(mode), _) => (mode, ModeOrigin::Flag),
@@ -1649,7 +1677,7 @@ async fn assemble(
             if let Some(m) = other
                 && !said_unknown_mode
             {
-                eprintln!("fusor: ignoring unknown permissions.defaultMode {m:?}");
+                output.warn(format!("ignoring unknown permissions.defaultMode {m:?}"));
             }
             (PermissionMode::from_setting(None), ModeOrigin::BuiltIn)
         }
@@ -1669,7 +1697,11 @@ async fn assemble(
     let folder_mode = folder_loosened_mode(&settings);
     let mut mode_note = None;
     if resume.is_none() {
-        mode_note = say_folder_mode(folder_mode_in_force(mode_origin, mode, folder_mode), mode);
+        mode_note = say_folder_mode(
+            folder_mode_in_force(mode_origin, mode, folder_mode),
+            mode,
+            &mut output,
+        );
     }
     // A folder mode that was accepted and then dropped or tightened is not refused, and
     // is not silent. A resume's mode is the journal's, so nothing is said of it here.
@@ -1681,7 +1713,7 @@ async fn assemble(
         matches!(mode_origin, ModeOrigin::Flag),
     );
     if let Some(line) = &moved_note {
-        eprintln!("fusor: {line}");
+        output.echo(line);
     }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
@@ -1709,7 +1741,7 @@ async fn assemble(
     );
     let mut policy = reload().map_err(fail)?;
     for e in &policy.invalid_rules {
-        eprintln!("fusor: ignoring {e}");
+        output.warn(format!("ignoring {e}"));
     }
 
     let prices = prices.map_err(|e| {
@@ -1799,7 +1831,7 @@ async fn assemble(
             exit::USAGE
         })?;
     if let Some(line) = crate::no_files::ignore_line(fusorignore.dropped_negations()) {
-        eprintln!("fusor: {line}");
+        output.echo(&line);
         left_out.push(line);
     }
     let store = Arc::new(match resumed.map(|(s, _, _)| s).or(early_store) {
@@ -2096,8 +2128,11 @@ async fn assemble(
         .reasons()
         .map(|(role, reason)| skipped_line(role, reason, Some(&models), paths, &scanner))
         .collect::<Vec<_>>();
-    if let Some(counts) = counts {
-        first_run.start = Some(start(&models, copy_note.is_none(), counts));
+    if let Some((counts, skipped_entry)) = counts {
+        first_run.start = Some(
+            start(&models, copy_note.is_none(), counts)
+                .with_extension_warning(skipped_entry || !warnings.is_empty()),
+        );
         first_run.role_notes = skipped
             .iter()
             .chain(&notices)
@@ -2121,25 +2156,23 @@ async fn assemble(
         eprintln!("fusor: {note}");
     }
     let cache_note = match (lead_note, sidekick_note) {
-        (Some(lead), Some(sidekick)) => Some(format!("{lead} {sidekick}")),
+        (Some(lead), Some(sidekick)) => Some(format!("{lead}\n{sidekick}")),
         (lead, sidekick) => lead.or(sidekick),
     };
     if window.is_none() && auto_compact {
-        eprintln!(
-            "fusor: compaction is off: the context window of {} is unknown; add \
+        output.warn(format!(
+            "compaction is off: the context window of {} is unknown; add \
              `context_window` to its entry in ~/.fusor/prices.json",
             cfg.model
-        );
+        ));
     }
     if let Some((_, note)) = settings_off {
-        if print || first_chat {
-            eprintln!("fusor: {note}");
-        }
+        output.echo(&note);
         if !print {
             first_run.notes.push(note);
         }
     } else if let Some((_, note)) = solo_note.filter(|_| print || lost.is_none()) {
-        eprintln!("fusor: {note}");
+        output.warn(note.into_owned());
     }
     let mut reconciled = delegation.reconciled.take();
     let lead_session = match (delegation.lead.take(), resume) {
@@ -2233,6 +2266,7 @@ async fn assemble(
         mode_note = say_folder_mode(
             folder_mode_in_force(mode_origin, decision.0, folder_mode),
             decision.0,
+            &mut output,
         );
         report.resumed_mode = Some(decision);
     } else if flag_mode.is_some() || mode_floor.is_some() {
@@ -2481,8 +2515,10 @@ async fn assemble(
             }
             if !loaded && !print {
                 // Said only by a launch that got this far: one refused above never started.
-                for line in &first_run.notes {
-                    eprintln!("{line}");
+                if first_chat {
+                    for line in &first_run.notes {
+                        eprintln!("{line}");
+                    }
                 }
                 // A folder too broad to trust was told why before the chat's first screen
                 // cleared it.
@@ -2497,12 +2533,14 @@ async fn assemble(
             }
             first_run.notes.extend(left_out);
             first_run.chosen_effort = picked_effort;
-            if !print {
-                first_run.notes.extend(plan_notice);
+            if !print && let Some(note) = plan_notice {
+                first_run.session_note(note);
             }
-            first_run
-                .notes
-                .extend(mode_note.into_iter().chain(moved_note).chain(cost_lines));
+            for note in mode_note.into_iter().chain(moved_note) {
+                first_run.session_note(note);
+            }
+            first_run.notes.extend(cost_lines);
+            output.finish(&mut first_run);
             first_run
         },
     })
@@ -5175,6 +5213,66 @@ pub(crate) mod tests {
             run.cancel.cancel();
             drop(run);
             wait_for_lead_lock(&store, &id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_project_critic_uses_the_same_marked_diagnostics_as_the_lead() {
+        let f = cost_fixture(json!({}), json!({"critic":{"model":"Critic    None"}}));
+        let flags = args(&["--trust", "--no-delegate"]);
+        let run = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(
+            run.first_run
+                .role_notes
+                .contains("Critic    None from .fusor/settings.json")
+        );
+        assert!(
+            !run.first_run
+                .notes
+                .iter()
+                .any(|n| n.contains("Critic    None"))
+        );
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_start_names_the_real_gateway_and_preserves_refused_settings_warnings() {
+        let f = cost_fixture(
+            json!({"providers":{"anthropic":{"baseUrl":"https://name:pass@gateway.local:8080/prefix?tenant=test#frag"}}}),
+            json!({"providers":{"anthropic":{"baseUrl":"https://other.invalid"}},"launchBanner":"off"}),
+        );
+        let mut history = fusor_tui::StartHistory::default();
+        for clear in [false, true] {
+            let mut run = prepare_in(
+                f.process(),
+                &args(&["--trust", "--no-delegate"]),
+                LaunchMode::Interactive,
+            )
+            .await
+            .unwrap();
+            assert_ne!(run.launch_banner, LaunchBanner::Off);
+            let opening = run
+                .first_run
+                .start
+                .as_ref()
+                .unwrap()
+                .disclosure(&Scanner::empty());
+            assert!(
+                opening
+                    .ends_with("Your code goes to gateway.local:8080 (configured for Anthropic)."),
+                "{opening}"
+            );
+            for hidden in ["other.invalid", "name:pass", "prefix", "tenant", "frag"] {
+                assert!(!opening.contains(hidden), "{opening}");
+            }
+            run.first_run.begin(&mut history, clear);
+            assert_eq!(
+                run.first_run.role_notes.contains("some config was skipped"),
+                !clear
+            );
+            run.cancel.cancel();
         }
     }
 

@@ -1,6 +1,8 @@
 //! The details under the first wordmark. Keep a display snapshot across chats,
 //! independent of colour, terminal width and the settings only /status shows.
 
+use std::collections::HashSet;
+
 use fusor_protocol::{Access, ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_secrets::Scanner;
@@ -23,6 +25,7 @@ pub struct Start {
     destinations: String,
     private_edits: bool,
     counts: (usize, usize),
+    extension_warning: bool,
 }
 
 impl Start {
@@ -48,8 +51,9 @@ impl Start {
                 let mut route = sent_to(&Destination::of(model));
                 detail = format!("{route} {}", payer(access));
                 if let Some(host) = gateway(model.provider) {
-                    route.push_str(" via ");
-                    route.push_str(&host);
+                    // The configured URL replaces the provider's endpoint. We
+                    // know the API being used, not where the host forwards it.
+                    route = format!("{host} (configured for {route})");
                 }
                 if !routes.contains(&route) {
                     routes.push(route);
@@ -77,6 +81,7 @@ impl Start {
             destinations: safe(&format!("Your code goes to {destinations}.")),
             private_edits: private_edits && models[1].is_some(),
             counts,
+            extension_warning: false,
         }
     }
 
@@ -130,22 +135,32 @@ impl Start {
         rows
     }
 
+    /// A skipped entry still needs a way into the list when nothing is on.
+    pub fn with_extension_warning(mut self, warning: bool) -> Self {
+        self.extension_warning = warning && self.counts == (0, 0);
+        self
+    }
+
     pub(super) fn rows(&self, palette: Palette) -> Vec<Row> {
         let mut rows = self.role_rows(palette);
-        let quiet = palette.muted();
-        let (skills, commands) = self.counts;
         let plural = |n| if n == 1 { "" } else { "s" };
+        let label = match self.counts {
+            (0, 0) if self.extension_warning => "Check".to_owned(),
+            (0, 0) => return rows,
+            (1, 0) => "1 skill is on:".to_owned(),
+            (0, 1) => "1 command is on:".to_owned(),
+            (skills, 0) => format!("{skills} skills are on:"),
+            (0, commands) => format!("{commands} commands are on:"),
+            (skills, commands) => format!(
+                "{skills} skill{} and {commands} command{} are on:",
+                plural(skills),
+                plural(commands)
+            ),
+        };
         rows.push(Row::styled(
             Kind::Start(2),
             Line::from(vec![
-                Span::styled(
-                    format!(
-                        "  {skills} skill{} and {commands} command{} are on: ",
-                        plural(skills),
-                        plural(commands)
-                    ),
-                    quiet,
-                ),
+                Span::styled(format!("  {label} "), palette.muted()),
                 Span::styled("/extensions", palette.act),
             ]),
         ));
@@ -153,26 +168,125 @@ impl Start {
     }
 }
 
+/// The last block and all informational notices shown in this process.
+/// Neither the terminal's wrapping nor the live model picker is a new launch.
+#[derive(Default)]
+pub struct StartHistory {
+    last: Option<Start>,
+    notices: HashSet<String>,
+}
+
+impl StartHistory {
+    fn keep(&mut self, text: &str, after_clear: bool) -> bool {
+        self.notices.insert(text.to_owned()) || !after_clear
+    }
+
+    /// Warnings may arrive together. Remember each logical line, before
+    /// wrapping, so a new warning does not repeat its neighbours.
+    pub fn notices(&mut self, text: &str, after_clear: bool) -> String {
+        text.lines()
+            .filter(|line| !line.is_empty() && self.keep(line, after_clear))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 impl FirstRun {
-    /// A resume always shows its own choices and becomes the baseline for
-    /// the next clear. A change made mid-chat only counts if it carries over.
-    pub fn begin(&mut self, last: &mut Option<Start>, after_clear: bool) {
+    /// Reports about the session being opened remain relevant on every launch.
+    pub fn session_note(&mut self, text: String) {
+        self.session_notes.insert(self.notes.len());
+        self.notes.push(text);
+    }
+
+    /// Resuming always shows the choices of that session. On clear, compare
+    /// only the block with the last one, but remember notices across the run.
+    pub fn begin(&mut self, history: &mut StartHistory, after_clear: bool) {
         self.after_clear = after_clear;
-        if after_clear && self.start == *last {
+        if after_clear && self.start == history.last {
             self.start = None;
         } else {
-            last.clone_from(&self.start);
+            history.last.clone_from(&self.start);
         }
+        let session = std::mem::take(&mut self.session_notes);
+        self.notes = std::mem::take(&mut self.notes)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                (session.contains(&i) || history.keep(&line, after_clear)).then_some(line)
+            })
+            .collect();
+        self.role_notes = history.notices(&self.role_notes, after_clear);
     }
 }
 
 impl App {
-    pub(super) fn start_note(&mut self, note: &str) {
+    fn start_note_rows(&self, note: &str, kind: Kind) -> Vec<Row> {
         let note = crate::delegation::redacted(note, self.scanner.as_deref());
-        self.transcript.block(
-            note.lines()
-                .map(|text| Row::new(Kind::Start(2), format!("  {text}"))),
-        );
+        note.lines()
+            .map(|text| {
+                let text = shown_safely(text);
+                if kind == Kind::StartDiagnostic {
+                    Row::new(kind, text)
+                } else {
+                    Row::new(kind, format!("  {text}"))
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn start_note(&mut self, note: &str) {
+        self.transcript
+            .block(self.start_note_rows(note, Kind::Start(2)));
+    }
+
+    pub(super) fn show_start(
+        &mut self,
+        first: &FirstRun,
+        banner: Option<&crate::banner::Opening>,
+        cache: Option<&str>,
+        size: ratatui::layout::Size,
+    ) {
+        if first.after_clear {
+            self.transcript.after_scrollback();
+            self.transcript.block([Row::new(Kind::NewChat, "New chat")]);
+        }
+        let mut notices = Vec::new();
+        for (note, kind) in first
+            .notes
+            .iter()
+            .map(|note| (note.as_str(), Kind::Start(2)))
+            .chain([(first.role_notes.as_str(), Kind::StartDiagnostic)])
+            .chain(cache.map(|note| (note, Kind::Start(2))))
+        {
+            if note.is_empty() {
+                continue;
+            }
+            if !notices.is_empty() {
+                notices.push(Row::new(Kind::Blank, ""));
+            }
+            notices.extend(self.start_note_rows(note, kind));
+        }
+        let Some(start) = &first.start else {
+            self.transcript.block(notices);
+            return;
+        };
+        let rows = start.rows(self.palette());
+        // A long project diagnostic must not push the actual roles or
+        // destination off screen. Preserve every line in scrollback.
+        let height = |rows| crate::render::row_lines(rows, size.width, self).len();
+        let room = usize::from(size.height.saturating_sub(crate::render::LIVE_HEIGHT));
+        if !notices.is_empty()
+            && (notices.len() >= room || height(&notices) + 1 + height(&rows) > room)
+        {
+            self.transcript.block(std::mem::take(&mut notices));
+        }
+        if first.after_clear
+            && let Some(opening) = banner
+        {
+            self.transcript.block([opening.heading()]);
+        }
+        self.transcript.block(rows);
+        self.transcript.block(notices);
     }
 }
 
@@ -207,6 +321,7 @@ pub(super) fn lines(
                 .unwrap_or_else(|| Line::styled(row.text.clone(), palette.muted()));
             (indent, check(line))
         }
+        Kind::StartDiagnostic => (0, check(Line::styled(row.text.clone(), palette.muted()))),
         Kind::StartTitle { version, plain } => {
             let path = crate::delegation::redacted(&row.text, scanner);
             // Where even the name and version would wrap, keep the path
@@ -267,7 +382,14 @@ pub(super) fn lines(
         line = check(line);
     }
     let mut out = Vec::new();
-    for line in words::wrap_indented(&line, width, indent) {
+    // A value can itself start with a role name or the routing sentence.
+    // Distinguish it from live settings even when colour is off.
+    let mark = row.kind == Kind::StartDiagnostic && width >= 4;
+    let room = width - 2 * u16::from(mark);
+    for mut line in words::wrap_indented(&line, room, indent) {
+        if mark {
+            line.spans.insert(0, Span::styled("│ ", palette.muted()));
+        }
         let checked = check(line);
         if words::line_width(&checked) > columns {
             // A redaction can expand. A lone double-width glyph in a
