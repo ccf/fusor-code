@@ -118,6 +118,8 @@ pub struct App {
     pub status: Status,
     /// Whether the lead has answered an ordinary request, including before a resume.
     pub has_answered: bool,
+    /// A fresh chat can lend spare live rows to the opening until the first input.
+    pub start_rows: u16,
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
     pub picker: Option<models::Board>,
@@ -225,6 +227,7 @@ impl App {
             resume: false,
             status,
             has_answered: false,
+            start_rows: 0,
             ctl: None,
             picker: None,
             warning: None,

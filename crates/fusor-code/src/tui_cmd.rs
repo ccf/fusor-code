@@ -361,6 +361,10 @@ async fn chat(
         Ok(l) => l,
         Err(code) => return (code, None),
     };
+    let after_clear = !pre.first_chat && resume.is_none();
+    if after_clear {
+        say_starting(false);
+    }
     let plan = launch.plan.clone();
     let plan_hooks = plan
         .as_ref()
@@ -382,7 +386,7 @@ async fn chat(
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
     let personal = policy.fusor_dir.clone();
-    launch.first_run.notes.push(launch.role_lines);
+    launch.first_run.after_clear = after_clear;
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -411,11 +415,14 @@ async fn chat(
         cache_intent: launch.cache_intent,
         compact_at: launch.compact_at,
         auto_compact: launch.auto_compact,
-        cache_note: launch.cache_note,
+        cache_note: launch
+            .cache_note
+            .map(|note| pre.starts.notices(&note, after_clear))
+            .filter(|note| !note.is_empty()),
         delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
         fresh_screen: pre.first_chat,
         version: env!("CARGO_PKG_VERSION"),
-        banner: if pre.first_chat {
+        banner: if pre.first_chat || after_clear {
             banner(launch.launch_banner)
         } else {
             None
@@ -431,7 +438,7 @@ async fn chat(
             crate::defaults::switch_extension(&personal, name, on)
         }),
     };
-    let mut end = fusor_tui::run(tui, updates, input, pending).await;
+    let mut end = fusor_tui::run(tui, updates, input, pending, &mut pre.starts).await;
     *key_before = end.key_chosen;
     // The chat's own handler keeps the signals through everything below, as it did before
     // the pre-chat listener existed: one signal here only cancels. `run` takes the listener
@@ -484,10 +491,27 @@ async fn chat(
         }
     }
     if matches!(next, Some(Target::New)) {
-        let _ = writeln!(err, "fusor: cleared; starting a new session");
+        say_starting(true);
     }
     headless::finish_plan(plan).await;
     (end.code, next)
+}
+
+/// Says that the next chat is starting, which can take seconds on a slow network, or erases
+/// that line. The line fills its row without ending it: the terminal puts what a launch
+/// prints on the next row, and until then the cursor is on the row to erase.
+fn say_starting(on: bool) {
+    let mut err = std::io::stderr();
+    if !err.is_terminal() {
+        return;
+    }
+    let _ = if on {
+        let width = rustix::termios::tcgetwinsize(&err).map_or(0, |size| usize::from(size.ws_col));
+        write!(err, "{:<width$.width$}", "Starting a new chat…")
+    } else {
+        write!(err, "\r\x1b[2K")
+    };
+    let _ = err.flush();
 }
 
 /// What the end of the run left for a person, one line each, ending with how to take it up

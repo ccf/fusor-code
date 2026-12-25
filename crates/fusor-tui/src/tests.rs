@@ -264,16 +264,26 @@ pub(crate) fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
     chat_sized(launch, 80, 30)
 }
 
-pub(crate) fn chat_sized(launch: TuiLaunch, cols: u16, rows: u16) -> Chat<TestBackend> {
-    match Chat::start(
-        launch,
-        TestBackend::new(cols, rows),
-        false,
-        watch::channel(None).1,
-    ) {
-        Ok(c) => c,
-        Err((code, msg)) => panic!("start failed ({code}): {msg}"),
+impl<B: Backend + Clone> Chat<B> {
+    pub(crate) async fn run_loop(self, events: impl Stream<Item = Timed> + Unpin) -> Ended {
+        self.run_with_history(events, &mut StartHistory::default())
+            .await
     }
+
+    pub(crate) fn for_test(launch: TuiLaunch, backend: B) -> Self {
+        Self::start(
+            launch,
+            backend,
+            false,
+            watch::channel(None).1,
+            &mut StartHistory::default(),
+        )
+        .unwrap_or_else(|(code, msg)| panic!("start failed ({code}): {msg}"))
+    }
+}
+
+pub(crate) fn chat_sized(launch: TuiLaunch, cols: u16, rows: u16) -> Chat<TestBackend> {
+    Chat::for_test(launch, TestBackend::new(cols, rows))
 }
 
 pub(crate) fn text(s: &str) -> ContentBlock {
@@ -479,9 +489,21 @@ async fn a_delegating_chat_keeps_start_notes_on_the_first_100_by_24_screen() {
     let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
     launch.banner = Some(Banner::Static);
     let note = "Saved to ~/.fusor/settings.json: lead openai:gpt-6.3-astra";
+    let sidekick = launch.sup.as_ref().unwrap().sidekick().unwrap();
+    launch.first_run.start = Some(Start::new(
+        [
+            Some((&launch.cfg.model, fusor_protocol::Access::Metered)),
+            Some((&sidekick, fusor_protocol::Access::Metered)),
+            None,
+        ],
+        Default::default(),
+        |_| None,
+        true,
+        (0, 0),
+        &Scanner::empty(),
+    ));
     launch.first_run.notes.extend([
         note.to_owned(),
-        "Lead Opus 5.5\nSidekick Haiku 5.5\nCritic None\nsending code to anthropic".into(),
         "The permission mode comes from a file in this folder.".into(),
     ]);
     let mut c = chat_sized(launch, 100, 24);
@@ -611,13 +633,7 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
     let (with_panel, _) = delegating(&fx, provider.clone(), provider, None).await;
     let live = LIVE_HEIGHT;
     for launch in [plain, with_panel] {
-        let mut chat = Chat::start(
-            launch,
-            TestBackend::new(80, live + 1),
-            false,
-            watch::channel(None).1,
-        )
-        .unwrap();
+        let mut chat = Chat::for_test(launch, TestBackend::new(80, live + 1));
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live + 1);
         let mut sizes = vec![(live + 2, live), (live + 1, live + 1), (live, live)];
@@ -775,17 +791,22 @@ async fn a_resize_replay_cut_mid_answer_starts_with_the_mark() {
 #[tokio::test]
 async fn the_banner_uses_the_new_width_after_resize() {
     let e = env();
-    let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
     let directory = format!("work/{}/my-project", "a".repeat(70));
-    launch.deps.cwd = launch.deps.policy.home.join(&directory);
-    launch.banner = Some(Banner::Animated);
-    let mut chat = chat(launch);
-    chat.draw().unwrap();
-    assert!(chat.banner.is_some());
-    chat.term.backend_mut().resize(100, 30);
-    chat.draw().unwrap();
-    assert_eq!(chat.committed()[10], format!("  ~/{directory}"));
-    chat.quit().await;
+    for (width, path) in [
+        (100, format!("…{}/my-project", "a".repeat(68))),
+        (120, format!("~/{directory}")),
+    ] {
+        let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
+        launch.deps.cwd = launch.deps.policy.home.join(&directory);
+        launch.banner = Some(Banner::Animated);
+        let mut chat = chat(launch);
+        chat.draw().unwrap();
+        assert!(chat.banner.is_some());
+        chat.term.backend_mut().resize(width, 30);
+        chat.draw().unwrap();
+        assert_eq!(chat.committed()[9], format!("  Fusor Code vtest  {path}"));
+        chat.quit().await;
+    }
 }
 
 #[tokio::test]
@@ -809,11 +830,18 @@ async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
     l.deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &id).unwrap());
     l.resume = Some(Resumed::default());
     l.banner = Some(Banner::Animated);
-    l.first_run.notes.push(
-        "Lead Opus 5.5 --model\nSidekick None --no-delegate\nCritic None built-in default\n\
-         sending code to anthropic (lead claude-opus-5-5)"
-            .into(),
-    );
+    l.first_run.start = Some(Start::new(
+        [
+            Some((&l.cfg.model, fusor_protocol::Access::Metered)),
+            None,
+            None,
+        ],
+        ["--model".into(), "--no-delegate".into(), String::new()],
+        |_| None,
+        false,
+        (0, 0),
+        &Scanner::empty(),
+    ));
     l.first_run.notes.push("permission mode default".into());
     let mut c = chat_sized(l, 100, 24);
     c.draw().unwrap();
@@ -823,13 +851,14 @@ async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
     // The settled artwork can straddle the scrollback and the screen.
     let committed = c.committed();
     assert_eq!(&committed[..resting.len()], &resting);
+    assert!(!has(&committed, "/extensions"));
     for text in [
         "earlier prompt",
         "earlier reply",
-        "Lead Opus",
-        "Sidekick None",
-        "Critic None built-in default",
-        "sending code to anthropic",
+        "Lead      Opus 5.5  Anthropic API key  --model",
+        "Sidekick  None      --no-delegate",
+        "Critic    None",
+        "Your code goes to Anthropic.",
         "resumed session",
     ] {
         assert_eq!(
@@ -861,13 +890,7 @@ async fn an_empty_task_list_leaves_room_for_the_whole_banner() {
         let provider = Arc::new(FakeProvider::new(vec![]));
         let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
         launch.banner = Some(mode);
-        let mut chat = Chat::start(
-            launch,
-            TestBackend::new(100, rows),
-            false,
-            watch::channel(None).1,
-        )
-        .unwrap();
+        let mut chat = Chat::for_test(launch, TestBackend::new(100, rows));
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live, "{rows} rows");
         assert_eq!(
@@ -879,10 +902,10 @@ async fn an_empty_task_list_leaves_room_for_the_whole_banner() {
         chat.draw().unwrap();
         assert!(chat.banner.is_none(), "{rows} rows");
         let committed = chat.committed();
-        assert_eq!(committed.len(), 11);
+        assert_eq!(committed.len(), 10);
         assert!(has(&committed, "sidekicks do the legwork"));
-        assert_eq!(committed[9], "  Fusor Code vtest");
-        assert!(committed[10].ends_with("/user"));
+        assert!(committed[9].starts_with("  Fusor Code vtest  "));
+        assert!(committed[9].ends_with("/user"));
         chat.quit().await;
     }
 }

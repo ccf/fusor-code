@@ -34,6 +34,19 @@ pub enum Kind {
     /// Diff rows and preview notices have their own gutter.
     Output,
     Note,
+    StartRole,
+    StartRoute,
+    StartNote,
+    /// A diagnostic can quote a rejected project value. Mark every line.
+    StartDiagnostic,
+    /// One row of a longer list available in /status.
+    StartPreview,
+    /// Repeated on a changed clear, without reserving space for a logo.
+    StartTitle {
+        version: &'static str,
+        plain: bool,
+    },
+    NewChat,
     /// A command result with a separate label column in its first span.
     Report,
     /// A note that breaks between words, under the row it belongs to.
@@ -561,8 +574,9 @@ impl Transcript {
         self.block(typed.into_iter().chain(card));
     }
 
-    /// The banner can finish before a message arrives or after replay was queued.
-    pub fn after_banner(&mut self) {
+    /// Separate this chat from a banner or earlier chat already in scrollback.
+    /// Replay may already have queued rows for the first draw.
+    pub fn after_scrollback(&mut self) {
         if !self.pending.is_empty() {
             self.pending.insert(0, Row::new(Kind::Blank, ""));
         }
@@ -586,6 +600,10 @@ impl Transcript {
 
     pub fn take_pending(&mut self) -> Vec<Row> {
         std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn pending(&self) -> &[Row] {
+        &self.pending
     }
 
     pub(crate) fn pending_len(&self) -> usize {

@@ -794,9 +794,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
         answers: Arc::new(AtomicU64::new(u64::MAX)),
     };
     let launch = launch(&e, Arc::new(FakeProvider::default()), None);
-    let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
-        panic!("start failed");
-    };
+    let mut c = Chat::for_test(launch, backend);
     let screen = |c: &Chat<Flaky>| rows(c.term.backend().inner.buffer());
     let send = |c: &mut Chat<Flaky>, s: &str| {
         for ch in s.chars() {
@@ -857,9 +855,7 @@ async fn drafting_under_a_long_reply(e: &Env, backend: Flaky) -> (Chat<Flaky>, V
     let reply: Vec<String> = (1..=30).map(|i| format!("line-{i}.")).collect();
     let fake = Arc::new(FakeProvider::new(vec![end(&reply.join("\n"))]));
     let launch = launch(e, fake, None);
-    let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
-        panic!("start failed");
-    };
+    let mut c = Chat::for_test(launch, backend);
     for ch in "start".chars() {
         c.on_event(key(KeyCode::Char(ch)));
     }
@@ -3233,9 +3229,7 @@ async fn a_draw_that_fails_writes_the_warning_above_again() {
         answers: answers.clone(),
     };
     let launch = wide_launch(&e, &ALL);
-    let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
-        panic!("start failed");
-    };
+    let mut c = Chat::for_test(launch, backend);
     for ch in TO_LUNA.chars() {
         c.on_event(key(KeyCode::Char(ch)));
     }

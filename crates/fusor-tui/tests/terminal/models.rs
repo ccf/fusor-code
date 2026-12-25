@@ -113,9 +113,9 @@ fn astra_starts_a_solo_chat_by_id_or_alias() {
             READY,
         );
         rig.ready_with("GPT-6.3 Astra");
-        rig.assert_launch_row("Lead GPT-6.3 Astra --model OpenAI API key");
+        rig.assert_launch_row("Lead GPT-6.3 Astra OpenAI API key --model");
         rig.assert_launch_row("Sidekick None --no-delegate");
-        rig.assert_launch_row("Critic None built-in default");
+        rig.assert_launch_row("Critic None");
         rig.see("No sidekick");
         rig.check_status(&["Critic None built-in default"]);
         rig.send("hello\r");
@@ -147,9 +147,30 @@ fn with_repository_critic(lead: Vec<Value>, path: &str, extra: &[&str]) -> Rig {
             ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
         ],
     );
-    rig.assert_launch_row("Critic GPT-6.3 Astra .fusor/settings.json OpenAI API key");
-    rig.assert_launch_row("sending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)");
+    rig.assert_launch_row("Critic GPT-6.3 Astra OpenAI API key .fusor/settings.json");
+    rig.assert_launch_row("Your code goes to Anthropic and OpenAI.");
     rig
+}
+
+#[test]
+fn clear_announces_the_return_of_a_repository_critic_once() {
+    let mut rig = with_repository_critic(vec![], "/draft", &[]);
+    rig.send("/model critic none\r");
+    rig.see("Critic    None  session");
+    rig.check_status(&["Critic None session"]);
+    for changed in [true, false] {
+        rig.clear_chat();
+        let history = rig.screen_with_history();
+        let (_, chat) = history.rsplit_once("── New chat ").unwrap();
+        let text = chat.split_whitespace().collect::<Vec<_>>().join(" ");
+        for line in [
+            "Critic GPT-6.3 Astra OpenAI API key .fusor/settings.json",
+            "Your code goes to Anthropic and OpenAI.",
+        ] {
+            assert_eq!(text.matches(line).count(), usize::from(changed), "{chat}");
+        }
+    }
+    rig.quit();
 }
 
 #[test]
@@ -159,7 +180,10 @@ fn a_trusted_repository_critic_reviews_a_draft_by_default() {
         "/draft",
         &[],
     );
-    rig.check_status(&["Critic GPT-6.3 Astra high effort · context review OpenAI API key"]);
+    rig.check_status(&[
+        "Critic GPT-6.3 Astra high effort · context review OpenAI API key, set in .fusor/settings.json",
+        "Where your code goes Anthropic the lead claude-opus-5-5 OpenAI the critic gpt-6.3-astra",
+    ]);
     rig.send("hello\r");
     rig.see("Corrected answer.");
     rig.see(READY);
@@ -236,7 +260,8 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
         ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
     ];
     let mut rig = repository_chat(&home, &flags, &env);
-    rig.assert_launch_row("Critic None built-in default");
+    rig.assert_launch_row("Critic None");
+    rig.check_status(&["Critic None built-in default"]);
     rig.send("First.\r");
     rig.see("No critic yet.");
     rig.see(READY);
@@ -265,7 +290,10 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
     rig.quit();
 
     let mut rig = repository_chat(&home, &[&flags[..], &["--continue"]].concat(), &env);
-    rig.assert_launch_row("Critic GPT-6.3 Astra session OpenAI API key");
+    rig.assert_launch_row("Critic GPT-6.3 Astra OpenAI API key");
+    rig.check_status(&[
+        "Critic GPT-6.3 Astra high effort · context review OpenAI API key, set in this session",
+    ]);
     rig.send("/model critic none\r");
     rig.see("Critic    None  session");
     rig.quit();
@@ -290,7 +318,7 @@ fn a_repository_critic_can_be_replaced_on_a_narrow_screen_and_saved() {
             ("FUSOR_FAKE_PROVIDER_OPENAI", critic.to_str().unwrap()),
         ],
     );
-    rig.assert_launch_row("Critic GPT-6.3 Astra .fusor/settings.json OpenAI API key");
+    rig.assert_launch_row("Critic GPT-6.3 Astra OpenAI API key .fusor/settings.json");
     rig.resize(44, 14);
     rig.send("/model critic\r");
     rig.see("❯✓ GPT-6.3 Astra");
@@ -504,9 +532,10 @@ fn the_repository_can_choose_astra_over_opus_but_cannot_move_it_to_a_key() {
     fs::write(&shared, choice).unwrap();
     let keys = [KEY, ("OPENAI_API_KEY", "sk-FAKE-openai")];
     let mut rig = repository_chat(&home, &[], &keys);
-    rig.assert_launch_row("Lead GPT-6.3 Astra .fusor/settings.json OpenAI API key");
-    rig.assert_launch_row("Sidekick GPT-6 Luna ~/.fusor/settings.json OpenAI API key");
+    rig.assert_launch_row("Lead GPT-6.3 Astra OpenAI API key .fusor/settings.json");
+    rig.assert_launch_row("Sidekick GPT-6 Luna OpenAI API key");
     rig.ready_with("GPT-6.3 Astra");
+    rig.check_status(&["OpenAI API key, set in ~/.fusor/settings.json"]);
     let before = settings_bytes(&rig);
     rig.quit();
 
@@ -518,12 +547,26 @@ fn the_repository_can_choose_astra_over_opus_but_cannot_move_it_to_a_key() {
         &[keys[0], keys[1], ("FUSOR_RIG_SIGNIN", "sidekick-limit")],
     );
     plan.see("GPT-6.3 Astra from .fusor/settings.json is absent from your plan. Using Opus 5.5 from ~/.fusor/settings.json.");
-    plan.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
-    plan.assert_launch_row("Sidekick GPT-6 Luna ~/.fusor/settings.json OpenAI ChatGPT plan");
+    plan.assert_launch_row("Lead Opus 5.5 Anthropic API key");
+    plan.assert_launch_row("Sidekick GPT-6 Luna OpenAI ChatGPT plan");
     plan.ready_with("Opus 5.5");
+    plan.check_status(&[
+        "Anthropic API key, set in ~/.fusor/settings.json",
+        "OpenAI ChatGPT plan, set in ~/.fusor/settings.json",
+    ]);
     plan.quit();
     assert_eq!(settings_bytes(&plan), before);
     assert_eq!(fs::read_to_string(shared).unwrap(), choice);
+}
+
+fn assert_personal_pair(status: &str) {
+    assert_eq!(
+        status
+            .matches("Anthropic API key, set in ~/.fusor/settings.json")
+            .count(),
+        2,
+        "{status}"
+    );
 }
 
 #[test]
@@ -541,8 +584,9 @@ fn the_chat_explains_a_missing_key_and_an_unpriced_sidekick_before_the_first_tur
     rig.see("GPT-6.3 Astra from .fusor/settings.local.json");
     rig.see("no OpenAI API key");
     rig.see("claude-unpriced from .fusor/settings.local.json has no price");
-    rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
-    rig.assert_launch_row("Sidekick Haiku 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.assert_launch_row("Lead Opus 5.5 Anthropic API key");
+    rig.assert_launch_row("Sidekick Haiku 5.5 Anthropic API key");
+    assert_personal_pair(&rig.status_report());
     rig.quit();
 }
 
@@ -569,7 +613,7 @@ fn a_local_model_can_change_the_upstream_vendor_and_run_alone() {
     .unwrap();
     let mut rig = repository_chat(&home, &[], &[("OPENROUTER_API_KEY", "sk-FAKE-openrouter")]);
     rig.assert_launch_row(
-        "Lead GPT-6 Luna .fusor/settings.local.json OpenAI through OpenRouter API key",
+        "Lead GPT-6 Luna OpenAI through OpenRouter API key .fusor/settings.local.json",
     );
     rig.assert_launch_row("Sidekick None .fusor/settings.local.json");
     rig.see("No sidekick");
@@ -589,13 +633,15 @@ fn a_local_effort_applies_to_the_sidekick_when_the_flag_sets_the_lead() {
     .unwrap();
     fs::write(dir.join("settings.local.json"), r#"{"pairEffort":"low"}"#).unwrap();
     let mut rig = repository_chat(&home, &["--effort", "medium"], &[KEY]);
-    rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
-    rig.assert_launch_row("Sidekick Haiku 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.assert_launch_row("Lead Opus 5.5 Anthropic API key");
+    rig.assert_launch_row("Sidekick Haiku 5.5 Anthropic API key");
     rig.ready_with("Opus 5.5 · medium effort");
     rig.see("pairEffort low comes from .fusor/settings.local.json");
     rig.see("profile.level max comes from .fusor/settings.json");
     assert!(!rig.screen().contains("pairEffort high"));
-    rig.check_status(&["Profile opus-haiku@2/max"]);
+    let status = rig.status_report();
+    assert!(status.contains("Profile opus-haiku@2/max"), "{status}");
+    assert_personal_pair(&status);
     rig.quit();
 }
 
@@ -622,8 +668,12 @@ fn a_settings_file_and_a_lead_switch_leave_the_next_chat_its_repository_sidekick
     .unwrap();
     let env = [("OPENAI_API_KEY", "sk-FAKE-openai")];
     let mut rig = repository_chat(&home, &["--settings", "override.json"], &env);
-    rig.assert_launch_row("Lead GPT-6.3 Astra ~/.fusor/settings.json OpenAI API key");
-    rig.assert_launch_row("Sidekick GPT-6.1 Terra --settings override.json OpenAI API key");
+    rig.assert_launch_row("Lead GPT-6.3 Astra OpenAI API key");
+    rig.assert_launch_row("Sidekick GPT-6.1 Terra OpenAI API key --settings");
+    rig.check_status(&[
+        "OpenAI API key, set in ~/.fusor/settings.json",
+        "OpenAI API key, set by --settings override.json",
+    ]);
     rig.send("/model sol\r");
     rig.see("model: openai:gpt-6.2-sol from the next request");
     rig.send("hello\r");
@@ -633,8 +683,9 @@ fn a_settings_file_and_a_lead_switch_leave_the_next_chat_its_repository_sidekick
     rig.quit();
 
     let mut next = repository_chat(&home, &[], &env);
-    next.assert_launch_row("Lead GPT-6.3 Astra ~/.fusor/settings.json OpenAI API key");
-    next.assert_launch_row("Sidekick GPT-6 Luna .fusor/settings.json OpenAI API key");
+    next.assert_launch_row("Lead GPT-6.3 Astra OpenAI API key");
+    next.assert_launch_row("Sidekick GPT-6 Luna OpenAI API key .fusor/settings.json");
+    next.check_status(&["OpenAI API key, set in ~/.fusor/settings.json"]);
     next.quit();
 }
 
@@ -2874,7 +2925,8 @@ fn a_folder_with_rules_answered_yes_meets_the_model_screen_with_only_the_persons
     rig.see(READY);
     assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
     assert_eq!(settings_bytes(&rig), before);
-    rig.assert_launch_row("Lead Opus 5.5 built-in default Anthropic API key");
+    rig.assert_launch_row("Lead Opus 5.5 Anthropic API key");
+    rig.check_status(&["Anthropic API key, built-in default"]);
     // The rule the person accepted approves the command with no question.
     rig.send("make it\r");
     rig.see("finished the tool");

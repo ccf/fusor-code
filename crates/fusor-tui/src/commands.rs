@@ -87,6 +87,7 @@ pub struct Controls {
     /// Whether the session compacts at a threshold when the model's window is known.
     pub auto_compact: bool,
     pub trust: String,
+    pub startup_warnings: Option<String>,
     /// The session's skills and commands.
     pub extensions: Option<Extensions>,
     pub switch_extension: crate::SwitchExtension,
@@ -1385,16 +1386,18 @@ impl Controls {
         )
     }
 
+    /// Nothing goes to a critic that has stopped for this run.
+    pub(crate) fn active_critic(&self) -> Option<CriticRole> {
+        self.critic_role()
+            .filter(|_| self.critic_switch.stopped().is_none())
+    }
+
     fn destinations(&self, lead: &ModelRef) -> String {
-        // Nothing goes to a critic that has stopped for this run.
-        let critic = self
-            .critic_role()
-            .filter(|_| self.critic_switch.stopped().is_none());
         (self.text.destinations)(
             lead,
             self.sidekick().as_ref(),
             self.openai_label(),
-            critic.as_ref(),
+            self.active_critic().as_ref(),
         )
     }
 }

@@ -729,6 +729,8 @@ pub(crate) async fn read<Q: Ask>(asking: &mut Asking<Q>, input: &mut Input) -> i
     async {
         crate::enter()?;
         drain(input)?;
+        // The question starts on this row, which can hold the line that says a chat is starting.
+        io::stdout().write_all(b"\r\x1b[2K")?;
         let mut built: Size = crossterm::terminal::size()?.into();
         let stdout = io::stdout();
         let mut term = crate::inline_terminal(input.backend(&stdout), wanted(asking, built))?;

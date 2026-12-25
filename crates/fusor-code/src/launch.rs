@@ -4,6 +4,8 @@
 //! holds delegated edits by default. The interactive session lands as the person decides and
 //! answers approvals through the receiver it keeps.
 
+mod notices;
+mod origins;
 mod skills;
 pub(crate) use skills::{discover_roles, discover_skills};
 
@@ -110,7 +112,7 @@ fn skipped_line(
     safe_line(&format!("{reason} Using {name} from {file}."), scanner)
 }
 
-/// One block in the opening chat and the same rows on stderr in print mode.
+/// The detailed disclosure on stderr in print mode.
 /// Size both columns to the longest of the three choices.
 /// A missing choice means resolution failed. An explicit off still has a source.
 fn role_lines(
@@ -284,13 +286,17 @@ fn folder_mode_in_force(
 
 /// Says it, and gives the line for the chat's first notes: the chat's first screen clears
 /// what was printed before it.
-fn say_folder_mode(file: Option<&str>, mode: PermissionMode) -> Option<String> {
+fn say_folder_mode(
+    file: Option<&str>,
+    mode: PermissionMode,
+    output: &mut notices::Notices,
+) -> Option<String> {
     let line = format!(
         "permission mode {} comes from {} in this folder.",
         mode.name(),
         file?
     );
-    eprintln!("fusor: {line}");
+    output.echo(&line);
     Some(line)
 }
 
@@ -364,17 +370,21 @@ fn unknown_own_mode(settings: &MergedSettings) -> Option<&str> {
 }
 
 /// Explain a refused mode before any later error can hide it.
-fn say_folder_refusals(settings: &MergedSettings, flagged: bool) -> (Option<String>, bool) {
+fn say_folder_refusals(
+    settings: &MergedSettings,
+    flagged: bool,
+    output: &mut notices::Notices,
+) -> (Option<String>, bool) {
     let (setting, refused_mode) = settings_mode(settings);
     if let Some(file) = refused_mode {
-        eprintln!(
-            "fusor: permissions.defaultMode in {file} is not used: a folder's settings cannot \
+        output.warn(format!(
+            "permissions.defaultMode in {file} is not used: a folder's settings cannot \
              loosen your permission mode."
-        );
+        ));
     }
     let unknown = unknown_own_mode(settings).filter(|_| !flagged);
     if let Some(own) = unknown {
-        eprintln!("fusor: ignoring unknown permissions.defaultMode {own:?}");
+        output.warn(format!("ignoring unknown permissions.defaultMode {own:?}"));
     }
     (setting, unknown.is_some())
 }
@@ -527,7 +537,8 @@ pub(crate) struct Launch {
     pub recoverable: Option<String>,
     /// The line that names them.
     pub unfinished_note: Option<String>,
-    /// The opening chat's model and access rows, also written to stderr in print mode.
+    /// Keep the full disclosure for resolution and print-output assertions.
+    #[cfg(test)]
     pub role_lines: String,
     pub critic: fusor_tui::CriticChoice,
     /// Checks and builds what `/model critic` and `/model save` choose.
@@ -949,7 +960,10 @@ async fn assemble(
         accepted.as_deref(),
     )
     .map_err(|e| fail(e.to_string()))?;
-    let (setting, said_unknown_mode) = say_folder_refusals(&settings, flag_mode.is_some());
+    let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
+    let mut output = notices::Notices::new(&launch, print, first_chat);
+    let (setting, said_unknown_mode) =
+        say_folder_refusals(&settings, flag_mode.is_some(), &mut output);
     if let Some(flag) = &args.settings {
         let flag = paths.cwd.join(flag);
         if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
@@ -1010,25 +1024,27 @@ async fn assemble(
         ));
     }
     for line in &left_out {
-        eprintln!("fusor: {line}");
+        output.echo(line);
     }
     // The keys decide the default pairing, so they are found first: the environment's,
     // then the credentials file's (Ruling P8).
     let mut access = keys_and_scanner(&launch);
+    output.use_scanner(&access.1);
     let selection = select(&launch, &settings, &access.0, &access.1);
     if let Ok(selected) = &selection
         && let Some(warning) = selected.settings_warning(paths)
     {
-        eprintln!("fusor: {warning}");
+        output.warn(warning);
         // Keep the summary for any other problems.
         let file = paths.fusor_dir.join("settings.json");
         report.file_errors.retain(|(path, _)| *path != file);
     }
     report.merge(skipped);
     if !report.is_empty() {
-        eprintln!(
-            "fusor: some config was skipped or is not supported yet; run `fusor config report` \
+        output.warn(
+            "some config was skipped or is not supported yet; run `fusor config report` \
              for details"
+                .into(),
         );
     }
 
@@ -1084,7 +1100,6 @@ async fn assemble(
     // Use one price table throughout planning and launch.
     let prices = stats::prices(&paths.fusor_dir);
     let mut asker = asker;
-    let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
     let held = asker.as_ref().map(|a| a.models().clone());
     let held = held.unwrap_or_default();
     let mut model_flag = args.model.as_deref();
@@ -1339,7 +1354,9 @@ async fn assemble(
         }
         alias_failure = Some(refusal.message);
     }
-    proposal.report_skips(&access.1, alias_failure.as_deref());
+    proposal.report_skips(&access.1, alias_failure.as_deref(), |line| {
+        output.warn(line)
+    });
     let carried = proposal.skip_defaults();
     let reviewed = proposal.asks();
     let mut saved = false;
@@ -1364,12 +1381,12 @@ async fn assemble(
     let mut skipped = Skipped::default();
     let mut reported = std::collections::HashSet::new();
     let launch_scanner = access.1.clone();
-    let mut report_skipped = |skipped: &Skipped, replacement: Option<&crate::headless::Models>| {
+    let mut report_skipped = |skipped: &Skipped| {
         for (role, reason) in skipped.reasons() {
             if reported.insert((role, reason.to_owned())) {
                 eprintln!(
                     "fusor: {}",
-                    skipped_line(role, reason, replacement, paths, &launch_scanner)
+                    skipped_line(role, reason, None, paths, &launch_scanner)
                 );
             }
         }
@@ -1394,7 +1411,7 @@ async fn assemble(
         // On success, wait for the save before crediting the fallback.
         let ready = matches!(&result, Ok(crate::launch_plan::Plan::Run(_)));
         if !ready {
-            report_skipped(&skipped, None);
+            report_skipped(&skipped);
         }
         result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
@@ -1470,13 +1487,23 @@ async fn assemble(
     };
     let (keys, scanner) = access;
     if !reviewed && can_save {
-        let (notices, committed) = proposal.upgrade(&scanner);
+        let (notices, committed) = proposal.upgrade_with(&scanner, |line| output.echo(line));
         saved = committed;
         left_out.extend(notices);
     }
     let refused_alias = proposal.refusals();
     proposal.credit_unsaved_lead(&mut models.lead_source, saved);
-    report_skipped(&skipped, Some(&models));
+    for (role, reason) in skipped.reasons() {
+        if reported.insert((role, reason.to_owned())) {
+            output.echo(&skipped_line(
+                role,
+                reason,
+                Some(&models),
+                paths,
+                &launch_scanner,
+            ));
+        }
+    }
     if resume.is_some() && model_flag.is_none() && !settings.managed_lead() {
         models.lead_source = ModelSource::Session;
     }
@@ -1550,12 +1577,14 @@ async fn assemble(
             .sidekick_choice()
             .is_none_or(|s| s.scope != Scope::Managed);
     let lead = &models.lead;
+    let mut notices = Vec::new();
     if let Some(note) = &lead.unsupported {
-        eprintln!("fusor: {note}");
+        output.session(&mut notices, note.clone());
     }
     if lead.one_m {
-        eprintln!(
-            "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
+        output.session(
+            &mut notices,
+            "1M context was asked for; Fusor uses the model's standard window for now".into(),
         );
     }
     let model = lead.model.clone();
@@ -1579,7 +1608,7 @@ async fn assemble(
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
-    let mut critic_notes = Vec::new();
+    let (mut critic_skips, mut critic_notes) = (Vec::new(), Vec::new());
     // Held for a new chat, so it comes before the flag as well.
     let picked_critic = picked_critic
         .as_deref()
@@ -1591,11 +1620,14 @@ async fn assemble(
             (&keys, &scanner),
             |name| proposal.refused_alias(name),
             asker.as_mut(),
-            &mut critic_notes,
+            (&mut critic_skips, &mut critic_notes),
         )
         .await;
+    for note in critic_skips {
+        output.warn(note);
+    }
     for note in &critic_notes {
-        eprintln!("fusor: {note}");
+        output.echo(note);
     }
     left_out.extend(critic_notes);
     let critic = critic.map_err(|reason| {
@@ -1627,8 +1659,7 @@ async fn assemble(
             profile.label(level)
         })
     };
-    // Said at a first launch and on a resume alike, and carried into the chat, whose first
-    // screen clears what was printed before it.
+    // A sidekick can start spending at the new effort before /resume opens the chat.
     let cost_lines = folder_cost_lines(
         &settings,
         asked.is_some(),
@@ -1636,7 +1667,7 @@ async fn assemble(
         models.sidekick.is_some() && picked_effort.is_none(),
     );
     for line in &cost_lines {
-        eprintln!("fusor: {line}");
+        output.say(line, resume.is_some() && models.sidekick.is_some());
     }
     let (mut mode, mode_origin) = match (flag_mode, setting.as_deref()) {
         (Some(mode), _) => (mode, ModeOrigin::Flag),
@@ -1647,7 +1678,7 @@ async fn assemble(
             if let Some(m) = other
                 && !said_unknown_mode
             {
-                eprintln!("fusor: ignoring unknown permissions.defaultMode {m:?}");
+                output.warn(format!("ignoring unknown permissions.defaultMode {m:?}"));
             }
             (PermissionMode::from_setting(None), ModeOrigin::BuiltIn)
         }
@@ -1667,7 +1698,11 @@ async fn assemble(
     let folder_mode = folder_loosened_mode(&settings);
     let mut mode_note = None;
     if resume.is_none() {
-        mode_note = say_folder_mode(folder_mode_in_force(mode_origin, mode, folder_mode), mode);
+        mode_note = say_folder_mode(
+            folder_mode_in_force(mode_origin, mode, folder_mode),
+            mode,
+            &mut output,
+        );
     }
     // A folder mode that was accepted and then dropped or tightened is not refused, and
     // is not silent. A resume's mode is the journal's, so nothing is said of it here.
@@ -1679,7 +1714,7 @@ async fn assemble(
         matches!(mode_origin, ModeOrigin::Flag),
     );
     if let Some(line) = &moved_note {
-        eprintln!("fusor: {line}");
+        output.echo(line);
     }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
@@ -1707,7 +1742,7 @@ async fn assemble(
     );
     let mut policy = reload().map_err(fail)?;
     for e in &policy.invalid_rules {
-        eprintln!("fusor: ignoring {e}");
+        output.warn(format!("ignoring {e}"));
     }
 
     let prices = prices.map_err(|e| {
@@ -1797,7 +1832,7 @@ async fn assemble(
             exit::USAGE
         })?;
     if let Some(line) = crate::no_files::ignore_line(fusorignore.dropped_negations()) {
-        eprintln!("fusor: {line}");
+        output.echo(&line);
         left_out.push(line);
     }
     let store = Arc::new(match resumed.map(|(s, _, _)| s).or(early_store) {
@@ -1826,13 +1861,14 @@ async fn assemble(
     if let Some(asker) = asker {
         asker.hand_over();
     }
-    // Only the first chat clears these lines. Later chats show the note directly.
+    // Check again after any fallback to a solo lead during client construction.
+    let disclose_before_restart = resume.is_some() && models.sidekick.is_some();
     let plan_notice = if opened.is_some() && budget.is_some() {
         Some(format!("{PLAN_NOTICE}\n{PLAN_BUDGET}"))
     } else {
         opened.map(|_| PLAN_NOTICE.to_owned())
     };
-    if (print || first_chat)
+    if (print || first_chat || disclose_before_restart)
         && let Some(note) = &plan_notice
     {
         if !signed_in_now {
@@ -1904,15 +1940,32 @@ async fn assemble(
         LaunchMode::Interactive => Some(requests),
     };
 
+    let start = |models: &crate::headless::Models, private_edits, counts| {
+        let paid = |m: &ModelRef| selection.payer(m.provider);
+        fusor_tui::Start::new(
+            [
+                Some((&models.lead.model, paid(&models.lead.model))),
+                models.sidekick.as_ref().map(|m| (m, paid(m))),
+                critic.model().map(|m| (m, paid(m))),
+            ],
+            origins::labels(&launch, &settings, args, models, &critic, &scanner),
+            |provider| critic::chat::gateway(&settings, provider, &scanner),
+            private_edits,
+            counts,
+            &scanner,
+        )
+    };
+
     // A resumed supervisor can start a waiting sidekick immediately. Disclose
     // its destination before handing it the session, then keep the final rows
     // in the opening chat even if recovery leaves the lead working alone.
-    let disclose_before_restart = resume.is_some() && models.sidekick.is_some();
     if disclose_before_restart {
-        show_roles(
-            &role_lines(&models, Some(&critic), paths, &selection, &scanner),
-            print,
-        );
+        let lines = if print {
+            role_lines(&models, Some(&critic), paths, &selection, &scanner)
+        } else {
+            start(&models, false, (0, 0)).disclosure(&scanner)
+        };
+        show_roles(&lines, print);
     }
     let attribution = settings.attribution();
     let new_critic = {
@@ -2029,14 +2082,17 @@ async fn assemble(
                 "This session's private copy could not be reopened. Your sidekick can scout and the lead can make edits.",
             );
         }
-        role_lines.push('\n');
-        role_lines.push_str(copy_note.unwrap_or(PRIVATE_EDITS));
-        if copy_note.is_none() && user_repo.as_ref().is_some_and(UserRepo::is_private) {
+        if let Some(note) = copy_note {
+            notices.push(note.to_owned());
+        } else {
             role_lines.push('\n');
-            role_lines.push_str(NO_HISTORY);
+            role_lines.push_str(PRIVATE_EDITS);
+            if user_repo.as_ref().is_some_and(UserRepo::is_private) {
+                notices.push(NO_HISTORY.to_owned());
+            }
         }
         if print && args.land.is_none() && copy_note.is_none() {
-            role_lines.push_str("\nDelegated edits will be held for you. Use --land in-place to apply them automatically.");
+            notices.push("Delegated edits will be held for you. Use --land in-place to apply them automatically.".into());
         }
     } else if loaded && !args.no_delegate && settings_off.is_none() && solo_note.is_none() {
         // The chat clears pre-launch stderr. Put a failed scout's reason
@@ -2044,25 +2100,47 @@ async fn assemble(
         let reason = delegation.status.trim_start_matches("off: ");
         let reason = safe_line(&reason.replace(['\n', '\t'], " "), &scanner);
         delegation.status = format!("off: {reason}");
-        role_lines.push_str(&format!(
-            "\nThe sidekick is unavailable ({}), so the lead works alone.",
+        notices.push(format!(
+            "The sidekick is unavailable ({}), so the lead works alone.",
             reason.trim_end_matches('.')
         ));
     }
     // The chat clears what launch printed, and nothing asks about this sidekick again.
     if let Some(line) = lost.as_ref().filter(|_| !print) {
+        notices.push(line.clone());
+    }
+    for line in &notices {
         role_lines.push('\n');
         role_lines.push_str(line);
     }
-    skills::report(&skills.catalog(), &policy, &scanner, &mut role_lines);
+    let mut warnings = String::new();
+    let counts = {
+        let catalog = skills.catalog();
+        skills::found(&catalog, &mut role_lines);
+        skills::warnings(&catalog, &policy, &scanner, &mut warnings);
+        // A resumed chat counts the saved catalog after the session restores it.
+        (!print && resume.is_none()).then(|| skills::enabled(&catalog))
+    };
+    role_lines.push_str(&warnings);
     if print {
         show_roles(role_lines[block_len..].trim_start_matches('\n'), true);
     }
-    // The opening chat clears pre-launch stderr, so keep the explanations
-    // with the role rows for the transcript without printing them twice.
-    let role_lines = skipped
+    let skipped = skipped
         .reasons()
         .map(|(role, reason)| skipped_line(role, reason, Some(&models), paths, &scanner))
+        .collect::<Vec<_>>();
+    if !print {
+        let (counts, skipped_entry) = counts.unwrap_or_default();
+        first_run.start = Some(
+            start(&models, copy_note.is_none(), counts)
+                .with_extension_warning(skipped_entry || !warnings.is_empty()),
+        );
+        first_run.role_notes = skipped.join("\n");
+        first_run.role_notes.push_str(&warnings);
+    }
+    #[cfg(test)]
+    let role_lines = skipped
+        .into_iter()
         .chain(std::iter::once(role_lines))
         .collect::<Vec<_>>()
         .join("\n");
@@ -2075,20 +2153,27 @@ async fn assemble(
         eprintln!("fusor: {note}");
     }
     let cache_note = match (lead_note, sidekick_note) {
-        (Some(lead), Some(sidekick)) => Some(format!("{lead} {sidekick}")),
+        (Some(lead), Some(sidekick)) => Some(format!("{lead}\n{sidekick}")),
         (lead, sidekick) => lead.or(sidekick),
     };
     if window.is_none() && auto_compact {
-        eprintln!(
-            "fusor: compaction is off: the context window of {} is unknown; add \
+        let note = format!(
+            "compaction is off: the context window of {} is unknown; add \
              `context_window` to its entry in ~/.fusor/prices.json",
             cfg.model
         );
+        output.session(&mut notices, note);
     }
     if let Some((_, note)) = settings_off {
-        eprintln!("fusor: {note}");
+        output.echo(&note);
+        if !print {
+            first_run.notes.push(note);
+        }
     } else if let Some((_, note)) = solo_note.filter(|_| print || lost.is_none()) {
-        eprintln!("fusor: {note}");
+        output.session(&mut notices, note.into_owned());
+    }
+    if !print {
+        first_run.session_warnings = notices.join("\n");
     }
     let mut reconciled = delegation.reconciled.take();
     let lead_session = match (delegation.lead.take(), resume) {
@@ -2182,6 +2267,7 @@ async fn assemble(
         mode_note = say_folder_mode(
             folder_mode_in_force(mode_origin, decision.0, folder_mode),
             decision.0,
+            &mut output,
         );
         report.resumed_mode = Some(decision);
     } else if flag_mode.is_some() || mode_floor.is_some() {
@@ -2396,6 +2482,7 @@ async fn assemble(
         recoverable: none_held(&recoverable, flag_delegates),
         unfinished,
         unfinished_note,
+        #[cfg(test)]
         role_lines,
         pair,
         cache_note,
@@ -2429,8 +2516,10 @@ async fn assemble(
             }
             if !loaded && !print {
                 // Said only by a launch that got this far: one refused above never started.
-                for line in &first_run.notes {
-                    eprintln!("{line}");
+                if first_chat {
+                    for line in &first_run.notes {
+                        eprintln!("{line}");
+                    }
                 }
                 // A folder too broad to trust was told why before the chat's first screen
                 // cleared it.
@@ -2445,12 +2534,14 @@ async fn assemble(
             }
             first_run.notes.extend(left_out);
             first_run.chosen_effort = picked_effort;
-            if !print {
-                first_run.notes.extend(plan_notice);
+            if !print && let Some(note) = plan_notice {
+                first_run.session_note(note);
             }
-            first_run
-                .notes
-                .extend(mode_note.into_iter().chain(moved_note).chain(cost_lines));
+            for note in mode_note.into_iter().chain(moved_note) {
+                first_run.session_note(note);
+            }
+            first_run.notes.extend(cost_lines);
+            output.finish(&mut first_run);
             first_run
         },
     })
@@ -3285,6 +3376,7 @@ pub(crate) mod tests {
         assert_eq!(io.questions.len(), 1);
         assert_eq!(run.sidekick().as_ref().unwrap().model, "claude-sonnet-5-5");
         let notice = "claude-unpriced from .fusor/settings.local.json has no price. Using Sonnet 5.5 from .fusor/settings.json.";
+        assert_eq!(run.first_run.role_notes.matches(notice).count(), 1);
         assert_eq!(
             run.role_lines.matches(notice).count(),
             1,
@@ -5126,6 +5218,137 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_project_critic_uses_the_same_marked_diagnostics_as_the_lead() {
+        let f = cost_fixture(json!({}), json!({"critic":{"model":"Critic    None"}}));
+        let flags = args(&["--trust", "--no-delegate"]);
+        let run = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(
+            run.first_run
+                .role_notes
+                .contains("Critic    None from .fusor/settings.json")
+        );
+        assert!(
+            !run.first_run
+                .notes
+                .iter()
+                .any(|n| n.contains("Critic    None"))
+        );
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_start_names_the_real_gateway_and_preserves_refused_settings_warnings() {
+        let f = cost_fixture(
+            json!({"providers":{"anthropic":{"baseUrl":"https://name:pass@gateway.local:8080/prefix?tenant=test#frag"}}}),
+            json!({"providers":{"anthropic":{"baseUrl":"https://other.invalid"}},"launchBanner":"off"}),
+        );
+        let mut history = fusor_tui::StartHistory::default();
+        for clear in [false, true] {
+            let mut run = prepare_in(
+                f.process(),
+                &args(&["--trust", "--no-delegate"]),
+                LaunchMode::Interactive,
+            )
+            .await
+            .unwrap();
+            assert_ne!(run.launch_banner, LaunchBanner::Off);
+            let opening = run
+                .first_run
+                .start
+                .as_ref()
+                .unwrap()
+                .disclosure(&Scanner::empty());
+            assert!(
+                opening
+                    .ends_with("Your code goes to gateway.local:8080 (configured for Anthropic)."),
+                "{opening}"
+            );
+            for hidden in ["other.invalid", "name:pass", "prefix", "tenant", "frag"] {
+                assert!(!opening.contains(hidden), "{opening}");
+            }
+            run.first_run.begin(&mut history, clear);
+            assert_eq!(
+                run.first_run.role_notes.contains("some config was skipped"),
+                !clear
+            );
+            run.cancel.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn project_rule_errors_do_not_swallow_the_mode_or_missing_history() {
+        let f = history_fixture("none");
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        let rules = (0..10).map(|i| format!("Read(file{i}")).collect::<Vec<_>>();
+        fs::write(
+            dir.join("settings.json"),
+            json!({"permissions":{"defaultMode":"acceptEdits", "deny":rules}}).to_string(),
+        )
+        .unwrap();
+        let run = prepare_in(f.process(), &args(&["--trust"]), LaunchMode::Interactive)
+            .await
+            .unwrap();
+        let first = &run.first_run;
+        assert_eq!(
+            first.role_notes.matches("ignoring permission rule").count(),
+            10
+        );
+        assert!(first.notes.iter().any(|s| s.contains("permission mode acceptEdits comes from .claude/settings.json")));
+        assert!(!first.role_notes.contains(NO_HISTORY));
+        assert_eq!(first.session_warnings, NO_HISTORY);
+        run.cancel.cancel();
+        drop(run);
+
+        let flags = args(&["--trust", "--model", "opus[1M]", "--sidekick-model", "none"]);
+        let run = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        let first = &run.first_run;
+        for notice in [
+            "1M context was asked for",
+            "--sidekick-model none, so the lead works alone.",
+        ] {
+            assert!(
+                first.session_warnings.contains(notice),
+                "{}",
+                first.role_notes
+            );
+            assert!(!first.role_notes.contains(notice));
+        }
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn chat_keeps_the_launch_warnings_outside_the_recurring_roles() {
+        let f = history_fixture("none");
+        let flags = args(&["--trust"]);
+        let run = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(run.first_run.start.is_some());
+        assert_eq!(run.first_run.session_warnings, NO_HISTORY);
+        assert!(!run.first_run.role_notes.contains(PRIVATE_EDITS));
+        assert!(!run.first_run.role_notes.contains("sending code"));
+        run.cancel.cancel();
+        drop(run);
+
+        let f = cost_fixture(json!({}), json!({"lead":{"model":"astra"}}));
+        let run = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(
+            run.first_run.role_notes.contains("no OpenAI API key"),
+            "{}",
+            run.first_run.role_notes
+        );
+        assert!(run.first_run.role_notes.contains(".fusor/settings.json"));
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn trusted_astra_chat_discloses_the_route_on_start_and_resume() {
         let f = Fixture::new();
         let (id, store) = started(&f, "--trust").await;
@@ -5144,6 +5367,16 @@ pub(crate) mod tests {
             let run = prepare_resuming(p, &flags, LaunchMode::Interactive, resume)
                 .await
                 .unwrap();
+            let opening = run
+                .first_run
+                .start
+                .as_ref()
+                .unwrap()
+                .disclosure(&Scanner::empty());
+            assert_eq!(
+                opening,
+                "  Lead      Opus 5.5       Anthropic API key  --model\n  Sidekick  None           --no-delegate\n  Critic    GPT-6.3 Astra  OpenAI API key  .fusor/settings.json\n\n  Your code goes to Anthropic and OpenAI."
+            );
             assert!(run.role_lines.contains("Lead      Opus 5.5       --model               Anthropic API key\nSidekick  None           --no-delegate\nCritic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key\nsending code to anthropic (lead claude-opus-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"), "{}", run.role_lines);
             assert_eq!(store.read_log(&id).unwrap(), log);
             run.cancel.cancel();
@@ -5159,6 +5392,16 @@ pub(crate) mod tests {
             let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, resume)
                 .await
                 .unwrap();
+            let opening = run
+                .first_run
+                .start
+                .as_ref()
+                .unwrap()
+                .disclosure(&Scanner::empty());
+            assert_eq!(
+                opening,
+                "  Lead      Opus 5.5  Anthropic API key\n  Sidekick  None      --no-delegate\n  Critic    None\n\n  Your code goes to Anthropic."
+            );
             assert!(run.role_lines.contains("Critic    None      built-in default\nsending code to anthropic (lead claude-opus-5-5)"),"{}",run.role_lines);
             run.cancel.cancel();
         }
@@ -7089,6 +7332,66 @@ pub(crate) mod tests {
         // The person's own settings are never the folder's, and nothing is said of them.
         let f = cost_fixture(folder, json!({"env": {"X": "1"}}));
         assert_eq!(cost_settings(&f, false, false), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_chat_resume_discloses_costs_before_restarting_the_sidekick() {
+        let line = "pairEffort high comes from .fusor/settings.json in this folder.";
+        // Capture the same stderr disclosure the person sees before the supervisor starts.
+        if std::env::var_os("FUSOR_TEST_RESUME_COSTS").is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--nocapture", "--exact"])
+                .arg("launch::tests::in_chat_resume_discloses_costs_before_restarting_the_sidekick")
+                .env("FUSOR_TEST_RESUME_COSTS", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            let (before, _) = stderr.split_once("Your code goes to").expect(&stderr);
+            for notice in [line, PLAN_NOTICE, PLAN_BUDGET] {
+                assert!(before.contains(notice), "{stderr}");
+                assert_eq!(stderr.matches(notice).count(), 1, "{stderr}");
+            }
+            return;
+        }
+
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let dir = f.repo_path().join(".fusor");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"pairEffort":"high"}"#).unwrap();
+        let flags = args(&[
+            "--trust",
+            "--sidekick-model",
+            "luna",
+            "--max-budget-usd",
+            "1",
+        ]);
+        let mut io = Screen::new(unexpected_login);
+        io.first = false;
+        io.folder = first_run::unattended(&f.process(), &flags).unwrap();
+        let mut access = Preparation {
+            backend: None,
+            opened: Some(OpenedPlan::for_key_test().await),
+        };
+        let launch = assemble(
+            f.process(),
+            &flags,
+            LaunchMode::Interactive,
+            Some(id),
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(signed_in(), false, &["gpt-6-luna"])),
+            &mut access,
+        )
+        .await
+        .unwrap();
+        assert_eq!(launch.sup.as_ref().unwrap().sidekick_effort(), Effort::High);
+        let notes = launch.first_run.notes.join("\n");
+        for notice in [line, PLAN_NOTICE, PLAN_BUDGET] {
+            assert!(notes.contains(notice), "{notes}");
+        }
+        launch.cancel.cancel();
+        crate::headless::finish_plan(Some(access.opened.unwrap().source)).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

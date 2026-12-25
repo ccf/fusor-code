@@ -3007,3 +3007,77 @@ async fn replay_hides_a_broken_key_as_the_live_chat_does() {
         }
     }
 }
+
+/// The recipients can differ from the chat before, so the notices of the launch and the
+/// conversation may not push them off a window too short for everything.
+#[tokio::test]
+async fn a_resume_keeps_the_roles_and_the_destination_next_to_the_input() {
+    use fusor_provider::Access;
+
+    let e = env();
+    let answer = (0..12).map(|i| format!("row {i:02}\n")).collect::<String>();
+    let id = one_exchange(&e, &answer).await;
+    let notices = [
+        "permission mode acceptEdits",
+        "session budget",
+        "plan's allowance",
+        "Another chat left work",
+        "resumed session",
+    ];
+    for (width, height) in [(60, 24), (60, 14), (100, 24), (100, 60)] {
+        let mut l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+        let critic = fusor_provider::models::parse_model_ref("openai:gpt-6.3-astra", &|_| None);
+        l.first_run.start = Some(crate::Start::new(
+            [
+                Some((&l.cfg.model, Access::Metered)),
+                None,
+                Some((&critic.unwrap(), Access::Plan)),
+            ],
+            Default::default(),
+            |_| None,
+            false,
+            (0, 0),
+            &Scanner::empty(),
+        ));
+        for note in [
+            "permission mode acceptEdits comes from .claude/settings.json in this folder.",
+            "session budget $5.00 comes from .fusor/settings.json in this folder.",
+            "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT.",
+        ] {
+            l.first_run.session_note(note.into());
+        }
+        let mut c = crate::tests::chat_sized(l, width, height);
+        // The notes about other chats come once this one is made.
+        c.app.transcript.note("Another chat left work");
+        c.draw().unwrap();
+        let input = usize::from(c.term.get_frame().area().y);
+        let visible = crate::tests::rows(c.term.backend().buffer())[..input].to_vec();
+        let lead = visible.iter().position(|r| r.starts_with("  Lead "));
+        let lead = lead.unwrap_or_else(|| panic!("{width}×{height}: {visible:?}"));
+        let route = "  Your code goes to Anthropic and OpenAI.";
+        let all = c.committed();
+        if height == 60 {
+            assert_eq!(visible[lead + 4], route);
+            assert!(all.last().unwrap().contains("Another chat left work"));
+        } else {
+            assert_eq!(visible[lead + 4..], [route], "{width}×{height}");
+        }
+        let at = |text: &str| {
+            let found: Vec<_> = (0..all.len()).filter(|&i| all[i].contains(text)).collect();
+            assert_eq!(found.len(), 1, "{text}: {all:?}");
+            found[0]
+        };
+        let conversation = (0..12).map(|i| at(&format!("row {i:02}")));
+        let conversation: Vec<_> = [at("what is in a.txt?")]
+            .into_iter()
+            .chain(conversation)
+            .collect();
+        assert!(conversation.is_sorted(), "{all:?}");
+        let lead = at("  Lead ");
+        for note in notices {
+            assert!(conversation[12] < at(note), "{all:?}");
+            assert_eq!(at(note) < lead, height < 60, "{all:?}");
+        }
+        c.quit().await;
+    }
+}

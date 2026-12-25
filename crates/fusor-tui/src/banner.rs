@@ -11,6 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::render::draw_lines;
+use crate::transcript::{Kind, Row};
 
 /// The first chat's banner after applying the user's colour and motion preferences.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,8 +37,9 @@ pub(crate) fn light_background() -> bool {
     std::env::var("COLORFGBG").is_ok_and(|s| matches!(s.rsplit(';').next(), Some("7" | "15")))
 }
 
-pub(crate) const HEIGHT: u16 = 11;
+pub(crate) const HEIGHT: u16 = 10;
 pub(crate) const MIN_WIDTH: u16 = 45;
+pub(crate) const MIN_HEIGHT: u16 = 21;
 const STEP_MS: u128 = 30;
 const STEPS: u128 = 25;
 
@@ -169,8 +171,7 @@ fn directory(cwd: &Path, home: &Path) -> String {
     text
 }
 
-fn directory_line(path: &str, width: u16) -> String {
-    let available = usize::from(width).saturating_sub(INDENT.len());
+fn directory_line(path: &str, available: usize) -> String {
     // Count cells per grapheme, just as Ratatui renders them.
     let span = Span::raw(path);
     let graphemes = || span.styled_graphemes(Style::default());
@@ -178,7 +179,7 @@ fn directory_line(path: &str, width: u16) -> String {
         .map(|g| usize::from(g.symbol.cell_width()))
         .sum();
     if columns <= available {
-        return format!("{INDENT}{path}");
+        return path.to_owned();
     }
     // Drop whole graphemes until the suffix and the ellipsis fit.
     let mut suffix = path;
@@ -189,7 +190,7 @@ fn directory_line(path: &str, width: u16) -> String {
             break;
         }
     }
-    format!("{INDENT}…{suffix}")
+    format!("…{suffix}")
 }
 
 /// A time in [0, 1] for fuse, or None for the resting banner.
@@ -229,22 +230,26 @@ fn frame(t: Option<f64>, width: u16, version: &str, directory: &str) -> Vec<Line
     // The 41-cell tagline centres with one trailing space, trimmed in the preview.
     lines.push(Line::styled(format!("{INDENT}{TAG}"), fade));
     lines.push(Line::default());
-    let (name, number, path) = if shown < 1.0 {
-        (fade, fade, fade)
-    } else {
-        (
-            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
-            Style::new(),
-            crate::palette::Palette::terminal().muted(),
-        )
-    };
-    lines.push(Line::from(vec![
-        Span::raw(INDENT),
-        Span::styled("Fusor Code", name),
-        Span::styled(format!(" v{version}"), number),
-    ]));
-    lines.push(Line::styled(directory_line(directory, width), path));
+    let mut title = title(version, directory, width);
+    if shown < 1.0 {
+        title = Line::styled(title.to_string(), fade);
+    }
+    lines.push(title);
     lines
+}
+
+pub(super) fn title(version: &str, directory: &str, width: u16) -> Line<'static> {
+    let mut line = Line::from(vec![
+        Span::raw(INDENT),
+        Span::styled("Fusor Code", Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(format!(" v{version}  ")),
+    ]);
+    let room = usize::from(width).saturating_sub(crate::words::line_width(&line));
+    line.push_span(Span::styled(
+        directory_line(directory, room),
+        crate::palette::Palette::terminal().muted(),
+    ));
+    line
 }
 
 /// Until the banner settles, these are the last `HEIGHT` rows above the inline viewport.
@@ -253,21 +258,41 @@ pub(crate) struct Opening {
     mode: Banner,
     version: &'static str,
     directory: String,
+    scanner: Option<fusor_secrets::Scanner>,
     start: Option<Instant>,
     step: u128,
     previous: Option<Buffer>,
 }
 
 impl Opening {
-    pub fn new(mode: Banner, version: &'static str, cwd: &Path, home: &Path) -> Self {
+    pub fn new(
+        mode: Banner,
+        version: &'static str,
+        cwd: &Path,
+        home: &Path,
+        scanner: Option<&fusor_secrets::Scanner>,
+    ) -> Self {
+        let path = directory(cwd, home);
+        let path = crate::delegation::redacted(&path, scanner);
         Self {
             mode,
             version,
-            directory: directory(cwd, home),
+            directory: crate::shown_safely(&path),
+            scanner: scanner.cloned(),
             start: None,
             step: 0,
             previous: None,
         }
+    }
+
+    pub fn heading(&self) -> Row {
+        Row::new(
+            Kind::StartTitle {
+                version: self.version,
+                plain: self.mode == Banner::Plain,
+            },
+            self.directory.clone(),
+        )
     }
 
     pub fn finish(&mut self) {
@@ -311,6 +336,11 @@ impl Opening {
         }
         let t = self.time_at(Instant::now());
         let mut lines = frame(t, area.width, self.version, &self.directory);
+        if let Some(scanner) = &self.scanner {
+            for line in &mut lines[7..] {
+                *line = crate::words::redact_line(std::mem::take(line), scanner);
+            }
+        }
         if self.mode == Banner::Plain {
             for line in &mut lines {
                 *line = Line::from(line.to_string());
@@ -378,7 +408,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut opening = Opening::new(mode, version, Path::new(cwd), Path::new(home));
+        let mut opening = Opening::new(mode, version, Path::new(cwd), Path::new(home), None);
         assert!(!opening.draw(&mut term).unwrap());
         term.backend().buffer().clone()
     }
@@ -388,32 +418,31 @@ mod tests {
         for version in ["preview", "local-build"] {
             let buf = resting(Banner::Static, version, "/work/repo", "/home/me", 80);
             assert_eq!(
-                &rows(&buf)[7..11],
+                &rows(&buf)[7..10],
                 [
                     format!("  {TAG}"),
                     String::new(),
-                    format!("  Fusor Code v{version}"),
-                    "  /work/repo".into()
+                    format!("  Fusor Code v{version}  /work/repo")
                 ]
             );
         }
     }
 
     #[test]
-    fn fusor_code_is_bold_white_and_the_version_is_not() {
+    fn fusor_code_is_bold_and_only_the_folder_is_quiet() {
         let buf = resting(Banner::Static, "preview", "/work", "/home/me", 80);
         for x in 2..12 {
-            assert_eq!(buf[(x, 9)].fg, Color::White);
+            assert_eq!(buf[(x, 9)].fg, Color::Reset);
             assert_eq!(buf[(x, 9)].modifier, Modifier::BOLD);
         }
-        assert_eq!(rows(&buf)[9], "  Fusor Code vpreview");
+        assert_eq!(rows(&buf)[9], "  Fusor Code vpreview  /work");
         for x in 12..21 {
             assert_eq!(buf[(x, 9)].fg, Color::Reset);
             assert_eq!(buf[(x, 9)].modifier, Modifier::empty());
         }
-        for x in 2..7 {
-            assert_eq!(buf[(x, 10)].fg, Color::Reset);
-            assert_eq!(buf[(x, 10)].modifier, Modifier::DIM);
+        for x in 23..28 {
+            assert_eq!(buf[(x, 9)].fg, Color::Reset);
+            assert_eq!(buf[(x, 9)].modifier, Modifier::DIM);
         }
     }
 
@@ -428,7 +457,11 @@ mod tests {
         ] {
             for home in ["/Users/ccf", "/Users/ccf/"] {
                 let buf = resting(Banner::Static, "test", cwd, home, 80);
-                assert_eq!(rows(&buf)[10], format!("  {expected}"), "{home}, {cwd}");
+                assert_eq!(
+                    rows(&buf)[9],
+                    format!("  Fusor Code vtest  {expected}"),
+                    "{home}, {cwd}"
+                );
             }
         }
     }
@@ -437,27 +470,25 @@ mod tests {
     fn a_long_directory_keeps_its_last_components() {
         let suffix = "/a-long-directory/with/nested/git/my-project";
         let path = format!("/work/界{suffix}");
-        let width = suffix.len() as u16 + 3;
+        let width = suffix.len() as u16 + "  Fusor Code vtest  …".chars().count() as u16;
         let buf = resting(Banner::Static, "test", &path, "/home/me", width);
-        assert_eq!(rows(&buf)[10], format!("  …{suffix}"));
+        assert_eq!(rows(&buf)[9], format!("  Fusor Code vtest  …{suffix}"));
         let buf = resting(Banner::Static, "test", suffix, "/home/me", width - 1);
-        assert_eq!(rows(&buf)[10], format!("  {suffix}"));
+        assert_eq!(rows(&buf)[9], format!("  Fusor Code vtest  {suffix}"));
         // Ratatui renders the two letters in لا in separate cells.
         let path = format!("/old/لا{suffix}");
         let buf = resting(Banner::Static, "test", &path, "/home/me", width + 3);
-        assert_eq!(rows(&buf)[10], format!("  …/لا{suffix}"));
+        assert_eq!(rows(&buf)[9], format!("  Fusor Code vtest  …/لا{suffix}"));
     }
 
     #[test]
     fn the_plain_banner_has_no_styles_on_the_information_lines() {
         let buf = resting(Banner::Plain, "test", "/work", "/home/me", 80);
-        assert_eq!(&rows(&buf)[9..11], ["  Fusor Code vtest", "  /work"]);
-        for y in [9, 10] {
-            for x in 0..buf.area.width {
-                assert_eq!(buf[(x, y)].fg, Color::Reset);
-                assert_eq!(buf[(x, y)].bg, Color::Reset);
-                assert_eq!(buf[(x, y)].modifier, Modifier::empty());
-            }
+        assert_eq!(rows(&buf)[9], "  Fusor Code vtest  /work");
+        for x in 0..buf.area.width {
+            assert_eq!(buf[(x, 9)].fg, Color::Reset);
+            assert_eq!(buf[(x, 9)].bg, Color::Reset);
+            assert_eq!(buf[(x, 9)].modifier, Modifier::empty());
         }
     }
 
@@ -465,13 +496,13 @@ mod tests {
     fn the_information_lines_fade_in_with_the_tagline() {
         for t in [0.0, 0.75] {
             let buf = picture(Some(t));
-            for y in [7, 9, 10] {
+            for y in [7, 9] {
                 assert!(rows(&buf)[y].is_empty());
             }
         }
         for t in [0.8, 0.9, 0.96] {
             let buf = picture(Some(t));
-            for (x, y, ch) in [(2, 9, "F"), (13, 9, "v"), (2, 10, "~")] {
+            for (x, y, ch) in [(2, 9, "F"), (13, 9, "v"), (20, 9, "~")] {
                 assert_eq!(buf[(x, y)].symbol(), ch);
                 assert_eq!(buf[(x, y)].fg, buf[(2, 7)].fg);
             }
@@ -507,7 +538,13 @@ mod tests {
 
     #[test]
     fn the_clock_starts_at_the_first_draw() {
-        let mut opening = Opening::new(Banner::Animated, "test", Path::new("/"), Path::new("/"));
+        let mut opening = Opening::new(
+            Banner::Animated,
+            "test",
+            Path::new("/"),
+            Path::new("/"),
+            None,
+        );
         // Placing the viewport can take time while waiting for a cursor reply.
         let first = Instant::now() + Duration::from_secs(2);
         for (ms, t) in [
@@ -642,7 +679,7 @@ mod tests {
         assert_eq!(svg.matches("Fusor Code").count(), 1);
 
         assert_eq!(
-            rows[12..14]
+            rows[17..19]
                 .iter()
                 .map(|s| s.trim())
                 .collect::<Vec<_>>()
@@ -650,13 +687,13 @@ mod tests {
             "Trusted /Users/you/src/app. Fusor asks again only if its settings change. fusor trust --forget undoes it."
         );
         assert_eq!(
-            rows[15..20],
+            rows[11..16],
             [
-                "  Lead      Opus 5.5   ~/.fusor/settings.json  Anthropic API key",
-                "  Sidekick  Haiku 5.5  ~/.fusor/settings.json  Anthropic API key",
-                "  Critic    None       built-in default",
-                "  sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)",
-                "  Your sidekick scouts in this folder. Edits use a private copy.",
+                "  Lead      Opus 5.5   Anthropic API key",
+                "  Sidekick  Haiku 5.5  Anthropic API key",
+                "  Critic    None",
+                "",
+                "  Your code goes to Anthropic. The sidekick edits in a private copy.",
             ]
         );
         let e = env();
@@ -665,11 +702,27 @@ mod tests {
             provider: fusor_protocol::ProviderId::Anthropic,
             model: "claude-haiku-5-5".into(),
         });
+        use fusor_protocol::Access;
+        l.first_run.start = Some(crate::Start::new(
+            [
+                Some((&l.cfg.model, Access::Metered)),
+                Some((l.stand_in.as_ref().unwrap(), Access::Metered)),
+                None,
+            ],
+            Default::default(),
+            |_| None,
+            true,
+            (0, 0),
+            &fusor_secrets::Scanner::empty(),
+        ));
+        l.first_run.notes.push("Trusted /Users/you/src/app. Fusor asks again only if its settings change. fusor trust --forget undoes it.".into());
         let mut c = chat(l);
         c.app.status.delegating = true;
         c.app.background = crate::palette::Background::Dark;
-        c.app.set_colours(true, true, false);
+        c.app.colour_enabled = true;
+        c.app.true_colour = true;
         c.draw().unwrap();
+        assert_eq!(rows[11..19], c.committed());
         let backend = c.term.backend();
         let editor = backend.cursor_position().y;
         let screen = crate::tests::rows(backend.buffer());

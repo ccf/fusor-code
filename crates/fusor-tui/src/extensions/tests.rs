@@ -654,6 +654,71 @@ fn reopen(e: &Env, id: &fusor_store::SessionId) -> Chat<TestBackend> {
     c
 }
 
+#[tokio::test]
+async fn the_opening_counts_only_the_commands_restored_with_the_session() {
+    for (saved, restored) in [
+        (None, None),
+        (Some("old"), Some("Check /extensions")),
+        (Some("notes"), Some("1 command is on: /extensions")),
+    ] {
+        let e = env();
+        if let Some(name) = saved {
+            put(&e.root, &format!(".claude/commands/{name}.md"), "Ready.");
+        }
+        let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+        let mut c = chat_sized(with_skills(&e, fake), 100, 30);
+        c.send("start");
+        c.idle().await;
+        let id = c.quit().await.id;
+
+        if saved == Some("old") {
+            fs::remove_file(e.root.join(".claude/commands/old.md")).unwrap();
+        }
+        put(&e.root, ".claude/commands/notes.md", "Ready.");
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        let session = CreatedSession::reopen(&e.store, &id).unwrap();
+        l.deps.session = Some(session.with_skills(catalog(&e)));
+        l.resume = Some(Default::default());
+        let opening = |counts| {
+            crate::Start::new(
+                [
+                    Some((&l.cfg.model, fusor_protocol::Access::Metered)),
+                    None,
+                    None,
+                ],
+                Default::default(),
+                |_| None,
+                false,
+                counts,
+                &fusor_secrets::Scanner::empty(),
+            )
+        };
+        // Even a provisional count from the folder must yield to the saved view.
+        l.first_run.start = Some(opening((0, usize::from(saved.is_none()))));
+        let mut next = crate::FirstRun {
+            start: Some(opening((0, 1))),
+            ..Default::default()
+        };
+        let mut history = crate::StartHistory::default();
+        let mut c = Chat::start(
+            l,
+            TestBackend::new(100, 30),
+            false,
+            tokio::sync::watch::channel(None).1,
+            &mut history,
+        )
+        .unwrap();
+        c.draw().unwrap();
+        let rows = c.committed();
+        assert!(has(&rows, "Your code goes to Anthropic."));
+        let extensions = rows.iter().find(|line| line.contains("/extensions"));
+        assert_eq!(extensions.map(|s| s.trim()), restored, "{rows:?}");
+        c.quit().await;
+        next.begin(&mut history, true);
+        assert_eq!(next.start.is_some(), saved != Some("notes"));
+    }
+}
+
 fn prompts(c: &mut Chat<TestBackend>) -> Vec<String> {
     c.committed()
         .into_iter()

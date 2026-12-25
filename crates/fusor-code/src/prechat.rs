@@ -121,6 +121,7 @@ pub(crate) struct Prechat {
     pub models: crate::held::Held,
     /// Whether the chat being launched is this process's first. The chat's loop sets it.
     pub first_chat: bool,
+    pub starts: fusor_tui::StartHistory,
     /// True only when the program was invoked with no arguments.
     pub bare: bool,
 }
@@ -253,6 +254,7 @@ impl Prechat {
             folder: None,
             models: Default::default(),
             first_chat: true,
+            starts: Default::default(),
             bare: false,
         })
     }

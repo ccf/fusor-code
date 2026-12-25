@@ -138,13 +138,17 @@ fn switch(e: &Entry) -> Option<bool> {
     }
 }
 
-pub(crate) fn counts(view: &View, number: impl Fn(usize) -> String) -> String {
+pub(crate) fn enabled(view: &View) -> (usize, usize) {
     let on = |kind| {
         let on = view.entries.iter();
         on.filter(|e| e.kind == kind && e.state == State::On)
             .count()
     };
-    let (skills, commands) = (on(Kind::Skill), on(Kind::Command));
+    (on(Kind::Skill), on(Kind::Command))
+}
+
+pub(crate) fn counts(view: &View, number: impl Fn(usize) -> String) -> String {
+    let (skills, commands) = enabled(view);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     format!(
         "{} skill{} and {} command{} on",

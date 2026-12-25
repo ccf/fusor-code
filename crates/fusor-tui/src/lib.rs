@@ -31,6 +31,7 @@ mod render;
 pub mod resume;
 mod scout;
 mod sidekick;
+mod start;
 mod status;
 mod tool_rows;
 mod transcript;
@@ -82,6 +83,7 @@ use crate::render::render;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, row_lines};
 pub use crate::resume::Resumed;
 pub use crate::scout::QueryProgress;
+pub use crate::start::{Start, StartHistory};
 use crate::status::Status;
 pub use extensions::SwitchExtension;
 
@@ -242,8 +244,17 @@ pub struct LeadProviders {
 /// The trust decision for /status and the lines left by the question.
 #[derive(Default)]
 pub struct FirstRun {
+    /// Displayed role and routing details, omitted on an unchanged clear.
+    pub start: Option<Start>,
+    pub after_clear: bool,
+    /// Launch diagnostics independent of the recurring block.
+    pub role_notes: String,
+    /// Role, context and history warnings kept beside the input.
+    pub session_warnings: String,
     pub trust: String,
     pub notes: Vec<String>,
+    /// Indices of notices about this specific session.
+    pub session_notes: std::collections::BTreeSet<usize>,
     /// The resolved, redacted setting labels from the opening block.
     pub lead_source: Option<String>,
     pub sidekick_source: Option<String>,
@@ -346,7 +357,7 @@ pub struct TuiLaunch {
     pub update_notice: Option<String>,
     /// The fusor-code package version shown in the launch banner.
     pub version: &'static str,
-    /// Present only on the first chat of this process.
+    /// The first chat may show the logo. A changed clear can reuse its heading.
     pub banner: Option<Banner>,
     /// Start on a clear screen, at the top: set for the first chat of this process.
     pub fresh_screen: bool,
@@ -637,6 +648,7 @@ pub async fn run(
     updates: watch::Receiver<Option<String>>,
     input: &mut Input,
     pending: &mut PendingWork,
+    starts: &mut StartHistory,
 ) -> ChatEnd {
     let text = launch.text;
     let store = launch.deps.store.clone();
@@ -661,7 +673,7 @@ pub async fn run(
     if launch.fresh_screen {
         clear_screen(&mut backend);
     }
-    let mut chat = match Chat::start(launch, backend, true, updates) {
+    let mut chat = match Chat::start(launch, backend, true, updates, starts) {
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
@@ -672,7 +684,10 @@ pub async fn run(
     pending.show(chat.id, &mut chat.app);
     let mut events = input.events();
     let ended = chat
-        .run_loop(futures::stream::poll_fn(move |cx| events.poll_timed(cx)))
+        .run_with_history(
+            futures::stream::poll_fn(move |cx| events.poll_timed(cx)),
+            starts,
+        )
         .await;
     leave(false);
     #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -836,6 +851,13 @@ impl Ended {
 
 fn live_height(rows: u16, app: &App) -> u16 {
     let tasks = app.panel.height();
+    // On a short screen use the spare streaming rows for the opening.
+    // Keep the editor at the same height when the first key restores them.
+    if app.start_rows > 0 && tasks == 0 && rows >= render::START_FOOTER + 2 {
+        return rows
+            .saturating_sub(app.start_rows)
+            .clamp(render::START_FOOTER, LIVE_HEIGHT);
+    }
     let mut height = LIVE_HEIGHT + tasks + u16::from(tasks > 0);
     // Lend a streaming answer all three extra rows together, even
     // between lines. A task changing state does not resize the area.
@@ -895,7 +917,7 @@ struct Chat<B: Backend> {
     moved: Option<u16>,
     /// The terminal's cursor as the last draw left it, in rows below the area's top.
     cursor_row: u16,
-    /// A width change needs one replay once the window has stopped moving.
+    /// Replay after a width change or a change in the opening order.
     replay_at: Option<Instant>,
     /// Journal notices waiting for earlier live events, when the session delegates.
     journal: Option<JournalCursor>,
@@ -933,6 +955,7 @@ impl<B: Backend + Clone> Chat<B> {
         backend: B,
         sync: bool,
         updates: watch::Receiver<Option<String>>,
+        starts: &mut StartHistory,
     ) -> Result<Self, (u8, String)> {
         let TuiLaunch {
             mut deps,
@@ -963,7 +986,7 @@ impl<B: Backend + Clone> Chat<B> {
             version,
             banner,
             fresh_screen: _,
-            first_run,
+            mut first_run,
             switch_extension,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
@@ -1018,14 +1041,20 @@ impl<B: Backend + Clone> Chat<B> {
         app.update_notice = update_notice;
         // A resumed session's earlier conversation goes into the scrollback first.
         let resumed = resume.is_some();
-        let launch_notes = |app: &mut App| {
-            for line in first_run.notes.iter().chain(&cache_note) {
-                app.transcript.note(line);
-            }
-        };
+        let banner = banner.map(|mode| {
+            banner::Opening::new(
+                mode,
+                version,
+                &deps.cwd,
+                &deps.policy.home,
+                deps.scanner.as_deref(),
+            )
+        });
+        let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
+        let size = backend.size().map_err(cannot_draw)?;
         let mut last_sidekick = None;
         let recoverable = resume.as_ref().and_then(|r| r.recoverable.clone());
-        if let (Some(r), Some(created)) = (resume, &deps.session) {
+        let resume_notes = if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
             let mut log = deps
                 .store
@@ -1063,37 +1092,11 @@ impl<B: Backend + Clone> Chat<B> {
                 .filter(|row| resume::needs_reminder(row, &tail))
                 .collect();
             app.transcript.block(tail);
-            launch_notes(&mut app);
-            for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
-                app.transcript.note(&scanner.redact(&line).text);
-            }
-            if let Some(line) = &r.unfinished {
-                app.transcript.note(line);
-            }
-            if let Some(sup) = &sup {
-                app.status.delegating = sup.accepting_tasks();
-                app.transcript.block(reminders);
-                app.landings.restore(sup, &id);
-                if let Some(note) = app.landings.resume_note() {
-                    app.transcript.note(&note);
-                }
-            } else {
-                for line in landings::held_notes(&deps.store, &id) {
-                    app.transcript.note(&scanner.redact(&line).text);
-                }
-            }
-            app.transcript.note(&format!(
-                "resumed session {} · the lead has its full history",
-                id.tag()
-            ));
-            if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
-                app.transcript.note(&note);
-            }
+            let cwd = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner);
+            Some((r, id, reminders, cwd))
         } else {
-            launch_notes(&mut app);
-        }
-        let banner =
-            banner.map(|mode| banner::Opening::new(mode, version, &deps.cwd, &deps.policy.home));
+            None
+        };
         let made = if resumed {
             Session::resume(deps, cfg)
         } else {
@@ -1106,8 +1109,42 @@ impl<B: Backend + Clone> Chat<B> {
             };
             (code, e.to_string())
         })?;
+        let extensions = session.extensions();
+        if resumed && let (Some(start), Some(ext)) = (&mut first_run.start, &extensions) {
+            start.set_extensions(&ext.view());
+        }
+        let startup_warnings = first_run.begin(starts, first_run.after_clear);
+        app.show_start(&first_run, banner.as_ref(), cache_note.as_deref());
+        if let Some((r, id, reminders, cwd)) = resume_notes {
+            for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
+                app.start_note(&line);
+            }
+            if let Some(line) = &r.unfinished {
+                app.start_note(line);
+            }
+            if let Some(sup) = &sup {
+                app.status.delegating = sup.accepting_tasks();
+                app.transcript.block(reminders);
+                app.landings.restore(sup, &id);
+                if let Some(note) = app.landings.resume_note() {
+                    app.start_note(&note);
+                }
+            } else {
+                for line in landings::held_notes(&store, &id) {
+                    app.start_note(&line);
+                }
+            }
+            app.start_note(&format!(
+                "resumed session {} · the lead has its full history",
+                id.tag()
+            ));
+            if let Some(note) = cwd {
+                app.start_note(&note);
+            }
+        }
+        let banner = banner.filter(|_| !first_run.after_clear);
         for notice in session.reviews().interruption_notices() {
-            app.transcript.note(&notice);
+            app.start_note(&notice);
         }
         // The resumed session has rebuilt its prefix and repaired unanswered calls.
         app.status.context = session.context();
@@ -1116,7 +1153,7 @@ impl<B: Backend + Clone> Chat<B> {
         let id = *session.id();
         if plan_hooks.is_some() && (key_before || resumed && plan_prompt::moved_before(&store, &id))
         {
-            app.transcript.note(
+            app.start_note(
                 "This session was moved to your OpenAI API key before; this launch uses your ChatGPT plan again.",
             );
         }
@@ -1158,7 +1195,8 @@ impl<B: Backend + Clone> Chat<B> {
             compact_at,
             auto_compact,
             trust: first_run.trust,
-            extensions: session.extensions(),
+            startup_warnings,
+            extensions,
             switch_extension,
         });
         let c = cancel.clone();
@@ -1169,13 +1207,15 @@ impl<B: Backend + Clone> Chat<B> {
             }
             Some(session.run(first, c).await)
         });
-        let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
-        let size = backend.size().map_err(cannot_draw)?;
         app.set_rows(size.height);
+        if first_run.start.is_some() {
+            let lines = row_lines(app.transcript.pending(), size.width, &app);
+            app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        }
         let height = live_height(size.height, &app);
         let banner = if let Some(mut opening) = banner
             && size.width >= banner::MIN_WIDTH
-            && size.height >= LIVE_HEIGHT + banner::HEIGHT
+            && size.height >= banner::MIN_HEIGHT
         {
             // Only animate when the whole banner can be repainted above the live region.
             if size.height < height + banner::HEIGHT {
@@ -1350,6 +1390,9 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn on_event_at(&mut self, ev: Event, read: Instant) {
+        if matches!(ev, Event::Key(_) | Event::Paste(_)) {
+            self.app.start_rows = 0;
+        }
         self.app.close_if_idle(&self.live);
         self.finish_banner();
         match ev {
@@ -1578,16 +1621,22 @@ impl<B: Backend + Clone> Chat<B> {
             // area that no longer fits into the scrollback. Make the shorter area from
             // the old one's top instead, so only the rows above it scroll. The terminal
             // may have moved its rows, so the top is counted from where the cursor is.
-            let top = if size.height < self.height && old.width == size.width {
+            // Shrink the opening's input area before the old height scrolls the roles away.
+            let given = self.wanted_height(size.height).min(size.height);
+            let shrink_start = self.app.start_rows > 0 && given < self.height;
+            let top = if (size.height < self.height || shrink_start) && old.width == size.width {
                 let at = self.term.get_cursor_position().map_err(io)?;
-                // A row off the screen is not the area's top, and nothing is cleared from it.
                 let row = at.y.checked_sub(self.cursor_row);
-                row.filter(|&row| row < size.height)
+                if shrink_start {
+                    // If the opening filled the new screen, append from its last row.
+                    row.map(|y| y.min(size.height.saturating_sub(1)))
+                } else {
+                    row.filter(|&y| y < size.height)
+                }
             } else {
                 None
             };
             if let Some(row) = top {
-                let given = self.wanted_height(size.height).min(size.height);
                 self.remake(given, Position::new(0, row)).map_err(io)?;
             } else {
                 // insert_before needs the new viewport before draw's automatic resize, which
@@ -1595,8 +1644,20 @@ impl<B: Backend + Clone> Chat<B> {
                 self.term.resize(size.into()).map_err(io)?;
             }
             self.last_size = size;
+            if self.app.start_rows > 0 && old.width != size.width {
+                let opening = match self.recent.as_slice() {
+                    [] => self.app.transcript.pending(),
+                    rows => rows,
+                };
+                let lines = row_lines(opening, size.width, &self.app);
+                self.app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+            }
             let narrowest = self.moved.take().unwrap_or(size.width);
-            // Changing only the height can postpone a replay, but never starts one.
+            // A taller window leaves the rows as they are. Another copy would only repeat them.
+            let reorder = size.height < old.height
+                && self
+                    .app
+                    .roles_would_leave(&self.recent, self.term.get_frame().area());
             // Back at the old width, only rows that did not fit in between are replayed: some
             // terminals cut them.
             let cut = || {
@@ -1604,7 +1665,7 @@ impl<B: Backend + Clone> Chat<B> {
                     .iter()
                     .any(|line| words::line_width(line) > usize::from(narrowest))
             };
-            if (!self.recent.is_empty() && (old.width != size.width || cut()))
+            if (!self.recent.is_empty() && (old.width != size.width || reorder || cut()))
                 || self.replay_at.is_some()
             {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
@@ -1674,6 +1735,8 @@ impl<B: Backend + Clone> Chat<B> {
     fn take_lines(&mut self, width: u16, replay: bool) -> Vec<ratatui::text::Line<'static>> {
         use transcript::Kind;
 
+        // A key can finish the banner before the opening reaches scrollback.
+        let first_draw = self.recent.is_empty();
         // The first finished rows at the new width consume the replay.
         // Old and new evidence then wait for the same journal check.
         if replay
@@ -1705,6 +1768,9 @@ impl<B: Backend + Clone> Chat<B> {
         if pending.is_empty() {
             return Vec::new();
         }
+        if first_draw || self.app.start_rows > 0 {
+            self.app.put_roles_last(&mut pending, width);
+        }
         let lines = row_lines(&pending, width, &self.app);
         self.recent.extend(pending);
         resume::retain_tail(&mut self.recent);
@@ -1724,7 +1790,7 @@ impl<B: Backend + Clone> Chat<B> {
             }
             self.banner = None;
             if width >= banner::MIN_WIDTH {
-                self.app.transcript.after_banner();
+                self.app.transcript.after_scrollback();
             }
         }
         let lines = self.take_lines(width, true);
@@ -1760,10 +1826,11 @@ impl<B: Backend + Clone> Chat<B> {
 
     /// Reads keys from `events` and the session's live events, drawing at most 60 frames a
     /// second, until the session ends.
-    async fn run_loop<S>(mut self, mut events: S) -> Ended
+    async fn run_with_history<S>(mut self, mut events: S, starts: &mut StartHistory) -> Ended
     where
         S: Stream<Item = Timed> + Unpin,
     {
+        let opened = self.app.live_start();
         let mut tick = tokio::time::interval(Duration::from_millis(1000 / 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // How often a prompt is checked for an asker that stopped waiting.
@@ -1853,7 +1920,11 @@ impl<B: Backend + Clone> Chat<B> {
         // the tty for the shell or the next chat or picker.
         drop(events);
         let panicked = joined.is_err();
-        self.finish(joined.ok().flatten(), panicked, report).await
+        let end = self.finish(joined.ok().flatten(), panicked, report).await;
+        if end.cleared && self.app.live_start() != opened {
+            starts.forget_block();
+        }
+        end
     }
 
     /// Starts the supervisor's end of the run, as `-p` ends one. A quit ends it as the
@@ -1924,7 +1995,7 @@ impl<B: Backend + Clone> Chat<B> {
     /// Shows what is left of the session's events, then clears the live region, leaving the
     /// transcript in the scrollback.
     async fn finish(
-        mut self,
+        &mut self,
         outcome: Option<TurnOutcome>,
         panicked: bool,
         mut report: Option<RunReport>,

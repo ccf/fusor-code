@@ -36,6 +36,26 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- A new chat shows which models are working, who pays and where your code
+  goes, including the host of any configured gateway. Project model choices
+  and explicit overrides stay visible. The empty prompt suggests how to
+  begin. Use `/status` to see where each model was set and how delegation
+  works. Scouts read this folder as it is. Delegated edits use a private copy.
+- Long lists of startup warnings appear above the models, with a count and
+  a preview. `/status` lists all current file problems, even after `/clear`.
+  New and resumed chats keep the roles and code recipients next to the
+  prompt when the window cannot hold everything, also when you type during
+  the banner.
+- Startup counts only skills and commands that are on. If none are on, the
+  row disappears unless something needs attention in `/extensions`. With
+  `--continue` or `/resume`, the counts reflect the reopened session.
+- Before a resumed sidekick starts work, Fusor shows project settings that
+  affect cost and any ChatGPT plan limits that apply.
+- `/clear` says that a new chat is starting while it gets ready, then marks
+  it with a single line. Startup details repeat when they change, including
+  when an unsaved choice ends and a model returns or drops out. Fusor skips
+  notices you've already seen in this run and still shows questions and
+  reminders about the new session.
 - Chat counts changed lines even when their contents are hidden. Approval
   previews mask secrets that span lines on either side of a change, and the
   question says so when the whole change is masked. Code that only names a

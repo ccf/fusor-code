@@ -45,12 +45,21 @@ fn header_check(launch: &Process, policy: &Policy, overlay: Arc<PolicyOverlay>) 
     })
 }
 
-pub(super) fn report(
-    catalog: &SkillCatalog,
-    policy: &Policy,
-    scanner: &Scanner,
-    lines: &mut String,
-) {
+pub(super) fn enabled(catalog: &SkillCatalog) -> ((usize, usize), bool) {
+    let entries = catalog.listing();
+    let count = |kind| {
+        entries
+            .iter()
+            .filter(|s| s.kind == kind && s.state == fusor_config::skills::State::On)
+            .count()
+    };
+    let skipped = entries
+        .iter()
+        .any(|e| matches!(e.state, fusor_config::skills::State::Skipped(_)));
+    ((count(Kind::Skill), count(Kind::Command)), skipped)
+}
+
+pub(super) fn found(catalog: &SkillCatalog, lines: &mut String) {
     let count = |kind| catalog.all().filter(|s| s.kind == kind).count();
     let (skills, commands) = (count(Kind::Skill), count(Kind::Command));
     if skills + commands > 0 || !catalog.diagnostics().is_empty() {
@@ -61,6 +70,14 @@ pub(super) fn report(
         }
         lines.push('.');
     }
+}
+
+pub(super) fn warnings(
+    catalog: &SkillCatalog,
+    policy: &Policy,
+    scanner: &Scanner,
+    lines: &mut String,
+) {
     for (source, reason) in catalog.diagnostics() {
         let line = format!("{} — {reason}", source.display());
         lines.push('\n');
