@@ -278,6 +278,39 @@ fn merge_approval_covers_build_ci_agent_git_meta_and_programs() {
 }
 
 #[test]
+fn merge_yes_covers_both_entries_including_deletions_renames_and_links() {
+    let fx = Fx::new();
+    let script = "build.rs";
+    let file = |text| Some((0o100644, text));
+    let old = fx.commit_modes(&fx.base, &[(script, file("old"))]);
+    let edited = fx.commit_modes(&fx.base, &[(script, file("edited"))]);
+    let executable = fx.commit_modes(&fx.base, &[(script, Some((0o100755, "old")))]);
+    let link = fx.commit_modes(&fx.base, &[(script, Some((0o120000, "old")))]);
+    let paths = [PathBuf::from(script)];
+    let key = |from, to| exec_key(&paths, &diff::changes(&fx.h, from, to).unwrap());
+    // Same final text and mode, different original text or executable bit.
+    let result = fx.commit_modes(&old, &[(script, Some((0o100755, "new")))]);
+    assert_ne!(key(&old, &result), key(&edited, &result));
+    assert_ne!(key(&old, &result), key(&executable, &result));
+    // A missing change, deleting a file and deleting a link with the same
+    // bytes as the file are three distinct comparisons.
+    assert_ne!(key(&old, &fx.base), key(&fx.base, &fx.base));
+    assert_ne!(key(&old, &fx.base), key(&edited, &fx.base));
+    assert_ne!(key(&old, &fx.base), key(&link, &fx.base));
+    assert_ne!(key(&old, &link), key(&executable, &link));
+    // Git supplies both ends of a rename as separate paths.
+    let rename = |name: &str| {
+        let renamed = fx.commit_modes(&old, &[(script, None), (name, file("old"))]);
+        let changes = diff::changes(&fx.h, &old, &renamed).unwrap();
+        assert_eq!(changes.len(), 2);
+        exec_key(&[script.into(), name.into()], &changes)
+    };
+    assert_ne!(rename("a/build.rs"), rename("b/build.rs"));
+    let unrelated = fx.commit(&result, &[("other", Some("other"))]);
+    assert_eq!(key(&old, &result), key(&old, &unrelated));
+}
+
+#[test]
 fn generated_from_base_gitattributes_is_left_out_of_hunks() {
     let fx = Fx::new();
     let base = fx.commit(

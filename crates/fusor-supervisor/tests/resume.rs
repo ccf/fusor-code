@@ -54,7 +54,17 @@ mod resume {
         h: H,
         reconcile_first: bool,
         edit: impl FnOnce(&mut Vec<fusor_store::JournalRecord>),
+        opts: Opts,
+    ) -> H {
+        resume_with_queue(h, reconcile_first, edit, opts, None).await
+    }
+
+    async fn resume_with_queue(
+        h: H,
+        reconcile_first: bool,
+        edit: impl FnOnce(&mut Vec<fusor_store::JournalRecord>),
         mut opts: Opts,
+        queue: Option<fusor_supervisor::queue::QueueDeps>,
     ) -> H {
         let id = *h.lead.id();
         // Launch supplies the effective mode before the supervisor folds the
@@ -73,7 +83,8 @@ mod resume {
         drop((sup, inbox, lead));
         until(|| repo.store.lock_session(&id).unwrap().is_some()).await;
         if reconcile_first {
-            let report = reconcile::run(&repo.store, &repo.paths(None), &repo.repo, None).await;
+            let report =
+                reconcile::run(&repo.store, &repo.paths(None), &repo.repo, queue.as_ref()).await;
             assert!(report.errors.is_empty(), "{report:?}");
         }
         let lead = CreatedSession::reopen(&repo.store, &id).unwrap();

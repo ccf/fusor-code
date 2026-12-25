@@ -15,14 +15,14 @@ use common::sup::*;
 use common::{brief, git};
 use fusor_agent::approval::{MergeCause, MergeDiff, nobody_can_answer};
 use fusor_agent::{Answer, Asker, Pause};
-use fusor_git::{BorrowerFactory, CheckoutFactory, TasksRoot};
-use fusor_protocol::journal::{AnswerSource, JournalEntry, RecordedAnswer};
+use fusor_protocol::journal::{
+    AnswerSource, ApprovalRecord, FileChange, JournalEntry, LandMode, RecordedAnswer,
+};
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{Flag, GitSha, ProtectedClass, TaskBrief, TaskId, TaskState};
 use fusor_supervisor::IdleHook;
 use fusor_supervisor::Limits;
-use fusor_supervisor::queue::{MergeQueue, QueueDeps};
-use fusor_tools::LocalExec;
+use fusor_supervisor::queue::MergeQueue;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -958,6 +958,482 @@ fn build_brief() -> TaskBrief {
 }
 
 const BUILD: &[(&str, &str)] = &[("build.rs", "fn main() {}\n"), ("done.txt", "done\n")];
+
+/// Two results captured on the same base. The first edits the script and
+/// the second only makes it executable.
+async fn script_edits(mut opts: Opts) -> H {
+    opts.allow.extend([
+        "Bash(grep new build.rs)".into(),
+        "Bash(chmod +x build.rs)".into(),
+        "Bash(test -x build.rs)".into(),
+    ]);
+    let h = H::try_new(Repo::with(&[("build.rs", "old\n")]), opts)
+        .await
+        .unwrap();
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("read", "Read", json!({"file_path":"build.rs"})),
+            call(
+                "write",
+                "Write",
+                json!({"file_path":"build.rs", "content":"new\n"}),
+            ),
+            call("done", "Report", report("done")),
+        ],
+    );
+    h.router.sidekick(
+        "t2",
+        vec![
+            call("mode", "Bash", json!({"command":"chmod +x build.rs"})),
+            call("done", "Report", report("done")),
+        ],
+    );
+    for (id, gate) in [(1, "grep new build.rs"), (2, "test -x build.rs")] {
+        let step = h.add_step(gate).await;
+        let out = h.start(&step, &brief(&["build.rs"], &[gate], false)).await;
+        assert!(!out.is_error, "{}", out.content);
+        until_state(&h, id, TaskState::Review).await;
+        until("reviewed script", || {
+            h.journal()
+                .iter()
+                .any(|e| matches!(e, JournalEntry::TaskResult { task, .. } if *task == TaskId(id)))
+        })
+        .await;
+    }
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::Merged).await;
+    h
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn making_a_rebased_script_executable_needs_a_second_yes() {
+    let h = script_edits(Opts::default()).await;
+    accept(&h, "t2").await;
+    until_state(&h, 2, TaskState::Merged).await;
+    let script = h
+        .repo
+        .harness
+        .ls_tree(&tip(&h))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == Path::new("build.rs"))
+        .unwrap();
+    assert_eq!(script.mode, 0o100755);
+    assert_eq!(blob_at(&h, &tip(&h), "build.rs").as_deref(), Some("new\n"));
+    let asks: Vec<_> = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter(|r| matches!(r.asker, Asker::Runtime { task: TaskId(2) }))
+        .collect();
+    let shown = |i: usize| &asks[i].details.merge.as_ref().unwrap().files[0];
+    assert_eq!(
+        shown(0).diff,
+        MergeDiff::Text {
+            before: "old\n".into(),
+            after: "old\n".into()
+        }
+    );
+    assert_eq!(
+        asks.len(),
+        2,
+        "new text became executable after approval of only the old text"
+    );
+    assert_eq!(
+        shown(1).diff,
+        MergeDiff::Text {
+            before: "old\n".into(),
+            after: "new\n".into()
+        }
+    );
+    assert_eq!(
+        (shown(1).before_mode, shown(1).after_mode),
+        (Some(0o100644), Some(0o100755))
+    );
+    assert_eq!(t2_results(&h), 1);
+    assert!(shown(1).causes.contains(&MergeCause::ChangedAfterApproval));
+    assert!(shown(1).causes.contains(&MergeCause::PermissionsOnly {
+        approved_text: true
+    }));
+    assert!(!shown(0).causes.contains(&MergeCause::ChangedAfterApproval));
+    assert!(
+        !shown(0)
+            .causes
+            .iter()
+            .any(|c| matches!(c, MergeCause::PermissionsOnly { .. }))
+    );
+    let keys: Vec<_> = h
+        .journal()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::Approval {
+                task: Some(TaskId(2)),
+                exec_key,
+                ..
+            } => exec_key,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_recheck_shows_current_text_when_the_approved_blob_was_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::with(&[("build.rs", "old\0binary")]);
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    let script = h.task_dir(1).join("work/build.rs");
+    h.router.before("t1", 2, move || {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    to_review_with(&h, "t1", &BUILD[1..], &build_brief()).await;
+    change_script(&h);
+    accept(&h, "t1").await;
+    until("the queue to settle", || {
+        h.sup.task_state(TaskId(1)) != Some(TaskState::MergeQueue)
+    })
+    .await;
+    let asks: Vec<_> = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter_map(|r| r.details.merge)
+        .collect();
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(asks[0].files[0].diff, MergeDiff::Binary);
+    assert!(
+        asks[1].files[0]
+            .causes
+            .contains(&MergeCause::PermissionsOnly {
+                approved_text: false
+            })
+    );
+    assert_eq!(
+        asks[1].files[0].diff,
+        MergeDiff::Text {
+            before: String::new(),
+            after: "new\n".into(),
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withdrawing_during_the_second_question_discards_the_answer() {
+    let h = script_edits(Opts::default()).await;
+    let before = tip(&h);
+    let approver = Arc::downgrade(&h.approver);
+    let mut first = true;
+    *h.approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
+        if !std::mem::take(&mut first) {
+            *approver.upgrade().unwrap().hold_next.lock().unwrap() = Some(Arc::new(Notify::new()));
+        }
+    }));
+    accept(&h, "t2").await;
+    until("the second question or an unexpected merge", || {
+        runtime_asks(&h).len() == 3 || tip(&h) != before
+    })
+    .await;
+    assert_eq!(runtime_asks(&h).len(), 3);
+    let out = h
+        .tool(
+            "Delegate",
+            json!({"action":"cancel","task":"t2","reason":"withdraw"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Cancelled));
+    assert_eq!(tip(&h), before);
+    let journal = h.journal();
+    assert_eq!(keyed_approvals(&journal).len(), 2);
+    assert_eq!(intent_count(&journal, 2), 0);
+}
+
+/// Leave a mode-only edit in the queue so the integration branch can
+/// move after the first answer, either live or across a restart.
+async fn queued_script(approve_exec_config: bool) -> H {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = H::try_new(
+        Repo::with(&[("build.rs", "old\n")]),
+        Opts {
+            attended: false,
+            land: LandMode::InPlace,
+            approve_exec_config,
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    h.sup.hold_queue_for_tests(true);
+    let script = h.task_dir(1).join("work/build.rs");
+    h.router.before("t1", 2, move || {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    to_review_with(&h, "t1", &BUILD[1..], &build_brief()).await;
+    accept(&h, "t1").await;
+    h
+}
+
+fn script_answer(h: &H, text: &str, answer: RecordedAnswer, source: AnswerSource) -> JournalEntry {
+    let sha = h
+        .repo
+        .harness
+        .hash_blob(text.as_bytes())
+        .unwrap()
+        .to_string();
+    let change = FileChange {
+        path: "build.rs".into(),
+        before: Some((0o100644, sha.clone())),
+        after: Some((0o100755, sha)),
+    };
+    let key = fusor_supervisor::flags::exec_key(&["build.rs".into()], &[change]);
+    JournalEntry::Approval {
+        task: Some(TaskId(1)),
+        command: "build.rs".into(),
+        answer: ApprovalRecord { answer, source },
+        exec_key: Some(key),
+    }
+}
+
+fn change_script(h: &H) -> GitSha {
+    let old = tip(h);
+    let new = harness_commit(h, &old, &[("build.rs", "new\n")]);
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &new, Some(&old))
+        .unwrap();
+    new
+}
+
+fn assert_up_front_merge(h: &H) {
+    let journal = h.journal();
+    assert!(runtime_asks(h).is_empty());
+    assert!(parks(&journal).is_empty());
+    assert_eq!(tip(h), merged_commit(&journal, 1));
+    assert_eq!(blob_at(h, &tip(h), "build.rs").as_deref(), Some("new\n"));
+    assert_eq!(keyed_approvals(&journal).len(), 2);
+    for text in ["old\n", "new\n"] {
+        let yes = script_answer(h, text, RecordedAnswer::Yes, AnswerSource::UpFront);
+        assert!(
+            journal.contains(&yes),
+            "missing up-front approval for {text:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn up_front_approval_follows_a_script_changed_after_the_first_answer() {
+    let h = queued_script(true).await;
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    h.sup.set_before_advance(held(&started, &release));
+    h.sup.hold_queue_for_tests(false);
+    until("first merge intent", || started.load(Ordering::SeqCst)).await;
+    assert_eq!(keyed_approvals(&h.journal()).len(), 1);
+    let new = change_script(&h);
+    h.sup.set_before_advance(Box::new(|_| Box::pin(async {})));
+    release.notify_one();
+    until("the queue to settle", || {
+        h.sup.task_state(TaskId(1)) != Some(TaskState::MergeQueue)
+    })
+    .await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Merged));
+    assert_eq!(intent_of(&h.journal(), 1).0, new);
+    assert_up_front_merge(&h);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_uses_the_original_flag_for_a_script_changed_after_the_first_answer() {
+    let h = queued_script(true).await;
+    journal_raw(
+        &h,
+        script_answer(&h, "old\n", RecordedAnswer::Yes, AnswerSource::UpFront),
+    );
+    let new = change_script(&h);
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].tip_before, new);
+    assert_up_front_merge(&h);
+}
+
+async fn assert_script_parked(h: &H, expected_tip: GitSha, answers: usize) {
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(h))
+        .await
+        .unwrap();
+    assert!(merged.is_empty());
+    assert_eq!(tip(h), expected_tip);
+    let journal = h.journal();
+    assert_eq!(parks(&journal), [(TaskId(1), "exec_config".into())]);
+    assert_eq!(intent_count(&journal, 1), 0);
+    assert_eq!(keyed_approvals(&journal).len(), answers);
+    assert!(runtime_asks(h).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_without_the_flag_parks_a_script_changed_after_a_persons_yes() {
+    let h = queued_script(false).await;
+    journal_raw(
+        &h,
+        script_answer(&h, "old\n", RecordedAnswer::Yes, AnswerSource::User),
+    );
+    let new = change_script(&h);
+    assert_script_parked(&h, new, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_honors_a_recorded_refusal_of_the_changed_script_over_the_flag() {
+    let h = queued_script(true).await;
+    journal_raw(
+        &h,
+        script_answer(&h, "old\n", RecordedAnswer::Yes, AnswerSource::UpFront),
+    );
+    let new = change_script(&h);
+    journal_raw(
+        &h,
+        script_answer(
+            &h,
+            "new\n",
+            RecordedAnswer::No { comment: None },
+            AnswerSource::User,
+        ),
+    );
+    assert_script_parked(&h, new, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moving_tip_only_reopens_the_file_that_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = H::try_new(Repo::with(&[("build.rs", "old\n")]), Opts::default())
+        .await
+        .unwrap();
+    let script = h.task_dir(1).join("work/build.rs");
+    h.router.before("t1", 2, move || {
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    to_review(
+        &h,
+        "t1",
+        &[("Makefile", "all:\n"), ("done.txt", "done\n")],
+        "test -f done.txt",
+    )
+    .await;
+    // Move the ref between the intent and the conditional update. The next
+    // try sees new text. Another move changes only an unrelated file.
+    let base = tip(&h);
+    let changed = harness_commit(&h, &base, &[("build.rs", "new\n")]);
+    let unrelated = harness_commit(&h, &changed, &[("other", "other\n")]);
+    let harness = h.repo.harness.clone();
+    let branch = h.sup.integration_ref().to_owned();
+    let advances =
+        std::sync::Mutex::new([(base, changed.clone()), (changed, unrelated.clone())].into_iter());
+    h.sup.set_before_advance(Box::new(move |_| {
+        if let Some((from, to)) = advances.lock().unwrap().next() {
+            harness.update_ref(&branch, &to, Some(&from)).unwrap();
+        }
+        Box::pin(async {})
+    }));
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::Merged).await;
+    assert_eq!(intent_count(&h.journal(), 1), 3);
+    assert_eq!(intent_of(&h.journal(), 1).0, unrelated);
+    let asks = runtime_asks(&h);
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(asks[0]["paths"], json!(["Makefile", "build.rs"]));
+    assert_eq!(asks[1]["paths"], json!(["build.rs"]));
+    let detail = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter_map(|r| r.details.merge)
+        .next_back()
+        .unwrap();
+    assert_eq!(detail.files.len(), 1);
+    assert_eq!(detail.files[0].path, "build.rs");
+    assert_eq!(detail.other_files, ["Makefile", "done.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rebased_question_follows_a_renamed_script() {
+    use fusor_git::merge::{Edit, commit_edits};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Patch IDs ignore spaces, even in the name of a file.
+    let (old, new) = ("a b/build.rs", "ab/build.rs");
+    let h = H::try_new(Repo::with(&[(old, LINES)]), Opts::default())
+        .await
+        .unwrap();
+    let script = h.task_dir(1).join("work").join(old);
+    h.router.before("t1", 2, move || {
+        std::fs::write(&script, LINES.replace('1', "one")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    to_review(&h, "t1", &[("done.txt", "done\n")], "test -f done.txt").await;
+    let base = tip(&h);
+    let edits = [
+        Edit {
+            path: old.into(),
+            entry: None,
+        },
+        Edit {
+            path: new.into(),
+            entry: Some((
+                0o100644,
+                h.repo.harness.hash_blob(LINES.as_bytes()).unwrap(),
+            )),
+        },
+    ];
+    let moved = commit_edits(
+        &h.repo.harness,
+        &base,
+        &edits,
+        "refs/fusor/test/rename",
+        "rename",
+    )
+    .unwrap();
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &moved, Some(&base))
+        .unwrap();
+    accept(&h, "t1").await;
+    until("merge or review", || {
+        h.sup.task_state(TaskId(1)) != Some(TaskState::MergeQueue)
+    })
+    .await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Merged));
+    let asks = runtime_asks(&h);
+    assert_eq!(asks.len(), 2);
+    assert_eq!(asks[0]["paths"], json!([old]));
+    assert_eq!(asks[1]["paths"], json!([old, new]));
+    let detail = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter_map(|r| r.details.merge)
+        .next_back()
+        .unwrap();
+    let script = &detail.files[1];
+    assert_eq!(script.path, new);
+    assert!(
+        !script
+            .causes
+            .iter()
+            .any(|c| matches!(c, MergeCause::PermissionsOnly { .. }))
+    );
+    assert_eq!(script.before_mode, Some(0o100644));
+    assert_eq!(script.after_mode, Some(0o100755));
+    assert_eq!(
+        script.diff,
+        MergeDiff::Text {
+            before: LINES.into(),
+            after: LINES.replace('1', "one")
+        }
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn merge_card_uses_only_the_listed_files_from_the_reviewed_commit() {
@@ -2487,32 +2963,6 @@ async fn the_leads_wait_covers_a_merge_between_its_move_and_event() {
 }
 
 // ---- reconcile ----
-
-/// The reconcile deps over `h`'s repo.
-fn queue_deps(h: &H) -> QueueDeps {
-    let tasks = TasksRoot::open(h.sup.tasks_root()).unwrap();
-    QueueDeps {
-        store: h.repo.store.clone(),
-        harness: h.repo.harness.clone(),
-        exec: Arc::new(LocalExec),
-        checkouts: Arc::new(BorrowerFactory::new(h.repo.harness.clone(), &tasks))
-            as Arc<dyn CheckoutFactory>,
-        limits: Limits::default(),
-        tasks,
-        user: h.repo.repo.clone(),
-        parent_env: [
-            ("PATH".to_owned(), std::env::var("PATH").unwrap()),
-            (
-                "HOME".to_owned(),
-                h.repo.home.to_string_lossy().into_owned(),
-            ),
-        ]
-        .into(),
-        keep_remote: false,
-        scanner: std::sync::Arc::new(fusor_secrets::Scanner::empty()),
-        gate_reap_for_tests: None,
-    }
-}
 
 /// A session left with task t1 (`files`, accepted by `test -f done.txt`) in the merge queue,
 /// as a crash leaves it: the live queue is held so it never runs.

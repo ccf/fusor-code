@@ -1,6 +1,7 @@
 //! The flags the runtime raises on an Edit result for the lead and the user to review
 //! (Rulings 21, 23 and 53), and the merge-time approval they call for (Rulings 53 and 70).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fusor_agent::approval::MergeCause;
@@ -217,26 +218,69 @@ pub fn needs_merge_approval(flags: &[Flag]) -> Vec<PathBuf> {
     paths
 }
 
-/// The merge-time approval key (Ruling 70): the SHA-256, in hex, of `paths` sorted, each
-/// with the mode and object ID it has after the change (`-` when deleted or not among
-/// `changes`). Adding a path, or changing one of their modes or blobs, changes the key.
+/// The merge-time approval key (Ruling 70), including both sides of each listed path.
 pub fn exec_key(paths: &[PathBuf], changes: &[FileChange]) -> String {
-    let mut sorted: Vec<&PathBuf> = paths.iter().collect();
-    sorted.sort();
-    sorted.dedup();
-    let mut h = Sha256::new();
-    for p in sorted {
-        let after = changes
-            .iter()
-            .find(|c| &c.path == p)
-            .and_then(|c| c.after.as_ref())
-            .map_or("-".to_owned(), |(mode, sha)| format!("{mode:o} {sha}"));
-        // The length prefix keeps any path bytes from running into the object ID.
-        let bytes = p.as_os_str().as_encoded_bytes();
-        h.update((bytes.len() as u64).to_be_bytes());
-        h.update(bytes);
-        h.update(after.as_bytes());
-        h.update(b"\n");
+    ExecFiles::new(paths, changes).key()
+}
+
+/// The part of a Git comparison that needs approval. A retained flag can
+/// name a path no longer in the diff, distinct from a deletion.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct ExecFiles(BTreeMap<PathBuf, Option<FileChange>>);
+
+impl ExecFiles {
+    pub fn new(paths: &[PathBuf], changes: &[FileChange]) -> Self {
+        let mut files: BTreeMap<_, _> = paths.iter().map(|p| (p.clone(), None)).collect();
+        if !files.is_empty() {
+            for change in changes {
+                if let Some(entry) = files.get_mut(&change.path) {
+                    *entry = Some(change.clone());
+                }
+            }
+        }
+        Self(files)
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+
+    pub fn changed_since(&self, approved: Option<&Self>) -> Vec<PathBuf> {
+        self.0
+            .iter()
+            .filter(|(path, change)| approved.and_then(|a| a.0.get(*path)) != Some(*change))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub fn result(&self, path: &Path) -> Option<&(u32, String)> {
+        self.0.get(path)?.as_ref()?.after.as_ref()
+    }
+
+    pub fn key(&self) -> String {
+        self.digest(true)
+    }
+
+    /// An old yes identifies the result but cannot prove the before side.
+    pub fn legacy_key(&self) -> String {
+        self.digest(false)
+    }
+
+    fn digest(&self, both_sides: bool) -> String {
+        let mut h = Sha256::new();
+        if both_sides {
+            h.update(b"fusor merge approval v2\0");
+        }
+        for (path, change) in &self.0 {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+            let side = |entry: Option<&(u32, String)>| {
+                entry.map_or("-".to_owned(), |(mode, sha)| format!("{mode:o} {sha}"))
+            };
+            if both_sides {
+                h.update(side(change.as_ref().and_then(|c| c.before.as_ref())));
+                h.update(b"\n");
+            }
+            h.update(side(change.as_ref().and_then(|c| c.after.as_ref())));
+            h.update(b"\n");
+        }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
 }

@@ -103,6 +103,16 @@ pub(super) fn preview(
         } else if regular {
             // A path retained only from an earlier version is explained on the card.
             preview.rows.push(header);
+            if has_diff
+                && let Some(cause) = file
+                    .causes
+                    .iter()
+                    .find(|c| matches!(c, MergeCause::PermissionsOnly { .. }))
+            {
+                preview
+                    .rows
+                    .push(Row::styled(Kind::Prompt, why(cause, scanner)));
+            }
         }
         while let Some(row) = rows.next_if(|row| row.diff.is_some()) {
             if regular {
@@ -116,6 +126,15 @@ pub(super) fn preview(
 fn why(cause: &MergeCause, scanner: Option<&Scanner>) -> String {
     use ProtectedClass::*;
     match cause {
+        MergeCause::ChangedAfterApproval => {
+            "is not the version you said yes to, so Fusor asks again."
+        }
+        MergeCause::PermissionsOnly {
+            approved_text: true,
+        } => "The text differs from the one you said yes to. This merge changes only permissions.",
+        MergeCause::PermissionsOnly {
+            approved_text: false,
+        } => "The text as it is now. This merge changes only permissions.",
         MergeCause::Protected(BuildScripts) => "can run commands on your computer, so you decide.",
         MergeCause::Protected(Ci) => "can change what runs in automated checks.",
         MergeCause::Protected(AgentConfig) => "can change what a coding agent runs.",
@@ -184,7 +203,9 @@ pub(super) fn card(req: &ApprovalRequest, folder: &str, scanner: Option<&Scanner
                 explain(&file.path, "needs your approval before the merge.");
             }
             for cause in &file.causes {
-                explain(&file.path, &why(cause, scanner));
+                if !matches!(cause, MergeCause::PermissionsOnly { .. }) {
+                    explain(&file.path, &why(cause, scanner));
+                }
             }
         }
     } else {
@@ -256,4 +277,138 @@ pub(super) fn paths(req: &ApprovalRequest) -> impl Iterator<Item = &str> {
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
+}
+
+#[cfg(test)]
+fn mode_recheck_request() -> ApprovalRequest {
+    use fusor_agent::approval::{ApprovalDetails, MergeDetails};
+    use fusor_protocol::AskClass;
+    use fusor_protocol::task::TaskId;
+
+    ApprovalRequest {
+        tool: "Merge".into(),
+        input: serde_json::json!({"task":"t1", "paths":["build.sh"]}),
+        cwd: "/repo".into(),
+        reason: "approval required".into(),
+        asker: Asker::Runtime { task: TaskId(1) },
+        class: AskClass::Person,
+        details: ApprovalDetails {
+            merge: Some(MergeDetails {
+                title: "Make the build script executable".into(),
+                files: vec![MergeFile {
+                    path: "build.sh".into(),
+                    causes: vec![
+                        MergeCause::ChangedAfterApproval,
+                        MergeCause::Protected(ProtectedClass::BuildScripts),
+                    ],
+                    before_mode: Some(0o100644),
+                    after_mode: Some(0o100755),
+                    diff: MergeDiff::Unavailable,
+                }],
+                other_files: vec![],
+            }),
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn a_mode_recheck_labels_the_text_above_the_diff_without_colour() {
+    let (mut app, _rx) = crate::tests::app(&crate::tests::env());
+    app.set_colours(false, false, false);
+    let changed =
+        "The text differs from the one you said yes to. This merge changes only permissions.";
+    for (before, approved_text, label) in [
+        ("old\n", true, changed),
+        ("", true, changed),
+        (
+            "",
+            false,
+            "The text as it is now. This merge changes only permissions.",
+        ),
+    ] {
+        let mut req = mode_recheck_request();
+        let file = &mut req.details.merge.as_mut().unwrap().files[0];
+        file.causes
+            .push(MergeCause::PermissionsOnly { approved_text });
+        file.diff = MergeDiff::Text {
+            before: before.into(),
+            after: "now\n".into(),
+        };
+        let rows = preview(&req, None, &app.palette()).rows;
+        assert!(rows[0].text.contains("Becomes executable"));
+        assert_eq!(rows[1].text.trim(), label);
+        assert!(rows[2].diff.is_some());
+        assert!(
+            !card(&req, "/repo", None)
+                .facts
+                .iter()
+                .any(|(_, line)| line.to_string().contains(label))
+        );
+        for width in [60, 100] {
+            let lines = crate::render::row_lines(&rows[1..2], width, &app);
+            assert!(lines.len() <= if width == 60 { 2 } else { 1 });
+            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+            let text = lines
+                .iter()
+                .map(|l| l.to_string().trim().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(text.join(" "), label);
+        }
+    }
+}
+
+#[test]
+fn a_withheld_recheck_says_why_in_place_of_the_text() {
+    let mut req = mode_recheck_request();
+    req.details.merge.as_mut().unwrap().files[0].diff = MergeDiff::Withheld;
+    let rows = preview(&req, None, &Palette::default()).rows;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].text.contains("Becomes executable"));
+    assert!(
+        rows[0]
+            .text
+            .contains("Fusor withheld this diff to protect private content.")
+    );
+}
+
+#[test]
+fn a_second_merge_question_explains_what_changed_alongside_the_original_reason() {
+    let mut req = mode_recheck_request();
+    let facts = card(&req, "/repo", None).facts;
+    for reason in [
+        "build.sh is not the version you said yes to, so Fusor asks again.",
+        "build.sh can run commands on your computer, so you decide.",
+    ] {
+        assert!(facts.iter().any(|(_, line)| line.to_string() == reason));
+    }
+
+    let scanner = Scanner::empty();
+    scanner.learn("TOKEN", "orchard moonlight");
+    let render = |req: &ApprovalRequest| {
+        preview(req, Some(&scanner), &Palette::default())
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    req.details.merge.as_mut().unwrap().files[0].diff = MergeDiff::Text {
+        before: "run old orchard moonlight\n".into(),
+        after: "run new orchard moonlight\n".into(),
+    };
+    let shown = render(&req);
+    assert!(shown.contains("Becomes executable"), "{shown}");
+    assert!(shown.contains("-run old [redacted: TOKEN]"), "{shown}");
+    assert!(shown.contains("+run new [redacted: TOKEN]"), "{shown}");
+    assert!(!shown.contains("moonlight"));
+
+    req.details.merge.as_mut().unwrap().files[0].diff = MergeDiff::Text {
+        before: String::new(),
+        after: "large\n".repeat(diff::DIFF_CAP + 1),
+    };
+    let shown = render(&req);
+    assert!(shown.contains("Becomes executable"), "{shown}");
+    assert!(shown.contains("too large to show"), "{shown}");
+    assert!(!shown.contains("+large"));
 }
