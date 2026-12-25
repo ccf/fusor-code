@@ -62,6 +62,15 @@ fn wrapped_prose_never_returns_to_column_zero() {
             a.on_live(LiveEvent::BlockDone);
             let lines = take(&mut a, width);
             assert!(lines.len() >= 2);
+            if src.starts_with("```") {
+                assert_eq!(lines[0].to_string(), "●");
+                assert_eq!(
+                    lines[1..].iter().map(Line::to_string).collect::<String>(),
+                    format!("  {long}")
+                );
+                assert!(lines.iter().all(|l| l.width() <= usize::from(width)));
+                continue;
+            }
             assert!(lines[0].to_string().starts_with("● "), "{lines:?}");
             assert!(
                 lines[1..].iter().all(|l| l.to_string().starts_with("  ")),
@@ -77,6 +86,59 @@ fn wrapped_prose_never_returns_to_column_zero() {
             assert!(text.contains(&long), "{text:?}");
         }
     }
+}
+
+#[test]
+fn code_first_answers_keep_a_single_margin_and_no_continuation_characters() {
+    use crate::palette::Background;
+    for (bg, indent) in [(Background::Dark, "   "), (Background::Unknown, "  ")] {
+        let (mut a, _rx) = app(&env());
+        a.background = bg;
+        a.set_colours(true, true, false);
+        let src = "    print('two  spaces 界')  ";
+        a.on_live(delta("```python\nx = 1"));
+        let preview = a.transcript.live_rows();
+        a.on_live(delta(&format!("\nprint(x)\n{src}\n```")));
+        a.on_live(LiveEvent::BlockDone);
+        let rows = a.transcript.take_pending();
+        assert_eq!(preview, rows[..2]);
+        assert_eq!(rows[0].text, "●");
+        assert_eq!(rows[1].text, format!("{indent}x = 1"));
+        assert_eq!(rows[2].text, format!("{indent}print(x)"));
+        for width in [4, 8, 14, 60, 100] {
+            let wrapped = row_lines(&rows[3..], width, &a);
+            assert!(wrapped.iter().all(|l| l.width() <= usize::from(width)));
+            assert_eq!(
+                wrapped.iter().map(Line::to_string).collect::<String>(),
+                format!("{indent}{src}")
+            );
+        }
+    }
+}
+
+#[test]
+fn wrapped_code_never_inserts_spaces_into_a_literal() {
+    let (mut a, _rx) = app(&env());
+    let source = "    print('some   longtext')";
+    a.on_live(delta(&format!("Run this\n```\n{source}\n```")));
+    a.on_live(LiveEvent::BlockDone);
+    let rows = take(&mut a, 12);
+    assert_eq!(
+        rows[1..].iter().map(Line::to_string).collect::<String>(),
+        format!("  {source}")
+    );
+}
+
+#[test]
+fn a_replay_cut_inside_code_keeps_the_margin_clear() {
+    let (mut a, _rx) = app(&env());
+    let src = "x = 1\n".repeat(crate::resume::TAIL_LINES + 1);
+    a.on_live(delta(&format!("```\n{src}```")));
+    a.on_live(LiveEvent::BlockDone);
+    let mut rows = a.transcript.take_pending();
+    crate::resume::retain_tail(&mut rows);
+    assert_eq!(rows.len(), crate::resume::TAIL_LINES);
+    assert!(rows.iter().all(|row| row.text == "  x = 1"));
 }
 
 #[test]
@@ -153,12 +215,10 @@ fn an_asked_quiet_call_is_never_folded() {
             a.transcript.finish();
             let lines = plain(&mut a);
             assert_eq!(lines[..2], ["  Read 1 file", ""]);
-            assert!(
-                lines[2].starts_with(&format!("{mark} {name}({arg}) · ")),
-                "{lines:?}"
-            );
+            let state = if failed { " · failed" } else { "" };
+            assert_eq!(lines[2], format!("{mark} {name} {arg}{state}"), "{lines:?}");
             if failed {
-                assert_eq!(lines[3..], ["  └ denied", "", "  Read 1 file"]);
+                assert_eq!(lines[3..], ["  │ denied", "", "  Read 1 file"]);
             } else {
                 assert_eq!(lines[3..], ["", "  Read 1 file"]);
             }
@@ -187,8 +247,8 @@ fn a_failed_quiet_call_is_not_folded() {
     a.transcript.finish();
     let lines = plain(&mut a);
     assert_eq!(lines[..2], ["  Read 1 file", ""]);
-    assert!(lines[2].starts_with("✗ Read(missing) · "));
-    assert_eq!(lines[3..], ["  └ not found", "", "  Read 1 file"]);
+    assert_eq!(lines[2], "✗ Read missing · failed");
+    assert_eq!(lines[3..], ["  │ not found", "", "  Read 1 file"]);
 }
 
 #[test]
@@ -523,7 +583,7 @@ fn only_logged_events_close_the_run() {
     run(&mut a, "Edit", "x", "", false);
     let lines = plain(&mut a);
     assert_eq!(lines[..5], ["", "● one", "", "  Read 1 file", ""]);
-    assert!(lines[5].starts_with("✓ Edit(x) · "));
+    assert_eq!(lines[5], "✓ Edit x");
     run(&mut a, "Grep", "x", "", false);
     a.transcript.aside_note("two");
     assert_eq!(plain(&mut a), ["", "  two"]);
@@ -548,8 +608,8 @@ fn a_late_expansion_names_the_summary() {
         .position(|l| l == "  the calls in \"Read 1 file\":")
         .unwrap_or_else(|| panic!("{lines:?}"));
     assert!(buf[(2, heading as u16)].modifier.contains(Modifier::DIM));
-    assert!(lines[heading + 2].starts_with("✓ Read(a) · "));
-    assert_eq!(lines[heading + 3], "  └ alpha");
+    assert_eq!(lines[heading + 2], "✓ Read a");
+    assert_eq!(lines[heading + 3], "  │ alpha");
 }
 
 #[test]
@@ -581,11 +641,11 @@ fn ctrl_o_shows_folded_calls_one_by_one() {
             .collect();
         assert_eq!(calls.len(), 3, "{lines:?}");
         for ((i, header), (label, out)) in calls.into_iter().zip([
-            ("✓ Read(a) · ", "  └ contents"),
-            ("✓ Glob(*.rs) · ", "  └ lib.rs"),
-            ("✓ Grep(fn) · ", "  └ match"),
+            ("✓ Read a", "  │ contents"),
+            ("✓ Glob *.rs", "  │ lib.rs"),
+            ("✓ Grep fn", "  │ match"),
         ]) {
-            assert!(header.starts_with(label), "{header}");
+            assert_eq!(header, label);
             assert_eq!(lines[i + 1], out);
         }
         press(&mut a, ctrl('o'));
@@ -637,7 +697,7 @@ fn trailing_blank_lines_never_double_the_gap() {
     assert_eq!(
         plain(&mut a)[1..],
         [
-            "  └ a",
+            "  │ a",
             "",
             "  x",
             "",
@@ -649,27 +709,29 @@ fn trailing_blank_lines_never_double_the_gap() {
         ]
     );
 
-    // Ctrl+O reveals the hidden tail once, then shows new calls in full.
+    // Ctrl+O reveals the hidden middle once, then shows new calls in full.
     run(&mut a, "Bash", "seq", "1\n2\n3\n4\n5\n6\n\n", false);
     press(&mut a, ctrl('o'));
     a.transcript.note("next");
-    assert!(plain(&mut a).ends_with(&["    6".into(), "".into(), "  next".into()]));
+    assert!(plain(&mut a).ends_with(&["  │ 4".into(), "".into(), "  next".into()]));
     run(&mut a, "Bash", "printf", "a\nb\n\n", false);
     a.transcript.note("next");
-    assert_eq!(plain(&mut a)[2..], ["  └ a", "    b", "", "  next"]);
+    assert_eq!(plain(&mut a)[2..], ["  │ a", "  │ b", "", "  next"]);
 }
 
 #[test]
-fn no_row_has_trailing_spaces() {
+fn only_code_keeps_trailing_spaces() {
     let (mut a, _rx) = app(&env());
     a.transcript.user("trailing  \nnext  ");
     a.on_live(delta(" **a**   \n\n```\nx   \n```\n"));
     run(&mut a, "Bash", "echo", "a   \nb\t \n", false);
     a.transcript.note("note   ");
-    for line in take(&mut a, 9) {
-        let s = line.to_string();
-        assert_eq!(s, s.trim_end());
-    }
+    let padded: Vec<_> = take(&mut a, 9)
+        .iter()
+        .map(ToString::to_string)
+        .filter(|s| *s != s.trim_end())
+        .collect();
+    assert_eq!(padded, ["  x   "]);
 }
 
 #[tokio::test]
@@ -787,10 +849,10 @@ fn blank_lines_inside_output_are_kept_as_part_of_the_block() {
     assert_eq!(
         lines[1..],
         [
-            "  └ one",
-            "",
-            "",
-            "    second",
+            "  │ one",
+            "  │",
+            "  │",
+            "  │ second",
             "",
             "▌ ask",
             "▌",
@@ -811,7 +873,7 @@ fn wrapped_output_and_live_notices_keep_their_indents() {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
-        ["  └ 1234567890123456", "    78", "    next"]
+        ["  │ 1234567890123456", "  │ 78", "  │ next"]
     );
     a.colour_enabled = true;
     a.on_live(delta("Checking"));
@@ -849,4 +911,330 @@ async fn plan_and_review_rows_redact_the_display_copy_and_stay_together_across_d
     assert!(!text.contains(key), "{text}");
     assert!(text.contains("  Planned 2 steps\n  The lead withdrew s1 · [redacted: KEY]\n✓ t2  The lead requested the diff for [redacted: KEY]"), "{text}");
     c.quit().await;
+}
+
+fn finished_at(ts: fusor_protocol::Timestamp) -> LiveEvent {
+    LiveEvent::TurnDone {
+        ts,
+        usage: Usage::default(),
+        cost_usd: Decimal::ZERO,
+    }
+}
+
+#[test]
+fn chat_closes_once_at_the_successful_pause_and_only_times_the_whole_turn() {
+    use fusor_agent::Pause;
+    use fusor_protocol::Timestamp;
+
+    let start = Timestamp::now();
+    for (ms, expected) in [(999, ""), (1000, "✦ Done in 1s"), (4200, "✦ Done in 4s")] {
+        let (mut a, _rx) = app(&env());
+        a.on_live(LiveEvent::HumanSent {
+            ts: start,
+            texts: vec!["start".into()],
+        });
+        a.on_live(delta("checking"));
+        a.on_live(LiveEvent::BlockDone);
+        a.on_live(finished_at(start));
+        run(&mut a, "Read", "file", "data", false);
+        a.on_live(delta("## Result\nall good"));
+        a.on_live(LiveEvent::BlockDone);
+        a.on_live(finished_at(start + time::SignedDuration::milliseconds(ms)));
+        assert_eq!(
+            plain(&mut a),
+            [
+                "› start",
+                "",
+                "● checking",
+                "",
+                "  Read 1 file",
+                "",
+                "● Result",
+                "  all good"
+            ]
+        );
+        a.on_live(LiveEvent::Paused(Pause::EndTurn));
+        if ms < 1000 {
+            assert!(plain(&mut a).is_empty());
+        } else {
+            assert_eq!(plain(&mut a), ["", expected]);
+        }
+        a.on_live(LiveEvent::Paused(Pause::EndTurn));
+        assert!(plain(&mut a).is_empty());
+    }
+    for why in [
+        Pause::Interrupted,
+        Pause::BudgetReached,
+        Pause::PlanStopped(fusor_protocol::ErrorClass::PlanLimit),
+    ] {
+        let (mut a, _rx) = app(&env());
+        a.on_live(LiveEvent::Resumed);
+        a.on_live(LiveEvent::HumanSent {
+            ts: start,
+            texts: vec!["start".into()],
+        });
+        a.on_live(delta("partial"));
+        a.on_live(finished_at(start + time::SignedDuration::seconds(4)));
+        a.on_live(LiveEvent::Paused(why));
+        assert!(!plain(&mut a).iter().any(|line| line.contains("Done")));
+    }
+}
+
+#[tokio::test]
+async fn chat_redacts_across_spans_in_preview_scrollback_and_after_resize() {
+    use crate::palette::Background;
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("DISPLAY", "orchardmoonlight");
+    scanner.learn("CONTROL", "river    island");
+    let mut c = chat_sized(
+        launch(&e, Arc::new(FakeProvider::default()), Some(scanner.clone())),
+        100,
+        14,
+    );
+    c.app.background = Background::Light;
+    c.app.set_colours(true, true, true);
+    c.on_live(delta("## orchard**moon"));
+    c.on_live(delta("light**"));
+    c.draw().unwrap();
+    assert!(
+        c.live_region().contains("● [redacted: DISPLAY]"),
+        "{}",
+        c.screen()
+    );
+    c.on_live(delta(
+        "\norchard`moonlight`\n```txt\nriver\tisland\n```\nnewly-known",
+    ));
+    c.on_live(LiveEvent::BlockDone);
+    c.draw().unwrap();
+    let text = c.committed().join("\n");
+    assert_eq!(text.matches("[redacted: DISPLAY]").count(), 2, "{text}");
+    assert!(text.contains("[redacted: CONTROL]"), "{text}");
+    assert!(
+        !text.contains("orchard") && !text.contains("island"),
+        "{text}"
+    );
+    scanner.learn("LATER", "newly-known");
+    c.term.backend_mut().resize(60, 14);
+    c.draw().unwrap();
+    let start = c.committed().len();
+    *c.replay_at.as_mut().unwrap() = Instant::now();
+    c.draw().unwrap();
+    let replay = c.committed()[start..].join("\n");
+    assert!(!replay.contains("newly-known"), "{replay}");
+    assert_eq!(replay.matches("[redacted: LATER]").count(), 1, "{replay}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn chat_streaming_delimiters_keep_their_rows_in_short_windows() {
+    for width in [60, 100] {
+        let e = env();
+        let mut c = chat_sized(
+            launch(&e, Arc::new(FakeProvider::default()), None),
+            width,
+            14,
+        );
+        for part in [
+            "#",
+            "#",
+            " ",
+            "Heading",
+            "\n`",
+            "`",
+            "`rust",
+            "\nlet",
+            " answer = 42;",
+            "\n`",
+            "`",
+            "`",
+            "\n",
+        ] {
+            c.on_live(delta(part));
+            c.draw().unwrap();
+            let screen = c.screen();
+            assert!(!screen.contains(['#', '`']), "{screen}");
+            for word in ["Heading", "answer = 42;"] {
+                assert!(screen.matches(word).count() <= 1, "{screen}");
+            }
+        }
+        c.on_live(LiveEvent::BlockDone);
+        c.draw().unwrap();
+        assert_eq!(c.committed(), ["● Heading", "  let answer = 42;"]);
+        assert!(!c.live_region().contains("answer = 42;"));
+        c.quit().await;
+    }
+}
+
+#[test]
+fn chat_code_preserves_indentation_spaces_and_wide_characters() {
+    use crate::palette::Background;
+    for (bg, tint) in [
+        (Background::Dark, Color::Rgb(23, 29, 38)),
+        (Background::Light, Color::Rgb(243, 245, 248)),
+    ] {
+        let (mut a, _rx) = app(&env());
+        a.background = bg;
+        a.set_colours(true, true, bg == Background::Light);
+        let start = fusor_protocol::Timestamp::now();
+        a.on_live(LiveEvent::HumanSent {
+            ts: start,
+            texts: vec![],
+        });
+        a.on_live(delta(
+            "## 見出し\nUse `code` here.\n```text\n    界x  \n\nhello\n```",
+        ));
+        a.on_live(LiveEvent::BlockDone);
+        a.on_live(finished_at(start + time::SignedDuration::seconds(4)));
+        a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+        let pending = a.transcript.take_pending();
+        for width in [100, 60, 8, 5, 4] {
+            let lines = row_lines(&pending, width, &a);
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| crate::words::line_width(l) <= usize::from(width)),
+                "{width}: {lines:?}"
+            );
+            let shown = lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert!(shown.join("").contains('界'), "{width}: {lines:?}");
+            if width >= 60 {
+                assert_eq!(
+                    shown[0..3],
+                    ["● 見出し", "  Use code here.", "       界x  "]
+                );
+                assert!(shown[3].trim().is_empty());
+                assert_eq!(shown[4..], ["   hello", "", "✦ Done in 4s"]);
+                let buf = screen(&lines);
+                assert_eq!(buf[(6, 1)].bg, tint);
+                assert_eq!(buf[(2, 2)].bg, tint);
+                assert_eq!(buf[(9, 2)].bg, tint);
+                assert_eq!(
+                    buf[(0, 6)].fg,
+                    if bg == Background::Dark {
+                        Color::Rgb(255, 209, 102)
+                    } else {
+                        a.palette().muted().fg.unwrap()
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chat_multiline_secrets_stay_hidden_through_a_split_and_a_release() {
+    let scanner = Scanner::empty();
+    scanner.learn("LINES", "silver\nbirch");
+    for release in [false, true] {
+        let (mut a, _rx) = app(&env());
+        a.scanner = Some(Arc::new(scanner.clone()));
+        a.set_colours(false, false, false);
+        if release {
+            a.on_live(LiveEvent::Released {
+                ts: fusor_protocol::Timestamp::now(),
+                text: "heading\nsilver\nbirch\nkept".into(),
+            });
+        } else {
+            a.on_live(delta("heading\nsilver\n"));
+            assert!(
+                a.transcript
+                    .live_rows()
+                    .iter()
+                    .all(|r| !r.text.contains("silver"))
+            );
+            a.on_live(delta("birch\nkept"));
+            a.on_live(LiveEvent::BlockDone);
+        }
+        assert_eq!(
+            plain(&mut a),
+            ["● heading", "  [redacted: LINES]", "  kept"]
+        );
+    }
+}
+
+#[test]
+fn chat_an_answer_without_timestamps_omits_the_closing_row() {
+    let (mut a, _rx) = app(&env());
+    a.on_live(delta("answer"));
+    a.on_live(LiveEvent::BlockDone);
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    assert_eq!(plain(&mut a), ["● answer"]);
+}
+
+#[test]
+fn closing_row_waits_for_queued_steering_and_times_from_the_first_prompt() {
+    use fusor_agent::Pause;
+    use fusor_protocol::Timestamp;
+    let e = env();
+    let (inbox, _tx) = ChatInbox::new(None, None);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut a = App::new(
+        Default::default(),
+        None,
+        tx,
+        e.root.clone(),
+        inbox.steering(),
+        Arc::new(TurnInterrupt::new()),
+        History::load(None),
+    );
+    let at = Timestamp::now();
+    a.on_live(LiveEvent::HumanSent {
+        ts: at,
+        texts: vec!["start".into()],
+    });
+    inbox.steering().push("one more thing".into());
+    a.on_live(finished_at(at + time::SignedDuration::seconds(3)));
+    a.on_live(LiveEvent::Paused(Pause::EndTurn));
+    assert_eq!(plain(&mut a), ["› start"]);
+    assert_eq!(inbox.steering().take_back(), ["one more thing"]);
+    a.on_live(LiveEvent::Resumed);
+    a.on_live(LiveEvent::HumanSent {
+        ts: at + time::SignedDuration::seconds(4),
+        texts: vec!["one more thing".into()],
+    });
+    a.on_live(finished_at(at + time::SignedDuration::seconds(7)));
+    a.on_live(LiveEvent::Paused(Pause::EndTurn));
+    assert_eq!(plain(&mut a), ["", "› one more thing", "", "✦ Done in 7s"]);
+}
+
+#[cfg(all(feature = "test-rig", debug_assertions))]
+#[test]
+fn closing_row_rig_can_pin_a_slow_turn_to_zero_or_four_seconds() {
+    let (mut a, _rx) = app(&env());
+    let start = fusor_protocol::Timestamp::now();
+    a.on_live(LiveEvent::HumanSent {
+        ts: start,
+        texts: vec!["start".into()],
+    });
+    a.on_live(finished_at(start + time::SignedDuration::seconds(19)));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    let expected = match std::env::var("FUSOR_RIG_TURN_SECS").as_deref() {
+        Ok("0") => vec!["› start"],
+        Ok("4") => vec!["› start", "", "✦ Done in 4s"],
+        _ => vec!["› start", "", "✦ Done in 19s"],
+    };
+    assert_eq!(plain(&mut a), expected);
+}
+
+#[test]
+fn closing_row_does_not_count_a_wait_for_a_plan_decision() {
+    use fusor_agent::Pause;
+    let (mut a, _rx) = app(&env());
+    let start = fusor_protocol::Timestamp::now();
+    a.on_live(LiveEvent::HumanSent {
+        ts: start,
+        texts: vec!["start".into()],
+    });
+    a.on_live(LiveEvent::Paused(Pause::PlanStopped(
+        fusor_protocol::ErrorClass::PlanLimit,
+    )));
+    a.on_live(LiveEvent::Resumed);
+    a.on_live(delta("resumed answer"));
+    a.on_live(finished_at(start + time::SignedDuration::minutes(30)));
+    a.on_live(LiveEvent::Paused(Pause::EndTurn));
+    let lines = plain(&mut a);
+    assert_eq!(lines.last().unwrap(), "● resumed answer");
+    assert!(!lines.iter().any(|line| line.starts_with('✦')));
 }

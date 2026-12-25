@@ -110,6 +110,9 @@ fn notice_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(text) = &app.notice else {
         return Vec::new();
     };
+    if let Some(line) = crate::commands::typo_line(text, app.palette()) {
+        return wrap_line(&line, width, 2);
+    }
     let style = app.palette().err;
     wrap(text, width.saturating_sub(2))
         .into_iter()
@@ -130,7 +133,17 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         } else if !delegation || !previous {
             lines.push(Line::default());
         }
-        lines.push(tool_rows::fit(&header, width));
+        let fitted = tool_rows::fit(&header, width);
+        if let Some(scanner) = &app.scanner
+            && !delegation
+        {
+            lines.push(crate::models::fit(
+                words::redact_line(fitted, scanner),
+                usize::from(width),
+            ));
+        } else {
+            lines.push(fitted);
+        }
         previous = delegation;
     }
     let mut block = |rows: Vec<Line<'static>>| {
@@ -625,17 +638,113 @@ pub fn confirm_fits(app: &App, area: Rect) -> bool {
     !confirm_lines(app, area).is_empty()
 }
 
+/// Keep a muted bar beside every physical row, including empty ones.
+/// On the narrowest screens leave room for a two-cell character.
+fn tool_detail(row: &Row, width: u16, app: &App) -> Vec<Line<'static>> {
+    let muted = app.palette().muted();
+    let style = if row.line.is_some() {
+        Style::new()
+    } else {
+        muted
+    };
+    let prefix = match width {
+        0..=2 => "",
+        3 => "│",
+        4 => "│ ",
+        5 => " │ ",
+        _ => "  │ ",
+    };
+    let text = crate::delegation::redacted(&row.text, app.scanner.as_deref());
+    let body = Line::styled(text.strip_prefix("    ").unwrap_or(&text), style);
+    let room = width - prefix.chars().count() as u16;
+    let indent = lead(&body).min(usize::from(room.saturating_sub(2)));
+    let mut lines = wrap_line(&body, room, indent);
+    for line in &mut lines {
+        let bar = if line.spans.is_empty() {
+            prefix.trim_end()
+        } else {
+            prefix
+        };
+        line.spans.insert(0, Span::styled(bar, muted));
+    }
+    lines
+}
+
+/// One logical chat line, or a group of diff lines with a shared right edge.
+fn chat_block(block: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
+    let row = &block[0];
+    if matches!(row.kind, Kind::ToolDetail(_)) {
+        return tool_detail(row, width, app);
+    }
+    // Expansion and resize can bring back rows from before the scanner
+    // learned a value. Check before splitting a match over several lines.
+    if let Some(scanner) = &app.scanner
+        && block.iter().any(|r| !scanner.scan(&r.text).is_empty())
+    {
+        return block
+            .iter()
+            .flat_map(|r| {
+                let shown = scanner.redact(&r.text).text;
+                if r.kind == Kind::Code {
+                    words::wrap_code(&Line::raw(shown), width)
+                } else {
+                    wrap_line(&Line::raw(shown), width, 2)
+                }
+            })
+            .collect();
+    }
+    if row.diff.is_some() {
+        return crate::diff::drawn(block, width);
+    }
+    let Some(line) = &row.line else {
+        let line = Line::styled(row.text.as_str(), app.palette().muted());
+        return wrap_line(&line, width, lead(&line).max(4));
+    };
+    match row.kind {
+        Kind::ToolOk | Kind::ToolErr => tool_rows::header_lines(line, width),
+        Kind::Code if row.text.trim().is_empty() => vec![Line::default()],
+        Kind::Code => words::wrap_code(line, width),
+        Kind::Output => wrap_line(line, width, lead(line).max(4)),
+        _ => wrap_line(line, width, lead(line).max(2)),
+    }
+}
+
 /// `rows` as the terminal lines they take at `width`, each wrapped to fit.
 pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
     let c = app.palette();
     let mut out = Vec::new();
     for block in rows.chunk_by(|a, b| a.diff.is_some() && b.diff.is_some_and(|d| !d.first)) {
         let row = &block[0];
-        if row.diff.is_some() {
-            out.extend(crate::diff::drawn(block, width));
+        if matches!(
+            row.kind,
+            Kind::Assistant
+                | Kind::Code
+                | Kind::ToolOk
+                | Kind::ToolErr
+                | Kind::ToolDetail(_)
+                | Kind::Output
+        ) {
+            let lines = chat_block(block, width, app);
+            for line in lines {
+                // A shorter argument or a hanging indent can create a match.
+                if let Some(scanner) = &app.scanner {
+                    let checked = words::redact_line(line, scanner);
+                    if words::line_width(&checked) > usize::from(width) {
+                        if row.kind == Kind::Code {
+                            out.extend(words::wrap_code(&checked, width));
+                        } else {
+                            out.extend(words::wrap_indented(&checked, width, 2));
+                        }
+                    } else {
+                        out.push(checked);
+                    }
+                } else {
+                    out.push(line);
+                }
+            }
             continue;
         }
-        let indent = if row.kind == Kind::Output { 4 } else { 2 };
+        let indent = 2;
         if let Some(line) = &row.line {
             if matches!(row.kind, Kind::Delegation(_)) {
                 let prefix = line.spans.iter().take(2).map(Span::width).sum();
@@ -681,10 +790,6 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                 }
                 continue;
             }
-            if matches!(row.kind, Kind::ToolOk | Kind::ToolErr) {
-                out.push(tool_rows::fit(line, width));
-                continue;
-            }
             out.extend(wrap_line(line, width, lead(line).max(indent)));
             continue;
         }
@@ -721,7 +826,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                     Line::styled(row.text.as_str(), body)
                 }
             }
-            Kind::Note | Kind::Output => Line::styled(row.text.as_str(), c.muted()),
+            Kind::Note => Line::styled(row.text.as_str(), c.muted()),
             _ => Line::raw(row.text.as_str()),
         };
         out.extend(wrap_line(&line, width, lead(&line).max(indent)));
@@ -1516,7 +1621,7 @@ mod tests {
             existing: false,
         });
         let screen = narrow_screen_with_notice(&mut c.app, 5);
-        assert!(screen.contains("⋅ Read(a.txt)"), "{screen}");
+        assert!(screen.contains("⋅ Read a.txt"), "{screen}");
         assert!(!screen.contains(UPDATE), "{screen}");
         c.quit().await;
     }

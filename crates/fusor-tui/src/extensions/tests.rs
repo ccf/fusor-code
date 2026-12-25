@@ -515,7 +515,7 @@ async fn a_skill_with_a_list_says_what_it_may_do_without_asking() {
         c.app.pause();
         press(&mut c, KeyCode::Char('y'));
         c.idle().await;
-        under(&c.committed(), "└ release");
+        under(&c.committed(), "  │ release");
         c.type_str("/extensions");
         press(&mut c, KeyCode::Enter);
         let screen = c.live_region();
@@ -989,16 +989,19 @@ async fn an_unknown_name_offers_the_nearest_and_says_why_a_known_one_cannot_run(
     for (typed, said) in [
         (
             "/standpu now",
-            "unknown command /standpu; did you mean /standup? /help lists",
+            "There is no /standpu. Did you mean /standup? Nothing was sent.",
         ),
-        ("/stauts", "did you mean /stats?"),
+        (
+            "/stauts",
+            "There is no /stauts. Did you mean /stats? Nothing was sent.",
+        ),
         (
             "/nothing-like-it",
-            "unknown command /nothing-like-it; /help lists the commands. Nothing was sent",
+            "There is no /nothing-like-it. Nothing was sent. /help lists the commands.",
         ),
         (
             "/usr/bin/env is missing",
-            "unknown command /usr/bin/env; /help lists the commands. Nothing was sent",
+            "There is no /usr/bin/env. Nothing was sent. /help lists the commands.",
         ),
         (
             "/lead",
@@ -1057,7 +1060,7 @@ async fn a_typed_skill_precedes_both_questions_then_follows_the_tool_live_and_on
         assert_eq!(text.matches(line).count(), 1, "{text}");
         let (before, after) = text.split_once(line).unwrap();
         assert!(
-            before.contains("Bash(cat notes)") && after.contains("listed"),
+            before.contains("✓ Bash cat notes") && after.contains("listed"),
             "{text}"
         );
     };

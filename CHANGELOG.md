@@ -36,6 +36,33 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Chat counts changed lines even when their contents are hidden. Approval
+  previews mask secrets that span lines on either side of a change, and the
+  question says so when the whole change is masked. Code that only names a
+  private key's header no longer hides the lines after it. Text there that
+  looks like part of a key stays hidden, and in an answer the lines appear
+  once the passage is complete. Diffs
+  mark changes to tabs, trailing spaces and line endings in the gutter,
+  keeping the marks distinct from file contents even without colour.
+  Each change has one line of context.
+- A thin bar marks command output and explanations in chat. Long output
+  keeps the first two and last two lines in view. Press Ctrl+O to see the
+  rest. Output cut for its size says so and gives its full size. Blocked
+  commands and failed commands say which happened and why, and a command
+  you interrupt shows as stopped.
+  Chat shows a refusal comment once, with secrets masked. It keeps sizes,
+  commit hashes and spacing intact even when you decline a delegated step.
+  Reopening a long failure keeps its exit code and first diagnostics in view.
+- Answers in chat use bold headings and show code without fence marks.
+  Inline code keeps its backticks when the terminal can't show a background
+  tint. Indented code keeps its backticks, and wrapping a code line adds
+  no spaces. Chat checks for secrets across formatted lines before wrapping.
+- Chat shows a resting spark and elapsed time once the lead finishes,
+  including any work it waits for. Turns under a second and turns without
+  a known duration have no closing row. On resume, chat omits timings when
+  the record cannot distinguish a queued message from a new request.
+  A mistyped slash command suggests a close match or points to `/help`
+  and confirms that nothing was sent.
 - Before merging a sidekick's change, Fusor shows the task title, the
   edits to the files that need your approval and why each one needs it.
   It counts the other files in the merge and names them where they fit.

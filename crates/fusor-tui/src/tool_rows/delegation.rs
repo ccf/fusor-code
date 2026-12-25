@@ -88,11 +88,17 @@ impl Request<'_> {
     }
 
     pub(super) fn permission(&self, note: &str) -> Notice {
-        let (mark, decision) = match note.split_once(':') {
-            Some(("denied", why)) => ('✗', format!("denied it:{why}")),
-            _ if note == "denied" => ('✗', "denied it".into()),
-            _ if note == "allowed" => ('→', "allowed it".into()),
-            _ => ('→', note.to_string()),
+        if let Some(why) = note.strip_prefix("denied: ") {
+            return Notice::literal(
+                '✗',
+                self.id,
+                format!("{} · you denied it: {why}", self.label),
+            );
+        }
+        let (mark, decision) = match note {
+            "denied" => ('✗', "denied it"),
+            "allowed" => ('→', "allowed it"),
+            _ => ('→', note),
         };
         Notice::new(mark, self.id, format!("{} · you {decision}", self.label))
     }
@@ -121,14 +127,25 @@ impl Request<'_> {
 
     pub(super) fn result(&self, failed: bool, content: &str, replay: bool) -> Vec<Notice> {
         let input = self.input;
+        if failed && crate::resume::interrupted(content) {
+            return vec![Notice::new('×', self.id, format!("{} stopped", self.label))];
+        }
         if failed {
             let mut text = format!("{} failed", self.label);
-            let reason = self.reason(content);
+            // A person's words can themselves look like diagnostic metadata.
+            // Keep the quote out of cleanup, then scan the whole notice as usual.
+            let (diagnostic, comment) = self.refusal(content).unwrap_or((content, ""));
+            let reason = self.reason(diagnostic);
             if !reason.is_empty() {
                 text.push_str(" · ");
                 text.push_str(&reason);
             }
-            return vec![Notice::new('✗', self.id, text)];
+            let mut text = crate::delegation::plain(&text);
+            if !comment.is_empty() {
+                text.push(' ');
+                text.push_str(comment);
+            }
+            return vec![Notice::literal('✗', self.id, text)];
         }
         let id = self.id;
         vec![match (self.name, self.action) {
@@ -213,6 +230,28 @@ impl Request<'_> {
                 ))
             })
             .collect()
+    }
+
+    /// An approval can cover the tool itself or an acceptance command
+    /// inside a brief. The latter's result comes from the supervisor.
+    fn refusal<'a>(&self, content: &'a str) -> Option<(&'a str, &'a str)> {
+        if let Some(note) = content.strip_prefix("denied by the user: ") {
+            let note = note
+                .strip_suffix("; do not retry this command")
+                .unwrap_or(note);
+            return Some(("denied by the user:", note));
+        }
+        let reason = content.strip_prefix(&format!("{} {} refused: ", self.name, self.action))?;
+        let command = match (self.name, self.action) {
+            ("Delegate", "start") | ("TaskReview", "rebrief") => reason,
+            ("TaskReview", "split") => reason.strip_prefix("brief ")?.split_once(": ")?.1,
+            _ => return None,
+        };
+        let (_, note) = command
+            .strip_prefix("acceptance command `")?
+            .split_once("` was not approved: ")?;
+        // A cut result contains a storage pointer. Keep its usual handling.
+        (!note.contains('\n')).then_some((content.strip_suffix(note)?, note))
     }
 
     /// Keep diagnostics inside an envelope, without showing its nonce or
@@ -313,6 +352,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn delegation_refusal_comments_are_literal_live_and_on_replay() {
+        let scanner = fusor_secrets::Scanner::empty();
+        scanner.learn("TEST", "orchard  moonlight");
+        for (action, result) in [
+            (
+                "split",
+                "TaskReview split refused: brief 2: acceptance command `test` was not approved",
+            ),
+            (
+                "rebrief",
+                "TaskReview rebrief refused: acceptance command `test` was not approved",
+            ),
+            ("accept", "denied by the user"),
+        ] {
+            for logged in [None, Some(Duration::ZERO)] {
+                let mut tools = ToolRows::new(Default::default(), Some(&scanner));
+                let input = json!({"action":action,"task":"t2"});
+                tools.call(
+                    "a",
+                    "TaskReview",
+                    input,
+                    (None, false),
+                    action == "accept",
+                    Path::new("."),
+                );
+                let suffix = if action == "accept" {
+                    "; do not retry this command"
+                } else {
+                    ""
+                };
+                let output = format!("{result}: [1]  24 bytes  orchard  moonlight{suffix}");
+                let rows = tools.result_took("a", true, &output, logged);
+                assert_eq!(rows.len(), 1);
+                assert!(
+                    rows[0].text.ends_with(": [1]  24 bytes  [redacted: TEST]"),
+                    "{rows:?}"
+                );
+                assert!(!rows[0].text.contains("orchard"));
+            }
+        }
+    }
+
+    #[test]
+    fn delegation_refusal_comment_keeps_its_words_in_a_permission_note() {
+        let input = json!({"action":"accept","task":"t2"});
+        let request = super::Request::new("TaskReview", &input).unwrap();
+        let note = request.permission("denied: Limit is 512 MiB");
+        assert_eq!(
+            note.draw(&Default::default(), None).text,
+            "✗ t2  Accepting the result · you denied it: Limit is 512 MiB"
+        );
     }
 
     #[test]

@@ -25,22 +25,32 @@ pub fn line_width(line: &Line<'_>) -> usize {
 /// Break a pre-sanitized line at word boundaries, preserving whole
 /// graphemes, their styles and even an empty row.
 pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
-    wrap_styled(line, width, None)
+    wrap_styled(line, width, None, false)
 }
 
 /// Keep a report's continuation lines under its value.
 pub fn wrap_indented(line: &Line<'_>, width: u16, lead: usize) -> Vec<Line<'static>> {
-    wrap_styled(line, width, Some(lead))
+    wrap_styled(line, width, Some(lead), false)
 }
 
-fn wrap_styled(line: &Line<'_>, width: u16, indent: Option<usize>) -> Vec<Line<'static>> {
+/// Preserve every space in a literal and never insert any at a wrap.
+pub fn wrap_code(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+    wrap_styled(line, width, None, true)
+}
+
+fn wrap_styled(
+    line: &Line<'_>,
+    width: u16,
+    indent: Option<usize>,
+    code: bool,
+) -> Vec<Line<'static>> {
     let lead = indent.unwrap_or_default();
     let glyphs: Vec<_> = line.styled_graphemes(Style::new()).collect();
-    let ranges = break_rows(&glyphs, usize::from(width), lead, |g| {
+    let ranges = break_rows(&glyphs, usize::from(width), lead, code, |g| {
         (
             g.symbol == " ",
             usize::from(g.symbol.cell_width()),
-            indent.is_some() && g.symbol == "$",
+            !code && indent.is_some() && g.symbol == "$",
         )
     });
     if ranges.is_empty() {
@@ -65,6 +75,27 @@ fn wrap_styled(line: &Line<'_>, width: u16, indent: Option<usize>) -> Vec<Line<'
 /// `text` as it is drawn: a tab is four spaces and other control characters are dropped.
 pub fn drawn(text: &str) -> impl Iterator<Item = char> {
     expanded_tabs(text).filter(|c| !c.is_control())
+}
+
+pub(crate) fn drawn_line(mut line: Line<'static>) -> Line<'static> {
+    for span in &mut line.spans {
+        if span.content.contains(char::is_control) {
+            span.content = drawn(&span.content).collect::<String>().into();
+        }
+    }
+    line
+}
+
+/// The terminal joins adjacent spans and expands tabs before display. Never
+/// let styling or dropping a control character split a match for the scanner.
+pub(crate) fn redact_line(line: Line<'static>, scanner: &Scanner) -> Line<'static> {
+    let line = drawn_line(line);
+    let redacted = scanner.redact(&line.to_string());
+    if redacted.hits.is_empty() {
+        line
+    } else {
+        Line::raw(redacted.text)
+    }
 }
 
 fn expanded_tabs(text: &str) -> impl Iterator<Item = char> {
@@ -144,7 +175,7 @@ pub fn hang(lead: usize, width: usize) -> usize {
 /// breaks. Rows after the first have [`hang`] fewer columns. The first row never ends
 /// inside its `lead`, which would leave a mark alone on it.
 pub fn rows(text: &[char], width: usize, lead: usize) -> Vec<Range<usize>> {
-    break_rows(text, width, lead, |c| {
+    break_rows(text, width, lead, false, |c| {
         (*c == ' ', c.width().unwrap_or(0), false)
     })
 }
@@ -155,6 +186,7 @@ fn break_rows<T>(
     text: &[T],
     width: usize,
     lead: usize,
+    keep_spaces: bool,
     measure: impl Fn(&T) -> (bool, usize, bool),
 ) -> Vec<Range<usize>> {
     let width = width.max(1);
@@ -176,7 +208,8 @@ fn break_rows<T>(
         let mut previous = None;
         for (i, c) in text.iter().enumerate().skip(start) {
             let (space, w, fallback) = measure(c);
-            if used > least
+            if !keep_spaces
+                && used > least
                 && !space
                 && previous.is_some_and(|(gap, cols)| gap || (w == 2 && cols == 2))
             {
@@ -190,7 +223,7 @@ fn break_rows<T>(
             // Spaces may run past the edge: none is drawn where the row breaks.
             if used + w > room && i > start {
                 cut.get_or_insert(i);
-                if !space {
+                if !space || keep_spaces {
                     over = i;
                     break;
                 }
@@ -208,6 +241,11 @@ fn break_rows<T>(
             break;
         }
         let next = next.or(cut).unwrap_or(over);
+        if keep_spaces {
+            out.push(start..next);
+            start = next;
+            continue;
+        }
         let spaces = text[start..next]
             .iter()
             .rev()

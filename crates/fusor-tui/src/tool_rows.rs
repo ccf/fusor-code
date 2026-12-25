@@ -5,11 +5,13 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use fusor_protocol::Decision;
 use fusor_secrets::Scanner;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
+use crate::delegation::redacted;
 use crate::diff;
 use crate::models;
 use crate::palette::Palette;
@@ -17,9 +19,11 @@ use crate::transcript::{Kind, Row, quiet, tool_argument};
 use crate::words;
 
 mod delegation;
+mod errors;
 
-/// The output lines a finished call shows before "… n more lines".
-pub const PREVIEW: usize = 5;
+/// A preview saves space only once the two ends and a count beat the original.
+const END_LINES: usize = 2;
+const EDIT_LINES: usize = 12;
 
 /// A call still running.
 struct Running {
@@ -32,12 +36,14 @@ struct Running {
     existing: bool,
     /// An approval was requested, even if the tool has no diff.
     asked: bool,
+    /// A policy denial, as distinct from a program printing "permission denied".
+    denied: Option<String>,
     started: Instant,
 }
 
 impl Running {
     /// Keep the argument in its own span so a resize can shorten just that part.
-    fn header(&self, mark: char, style: Style, suffix: &str, dim: Style) -> Line<'static> {
+    fn header(&self, mark: char, style: Style) -> Line<'static> {
         Line::from(vec![
             Span::styled(mark.to_string(), style),
             Span::raw(" "),
@@ -46,17 +52,45 @@ impl Running {
                 Style::new().add_modifier(Modifier::BOLD),
             ),
             Span::raw(self.argument.clone()),
-            Span::styled(suffix.to_owned(), dim),
         ])
+    }
+
+    /// The log has the new file or replacement fragment, but no snapshot
+    /// of the old file. Don't imply that an entire overwrite was an addition.
+    fn describe_edit(
+        &self,
+        header: &mut Line<'static>,
+        lines: &mut [diff::DiffLine],
+        logged: bool,
+        colours: &Palette,
+    ) {
+        if logged && self.before.is_none() {
+            let op = self.input["type"].as_str();
+            if self.name == "Write" || op == Some("create_file") {
+                let unit = if lines.len() == 1 { "line" } else { "lines" };
+                header.push_span(format!("  {} {unit} written", lines.len()));
+                for line in lines {
+                    line.change = diff::Change::Context;
+                }
+                return;
+            }
+            if op == Some("delete_file") {
+                header.push_span("  deleted");
+                return;
+            }
+        }
+        diff::counts(header, lines, colours);
+        if logged && self.before.is_none() && self.input["replace_all"] == true && !lines.is_empty()
+        {
+            header.push_span(" per match");
+        }
     }
 }
 
 /// Headers bypass normal line wrapping. Apply its tab and control-character
 /// handling before measuring, while keeping the original name for tool dispatch.
 fn header_text(text: &str) -> String {
-    let mut text = text.replace('\t', "    ");
-    text.retain(|c| !c.is_control());
-    text
+    words::drawn(text).collect()
 }
 
 /// Fit a running or finished header to one row, reserving room for the duration.
@@ -79,16 +113,12 @@ pub fn fit(line: &Line<'static>, width: u16) -> Line<'static> {
         suffix.content = "".into();
     }
     room = room.saturating_sub(suffix.width());
-    if let Some(arg) = argument
-        .content
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let inside = room.saturating_sub(cells(name) + 2);
+    if let Some(arg) = argument.content.strip_prefix(' ') {
+        let inside = room.saturating_sub(cells(name) + 1);
         if inside > 0 {
-            argument.content = format!("({})", models::shorten(arg, inside)).into();
+            argument.content = format!(" {}", models::shorten(arg, inside)).into();
         } else {
-            // No space for even (…). Mark the omission only on the name.
+            // No room for an argument. Mark the omission only on the name.
             argument.content = "".into();
             name.content = models::marked(&name.content, room).into();
         }
@@ -96,6 +126,17 @@ pub fn fit(line: &Line<'static>, width: u16) -> Line<'static> {
         name.content = models::shorten(&name.content, room).into();
     }
     line
+}
+
+pub(crate) fn header_lines(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+    // A plain header has four spans and the time. Wrap extra counts and
+    // error states with their subject so neither is lost in a narrow window.
+    if line.spans.len() != 5 {
+        let indent = usize::from(width).saturating_sub(2).min(2);
+        words::wrap_indented(line, width, indent)
+    } else {
+        vec![fit(line, width)]
+    }
 }
 
 /// The rows the last call that hid output did not show, for Ctrl+O.
@@ -124,32 +165,102 @@ impl ToolRows {
         }
     }
 
-    /// A call started: shown running in the live region until its result. `before` is the
-    /// file it acts on as it was before the call, and whether that file existed; `asked` says
-    /// it was asked about. Only a file-changing call's prompt showed a diff, which its result
-    /// then does not show again.
+    #[cfg(test)]
     pub fn call(
         &mut self,
         id: &str,
         name: &str,
         input: Value,
-        (before, existing): (Option<String>, bool),
+        file: (Option<String>, bool),
         asked: bool,
         cwd: &Path,
     ) {
+        let decision = if asked {
+            Decision::Ask {
+                reason: String::new(),
+                class: fusor_protocol::AskClass::Person,
+            }
+        } else {
+            Decision::Allow
+        };
+        self.start(id, name, input, file, &decision, cwd);
+    }
+
+    pub fn output_rows(&self, content: &str) -> Vec<Row> {
+        let (mut rows, cut) = self.output(content);
+        rows.extend(cut);
+        rows
+    }
+
+    /// The output, and the sentence that follows it if it was cut.
+    fn output(&self, content: &str) -> (Vec<Row>, Option<Row>) {
+        let content = redacted(content, self.scanner.as_ref());
+        let (content, cut) = match cut(&content) {
+            Some((kept, bytes)) => (kept, Some(cut_row(bytes))),
+            None => (content.as_str(), None),
+        };
+        (output_rows(content, self.scanner.as_ref(), false), cut)
+    }
+
+    /// A tool name, argument and suffix can form a new match when joined.
+    fn checked(&self, header: Line<'static>) -> Line<'static> {
+        match self.scanner.as_ref() {
+            Some(scanner) => words::redact_line(header, scanner),
+            None => header,
+        }
+    }
+
+    /// A call started: shown running in the live region until its result.
+    pub fn start(
+        &mut self,
+        id: &str,
+        name: &str,
+        mut input: Value,
+        (before, existing): (Option<String>, bool),
+        decision: &Decision,
+        cwd: &Path,
+    ) {
+        // Check paths and arguments before shortening them. Keep source text
+        // intact until the diff has matched and numbered the original lines.
+        let scanner = self.scanner.as_ref();
+        if let Some(scanner) = scanner
+            && !Self::is_delegation(name, &input)
+        {
+            if diff::has_diff(name) {
+                for key in ["file_path", "path"] {
+                    if let Some(path) = input.get_mut(key) {
+                        fusor_agent::scanning::redact_json(scanner, path);
+                    }
+                }
+            } else {
+                fusor_agent::scanning::redact_json(scanner, &mut input);
+            }
+        }
+        let shown = |s: &str| redacted(&header_text(s), scanner);
         self.running.push(Running {
             id: id.to_owned(),
             name: name.to_owned(),
             argument: tool_argument(name, &input, cwd)
-                .map(|arg| header_text(&arg))
+                .map(|arg| shown(&arg))
                 .filter(|arg| !arg.trim().is_empty())
-                .map_or_else(String::new, |arg| format!("({arg})")),
+                .map_or_else(String::new, |arg| format!(" {arg}")),
             input,
             before,
             existing,
-            asked,
+            asked: matches!(decision, Decision::Ask { .. }),
+            denied: match decision {
+                Decision::Deny { reason } => Some(redacted(reason, scanner)),
+                _ => None,
+            },
             started: Instant::now(),
         });
+    }
+
+    pub(crate) fn delegate_input(&self, id: &str) -> Option<&Value> {
+        self.running
+            .iter()
+            .find(|c| c.id == id && c.name == "Delegate")
+            .map(|c| &c.input)
     }
 
     pub fn delegation(&self, id: &str) -> bool {
@@ -167,8 +278,14 @@ impl ToolRows {
         notice.draw(&self.colours, self.scanner.as_ref())
     }
 
-    pub fn permission(&self, req: &fusor_agent::ApprovalRequest, note: &str) -> Option<Row> {
-        delegation::Request::new(&req.tool, &req.input).map(|r| self.draw(r.permission(note)))
+    pub fn permission(
+        &self,
+        req: &fusor_agent::ApprovalRequest,
+        note: &str,
+        scanner: &Scanner,
+    ) -> Option<Row> {
+        delegation::Request::new(&req.tool, &req.input)
+            .map(|r| r.permission(note).draw(&self.colours, Some(scanner)))
     }
 
     pub fn unasked_name(&self, id: &str) -> Option<&str> {
@@ -184,7 +301,7 @@ impl ToolRows {
     }
 
     /// A call's result, as the rows to commit: its row with a mark and the time it took,
-    /// then the diff of a file it changed, or its output collapsed to [`PREVIEW`] lines. A
+    /// then the diff of a file it changed, or the two ends of its output. A
     /// result for no running call commits nothing.
     #[cfg(test)]
     fn result(&mut self, id: &str, is_error: bool, content: &str) -> Vec<Row> {
@@ -214,25 +331,16 @@ impl ToolRows {
                 .map(|notice| self.draw(notice))
                 .collect();
         }
-        let took = elapsed(logged_duration.unwrap_or_else(|| call.started.elapsed()));
-        let (mark, colour, kind) = if is_error {
-            ('✗', Color::Red, Kind::ToolErr)
-        } else {
-            ('✓', Color::Green, Kind::ToolOk)
-        };
-        let header = call.header(
-            mark,
-            Style::new().fg(colour),
-            &format!(" · {took}"),
-            self.colours.muted(),
-        );
-        let mut rows = vec![Row::styled(kind, header)];
-        // Only a live approval card already showed the change.
-        let showed_diff = logged_duration.is_none() && call.asked && diff::has_diff(&call.name);
-        let mut output = if is_error {
-            output_rows(content)
-        } else if showed_diff {
-            return rows;
+        let logged = logged_duration.is_some();
+        let took = duration_suffix(logged_duration.unwrap_or_else(|| call.started.elapsed()));
+        if is_error {
+            return self.error(&call, content, &took);
+        }
+        let ink = diff::colours(diff::Change::Added, self.colours.background).0;
+        let mut header = call.header('✓', ink);
+        let mut rows = if !logged && call.asked && diff::has_diff(&call.name) {
+            // A live approval card already showed the change and its counts.
+            vec![]
         } else if let Some(row) = diff::too_large(
             &call.name,
             &call.input,
@@ -240,30 +348,71 @@ impl ToolRows {
             call.existing,
         ) {
             vec![row]
-        } else if let Some((path, lines)) =
-            diff::for_call(&call.name, &call.input, call.before.as_deref())
+        } else if let Some((path, lines)) = diff::for_call(
+            &call.name,
+            &call.input,
+            call.before.as_deref(),
+            self.scanner.as_ref(),
+        ) {
+            let mut lines = diff::compact(lines);
+            call.describe_edit(&mut header, &mut lines, logged, &self.colours);
+            for line in &mut lines {
+                line.text = redacted(&crate::ask::shown_code(&line.text), self.scanner.as_ref());
+            }
+            let mut rows = diff::all_rows(&path, &lines, &self.colours);
+            let mut source = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.change != diff::Change::Gap);
+            if !self.expanded
+                && let Some((last, _)) = source.nth(EDIT_LINES - 1)
+            {
+                let count = source.count();
+                if count > 0 {
+                    let hidden = rows.split_off(last + 1);
+                    rows.push(self.omitted(&call, hidden, count, "", logged));
+                }
+            }
+            rows
+        } else if call.name == "ReadStored"
+            || diff::has_diff(&call.name)
+            || (!self.expanded && quiet(&call.name))
         {
-            diff::all_rows(&path, &lines, &self.colours)
-        } else if matches!(
-            call.name.as_str(),
-            "ReadStored" | "Write" | "Edit" | "apply_patch"
-        ) || (!self.expanded && quiet(&call.name))
-        {
-            return rows;
+            vec![]
         } else {
-            output_rows(content)
+            let (mut rows, cut) = self.output(content);
+            if !self.expanded && rows.len() > END_LINES * 2 + 1 {
+                let hidden: Vec<_> = rows.drain(END_LINES..rows.len() - END_LINES).collect();
+                let count = hidden.len();
+                let place = if cut.is_some() { " before the cut" } else { "" };
+                rows.insert(END_LINES, self.omitted(&call, hidden, count, place, logged));
+            }
+            rows.extend(cut);
+            rows
         };
-        // Output that hides nothing leaves an earlier call's promise standing. While
-        // expanded nothing is held: Ctrl+O showed it.
-        if self.expanded || output.len() <= PREVIEW {
-            rows.extend(output);
-            return rows;
-        }
-        let hidden = output.split_off(PREVIEW);
-        rows.extend(output);
-        let count = hidden.len();
+        header.push_span(Span::styled(took, self.colours.muted()));
+        rows.insert(0, Row::styled(Kind::ToolOk, self.checked(header)));
+        rows
+    }
+
+    /// Only a live call can leave a new promise for Ctrl+O. A short result
+    /// leaves an earlier call's hidden lines available.
+    fn omitted(
+        &mut self,
+        call: &Running,
+        hidden: Vec<Row>,
+        count: usize,
+        place: &str,
+        logged: bool,
+    ) -> Row {
+        // The count shares the output's bar, or the diff's plain margin.
+        let kind = if diff::has_diff(&call.name) {
+            Kind::Output
+        } else {
+            Kind::ToolDetail(count)
+        };
         let unit = if count == 1 { "line" } else { "lines" };
-        let hint = if logged_duration.is_some() {
+        let hint = if logged {
             "in the session log"
         } else {
             self.last = Some(Hidden {
@@ -272,11 +421,7 @@ impl ToolRows {
             });
             "(Ctrl+O)"
         };
-        rows.push(Row::new(
-            Kind::Output,
-            format!("    … {count} more {unit} {hint}"),
-        ));
-        rows
+        Row::new(kind, format!("    … {count} more {unit}{place} {hint}"))
     }
 
     /// Ctrl+O: switches between collapsed and full output. Expanding also shows, once, what
@@ -284,13 +429,14 @@ impl ToolRows {
     pub fn toggle(&mut self) -> Vec<Row> {
         self.expanded = !self.expanded;
         if !self.expanded {
-            return vec![Row::note(format!(
-                "tool output collapsed to {PREVIEW} lines (Ctrl+O shows it in full)"
-            ))];
+            return vec![Row::note("tool output collapsed (Ctrl+O shows it in full)")];
         }
         let mut rows = vec![Row::note("tool output shown in full (Ctrl+O collapses it)")];
         if let Some(h) = self.last.take() {
-            rows.push(Row::note(format!("the rest of {}:", h.label)));
+            rows.push(Row::note(redacted(
+                &format!("the rest of {}:", h.label),
+                self.scanner.as_ref(),
+            )));
             rows.extend(h.rows);
         }
         rows
@@ -309,9 +455,9 @@ impl ToolRows {
                     true,
                 );
             }
-            let took = elapsed(c.started.elapsed());
+            let took = duration_suffix(c.started.elapsed());
             (
-                c.header(spark, style, &format!(" · {took}"), self.colours.muted()),
+                self.checked(c.header(spark, style) + Span::styled(took, self.colours.muted())),
                 false,
             )
         })
@@ -336,11 +482,9 @@ impl ToolRows {
                 }
                 Row::styled(
                     Kind::ToolErr,
-                    c.header(
-                        '·',
-                        Style::new().fg(Color::Red),
-                        " (did not finish)",
-                        self.colours.muted(),
+                    self.checked(
+                        c.header('·', Style::new().fg(Color::Red))
+                            + Span::styled(" (did not finish)", self.colours.muted()),
                     ),
                 )
             })
@@ -348,18 +492,72 @@ impl ToolRows {
     }
 }
 
+/// The part of a successful output that was kept and the size of the whole, if
+/// it ends with one of the marker lines that the tools write when they cut it.
+fn cut(content: &str) -> Option<(&str, u64)> {
+    let (kept, marker) = content.rsplit_once('\n')?;
+    let marker = marker
+        .strip_prefix("[output truncated: ")?
+        .strip_suffix(']')?;
+    let (bytes, rest) = marker.split_once(" bytes; ")?;
+    let number = |s: &str| s.parse::<u64>().ok();
+    let blob = |s: &str| {
+        s.strip_prefix("fusor://blob/")
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let stored = |s: &str| {
+        if let Some(at) = s.strip_prefix("full output at ") {
+            return Some(blob(at));
+        }
+        let (first, s) = s.strip_prefix("the first ")?.split_once(" bytes at ")?;
+        let (at, dropped) = s.split_once(", ")?;
+        let dropped = dropped.strip_suffix(" bytes past the storage limit dropped")?;
+        Some(blob(at) && number(first).is_some() && number(dropped).is_some())
+    };
+    let known = rest.starts_with("storing the full output failed: ")
+        || rest.strip_suffix("; use ReadStored").and_then(stored) == Some(true);
+    number(bytes).filter(|_| known).map(|bytes| (kept, bytes))
+}
+
+fn cut_row(bytes: u64) -> Row {
+    let size = match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    };
+    Row::new(
+        Kind::ToolDetail(0),
+        format!("    The output was cut here. In full it was {size}."),
+    )
+}
+
 /// Trim blank lines before counting the preview, keeping indentation and internal blanks.
-pub fn output_rows(content: &str) -> Vec<Row> {
-    content
+fn output_rows(content: &str, scanner: Option<&Scanner>, error: bool) -> Vec<Row> {
+    let mut rows: Vec<_> = content
         .trim_end()
         .lines()
         .skip_while(|line| line.trim().is_empty())
-        .enumerate()
-        .map(|(i, line)| {
-            let indent = if i == 0 { "  └ " } else { "    " };
-            Row::new(Kind::Output, format!("{indent}{line}"))
+        .map(|line| {
+            let shown: String = words::drawn(line).collect();
+            let text = redacted(&format!("    {shown}"), scanner);
+            Row::new(Kind::ToolDetail(1), text)
         })
-        .collect()
+        .collect();
+    // A styled row with no foreground uses the terminal's normal text colour.
+    let len = rows.len();
+    for (i, row) in rows.iter_mut().enumerate() {
+        if error || i + 1 == len {
+            row.line = Some(Line::raw(row.text.clone()));
+        }
+    }
+    rows
+}
+
+fn duration_suffix(took: Duration) -> String {
+    if took.as_secs() == 0 {
+        return String::new();
+    }
+    format!(" · {}", elapsed(took))
 }
 
 /// How long something took, for a person: `0.4s`, `12s`, `3m 05s`.
@@ -416,24 +614,26 @@ mod tests {
         bash(&mut tools, "t1");
         tools.running[0].started -= Duration::from_secs(12);
         let line = tools.running('⋅', Style::new()).next().unwrap();
-        assert_eq!(line.to_string(), "⋅ Bash(seq 12) · 12s");
+        assert_eq!(line.to_string(), "⋅ Bash seq 12 · 12s");
         let suffix = line.spans.last().unwrap();
         assert_eq!(suffix.content, " · 12s");
         assert!(suffix.style.add_modifier.contains(Modifier::DIM));
     }
 
     #[test]
-    fn only_the_mark_is_coloured_on_a_tool_row() {
+    fn only_the_mark_and_failure_state_are_coloured_on_a_tool_row() {
         for (error, colour) in [(false, Color::Green), (true, Color::Red)] {
             let rows = finished("Bash", json!({"command":"echo"}), error, "");
             let mut buf = Buffer::empty(Rect::new(0, 0, 80, 1));
             draw_lines(&rendered(&rows, 80), &mut buf);
             assert_eq!(buf[(0, 0)].fg, colour);
-            for x in 1..19 {
-                assert_eq!(buf[(x, 0)].fg, Color::Reset, "column {x}");
+            for x in 1..rows[0].text.chars().count() as u16 {
+                let state = error && (14..20).contains(&x);
+                let ink = if state { Color::Red } else { Color::Reset };
+                assert_eq!(buf[(x, 0)].fg, ink, "column {x}");
                 let expected = match x {
                     2..=5 => Modifier::BOLD,
-                    12.. => Modifier::DIM,
+                    11.. if !state => Modifier::DIM,
                     _ => Modifier::empty(),
                 };
                 assert_eq!(buf[(x, 0)].modifier, expected, "column {x}");
@@ -448,20 +648,21 @@ mod tests {
                 (
                     "Bash",
                     json!({"command":"cargo test\necho ok"}),
-                    "Bash(cargo test)",
+                    "Bash cargo test",
                 ),
                 (
                     "Edit",
                     json!({"file_path":"/r/src/lib.rs"}),
-                    "Edit(src/lib.rs)",
+                    "Edit src/lib.rs",
                 ),
-                ("Bash", json!({"command":"a\tb\u{7}"}), "Bash(a    b)"),
+                ("Bash", json!({"command":"a\tb\u{7}"}), "Bash a    b"),
                 ("Bash", json!({"command":""}), "Bash"),
                 ("Odd\nTool", json!({}), "OddTool"),
                 ("Task", json!({}), "Task"),
             ] {
                 let rows = finished(name, input, error, "");
-                assert_eq!(texts(&rows), [format!("{mark} {expected} · 1.2s")]);
+                let state = if error { " · failed" } else { "" };
+                assert_eq!(texts(&rows), [format!("{mark} {expected}{state} · 1.2s")]);
             }
         }
     }
@@ -469,9 +670,9 @@ mod tests {
     #[test]
     fn tool_names_and_arguments_stop_at_a_word_end_and_keep_the_time() {
         for (name, arg, width, expected) in [
-            ("Bash", "cargo test --all", 24, "✓ Bash(cargo…) · 1.2s"),
-            ("Bash", "cargo test --all", 26, "✓ Bash(cargo test…) · 1.2s"),
-            ("Bash", "cargo… test --all", 24, "✓ Bash(cargo…) · 1.2s"),
+            ("Bash", "cargo test --all", 24, "✓ Bash cargo… · 1.2s"),
+            ("Bash", "cargo test --all", 26, "✓ Bash cargo test… · 1.2s"),
+            ("Bash", "cargo… test --all", 24, "✓ Bash cargo… · 1.2s"),
             ("Long Tool Name", "", 17, "✓ Long… · 1.2s"),
         ] {
             let rows = finished(name, json!({"command":arg}), false, "");
@@ -503,25 +704,31 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_header_too_narrow_for_parentheses_marks_the_cut_only_once() {
+    fn a_narrow_tool_header_marks_the_cut_only_once() {
         let rows = finished("Bash", json!({"command":"cargo test --all"}), false, "");
         let header = rows[0].line.as_ref().unwrap();
         for width in 1..=19 {
             let text = fit(header, width).to_string();
             assert_eq!(text.matches('…').count(), 1, "{width}: {text}");
             // At ten columns the mark fills the name field by itself.
-            assert_eq!(text.contains(" …"), width == 10, "{width}: {text}");
+            assert_eq!(text.starts_with("✓ …"), width == 10, "{width}: {text}");
         }
     }
 
     #[test]
-    fn a_long_argument_is_shortened_inside_the_parentheses() {
+    fn a_long_argument_is_shortened_on_success_and_wraps_on_failure() {
         let input = json!({"command":"日本語の長いコマンド"});
+        let rows = finished("Bash", input.clone(), false, "");
+        let lines = rendered(&rows, 23);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].to_string(), "✓ Bash 日本語の… · 1.2s");
+        assert_eq!(lines[0].width(), 23);
+        assert_eq!(rendered(&rows, 80)[0].to_string(), rows[0].text);
         let rows = finished("Bash", input, true, "");
         let lines = rendered(&rows, 24);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].to_string(), "✗ Bash(日本語の…) · 1.2s");
-        assert_eq!(lines[0].width(), 24);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].to_string(), "✗ Bash 日本語の長いコマ");
+        assert_eq!(lines[1].to_string(), "  ンド · failed · 1.2s");
         assert_eq!(rendered(&rows, 80)[0].to_string(), rows[0].text);
     }
 
@@ -534,20 +741,21 @@ mod tests {
         assert_eq!(
             texts(&rows)[1..],
             [
-                "  └ 1",
+                "    1",
                 "    2",
-                "    3",
-                "    4",
-                "    5",
-                "    … 12 more lines (Ctrl+O)",
+                "    … 13 more lines (Ctrl+O)",
+                "    16",
+                "    17",
             ]
         );
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 7));
         draw_lines(&rendered(&rows, 80), &mut buf);
-        for y in 1..=6 {
+        for y in 1..=4 {
             assert!(buf[(4, y)].modifier.contains(Modifier::DIM));
         }
         assert!(buf[(2, 1)].modifier.contains(Modifier::DIM));
+        assert_eq!(buf[(4, 5)].modifier, Modifier::empty());
+        assert_eq!(buf[(4, 5)].fg, Color::Reset);
     }
 
     #[test]
@@ -559,11 +767,13 @@ mod tests {
         draw_lines(&rendered(&rows, 80), &mut buf);
         assert_eq!(buf[(4, 1)].fg, Color::Red);
         assert_eq!(buf[(4, 2)].fg, Color::Green);
+        assert_eq!(buf[(2, 1)].symbol(), "1");
+        assert_eq!(buf[(2, 2)].symbol(), "1");
     }
 
     #[test]
-    fn a_long_diff_has_a_five_line_preview_and_expands_in_full() {
-        let input = json!({"file_path":"x.txt","content":"one\ntwo\nthree\nfour\nfive\nsix\n"});
+    fn a_long_diff_has_a_twelve_line_preview_and_expands_in_full() {
+        let input = json!({"file_path":"x.txt","content":"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\n"});
         let mut tools = ToolRows::default();
         tools.call(
             "write",
@@ -577,15 +787,47 @@ mod tests {
         assert_eq!(
             texts(&rows)[1..],
             [
-                "  1 +one",
-                "  2 +two",
-                "  3 +three",
-                "  4 +four",
-                "  5 +five",
+                "   1 +one",
+                "   2 +two",
+                "   3 +three",
+                "   4 +four",
+                "   5 +five",
+                "   6 +six",
+                "   7 +seven",
+                "   8 +eight",
+                "   9 +nine",
+                "  10 +ten",
+                "  11 +eleven",
+                "  12 +twelve",
                 "    … 1 more line (Ctrl+O)",
             ]
         );
-        assert_eq!(tools.toggle().last().unwrap().text, "  6 +six");
+        assert!(
+            rendered(&rows, 60)
+                .iter()
+                .all(|r| !r.to_string().contains('│'))
+        );
+        assert_eq!(tools.toggle().last().unwrap().text, "  13 +thirteen");
+    }
+
+    #[test]
+    fn wide_output_keeps_its_text_as_the_bar_contracts() {
+        let rows = finished("Bash", json!({"command":"echo"}), false, "  日本語 output");
+        for width in [100, 60, 9, 6, 5, 4, 3, 2, 60] {
+            let lines = rendered(&rows[1..], width);
+            assert!(lines.iter().all(|l| l.width() <= usize::from(width)));
+            let mut text = String::new();
+            for line in lines {
+                let row = line.to_string();
+                if width >= 6 {
+                    assert!(row.starts_with("  │ "), "{row:?}");
+                } else if width > 2 {
+                    assert!(row.contains('│'), "{row:?}");
+                }
+                text.push_str(&row.replace([' ', '│'], ""));
+            }
+            assert_eq!(text, "日本語output");
+        }
     }
 
     #[test]
@@ -594,21 +836,20 @@ mod tests {
         bash(&mut t, "t1");
         let out: String = (1..=12).map(|i| format!("{i}\n")).collect();
         let rows = texts(&t.result("t1", false, &out));
-        assert!(rows[0].starts_with("✓ Bash(seq 12) · "), "{rows:?}");
+        assert_eq!(rows[0], "✓ Bash seq 12");
         assert_eq!(
             rows[1..],
             [
-                "  └ 1",
+                "    1",
                 "    2",
-                "    3",
-                "    4",
-                "    5",
-                "    … 7 more lines (Ctrl+O)"
+                "    … 8 more lines (Ctrl+O)",
+                "    11",
+                "    12"
             ]
         );
         // Short output is shown whole, with no count.
         bash(&mut t, "t2");
-        assert_eq!(texts(&t.result("t2", false, "ok\n"))[1..], ["  └ ok"]);
+        assert_eq!(texts(&t.result("t2", false, "ok\n"))[1..], ["    ok"]);
     }
 
     #[test]
@@ -618,13 +859,13 @@ mod tests {
         let rows = tools.result("t1", false, "1\n2\n3\n4\n5\n\n\n");
         assert_eq!(
             texts(&rows)[1..],
-            ["  └ 1", "    2", "    3", "    4", "    5"]
+            ["    1", "    2", "    3", "    4", "    5"]
         );
         assert_eq!(tools.toggle().len(), 1);
-        assert!(output_rows(" \n\t\n").is_empty());
+        assert!(tools.output_rows(" \n\t\n").is_empty());
         assert_eq!(
-            texts(&output_rows("\n  \n  indented\n")),
-            ["  └   indented"]
+            texts(&tools.output_rows("\n  \n  indented\n")),
+            ["      indented"]
         );
     }
 
@@ -651,19 +892,18 @@ mod tests {
         assert_eq!(
             texts(&preview)[1..],
             [
-                "  └ one",
+                "    one",
                 "",
-                "    three",
+                "    … 3 more lines (Ctrl+O)",
                 "",
-                "    five",
-                "    … 2 more lines (Ctrl+O)"
+                "    seven"
             ]
         );
-        assert_eq!(texts(&t.toggle())[2..], ["", "    seven"]);
+        assert_eq!(texts(&t.toggle())[2..], ["    three", "", "    five"]);
         bash(&mut t, "t2");
         assert_eq!(
             texts(&t.result("t2", false, out))[1..],
-            ["  └ one", "", "    three", "", "    five", "", "    seven"]
+            ["    one", "", "    three", "", "    five", "", "    seven"]
         );
     }
 
@@ -678,10 +918,11 @@ mod tests {
             rows,
             [
                 "  tool output shown in full (Ctrl+O collapses it)",
-                "  the rest of Bash(seq 12):",
-                "    6",
-                "    7",
-                "    8"
+                "  the rest of Bash seq 12:",
+                "    3",
+                "    4",
+                "    5",
+                "    6"
             ]
         );
         // While expanded, the next output shows whole.
@@ -690,7 +931,7 @@ mod tests {
         // And collapsed again after a second Ctrl+O.
         assert!(texts(&t.toggle())[0].starts_with("  tool output collapsed"));
         bash(&mut t, "t3");
-        assert_eq!(t.result("t3", false, &out).len(), 1 + 5 + 1);
+        assert_eq!(t.result("t3", false, &out).len(), 1 + 5);
     }
 
     #[test]
@@ -705,9 +946,9 @@ mod tests {
             Path::new("/r"),
         );
         let rows = t.result("t1", true, "exit code 1\nboom\n");
-        assert!(rows[0].text.starts_with("✗ Bash(false) · "));
+        assert_eq!(rows[0].text, "✗ Bash false · failed");
         assert_eq!(rows[0].kind, Kind::ToolErr);
-        assert_eq!(texts(&rows)[1..], ["  └ exit code 1", "    boom"]);
+        assert_eq!(texts(&rows)[1..], ["    exit code 1", "    boom"]);
     }
 
     #[test]
@@ -739,8 +980,8 @@ mod tests {
         );
         let out: String = (1..=12).map(|i| format!("{i}\n")).collect();
         let rows = texts(&t.result("t1", false, &out));
-        assert_eq!(rows.len(), 1 + 5 + 1, "{rows:?}");
-        assert_eq!(texts(&t.toggle()).len(), 2 + 7);
+        assert_eq!(rows.len(), 1 + 5, "{rows:?}");
+        assert_eq!(texts(&t.toggle()).len(), 2 + 8);
     }
 
     /// Output Ctrl+O promised stays until it is shown, though later calls hide nothing.
@@ -763,7 +1004,13 @@ mod tests {
         t.result("t3", false, "1\tfn a() {}\n");
         assert_eq!(
             texts(&t.toggle())[1..],
-            ["  the rest of Bash(seq 12):", "    6", "    7", "    8"]
+            [
+                "  the rest of Bash seq 12:",
+                "    3",
+                "    4",
+                "    5",
+                "    6"
+            ]
         );
     }
 
@@ -774,3 +1021,6 @@ mod tests {
         assert_eq!(elapsed(Duration::from_secs(185)), "3m 05s");
     }
 }
+
+#[cfg(test)]
+mod chat_tests;

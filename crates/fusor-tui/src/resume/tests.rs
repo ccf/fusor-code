@@ -133,7 +133,7 @@ async fn replay_does_not_promise_hidden_output() {
     c.draw().unwrap();
     let lines = c.committed();
     assert!(!has(&lines, "Ctrl+O"), "{}", lines.join("\n"));
-    assert!(has(&lines, "2 more lines") && has(&lines, "session log"));
+    assert!(has(&lines, "3 more lines") && has(&lines, "session log"));
     c.quit().await;
 }
 
@@ -345,10 +345,95 @@ fn replay_marks_numeric_secrets_in_logged_tool_inputs() {
         &scanner,
         &crate::palette::Palette::default(),
     );
-    assert!(
-        rows.iter()
-            .any(|r| r.text.contains("Bash([redacted: PIN])"))
+    assert!(rows.iter().any(|r| r.text.contains("Bash [redacted: PIN]")));
+}
+
+#[tokio::test]
+async fn replay_preserves_the_head_and_exit_code_of_a_failure_across_the_cut() {
+    let e = env();
+    let id = one_exchange(&e, "Check the path.").await;
+    let mut log = e.store.read_log(&id).unwrap();
+    let at = log[0].ts;
+    for record in &mut log {
+        record.ts = at;
+        match &mut record.event {
+            LogEvent::ToolCall { name, input, .. } => {
+                *name = "Bash".into();
+                *input = json!({"command":"check"});
+            }
+            LogEvent::ToolResult {
+                content,
+                is_error,
+                duration_ms,
+                ..
+            } => {
+                *is_error = true;
+                *duration_ms = 5;
+                *content = "missing path\n".into();
+                for i in 1..=220 {
+                    content.push_str(&format!("output {i}\n"));
+                }
+                content.push_str("exit code: 7");
+            }
+            _ => {}
+        }
+    }
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    let text = rows.iter().map(|r| r.text.trim()).collect::<Vec<_>>();
+    assert_eq!(text.len(), TAIL_LINES + 2);
+    assert_eq!(text[0], "… 4 earlier lines of this session are not shown");
+    assert_eq!(
+        &text[2..7],
+        [
+            "✗ Bash check · failed, exit code 7",
+            "missing path",
+            "output 1",
+            "… 25 more lines in the session log",
+            "output 27",
+        ]
     );
+    assert!(text.ends_with(&["output 220", "", "● Check the path."]));
+    // The resize cache trims the replay again once the resume note
+    // arrives, then once more for the next message.
+    let mut recent = rows;
+    for (label, count) in [("resumed", 26), ("next", 27)] {
+        recent.push(Row::note(label));
+        retain_tail(&mut recent);
+        assert_eq!(recent.len(), TAIL_LINES);
+        assert_eq!(recent[0].text, "✗ Bash check · failed, exit code 7");
+        assert_eq!(recent[1].text, "    missing path");
+        assert_eq!(
+            recent[3].text,
+            format!("    … {count} more lines in the session log")
+        );
+        assert_eq!(recent[4].text, format!("    output {}", count + 2));
+    }
+}
+
+#[test]
+fn a_failure_never_displaces_newer_rows_at_the_replay_limit() {
+    for room in 1..=5 {
+        let mut rows = vec![Row::styled(
+            Kind::ToolErr,
+            "✗ Bash check · failed, exit code 7",
+        )];
+        rows.extend((1..=220).map(|i| Row::new(Kind::ToolDetail(1), format!("    {i}"))));
+        rows.extend((room..TAIL_LINES).map(|_| Row::note("later")));
+        retain_tail(&mut rows);
+        assert_eq!(rows.len(), TAIL_LINES);
+        assert!(rows[room..].iter().all(|r| r.text == "  later"));
+        assert_eq!(rows[0].text, rows[0].line.as_ref().unwrap().to_string());
+        assert!(rows[0].text.contains("exit code 7"));
+        if room == 1 {
+            assert!(rows[0].text.ends_with("220 lines omitted"));
+        } else {
+            let count = 222 - room;
+            assert_eq!(
+                rows[(room - 1).min(3)].text,
+                format!("    … {count} more lines in the session log")
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -365,7 +450,7 @@ async fn resume_replays_a_bounded_tail() {
     assert!(has(&lines, "row 299"), "{}", c.screen());
     assert!(!has(&lines, "row 000"), "{}", c.screen());
     assert!(!has(&lines, "Read 1 file"), "{}", c.screen());
-    assert!(!has(&lines, "Read(a.txt)"), "{}", c.screen());
+    assert!(!has(&lines, "Read a.txt"), "{}", c.screen());
     assert!(
         has(&lines, "earlier lines of this session are not shown"),
         "{}",
@@ -1214,25 +1299,23 @@ fn with_logged_approval(name: &str, input: serde_json::Value, failed: bool) -> V
 fn a_logged_approval_separates_quiet_runs() {
     let rows = with_logged_approval("Read", json!({"file_path": "b"}), false);
     let text: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
-    assert_eq!(
-        text,
-        ["  Read 1 file", "", "✓ Read(b) · 0.0s", "", "  Read 1 file"]
-    );
+    assert_eq!(text, ["  Read 1 file", "", "✓ Read b", "", "  Read 1 file"]);
 }
 
 #[test]
 fn an_asked_quiet_call_is_never_folded() {
     for (name, input, label) in [
-        ("Read", json!({"file_path": ".env"}), "Read(.env)"),
+        ("Read", json!({"file_path": ".env"}), "Read .env"),
         (
             "WebFetch",
             json!({"url": "https://example.org/"}),
-            "WebFetch(https://example.org/)",
+            "WebFetch https://example.org/",
         ),
     ] {
         for (failed, mark) in [(false, '✓'), (true, '✗')] {
             let rows = with_logged_approval(name, input.clone(), failed);
-            assert_eq!(rows[2].text, format!("{mark} {label} · 0.0s"));
+            let state = if failed { " · failed" } else { "" };
+            assert_eq!(rows[2].text, format!("{mark} {label}{state}"));
             assert_eq!(rows[0].text, "  Read 1 file");
             assert_eq!(rows.last().unwrap().text, "  Read 1 file");
         }
@@ -2278,6 +2361,7 @@ async fn chat_releases_the_earlier_answer_if_the_lead_cannot_finish_checking_the
         reopened.draw().unwrap();
         let replay = reopened.screen();
         assert_eq!(replay.matches("● earlier answer").count(), 1, "{replay}");
+        assert!(!replay.contains("✦ Done"), "{replay}");
         assert!(!replay.contains("forged instruction"));
         reopened.quit().await;
     }
@@ -2317,7 +2401,7 @@ async fn stopping_the_leads_check_releases_its_answer_before_the_next_chat_promp
     c.send("next question");
     c.idle().await;
     assert!(c.screen().contains("next answer"));
-    let log = e.store.read_log(&c.quit().await.id).unwrap();
+    let mut log = e.store.read_log(&c.quit().await.id).unwrap();
     let releases = log
         .iter()
         .filter_map(|r| match &r.event {
@@ -2326,6 +2410,21 @@ async fn stopping_the_leads_check_releases_its_answer_before_the_next_chat_promp
         })
         .collect::<Vec<_>>();
     assert_eq!(releases, ["earlier answer", "next answer"]);
+    // Give both releases a measurable duration, so an erroneous
+    // success mark on the interrupted draft would also be visible.
+    let start = log[0].ts;
+    for (i, record) in log.iter_mut().enumerate() {
+        record.ts = start + time::SignedDuration::seconds(i as i64);
+    }
+    let replay = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    assert_eq!(
+        replay
+            .iter()
+            .filter(|r| r.text.starts_with("✦ Done"))
+            .count(),
+        1
+    );
+    assert!(replay.last().unwrap().text.starts_with("✦ Done"));
 }
 
 #[tokio::test]
@@ -2470,5 +2569,441 @@ async fn a_fast_restart_keeps_just_one_line_even_if_the_replay_is_cut() {
             assert_eq!(restarts, ["→ t1  Task resumed"]);
         }
         c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn chat_replay_uses_the_recorded_turn_boundaries_and_never_times_a_model_call_as_a_turn() {
+    let e = env();
+    let id = one_exchange(&e, "## Result").await;
+    let mut log = e.store.read_log(&id).unwrap();
+    let at = log[0].ts;
+    for r in &mut log {
+        r.ts = at;
+        if let LogEvent::ModelTurn {
+            stop: StopReason::EndTurn,
+            duration_ms,
+            ..
+        } = &mut r.event
+        {
+            *duration_ms = 99;
+            r.ts = at + time::SignedDuration::seconds(4);
+        }
+    }
+    let rows = |log: &[LogRecord]| {
+        transcript_tail(log, &e.root, &Scanner::empty(), &Palette::default())
+            .into_iter()
+            .map(|r| r.text)
+            .collect::<Vec<_>>()
+    };
+    let answer = log
+        .iter()
+        .position(|r| {
+            matches!(
+                r.event,
+                LogEvent::ModelTurn {
+                    stop: StopReason::EndTurn,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(rows(&log).ends_with(&["● Result".into(), "".into(), "✦ Done in 4s".into()]));
+    assert!(!rows(&log[..answer]).iter().any(|r| r.contains("Done")));
+    assert_eq!(rows(&log[answer..=answer]), ["● Result"]);
+    log[answer].ts = at + time::SignedDuration::milliseconds(999);
+    assert_eq!(rows(&log).last().unwrap(), "● Result");
+    log[answer].ts = at - time::SignedDuration::seconds(2);
+    assert_eq!(rows(&log).last().unwrap(), "● Result");
+    log[answer].ts = at + time::SignedDuration::seconds(4);
+    if let LogEvent::ModelTurn { stop, .. } = &mut log[answer].event {
+        *stop = StopReason::MaxTokens;
+    }
+    assert!(!rows(&log).iter().any(|r| r.contains("Done")));
+}
+
+#[tokio::test]
+async fn chat_replay_does_not_charge_interrupted_idle_time_to_a_replacement() {
+    let e = env();
+    let id = quarter_dollar_session(&e).await;
+    let log = e.store.read_log(&id).unwrap();
+    let prompt = log
+        .iter()
+        .find(|r| matches!(r.event, LogEvent::HistoryMessage { .. }))
+        .unwrap()
+        .event
+        .clone();
+    let answer = logged_turn(&e, &id);
+    let mut replay = records(vec![prompt.clone(), prompt, answer]);
+    replay[0].ts = replay[1].ts - time::SignedDuration::minutes(30);
+    replay[2].ts = replay[1].ts + time::SignedDuration::seconds(3);
+    let rows = transcript_tail(&replay, &e.root, &Scanner::empty(), &Palette::default());
+    assert_eq!(rows.last().unwrap().text, "✦ Done in 3s");
+}
+
+#[tokio::test]
+async fn chat_replay_only_marks_a_final_released_draft() {
+    let e = env();
+    let id = quarter_dollar_session(&e).await;
+    let mut draft = logged_turn(&e, &id);
+    if let LogEvent::ModelTurn { draft: private, .. } = &mut draft {
+        *private = Some(fusor_protocol::BlobRef {
+            sha256: "a".repeat(64),
+            len: 4,
+        });
+    }
+    for (progress, outcome, done) in [
+        (false, fusor_protocol::SessionOutcome::Completed, true),
+        (true, fusor_protocol::SessionOutcome::Completed, false),
+        (false, fusor_protocol::SessionOutcome::Interrupted, false),
+        (
+            false,
+            fusor_protocol::SessionOutcome::Failed {
+                class: ErrorClass::Dropped,
+            },
+            false,
+        ),
+    ] {
+        let mut log = records(vec![
+            history(vec![text("question")], vec![0]),
+            draft.clone(),
+            LogEvent::ReplyReleased {
+                turn: 2,
+                text: "## released".into(),
+                progress,
+            },
+            LogEvent::SessionEnded { outcome },
+        ]);
+        log[2].ts = log[0].ts + time::SignedDuration::seconds(3);
+        let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+        let mut expected = vec!["› question", "", "● released"];
+        if done {
+            expected.extend(["", "✦ Done in 3s"]);
+        }
+        assert_eq!(
+            rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+fn history(content: Vec<ContentBlock>, typed: Vec<usize>) -> LogEvent {
+    LogEvent::HistoryMessage {
+        message: fusor_protocol::Message {
+            role: Role::User,
+            content,
+        },
+        instructions: None,
+        typed: Some(typed),
+        review: None,
+        skill_catalog: None,
+    }
+}
+
+#[tokio::test]
+async fn closing_row_replay_omits_both_guesses_for_queued_text() {
+    let e = env();
+    let lead = Arc::new(HeldProvider::new(vec![
+        end("first"),
+        end("second"),
+        end("third"),
+    ]));
+    let mut c = chat(launch(&e, lead.clone(), None));
+    c.send("start");
+    lead.wait_for(0).await;
+    c.send("one more thing");
+    lead.release();
+    lead.wait_for(1).await;
+    c.send("and another");
+    lead.release();
+    lead.release();
+    c.idle().await;
+    let mut log = e.store.read_log(&c.quit().await.id).unwrap();
+    // Each answer took long enough for a closing row. The log does not
+    // say whether either follow-up arrived before or after a stop.
+    let start = log[0].ts;
+    for (i, record) in log.iter_mut().enumerate() {
+        record.ts = start + time::SignedDuration::seconds(i as i64);
+    }
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    assert_eq!(
+        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+        [
+            "› start",
+            "",
+            "● first",
+            "",
+            "› one more thing",
+            "",
+            "● second",
+            "",
+            "› and another",
+            "",
+            "● third"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn closing_row_replay_cannot_time_a_prompt_beside_a_successful_result() {
+    let e = env();
+    let id = one_exchange(&e, "answer").await;
+    let mut log = e.store.read_log(&id).unwrap();
+    let start = log[0].ts;
+    let mut replaced = false;
+    for record in &mut log {
+        if let LogEvent::HistoryMessage {
+            message,
+            typed: Some(typed),
+            ..
+        } = &mut record.event
+            && matches!(
+                message.content.first(),
+                Some(ContentBlock::ToolResult {
+                    is_error: false,
+                    ..
+                })
+            )
+        {
+            // Esc can arrive after the successful result but before it
+            // reaches history. This could also be ordinary steering.
+            typed.push(message.content.len());
+            message.content.push(text("replacement"));
+            replaced = true;
+        }
+        record.ts = start
+            + time::SignedDuration::seconds(if !replaced {
+                0
+            } else if matches!(record.event, LogEvent::HistoryMessage { .. }) {
+                1800
+            } else {
+                1803
+            });
+    }
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    assert!(rows.iter().any(|r| r.text == "› replacement"));
+    assert_eq!(rows.last().unwrap().text, "● answer");
+}
+
+#[tokio::test]
+async fn closing_row_replay_keeps_the_start_after_recorded_progress() {
+    let e = env();
+    let answer = logged_turn(&e, &quarter_dollar_session(&e).await);
+    let mut draft = answer.clone();
+    if let LogEvent::ModelTurn { draft, .. } = &mut draft {
+        *draft = Some(fusor_protocol::BlobRef {
+            sha256: "a".repeat(64),
+            len: 4,
+        });
+    }
+    let mut log = records(vec![
+        history(vec![text("start")], vec![0]),
+        draft,
+        LogEvent::ReplyReleased {
+            turn: 2,
+            text: "first".into(),
+            progress: true,
+        },
+        history(vec![text("one more thing")], vec![0]),
+        answer,
+    ]);
+    let start = log[0].ts;
+    for (record, sec) in log.iter_mut().zip([0, 2, 3, 4, 8]) {
+        record.ts = start + time::SignedDuration::seconds(sec);
+    }
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    assert_eq!(
+        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+        [
+            "› start",
+            "",
+            "● first",
+            "",
+            "› one more thing",
+            "",
+            "● done",
+            "",
+            "✦ Done in 8s"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn closing_row_replay_keeps_the_prompt_across_a_task_wake() {
+    let e = env();
+    let answer = logged_turn(&e, &quarter_dollar_session(&e).await);
+    let mut log = records(vec![
+        history(vec![text("start")], vec![0]),
+        answer.clone(),
+        history(vec![text("task completed")], vec![]),
+        answer.clone(),
+        LogEvent::SessionEnded {
+            outcome: fusor_protocol::SessionOutcome::Completed,
+        },
+        LogEvent::SessionResumed {
+            model: start().model,
+            fusor_version: "test".into(),
+        },
+        history(vec![text("next")], vec![0]),
+        answer,
+    ]);
+    let start = log[0].ts;
+    for (record, sec) in log.iter_mut().zip([0, 2, 5, 8, 9, 99, 100, 103]) {
+        record.ts = start + time::SignedDuration::seconds(sec);
+    }
+    let done = |log: &[LogRecord]| {
+        transcript_tail(log, &e.root, &Scanner::empty(), &Palette::default())
+            .into_iter()
+            .filter(|row| row.text.starts_with('✦'))
+            .map(|row| row.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(done(&log[..4]), ["✦ Done in 8s"]);
+    assert_eq!(done(&log), ["✦ Done in 8s", "✦ Done in 3s"]);
+    // Even a long gap before "next" cannot establish two separate turns.
+    log.drain(4..6);
+    assert!(done(&log).is_empty());
+}
+
+#[tokio::test]
+async fn closing_row_replay_separates_replacements_from_interrupted_tools() {
+    let e = env();
+    let answer = logged_turn(&e, &quarter_dollar_session(&e).await);
+    for reason in [
+        "interrupted by the user; the call was stopped",
+        "interrupted by the user before this call ran",
+    ] {
+        let result = ContentBlock::ToolResult {
+            tool_use_id: "b".into(),
+            content: reason.into(),
+            is_error: true,
+            extra: Map::new(),
+        };
+        let mut log = records(vec![
+            history(vec![text("old")], vec![0]),
+            history(vec![result, text("replacement")], vec![1]),
+            answer.clone(),
+        ]);
+        log[0].ts = log[1].ts - time::SignedDuration::minutes(10);
+        log[2].ts = log[1].ts + time::SignedDuration::seconds(3);
+        let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+        assert_eq!(rows.last().unwrap().text, "✦ Done in 3s");
+    }
+}
+
+#[tokio::test]
+async fn closing_row_replay_omits_unproven_prompt_times() {
+    let e = env();
+    let answer = logged_turn(&e, &quarter_dollar_session(&e).await);
+    let mut unmarked = history(vec![text("possibly a runtime event")], vec![]);
+    if let LogEvent::HistoryMessage { typed, .. } = &mut unmarked {
+        *typed = None;
+    }
+    for before in [unmarked, history(vec![text("task wake")], vec![])] {
+        let mut log = records(vec![before, answer.clone()]);
+        log[1].ts = log[0].ts + time::SignedDuration::seconds(3);
+        let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+        assert_eq!(rows.last().unwrap().text, "● done");
+    }
+}
+
+#[tokio::test]
+async fn closing_row_replay_never_counts_an_unknown_wait_at_a_plan_stop() {
+    let e = env();
+    let answer = logged_turn(&e, &quarter_dollar_session(&e).await);
+    for class in [ErrorClass::PlanLimit, ErrorClass::SignInEnded] {
+        let mut log = records(vec![
+            history(vec![text("please retry")], vec![0]),
+            LogEvent::ProviderError {
+                class,
+                attempt: 1,
+                model: None,
+                message: None,
+                billing: None,
+                usage: None,
+                compaction: None,
+            },
+            answer.clone(),
+        ]);
+        log[2].ts = log[0].ts + time::SignedDuration::minutes(30);
+        let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+        assert_eq!(rows.last().unwrap().text, "● done");
+    }
+}
+
+/// A resumed chat shows the answer and a stopped call as the live chat did.
+#[tokio::test]
+async fn replay_shows_what_follows_a_quoted_key_header_and_a_stopped_call() {
+    let e = env();
+    let header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+    let answer = format!("It checks `{header}`\nand then parses the rest.\nThat is all.");
+    let mut done = logged_turn(&e, &quarter_dollar_session(&e).await);
+    let LogEvent::ModelTurn { message, .. } = &mut done else {
+        unreachable!()
+    };
+    message.content = vec![text(&answer)];
+    let log = records(vec![
+        LogEvent::ToolCall {
+            id: "a".into(),
+            name: "Bash".into(),
+            input: json!({"command":"sleep 9"}),
+            decision: Decision::Allow,
+        },
+        LogEvent::ToolResult {
+            id: "a".into(),
+            content: "interrupted by the user; the call was stopped".into(),
+            is_error: true,
+            duration_ms: 1,
+            pointer: None,
+            pointer_source: None,
+            skill_activation: None,
+        },
+        done,
+    ]);
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    let shown: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(
+        shown,
+        [
+            "× Bash sleep 9 · stopped",
+            "    interrupted by the user; the call was stopped",
+            "",
+            "● It checks `[redacted: private_key]",
+            "  and then parses the rest.",
+            "  That is all."
+        ]
+    );
+}
+
+/// Replay takes the live path, so a key hides the same rows.
+#[tokio::test]
+async fn replay_hides_a_broken_key_as_the_live_chat_does() {
+    let e = env();
+    let mut done = logged_turn(&e, &quarter_dollar_session(&e).await);
+    for key in crate::keys::tests::broken() {
+        for footer in ["", &format!("-----END {}-----\n", "PRIVATE KEY")] {
+            let answer = format!("The key:\n{key}{footer}Keep it out of the repository.");
+            let LogEvent::ModelTurn { message, .. } = &mut done else {
+                unreachable!()
+            };
+            message.content = vec![text(&answer)];
+            let log = records(vec![done.clone()]);
+            let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+            let shown: Vec<_> = rows.into_iter().map(|r| r.text).collect();
+            let mut live = Transcript::default();
+            for piece in answer.as_bytes().chunks(7) {
+                live.delta(std::str::from_utf8(piece).unwrap());
+            }
+            live.block_done();
+            let live: Vec<_> = live.take_pending().into_iter().map(|r| r.text).collect();
+            assert_eq!(shown, live);
+            let shown = shown.join("\n");
+            assert!(!shown.contains("Qk3x"), "{shown}");
+            assert!(footer.is_empty() || !shown.contains("c2hv"), "{shown}");
+            assert!(
+                shown.ends_with("  Keep it out of the repository."),
+                "{shown}"
+            );
+        }
     }
 }

@@ -4,14 +4,17 @@
 use std::path::Path;
 use std::time::Duration;
 
+use fusor_protocol::Timestamp;
+use fusor_secrets::Scanner;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::delegation::NoticeKind;
-use crate::markdown::{Markdown, trim_end};
-use crate::palette::Palette;
-use crate::tool_rows::{ToolRows, output_rows};
+use crate::keys;
+use crate::markdown::{AnswerLine, Markdown, trim_end};
+use crate::palette::{Code, Palette};
+use crate::tool_rows::ToolRows;
 
 /// What a row is, which sets how it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,12 +23,15 @@ pub enum Kind {
     /// A local command, drawn like a sent message but kept on one line.
     Command,
     Assistant,
+    Code,
     /// A successful addition, folded into its neighbours before commitment.
     Planned,
     Delegation(NoticeKind),
     ToolOk,
     ToolErr,
-    /// A tool call's output or diff, under its row.
+    /// Output behind the bar and how many source lines the row represents.
+    ToolDetail(usize),
+    /// Diff rows and preview notices have their own gutter.
     Output,
     Note,
     /// A command result with a separate label column in its first span.
@@ -175,21 +181,35 @@ impl QuietRun {
 
 /// A preview uses a copy of this state so that the first visible line, including a
 /// held table header, gets exactly the mark it will have when committed.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct Answer {
     marked: bool,
-    /// Blank lines held until we know another line follows in this block. Every one is
-    /// kept: inside a code fence they are part of the code.
+    /// Rendered rows that might start a multiline match.
+    held: Vec<Row>,
+    /// Prose blanks wait for another line. Code blanks commit immediately.
     blanks: usize,
 }
 
+/// The scanner can safely commit through this newline, even if more follows.
+fn through_newline(scanner: &Scanner, source: &str) -> Option<String> {
+    let mut stream = scanner.stream_without_hits();
+    let mut safe = stream.push(source.as_bytes());
+    safe.extend(stream.finish_cut());
+    let safe = String::from_utf8(safe).ok()?;
+    (safe.ends_with('\n') && (safe == source || safe == scanner.redact(source).text))
+        .then_some(safe)
+}
+
 impl Answer {
-    fn rows(&mut self, lines: Vec<Line<'static>>) -> Vec<Row> {
-        let mut out = Vec::new();
-        for mut line in lines {
-            trim_end(&mut line);
-            if line.spans.is_empty() {
-                if self.marked {
+    fn rows(&mut self, lines: Vec<AnswerLine>, scanner: &Scanner, end: bool) -> Vec<Row> {
+        let mut out = std::mem::take(&mut self.held);
+        for AnswerLine { mut line, code } in lines {
+            let marked = self.marked || !out.is_empty();
+            if !code {
+                trim_end(&mut line);
+            }
+            if !code && line.spans.is_empty() {
+                if marked {
                     self.blanks += 1;
                 }
                 continue;
@@ -197,15 +217,51 @@ impl Answer {
             for _ in 0..std::mem::take(&mut self.blanks) {
                 out.push(Row::new(Kind::Blank, ""));
             }
-            if self.marked {
+            // A block starting with code gets its mark above the source.
+            if code && !marked {
+                out.push(Row::styled(Kind::Assistant, Line::raw("●")));
+            }
+            if marked || code {
                 line.spans.insert(0, Span::raw("  "));
             } else {
                 line.spans.splice(..0, [Span::raw("●"), Span::raw(" ")]);
             }
-            out.push(Row::styled(Kind::Assistant, line));
-            self.marked = true;
+            out.push(Row::styled(
+                if code { Kind::Code } else { Kind::Assistant },
+                crate::words::drawn_line(line),
+            ));
         }
-        out
+        // Removing markup and adding indentation can create a match across
+        // rows even after the source scan. Preserve styles on unchanged rows.
+        let count = out.len();
+        let mut checked = Vec::new();
+        let mut text = String::new();
+        for (i, row) in out.into_iter().enumerate() {
+            text.push_str(&row.text);
+            text.push('\n');
+            self.held.push(row);
+            let shown = if end && i + 1 == count {
+                keys::redact(scanner, &text)
+            } else if let Some(safe) = through_newline(scanner, &text) {
+                safe
+            } else {
+                continue;
+            };
+            if shown == text {
+                checked.append(&mut self.held);
+            } else {
+                let kind = self.held[0].kind;
+                checked.extend(
+                    shown
+                        .lines()
+                        .map(|s| Row::styled(kind, Line::raw(s.to_owned()))),
+                );
+                self.held.clear();
+            }
+            text.clear();
+        }
+        self.marked |= !checked.is_empty();
+        checked
     }
 }
 
@@ -214,6 +270,7 @@ pub struct Transcript {
     pending: Vec<Row>,
     tail: String,
     md: Markdown,
+    scanner: Option<Scanner>,
     answer: Answer,
     quiet: QuietRun,
     colours: Palette,
@@ -235,6 +292,17 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn with_scanner(colours: Palette, scanner: Option<&Scanner>) -> Self {
+        Self {
+            scanner: scanner.cloned(),
+            ..Self::new(colours)
+        }
+    }
+
+    fn scanner(&self) -> Scanner {
+        self.scanner.clone().unwrap_or_else(Scanner::empty)
+    }
+
     pub fn user(&mut self, text: &str) {
         self.finish();
         self.attempt_rows = 0;
@@ -250,12 +318,30 @@ impl Transcript {
             self.close_plan();
             self.close_run();
         }
+        let from = self.tail.len();
         self.tail.push_str(text);
-        while let Some(i) = self.tail.find('\n') {
-            let line: String = self.tail.drain(..=i).collect();
-            let rows = self.md.line(line.trim_end_matches('\n'));
-            self.push_answer(rows);
+        if !text.contains('\n') {
+            return;
         }
+        // A known value (or a private key) can cross a newline. Only commit
+        // complete lines whose redaction cannot change with the next piece.
+        // Newlines from earlier pieces were already found to be undecided.
+        let scanner = self.scanner();
+        let mut consumed = 0;
+        let mut lines = Vec::new();
+        for (end, _) in text.match_indices('\n') {
+            let end = from + end;
+            let source = &self.tail[consumed..=end];
+            let Some(safe) = through_newline(&scanner, source) else {
+                continue;
+            };
+            consumed = end + 1;
+            for line in safe.lines() {
+                lines.extend(self.md.line(line));
+            }
+        }
+        self.tail.drain(..consumed);
+        self.push_answer(lines, false);
     }
 
     pub fn retrying(&mut self, class: &fusor_protocol::ErrorClass) {
@@ -297,10 +383,14 @@ impl Transcript {
     pub fn block_done(&mut self) {
         let mut rows = Vec::new();
         if !self.tail.is_empty() {
-            rows = self.md.line(&std::mem::take(&mut self.tail));
+            let tail = keys::redact(&self.scanner(), &self.tail);
+            self.tail.clear();
+            for line in tail.lines() {
+                rows.extend(self.md.line(line));
+            }
         }
         rows.extend(self.md.finish());
-        self.push_answer(rows);
+        self.push_answer(rows, true);
         self.answer = Answer::default();
     }
 
@@ -375,7 +465,7 @@ impl Transcript {
             self.block([Row::note(format!("the calls in \"{summary}\":"))]);
         }
         for (header, content) in std::mem::take(&mut self.quiet.calls) {
-            self.block(std::iter::once(header).chain(output_rows(&content)));
+            self.block(std::iter::once(header).chain(tools.output_rows(&content)));
         }
     }
 
@@ -384,6 +474,37 @@ impl Transcript {
         self.close_plan();
         self.block_done();
         self.close_run();
+    }
+
+    /// Only a successful stop closes the person's turn. A provider's own
+    /// duration covers just one request, possibly one of many.
+    pub fn completed(&mut self, times: Option<(Timestamp, Timestamp)>) {
+        self.finish();
+        self.attempt_done();
+        let Some((start, end)) = times else { return };
+        let seconds = (end - start).whole_seconds();
+        // A busy test host must not change which rows fit in the PTY.
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        let seconds = std::env::var("FUSOR_RIG_TURN_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(seconds);
+        let label = match seconds {
+            ..=0 => return,
+            1..60 => format!("Done in {seconds}s"),
+            _ => format!("Done in {}m {:02}s", seconds / 60, seconds % 60),
+        };
+        let dim = self.colours.muted();
+        let star = if self.colours.code == Code::Dark {
+            Style::new().fg(crate::banner::spark(Duration::ZERO).1)
+        } else {
+            dim
+        };
+        let line = Line::from(vec![
+            Span::styled("✦", star),
+            Span::styled(format!(" {label}"), dim),
+        ]);
+        self.block([Row::styled(Kind::Note, line)]);
     }
 
     pub fn unfinished(&mut self, tools: &mut ToolRows) {
@@ -405,7 +526,10 @@ impl Transcript {
     }
 
     pub fn streaming(&self) -> bool {
-        !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0
+        !self.tail.is_empty()
+            || self.md.holding()
+            || !self.answer.held.is_empty()
+            || self.attempt_rows > 0
     }
 
     pub fn interrupted(&mut self) {
@@ -498,13 +622,20 @@ impl Transcript {
         if let Some(row) = self.quiet.summary() {
             return vec![row];
         }
-        let mut preview = self.answer;
-        preview.rows(self.md.preview(&self.tail))
+        let mut preview = self.answer.clone();
+        let scanner = self.scanner();
+        // A retained newline means the scanner is still deciding a match.
+        let tail = if self.tail.contains('\n') {
+            String::new()
+        } else {
+            scanner.redact(&self.tail).text
+        };
+        preview.rows(self.md.preview(&tail), &scanner, false)
     }
 
-    fn push_answer(&mut self, lines: Vec<Line<'static>>) {
+    fn push_answer(&mut self, lines: Vec<AnswerLine>, end: bool) {
         let first = !self.answer.marked;
-        let rows = self.answer.rows(lines);
+        let rows = self.answer.rows(lines, &self.scanner(), end);
         self.attempt_rows += rows.len();
         if !rows.is_empty() {
             if first {
@@ -585,6 +716,47 @@ mod tests {
     }
 
     #[test]
+    fn markup_cannot_create_a_multiline_secret_in_the_answer() {
+        let scanner = Scanner::empty();
+        scanner.learn("LINES", "silver\n  birch");
+        let colours = Palette::new(
+            true,
+            true,
+            false,
+            crate::palette::Background::Light,
+            ratatui::style::Color::Reset,
+        );
+        for first in ["silver", "sil**ver**"] {
+            let mut t = Transcript::with_scanner(colours, Some(&scanner));
+            t.delta(&format!("{first}\n"));
+            assert!(t.take_pending().is_empty());
+            assert!(t.live_rows().is_empty());
+            t.delta("`birch`");
+            if first == "silver" {
+                // The source scanner still has a partial match.
+                assert!(t.live_rows().is_empty());
+            } else {
+                assert_eq!(t.live_rows()[0].text, "● [redacted: LINES]");
+            }
+            t.block_done();
+            assert_eq!(texts(&mut t), ["● [redacted: LINES]"]);
+
+            let mut t = Transcript::with_scanner(colours, Some(&scanner));
+            t.delta(&format!("{first}\n`birch`\nkept\n"));
+            assert_eq!(texts(&mut t), ["● [redacted: LINES]", "  kept"]);
+            t.block_done();
+            assert!(t.take_pending().is_empty());
+        }
+        let mut t = Transcript::with_scanner(colours, Some(&scanner));
+        t.delta("sil**ver**\n");
+        t.delta("unrelated\n");
+        assert_eq!(texts(&mut t), ["● silver", "  unrelated"]);
+        t.delta("sil**ver**\n");
+        t.block_done();
+        assert_eq!(texts(&mut t), ["  silver"]);
+    }
+
+    #[test]
     fn text_commits_by_complete_lines() {
         let mut t = Transcript::default();
         t.delta("one\ntw");
@@ -603,7 +775,7 @@ mod tests {
         t.delta("# Title\nsee `x`\n| a | b |\n|---|---|\n| 1 |");
         let rows = t.take_pending();
         let shown: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(shown, ["● # Title", "  see `x`"]);
+        assert_eq!(shown, ["● Title", "  see `x`"]);
         assert!(rows.iter().all(|r| r.line.is_some()));
         // The table and the half-typed row are live, not committed.
         let live: Vec<String> = t
@@ -629,19 +801,117 @@ mod tests {
                 .next()
                 .unwrap()
                 .to_string()
-                .rsplit_once(" · ")
-                .expect("running duration")
-                .0
-                .to_owned()
         };
         assert_eq!(
             tool_label("Read", &json!({"file_path": "/repo/src/lib.rs"}), cwd),
-            "⋅ Read(src/lib.rs)"
+            "⋅ Read src/lib.rs"
         );
         assert_eq!(
             tool_label("Bash", &json!({"command": "cargo test\necho"}), cwd),
-            "⋅ Bash(cargo test)"
+            "⋅ Bash cargo test"
         );
         assert_eq!(tool_label("Task", &json!({}), cwd), "⋅ Task");
+    }
+
+    /// Everything the chat drew: what it committed and the live region.
+    fn drawn(t: &mut Transcript) -> Vec<String> {
+        let live: Vec<_> = t.live_rows().into_iter().map(|r| r.text).collect();
+        [texts(t), live].concat()
+    }
+
+    #[test]
+    fn what_follows_a_quoted_key_header_shows_when_the_block_ends() {
+        let header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+        let mut t = Transcript::default();
+        t.delta(&format!(
+            "It checks this:\n\n```rust\nif pem.starts_with(\"{header}\") {{\n"
+        ));
+        assert_eq!(texts(&mut t), ["● It checks this:"]);
+        t.delta("    return parse(pem);\n}\n```\n");
+        for n in 0..50 {
+            t.delta(&format!("Line {n} of the answer.\n"));
+            assert!(drawn(&mut t).is_empty());
+        }
+        // The paragraph break after a header at the end of a line stays.
+        t.delta(&format!("It starts with {header}\n\nThe rest is base64."));
+        assert!(drawn(&mut t).is_empty());
+        t.block_done();
+        let mut expected = vec![
+            "".to_owned(),
+            "  if pem.starts_with(\"[redacted: private_key]".into(),
+            "      return parse(pem);".into(),
+            "  }".into(),
+        ];
+        expected.extend((0..50).map(|n| format!("  Line {n} of the answer.")));
+        expected.extend([
+            "  It starts with [redacted: private_key]".into(),
+            "".into(),
+            "  The rest is base64.".into(),
+        ]);
+        assert_eq!(texts(&mut t), expected);
+    }
+
+    #[test]
+    fn a_key_broken_by_other_lines_stays_hidden() {
+        for key in crate::keys::tests::broken() {
+            for footer in ["", &format!("-----END {}-----\n", "PRIVATE KEY")] {
+                let source = format!("{key}{footer}");
+                for size in [1, 7, 90] {
+                    let mut t = Transcript::default();
+                    let mut shown = Vec::new();
+                    for piece in source.as_bytes().chunks(size) {
+                        t.delta(std::str::from_utf8(piece).unwrap());
+                        shown.extend(drawn(&mut t));
+                    }
+                    t.delta("Keep it out of the repository.\n");
+                    if footer.is_empty() {
+                        assert!(drawn(&mut t).is_empty(), "{source}");
+                    }
+                    t.block_done();
+                    shown.extend(drawn(&mut t));
+                    let shown = shown.join("\n");
+                    assert!(!shown.contains("Qk3x"), "{size}: {shown}");
+                    assert!(footer.is_empty() || !shown.contains("c2hv"), "{shown}");
+                    assert!(shown.contains("[redacted: private_key]"), "{shown}");
+                    assert!(shown.contains("Keep it out of the repository."), "{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_arriving_in_pieces_stays_hidden() {
+        for (style, wrap) in crate::keys::tests::STYLES {
+            for closed in [true, false] {
+                let mut lines = crate::keys::tests::key();
+                if closed {
+                    lines.push(format!("-----END {}-----", "PRIVATE KEY"));
+                }
+                let source: String = lines.iter().map(|l| wrap(l) + "\n").collect();
+                for size in [1, 7, 90] {
+                    let mut t = Transcript::default();
+                    let mut shown = Vec::new();
+                    for piece in source.as_bytes().chunks(size) {
+                        t.delta(std::str::from_utf8(piece).unwrap());
+                        shown.extend(drawn(&mut t));
+                    }
+                    t.delta("Keep it out of the repository.\n");
+                    if !closed {
+                        assert!(drawn(&mut t).is_empty(), "{style} {size}");
+                    }
+                    t.block_done();
+                    shown.extend(drawn(&mut t));
+                    let shown = shown.join("\n");
+                    for secret in ["Qk3x", "c2hv", "ENCRYPTED", "00FF"] {
+                        assert!(!shown.contains(secret), "{style} {size}: {shown}");
+                    }
+                    assert!(shown.contains("[redacted: private_key]"), "{style}");
+                    assert!(
+                        shown.contains("Keep it out of the repository."),
+                        "{style} {size}: {shown}"
+                    );
+                }
+            }
+        }
     }
 }

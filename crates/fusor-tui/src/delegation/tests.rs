@@ -508,6 +508,28 @@ fn a_policy_failure_explains_its_cancellation_once() {
 }
 
 #[test]
+fn merge_refusal_comment_keeps_its_words_and_masks_secrets() {
+    let scanner = Scanner::empty();
+    scanner.learn("TEST", "orchard  moonlight");
+    let answer = JournalEntry::Approval {
+        task: Some(TaskId(3)),
+        command: "build".into(),
+        answer: ApprovalRecord {
+            answer: RecordedAnswer::No {
+                comment: Some("Limit is 512 MiB  orchard  moonlight".into()),
+            },
+            source: AnswerSource::User,
+        },
+        exec_key: Some("key".into()),
+    };
+    let note = Progress::default().note(&answer).unwrap();
+    assert_eq!(
+        note.draw(&Palette::default(), Some(&scanner)).text,
+        "✗ t3  You declined the merge: Limit is 512 MiB  [redacted: TEST]"
+    );
+}
+
+#[test]
 fn merge_refusal_and_machine_move_describe_one_decision() {
     let mut p = Progress::default();
     let task = TaskId(3);

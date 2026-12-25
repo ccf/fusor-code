@@ -46,7 +46,7 @@ async fn a_key_session_never_shows_the_row() {
     c.send("/sidekick");
     assert_eq!(
         c.app.notice.as_deref(),
-        Some("unknown command /sidekick; /help lists the commands. Nothing was sent")
+        Some("There is no /sidekick. Nothing was sent. /help lists the commands.")
     );
     held(&mut c);
     press(&mut c, Tab);
@@ -581,14 +581,22 @@ async fn sidekick_brings_back_a_dismissed_prompt_only_with_plan_hooks() {
     usage(&mut c);
     press(&mut c, Esc);
     c.send("/sidekick");
-    assert!(c.app.notice.as_ref().unwrap().contains("unknown command"));
+    assert_eq!(
+        c.app.notice.as_deref(),
+        Some("There is no /sidekick. Nothing was sent. /help lists the commands.")
+    );
     hooks(&mut c);
     c.send("/help");
     let entry = ("/sidekick", "bring back the ChatGPT plan prompt");
     assert!(c.screen().contains(&format!("{:<13} {}", entry.0, entry.1)));
     for name in ["/login", "/logout"] {
         c.send(name);
-        assert!(c.app.notice.as_ref().unwrap().contains("unknown command"));
+        assert_eq!(
+            c.app.notice,
+            Some(format!(
+                "There is no {name}. Nothing was sent. /help lists the commands."
+            ))
+        );
     }
     c.type_str("/si");
     assert_eq!(c.app.popup(), [entry]);

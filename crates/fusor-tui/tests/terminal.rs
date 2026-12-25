@@ -1532,8 +1532,16 @@ fn the_summary_is_committed_once() {
 #[test]
 fn a_running_call_uses_the_working_spark() {
     let (mut rig, mut release) = gated_tool(open(120));
+    let tool = " Bash read line < gate && echo \"$line\" · ";
+    rig.wait_for("a running duration of at least a second", |rig| {
+        rig.screen().lines().any(|l| {
+            l.trim_end()
+                .strip_prefix(['⋅', '✧', '✦'])
+                .and_then(|rest| rest.strip_prefix(tool))
+                .is_some_and(|time| time.ends_with('s') && !time.starts_with("0."))
+        })
+    });
     let spark = rig.working_spark();
-    let tool = " Bash(read line < gate && echo \"$line\") · ";
     let running = format!("{spark}{tool}");
     let screen = rig.screen();
     let first = screen
@@ -1554,7 +1562,7 @@ fn a_running_call_uses_the_working_spark() {
     rig.see(READY);
     let history = rig.screen_with_history();
     assert!(
-        history.contains("✓ Bash(read line < gate && echo \"$line\") · "),
+        history.contains("✓ Bash read line < gate && echo \"$line\" · "),
         "{history}"
     );
     assert!(!history.contains(&running), "{history}");
@@ -1586,13 +1594,15 @@ fn the_spark_pulses_while_the_lead_works() {
 }
 
 #[test]
-fn the_spark_goes_when_the_lead_is_done() {
+fn only_the_resting_spark_remains_when_the_lead_is_done() {
     let mut rig = finish_working_turn();
     let history = rig.screen_with_history();
-    assert!(
-        !history.lines().any(|row| row.starts_with(['⋅', '✧', '✦'])),
-        "{history}"
-    );
+    let sparks: Vec<_> = history
+        .lines()
+        .filter(|row| row.starts_with(['⋅', '✧', '✦']))
+        .collect();
+    assert_eq!(sparks.len(), 1, "{history}");
+    assert_eq!(sparks[0].trim_end(), "✦ Done in 4s", "{history}");
     rig.quit();
 }
 
@@ -1629,7 +1639,14 @@ fn gated_tool_in(pair: PtyPair, setup: impl FnOnce(&TempDir)) -> (Rig, fs::File)
     ];
     let home = Rig::home(false, script);
     setup(&home);
-    let mut rig = Rig::spawn_in(pair, false, home, &[]);
+    let mut rig = Rig::launch(
+        pair,
+        false,
+        home,
+        &[],
+        None,
+        &[("FUSOR_RIG_TURN_SECS", "4")],
+    );
     // Hold the tool on a FIFO until the test releases it. Open both ends here
     // so a failure to start the tool can't block the test itself.
     let gate = rig.project.join("gate");
@@ -1651,7 +1668,7 @@ fn gated_tool_in(pair: PtyPair, setup: impl FnOnce(&TempDir)) -> (Rig, fs::File)
     rig.wait_for("running Bash", |rig| {
         rig.screen().lines().any(|line| {
             line.strip_prefix(['⋅', '✧', '✦'])
-                .is_some_and(|rest| rest.starts_with(" Bash("))
+                .is_some_and(|rest| rest.starts_with(" Bash read line < gate"))
         })
     });
     (rig, release)
@@ -3176,6 +3193,8 @@ impl Rig {
         cmd.env("PATH", std::env::var_os("PATH").unwrap());
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "TrUeCoLoR");
+        // Short scripted replies never displace two rows of history.
+        cmd.env("FUSOR_RIG_TURN_SECS", "0");
         for &(name, value) in env {
             cmd.env(name, value);
         }

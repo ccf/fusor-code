@@ -536,7 +536,12 @@ impl Progress {
                         _ => "The merge was not approved",
                     };
                     let why = comment.as_ref().map_or(String::new(), |s| format!(": {s}"));
-                    Notice::new('✗', task, format!("{who}{why}"))
+                    let text = format!("{who}{why}");
+                    if answer.source == AnswerSource::User {
+                        Notice::literal('✗', task, text)
+                    } else {
+                        Notice::new('✗', task, text)
+                    }
                 } else {
                     self.approved.insert(*task, answer.source);
                     return None;

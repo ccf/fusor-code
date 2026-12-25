@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Steering {
     queue: std::sync::Mutex<Queue>,
     added: Notify,
+    /// Only the inner inbox knows whether a task can still wake the lead.
+    pub(crate) supervised: bool,
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +33,8 @@ struct Queue {
     closing: Option<usize>,
     /// The inbox resumed an ended turn with queued messages the app has not seen sent yet.
     resuming: bool,
+    /// The supervisor has finished its wait without a continuation.
+    idle: bool,
 }
 
 impl Steering {
@@ -57,6 +61,10 @@ impl Steering {
     pub fn will_resume(&self) -> bool {
         let q = self.lock();
         q.resuming || !q.pending.is_empty() || !q.next_request.is_empty()
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        self.lock().idle
     }
 
     /// The app saw the resume through: the lead sent the messages, or its turn was
@@ -214,10 +222,13 @@ impl ChatInbox {
     ) -> (Self, mpsc::UnboundedSender<UserInput>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let inbox = Self {
+            steer: Arc::new(Steering {
+                supervised: inner.is_some(),
+                ..Default::default()
+            }),
             inner,
             sup,
             user: Mutex::new(rx),
-            steer: Arc::default(),
             plan_go: Arc::default(),
             live: None,
         };
@@ -526,8 +537,12 @@ impl Inbox for ChatInbox {
                 }
             }
         }
-        let texts = self.next_or_queued(cancel).await?;
-        self.resume_end(texts, cancel).await
+        // The lead's EndTurn event preceded the supervisor's wait. Only
+        // here do we know that the next request needs a person.
+        self.steer.lock().idle = !cancel.is_cancelled();
+        let texts = self.next_or_queued(cancel).await;
+        self.steer.lock().idle = false;
+        self.resume_end(texts?, cancel).await
     }
 }
 

@@ -181,6 +181,8 @@ async fn a_notice_read_during_lookahead_waits_for_the_newly_queued_turn() {
         cost_usd: Decimal::ZERO,
     })
     .unwrap();
+    b.tx.send(LiveEvent::Paused(fusor_agent::Pause::EndTurn))
+        .unwrap();
     b.tx.send(LiveEvent::HumanSent {
         ts: b.prompt("next"),
         texts: vec!["next".into()],
@@ -207,6 +209,8 @@ async fn a_complete_queued_reply_follows_even_an_unpolled_task_move() {
         cost_usd: Decimal::ZERO,
     })
     .unwrap();
+    b.tx.send(LiveEvent::Paused(fusor_agent::Pause::EndTurn))
+        .unwrap();
     b.check(&[BLOCKED, "", "● done"]).await;
 }
 
@@ -221,6 +225,8 @@ async fn a_released_answer_precedes_a_later_move_even_at_the_end_of_the_queue() 
     })
     .unwrap();
     b.tx.send(LiveEvent::BlockDone).unwrap();
+    b.tx.send(LiveEvent::Paused(fusor_agent::Pause::EndTurn))
+        .unwrap();
     b.blocked();
     b.chat.poll_tasks();
     b.check(&["● done", "", BLOCKED]).await;
@@ -238,8 +244,8 @@ async fn an_ordinary_result_polls_for_an_earlier_task_move() {
     b.chat.draw().unwrap();
     let rows = b.chat.committed();
     assert_eq!(rows.first().map(String::as_str), Some(BLOCKED), "{rows:?}");
-    assert!(rows[2].starts_with("✓ Bash(echo done) · "), "{rows:?}");
-    assert_eq!(rows[3], "  └ done");
+    assert!(rows[2] == "✓ Bash echo done", "{rows:?}");
+    assert_eq!(rows[3], "  │ done");
     b.chat.quit().await;
 }
 

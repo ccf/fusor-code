@@ -2,12 +2,13 @@
 //! pure-Rust regex engine.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ratatui::style::{Color, Modifier, Style};
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Theme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::highlighting::{
+    FontStyle, HighlightIterator, HighlightState, Highlighter as Rules, Theme, ThemeSet,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::palette::Code;
 
@@ -48,9 +49,11 @@ fn syntax_for(path: &str) -> Option<&'static SyntaxReference> {
 }
 
 /// Highlights the lines of one file in order, so a construct that spans lines (a block
-/// comment, a string) is coloured across them.
+/// comment, a string) is coloured across them. A live preview clones just the parser
+/// state, sharing the rules, so it doesn't advance the committed line's highlighter.
+#[derive(Clone)]
 pub struct Highlighter {
-    lines: Option<HighlightLines<'static>>,
+    lines: Option<(Arc<Rules<'static>>, ParseState, HighlightState)>,
     code: Code,
 }
 
@@ -71,9 +74,11 @@ impl Highlighter {
 
     fn new(syntax: Option<&'static SyntaxReference>, code: Code) -> Self {
         Self {
-            lines: syntax
-                .zip(theme(code))
-                .map(|(s, theme)| HighlightLines::new(s, theme)),
+            lines: syntax.zip(theme(code)).map(|(s, theme)| {
+                let rules = Arc::new(Rules::new(theme));
+                let state = HighlightState::new(&rules, ScopeStack::new());
+                (rules, ParseState::new(s), state)
+            }),
             code,
         }
     }
@@ -82,16 +87,15 @@ impl Highlighter {
     /// is one piece with the default style.
     pub fn line(&mut self, line: &str) -> Vec<Span> {
         let plain = || vec![(Style::default(), line.to_owned())];
-        let Some(h) = &mut self.lines else {
+        let Some((rules, parser, state)) = &mut self.lines else {
             return plain();
         };
         let with_newline = format!("{line}\n");
-        let Ok(ranges) = h.highlight_line(&with_newline, syntaxes()) else {
+        let Ok(changes) = parser.parse_line(&with_newline, syntaxes()) else {
             return plain();
         };
         let code = self.code;
-        ranges
-            .into_iter()
+        HighlightIterator::new(state, &changes, &with_newline, rules)
             .filter_map(|(style, text)| {
                 let text = text.trim_end_matches(['\n', '\r']);
                 (!text.is_empty()).then(|| (convert(style, code), text.to_owned()))

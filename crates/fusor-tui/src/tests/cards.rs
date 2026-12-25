@@ -1059,3 +1059,143 @@ fn deleting_a_symlink_previews_only_the_link_and_its_destination() {
         assert_eq!(card.answers[0].text, "Yes, delete this symlink");
     }
 }
+
+#[test]
+fn refusal_comment_is_masked_and_reported_once() {
+    let secret = format!("ghp_{}", "a".repeat(36));
+    let (mut a, _rx) = app(&env());
+    a.scanner = Some(Arc::new(Scanner::empty()));
+    a.set_colours(false, false, false);
+    let req = command("make test");
+    let mut ev = call("t", "Bash", req.input.clone());
+    if let LiveEvent::ToolCall { decision, .. } = &mut ev {
+        *decision = fusor_protocol::Decision::Ask {
+            class: req.class,
+            reason: req.reason.clone(),
+        };
+    }
+    a.on_live(ev);
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(req, tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Tab));
+    a.on_paste(&secret);
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No {
+            comment: Some(secret.clone())
+        }
+    );
+    a.on_live(result(
+        "t",
+        &format!("denied by the user: {secret}; do not retry this command"),
+        true,
+    ));
+    let rows = a.transcript.take_pending();
+    let shown = rows
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!shown.contains(&secret));
+    assert_eq!(shown.matches("make test").count(), 1);
+    assert_eq!(shown.matches("blocked").count(), 1);
+    assert_eq!(
+        shown
+            .matches("You declined it: [redacted: github_token]")
+            .count(),
+        1
+    );
+    assert_eq!(shown.matches("[redacted:").count(), 1);
+}
+
+#[test]
+fn delegation_refusal_comment_is_shown_once_with_the_result() {
+    let (mut a, _rx) = app(&env());
+    a.scanner = Some(Arc::new(Scanner::empty()));
+    a.set_colours(false, false, false);
+    a.on_live(call("d", "Delegate", json!({"action":"start","step":"s1"})));
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(command("make test"), tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Tab));
+    let note = format!("Limit is 512 MiB  for {}", "f".repeat(40));
+    let comment = format!("{note} ghp_{}", "a".repeat(36));
+    a.on_paste(&comment);
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No {
+            comment: Some(comment.clone())
+        }
+    );
+    let why = "acceptance command `make test` was not approved";
+    a.on_live(result(
+        "d",
+        &format!("Delegate start refused: {why}: {comment}"),
+        true,
+    ));
+    let rows = a.transcript.take_pending();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].text,
+        format!("✗ s1  Handing over a task failed · {why}: {note} [redacted: github_token]")
+    );
+}
+
+#[test]
+fn refusal_comment_in_a_sidekick_note_is_scanned_after_formatting() {
+    let (mut a, _rx) = app(&env());
+    let scanner = Scanner::empty();
+    scanner.learn("JOINED", "later · Bash make");
+    a.scanner = Some(Arc::new(scanner));
+    let mut req = command("make");
+    req.asker = Asker::Sidekick {
+        task: TaskId(1),
+        model: "test".into(),
+    };
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(req, tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Tab));
+    a.on_paste("later");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No {
+            comment: Some("later".into())
+        }
+    );
+    assert_eq!(
+        a.transcript.take_pending().last().unwrap().text,
+        "  denied: [redacted: JOINED]"
+    );
+}
+
+#[test]
+fn refusal_comment_uses_format_rules_without_a_known_value_list() {
+    let (mut a, _rx) = app(&env());
+    let mut req = command("make");
+    req.asker = Asker::Sidekick {
+        task: TaskId(1),
+        model: "test".into(),
+    };
+    let (tx, mut answer) = oneshot::channel();
+    a.on_request(req, tx);
+    a.frame_drawn();
+    press(&mut a, key(KeyCode::Tab));
+    let secret = format!("ghp_{}", "b".repeat(36));
+    a.on_paste(&secret);
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No {
+            comment: Some(secret)
+        }
+    );
+    assert_eq!(
+        a.transcript.take_pending().last().unwrap().text,
+        "  denied: [redacted: github_token] · Bash make"
+    );
+}

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use fusor_protocol::task::TaskState;
+use fusor_protocol::task::{TaskId, TaskState};
 use fusor_protocol::{AgentRole, ContentBlock, LogEvent, ModelRef, Role, Timestamp};
 use fusor_provider::Destination;
 use fusor_provider::pricing::PriceTable;
@@ -135,6 +135,89 @@ pub(crate) fn transcript_tail(
     replay(records, cwd, scanner, colours, vec![])
 }
 
+/// A handoff can be the last thing in the log before the lead says it
+/// will wait. Only the runtime's result and event headers identify tasks.
+#[derive(Default)]
+struct Handoffs(std::collections::BTreeSet<TaskId>);
+
+impl Handoffs {
+    /// EndTurn precedes the inbox wait. Even a typed message can have
+    /// been queued while the lead was still busy.
+    fn settled(&self, after: &[LogRecord]) -> bool {
+        if !self.0.is_empty() {
+            return false;
+        }
+        for record in after {
+            match &record.event {
+                LogEvent::SessionEnded { outcome } => {
+                    return *outcome == fusor_protocol::SessionOutcome::Completed;
+                }
+                LogEvent::HistoryMessage { message, .. } if message.role == Role::User => {
+                    return false;
+                }
+                LogEvent::UndeliveredEvents { .. }
+                | LogEvent::SessionResumed { .. }
+                | LogEvent::ModelTurn {
+                    compaction: None, ..
+                } => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn result(&mut self, input: &serde_json::Value, content: &str) {
+        match input["action"].as_str() {
+            Some("start") => {
+                if let Some(first) = content.lines().next()
+                    && let Ok(reply) = serde_json::from_str::<serde_json::Value>(first)
+                    && let Some(id) = reply["task"].as_str().and_then(|s| s.parse().ok())
+                {
+                    self.0.insert(id);
+                }
+            }
+            Some("cancel") => {
+                if let Some(id) = input["task"]
+                    .as_str()
+                    .and_then(|s| s.parse::<TaskId>().ok())
+                {
+                    self.0.remove(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn delivered(&mut self, text: &str) {
+        if let Some(rest) = text
+            .strip_prefix("<fusor_event kind=\"task\" task=\"")
+            .or_else(|| text.strip_prefix("<fusor_event kind=\"withdrawn\" task=\""))
+            && let Some((id, _)) = rest.split_once('"')
+            && let Ok(id) = id.parse::<TaskId>()
+        {
+            self.0.remove(&id);
+        }
+    }
+}
+
+/// History records which blocks were typed, but only a progress release
+/// explicitly records steering across an answer.
+enum NextPrompt {
+    Fresh,
+    Steering,
+    Unknown,
+}
+
+/// The results recorded for a call that was stopped, or never ran because of it.
+pub(crate) fn interrupted(result: &str) -> bool {
+    matches!(
+        result,
+        "interrupted by the user; the call was stopped"
+            | "interrupted by the user before this call ran"
+            | "interrupted: the session stopped before this call finished"
+    )
+}
+
 /// The transcript of a session's log, as the chat showed it, cut to its last
 /// [`TAIL_LINES`] rows, with a note above them saying how many were left out.
 ///
@@ -151,11 +234,15 @@ pub(crate) fn replay(
     // Use each stream's own order. Timestamps place journal rows among the
     // conversation, never decide who approved or accepted a change.
     let mut notes = Timeline::new(notes);
-    let mut t = Transcript::new(*colours);
+    let mut t = Transcript::with_scanner(*colours, Some(scanner));
     let mut tools = ToolRows::new(*colours, Some(scanner));
     let mut draft = None;
+    let mut started = None;
+    let mut handoffs = Handoffs::default();
+    let mut checking = false;
+    let mut next = NextPrompt::Fresh;
     let legacy_first = legacy_first_user(records);
-    for row in fusor_agent::classify_compactions(records) {
+    for (index, row) in fusor_agent::classify_compactions(records).enumerate() {
         let Ok((record, info)) = row else {
             // Session::resume reports the corrupt link before the first frame.
             return Vec::new();
@@ -181,8 +268,12 @@ pub(crate) fn replay(
                 message,
                 typed,
                 instructions,
+                review: feedback,
                 ..
             } => {
+                // Once the lead is checking feedback, releasing this old
+                // draft is recovery from a stop, not a finished turn.
+                checking |= draft.is_some() && feedback.is_some();
                 if let Some(typed) = typed
                     && message.role == Role::User
                 {
@@ -191,30 +282,99 @@ pub(crate) fn replay(
                             && !instructions.iter().flatten().any(|p| p.block == i)
                             && let ContentBlock::Text { text, .. } = block
                         {
+                            handoffs.delivered(text);
                             review(text);
                         }
                     }
                 }
+                // A successful result can still be waiting for the history
+                // flush when Esc arrives. Only an explicit interruption
+                // identifies a replacement beside the results.
+                for block in &message.content {
+                    let ContentBlock::ToolResult {
+                        is_error, content, ..
+                    } = block
+                    else {
+                        continue;
+                    };
+                    if *is_error && interrupted(content) {
+                        started = None;
+                        next = NextPrompt::Fresh;
+                        break;
+                    }
+                    next = NextPrompt::Unknown;
+                }
                 for text in user_text(record, legacy_first) {
+                    // Legacy records may show runtime text as a prompt.
+                    match next {
+                        NextPrompt::Fresh => {
+                            started = typed.as_ref().map(|_| record.ts);
+                            handoffs = Handoffs::default();
+                        }
+                        NextPrompt::Steering => {}
+                        NextPrompt::Unknown => started = None,
+                    }
                     t.user(&Typed::Sent.show(text, Some(scanner)));
+                }
+                if message.role == Role::User {
+                    next = NextPrompt::Fresh;
                 }
             }
             LogEvent::CompactionStarted { .. } if !info.background => t.close_run(),
-            LogEvent::ProviderError { .. } => t.close_run(),
-            LogEvent::SessionEnded { .. } => t.finish(),
+            LogEvent::ProviderError { class, .. } => {
+                // A plan stop can wait indefinitely for the person. A
+                // retry without a fresh prompt has no recorded start.
+                if fusor_protocol::journal::PlanCause::of(class).is_some() {
+                    started = None;
+                    next = NextPrompt::Fresh;
+                }
+                t.close_run();
+            }
+            LogEvent::SessionEnded { .. } | LogEvent::SessionResumed { .. } => {
+                started = None;
+                handoffs = Handoffs::default();
+                draft = None;
+                next = NextPrompt::Fresh;
+                if matches!(record.event, LogEvent::SessionResumed { .. }) {
+                    t.note("resumed");
+                } else {
+                    t.finish();
+                }
+            }
             LogEvent::HistoryReplaced { .. } => t.note("Conversation compacted"),
             // Only a release supplies display text. Rebuilding the lead's
             // history may need the private blob, but replay never opens it.
-            LogEvent::ModelTurn { draft: Some(_), .. } => draft = Some(record.seq),
-            LogEvent::ReplyReleased { turn, text, .. } if draft == Some(*turn) => {
+            LogEvent::ModelTurn { draft: Some(_), .. } => {
+                draft = Some(record.seq);
+                checking = false;
+            }
+            LogEvent::ReplyReleased {
+                turn,
+                text,
+                progress: more,
+            } if draft == Some(*turn) => {
                 draft = None;
-                t.delta(&scanner.redact(text).text);
-                t.finish();
+                next = if *more {
+                    NextPrompt::Steering
+                } else if checking {
+                    NextPrompt::Fresh
+                } else {
+                    NextPrompt::Unknown
+                };
+                t.delta(text);
+                if !more && !checking && handoffs.settled(&records[index + 1..]) {
+                    t.completed(started.take().map(|start| (start, record.ts)));
+                } else {
+                    t.finish();
+                    if checking {
+                        started = None;
+                    }
+                }
             }
             LogEvent::ModelTurn { message, stop, .. } => {
                 for b in &message.content {
                     if let ContentBlock::Text { text, .. } = b {
-                        t.delta(&scanner.redact(text).text);
+                        t.delta(text);
                         t.block_done();
                     }
                 }
@@ -222,7 +382,14 @@ pub(crate) fn replay(
                 // draft available for release if the lead cannot finish.
                 if *stop == fusor_protocol::StopReason::EndTurn {
                     draft = None;
-                    t.finish();
+                    next = NextPrompt::Unknown;
+                    if handoffs.settled(&records[index + 1..]) {
+                        t.completed(started.take().map(|start| (start, record.ts)));
+                    } else {
+                        t.finish();
+                    }
+                } else if draft.is_some() {
+                    checking = true;
                 }
             }
             LogEvent::ToolCall {
@@ -233,22 +400,7 @@ pub(crate) fn replay(
             } => {
                 let asked = matches!(decision, fusor_protocol::Decision::Ask { .. });
                 t.tool_started(name, asked);
-                // Delegation scans its final message after decoding diagnostics.
-                // Other tools split or shorten their input as they build rows.
-                let mut input = input.clone();
-                if ToolRows::is_delegation(name, &input) {
-                    tools.call(id, name, input, (None, false), asked, cwd);
-                } else {
-                    fusor_agent::scanning::redact_json(scanner, &mut input);
-                    tools.call(
-                        id,
-                        &scanner.redact(name).text,
-                        input,
-                        (None, false),
-                        asked,
-                        cwd,
-                    );
-                }
+                tools.start(id, name, input.clone(), (None, false), decision, cwd);
             }
             LogEvent::ToolResult {
                 id,
@@ -257,6 +409,9 @@ pub(crate) fn replay(
                 duration_ms,
                 ..
             } => {
+                if !is_error && let Some(input) = tools.delegate_input(id) {
+                    handoffs.result(input, content);
+                }
                 let took = Some(Duration::from_millis(*duration_ms));
                 let content = if tools.delegation(id) {
                     content.clone()
@@ -265,7 +420,6 @@ pub(crate) fn replay(
                 };
                 t.tool_result(&mut tools, id, *is_error, content, took);
             }
-            LogEvent::SessionResumed { .. } => t.note("resumed"),
             _ => {}
         }
     }
@@ -313,12 +467,52 @@ pub(crate) fn replay(
     rows
 }
 
+/// If the replay would start midway through a failure, spend some of
+/// that output's rows on its header and first diagnostics. Count the
+/// missing middle separately from history before the call.
+fn keep_failure_head(rows: &mut Vec<Row>, cut: usize) -> usize {
+    let lines = |r: &Row| match r.kind {
+        Kind::ToolDetail(n) => Some(n),
+        _ => None,
+    };
+    let Some(header) = rows[..cut].iter().rposition(|r| lines(r).is_none()) else {
+        return cut;
+    };
+    let room = rows[cut..].iter().map_while(lines).count();
+    if rows[header].kind != Kind::ToolErr || room == 0 {
+        return cut;
+    }
+    // Reserve a header and a count before keeping up to two diagnostics.
+    // Another trim of the resize cache can absorb a previous count.
+    let start = header + 1 + room.saturating_sub(2).min(2);
+    let end = start + (cut - header) + usize::from(room > 1);
+    let omitted = rows[start..end].iter().filter_map(lines).sum::<usize>();
+    if room == 1 {
+        // Only the header fits. Include the count on it.
+        let unit = if omitted == 1 { "line" } else { "lines" };
+        let suffix = format!(" · {omitted} {unit} omitted");
+        rows[header].text.push_str(&suffix);
+        if let Some(line) = &mut rows[header].line {
+            line.push_span(suffix);
+        }
+        rows.drain(start..end);
+    } else {
+        let note = Row::new(
+            Kind::ToolDetail(omitted),
+            format!("    … {omitted} more lines in the session log"),
+        );
+        rows.splice(start..end, [note]);
+    }
+    header
+}
+
 /// Keep the rows for a resume or resize replay and return how many were omitted.
 pub(crate) fn retain_tail(rows: &mut Vec<Row>) -> usize {
     let cut = rows.len().saturating_sub(TAIL_LINES);
     if cut == 0 {
         return 0;
     }
+    let cut = keep_failure_head(rows, cut);
     rows.drain(..cut);
     // A cut can leave only a continuation of an answer, possibly after a blank.
     if let Some(first) = rows.iter_mut().find(|r| r.kind != Kind::Blank)

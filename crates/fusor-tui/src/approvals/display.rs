@@ -112,7 +112,9 @@ fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> 
         if !policy.ends_with(['.', '?', '!']) {
             policy.push('.');
         }
-        policy.push_str(if file.available {
+        policy.push_str(if file.masked {
+            " The change holds a secret and cannot be shown in full."
+        } else if file.available {
             " The change is above."
         } else {
             " The preview is unavailable."
@@ -258,7 +260,7 @@ impl App {
                     &palette,
                 ));
             } else if diff::has_diff(&req.tool) {
-                p.preview = Some(diff::for_request(req, &palette));
+                p.preview = Some(diff::for_approval(req, self.scanner.as_deref(), &palette));
             }
         }
     }
@@ -287,6 +289,7 @@ impl App {
         let pending = diff::Preview {
             verb: "change",
             available: true,
+            masked: false,
             rows: Vec::new(),
         };
         let preview = p

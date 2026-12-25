@@ -3179,7 +3179,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     }]);
     let s = screen(&a);
     let all = s.join("\n");
-    assert!(has(&s, "⋅ Bash(cargo test --workspace)"), "{all}");
+    assert!(has(&s, "⋅ Bash cargo test --workspace"), "{all}");
     assert!(has(&s, "… 3 more"), "{all}");
     assert!(has(&s, "Held as L1"), "{all}");
     // The editor scrolls to its cursor's line, above the lower rule and two status rows.
@@ -3223,7 +3223,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let short = layout(80, 15)(&a);
     assert!(!has(&short, "─"), "{short:?}");
     for text in [
-        "⋅ Bash(cargo test --workspace)",
+        "⋅ Bash cargo test --workspace",
         "… 3 more",
         "Held as L1",
         "Tab to answer",
