@@ -2244,7 +2244,7 @@ fn private_merge_shows_the_edit_once_and_a_single_question_at_both_widths() {
                 .add_modifier
                 .contains(Modifier::BOLD | Modifier::UNDERLINED)
         );
-        for (width, height) in [(100, 10), (60, 12)] {
+        for (width, height) in [(100, 9), (60, 11)] {
             let lines = card.full(&app, width);
             let rows: Vec<_> = lines.iter().filter(|l| !l.spans.is_empty()).collect();
             assert_eq!(rows.len(), height, "{rows:?}");
@@ -2270,10 +2270,8 @@ fn private_merge_shows_the_edit_once_and_a_single_question_at_both_widths() {
                 assert_eq!(rows[4].to_string(), "▌         decide.");
                 assert_eq!(rows[6].to_string(), "▌         Fusor's private copy.");
             }
-            assert_eq!(
-                rows[height - 5].to_string(),
-                "▌ Shown   Files that need your approval."
-            );
+            // The preview is the whole change, so nothing else needs a row.
+            assert!(!rows.iter().any(|l| l.to_string().contains("Shown")));
             assert_eq!(rows[height - 3].to_string(), "▌ y    Yes, merge it there");
             assert_eq!(rows[height - 2].to_string(), "▌ n    No");
             assert_eq!(rows[height - 1].to_string(), "▌ Tab  No, and say why");
@@ -2347,7 +2345,7 @@ fn merge_names_each_actual_cause_and_explains_missing_diffs_without_printing_raw
     }
     let card = app.card().unwrap();
     let facts: Vec<_> = card.facts.iter().map(|(_, l)| l.to_string()).collect();
-    assert_eq!(facts.len(), 9);
+    assert_eq!(facts.len(), 8);
     for (row, term) in facts.iter().zip([
         "Write 大  [redacted: TEST]",
         "automated",
@@ -2357,7 +2355,6 @@ fn merge_names_each_actual_cause_and_explains_missing_diffs_without_printing_raw
         "tools",
         "run commands",
         "private copy",
-        "Files that need your approval.",
     ]) {
         assert!(row.contains(term), "{term}: {row}");
     }

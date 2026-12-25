@@ -208,8 +208,10 @@ pub(super) fn card(req: &ApprovalRequest, folder: &str, scanner: Option<&Scanner
     }
     card.facts.push(("Folder", Line::from(location)));
     if let Some(details) = merge {
-        card.facts
-            .push(("Shown", Line::from("Files that need your approval.")));
+        if !details.other_files.is_empty() {
+            card.facts
+                .push(("Shown", Line::from("Files that need your approval.")));
+        }
         card.other_files = details
             .other_files
             .iter()
