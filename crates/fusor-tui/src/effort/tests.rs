@@ -138,9 +138,7 @@ async fn effort_works_without_a_sidekick() {
     let mut c = chat_sized(launch(&e, fake.clone(), None), 100, 40);
     c.send("/effort");
     let shown = screen(&mut c);
-    assert!(shown.contains(&format!(
-        "Effort   ❯ {MEDIUM}\nFrom the lead's next request."
-    )));
+    assert!(shown.contains(&format!("Effort ❯ {MEDIUM}\nFrom the lead's next request.")));
     press(&mut c, KeyCode::Right);
     press(&mut c, KeyCode::Enter);
     assert!(c.app.picker.is_none());
@@ -167,7 +165,7 @@ async fn the_scale_moves_by_one_stop_and_only_enter_uses_it() {
     let (mut c, sup) = idle_chat(&fx).await;
     c.send("/effort");
     let shown = screen(&mut c);
-    assert!(shown.contains(&format!("Effort   ❯ {MEDIUM}")), "{shown}");
+    assert!(shown.contains(&format!("Effort ❯ {MEDIUM}")), "{shown}");
     // The scale has the only cursor.
     assert_eq!(shown.matches('❯').count(), 1);
     assert!(
@@ -442,7 +440,7 @@ async fn effort_max_in_settings_is_shown_and_never_rounded() {
     let mut c = chat_sized(l, 100, 40);
     c.send("/effort");
     let shown = screen(&mut c);
-    let scale = "Effort   ❯ low ───── medium ───── high   Lead max · Sidekick medium";
+    let scale = "Effort ❯ low ───── medium ───── high   Lead max · Sidekick medium";
     assert!(shown.contains(scale), "{shown}");
     c.app.pause();
     press(&mut c, KeyCode::Enter);

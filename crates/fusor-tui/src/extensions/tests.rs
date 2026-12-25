@@ -1729,6 +1729,54 @@ async fn status_counts_only_enabled_skills_and_commands_including_lead_only_entr
 }
 
 #[tokio::test]
+async fn the_slash_menu_drops_the_blank_above_its_rule_before_packing_commands() {
+    let e = env();
+    files(&e);
+    fs::remove_dir_all(e.base.join("home/.claude/skills")).unwrap();
+    put(
+        &e.base,
+        "home/.claude/commands/changelog.md",
+        "List changes.",
+    );
+    for width in [100, 60] {
+        let mut c = chat_sized(
+            with_skills(&e, Arc::new(FakeProvider::default())),
+            width,
+            32,
+        );
+        let rule = "─".repeat(usize::from(width));
+        for (typed, height) in [("/", 26), ("/re", 13)] {
+            c.app.editor.set(typed);
+            c.term.backend_mut().resize(width, 32);
+            c.draw().unwrap();
+            let roomy = c.live_region();
+            assert_eq!(c.height, height, "{roomy}");
+            let full = roomy.trim_end().strip_prefix('\n').unwrap();
+            assert!(
+                full.starts_with(&format!("{rule}\n  Yours\n❯ /")),
+                "{roomy}"
+            );
+            assert!(full.contains(&format!("\n\n› {typed}\n{rule}")), "{roomy}");
+            assert!(full.contains("\n\n  Fusor\n"), "{roomy}");
+            c.term.backend_mut().resize(width, height - 1);
+            c.draw().unwrap();
+            assert_eq!(c.live_region().trim_end(), full);
+            if typed == "/" {
+                c.term.backend_mut().resize(width, 14);
+                c.draw().unwrap();
+                let short = c.live_region();
+                assert!(
+                    short.contains("/help    /stats    /quit") && short.contains("❯ /changelog"),
+                    "{short}"
+                );
+            }
+        }
+        c.app.editor.take();
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn slash_menu_redraws_the_mark_by_name_and_underlines_just_the_prefix() {
     use crate::palette::Background::{Dark, Light, Unknown};
     use ratatui::style::{Color, Modifier};

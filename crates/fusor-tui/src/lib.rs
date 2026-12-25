@@ -1584,7 +1584,8 @@ impl<B: Backend + Clone> Chat<B> {
             return height + u16::from(rows.saturating_sub(height) == 1);
         };
         // A short /model warning must keep the chat's space around the task list.
-        let mut height = height + self.app.panel.height();
+        let height = models::board_rows(&self.app, area.width).unwrap_or(height);
+        let mut height = height.saturating_add(self.app.panel.height());
         if self.app.warning.is_some() {
             height = height.max(live_height(rows, &self.app));
         }

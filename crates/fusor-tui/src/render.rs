@@ -201,8 +201,8 @@ fn plan_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     wrap_line(&line, width, 0)
 }
 
-/// Two input rules, a single-line command and both status lines, plus
-/// the controls already above or below the editor.
+/// The menu, the usual footer (including a gap above the top rule),
+/// and any live text or controls already above or below the editor.
 pub(super) fn slash_height(app: &App, area: Rect) -> u16 {
     let menu = crate::slash::Menu::new(app).rows_wanted();
     if menu == 0 {
@@ -211,7 +211,10 @@ pub(super) fn slash_height(app: &App, area: Rect) -> u16 {
     let tasks = usize::from(app.panel.height());
     let plan = plan_lines(app, area.width).len();
     let held = app.reminder_in(area.width, usize::from(area.height)).len();
-    let height = menu + 5 + tasks + usize::from(tasks > 0) + plan + held;
+    // Ask for the gap outside the menu. The bottom-aligned list can
+    // then use that row before packing any commands in a short window.
+    let height = menu + usize::from(START_FOOTER) + tasks + usize::from(tasks > 0) + plan + held;
+    let height = height + chat_lines(app, area.width).len();
     u16::try_from(height).unwrap_or(u16::MAX)
 }
 
@@ -427,11 +430,13 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
             lines.push(Line::styled(format!("{mark}{path}"), style));
         }
     }
-    // Share the spare rows around a held change. Only move a blank
-    // below the reminder if one can stay above it, after live output.
+    // A full slash menu puts its spare row immediately above the rule.
+    // Otherwise leave a gap above the reminder before adding one below.
+    let slash_gap = border > 0 && wanted > 0 && wanted + chat.len() < popup_room;
     if before_rule > 0
-        && app.landings.offers_actions()
-        && chat.len() + lines.len() + 2 <= usize::from(content.height)
+        && (slash_gap
+            || (app.landings.offers_actions()
+                && chat.len() + lines.len() + 2 <= usize::from(content.height)))
     {
         lines.insert(before_rule, Line::default());
         before_rule += 1;
@@ -1478,6 +1483,34 @@ mod tests {
         crate::quit::request(&mut a, crate::quit::After::Quit);
         let screen = rows(draw(&a, 2).backend().buffer());
         assert!(screen[0].starts_with("› Park and quit"), "{screen:?}");
+    }
+
+    #[test]
+    fn the_slash_menu_gap_yields_to_live_output_and_keeps_tasks_visible() {
+        use crate::panel::tests::row;
+        use fusor_protocol::task::TaskState;
+
+        let (mut a, _rx) = app(&env());
+        a.editor.set("/");
+        a.transcript.delta("Still working");
+        a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+        let height = slash_height(&a, Rect::new(0, 0, 80, 30));
+        let roomy = rows(draw(&a, height).backend().buffer());
+        assert!(roomy[0].contains("Still working"), "{roomy:?}");
+        assert!(roomy[1].is_empty(), "{roomy:?}");
+        assert_eq!(roomy[2], "─".repeat(80));
+        assert_eq!(roomy[3], "  Fusor");
+        assert!(
+            roomy.iter().any(|line| line.contains("running")),
+            "{roomy:?}"
+        );
+        let exact = rows(draw(&a, height - 1).backend().buffer());
+        assert_eq!(exact[0], roomy[0]);
+        assert_eq!(exact[1..height as usize - 5], roomy[2..height as usize - 4]);
+        assert!(
+            exact.iter().any(|line| line.contains("running")),
+            "{exact:?}"
+        );
     }
 
     #[test]

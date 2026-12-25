@@ -1015,7 +1015,7 @@ async fn a_key_sessions_spend_text_is_unchanged() {
     let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
     let now = list[0].last;
     assert_eq!(
-        Picker::new(list).lines(80, now)[2],
+        Picker::new(list).lines(80, now)[3],
         format!("❯ {:<63}just now  $0.25", "add a test")
     );
 }
@@ -1040,13 +1040,13 @@ fn picker_lists_newest_first_and_chooses_with_enter() {
     let mut p = Picker::new(vec![a.clone(), b.clone()]);
     let lines = p.lines(80, now);
     assert_eq!(
-        lines[2],
+        lines[3],
         format!("❯ {:<65}5m ago  $0.42", "fix the login bug")
     );
-    assert_eq!(lines[3], format!("  {:<65}3h ago  $0.42", "add a test"));
+    assert_eq!(lines[4], format!("  {:<65}3h ago  $0.42", "add a test"));
     let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
     assert_eq!(p.on_key(key(KeyCode::Down)), Picked::Open);
-    assert!(p.lines(80, now)[3].starts_with('❯'));
+    assert!(p.lines(80, now)[4].starts_with('❯'));
     assert_eq!(p.on_key(key(KeyCode::Enter)), Picked::Chosen(b.id));
     assert_eq!(p.on_key(key(KeyCode::Esc)), Picked::Cancelled);
 }
@@ -1122,7 +1122,7 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
     let before = picker.lines(80, Timestamp::now());
     assert_eq!(picker.on_key(key(KeyCode::Enter)), Picked::Open);
     assert!(
-        before[2].contains("long prompt") && before[3].contains(notice),
+        before[3].contains("long prompt") && before[4].contains(notice),
         "{before:?}"
     );
     assert!(picker.lines(80, Timestamp::now())[0].contains(notice));
@@ -1130,7 +1130,7 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
     assert!(narrow[..2].iter().all(|line| line.chars().count() <= 40));
     assert_eq!(narrow[..2].join(" "), notice);
     assert_eq!(picker.on_key(key(KeyCode::Down)), Picked::Open);
-    assert!(!picker.lines(80, Timestamp::now())[0].contains(notice));
+    assert!(!picker.lines(80, Timestamp::now())[1].contains(notice));
     assert_eq!(
         picker.on_key(key(KeyCode::Enter)),
         Picked::Chosen(compatible)
@@ -1541,11 +1541,11 @@ async fn the_picker_marks_a_session_with_plan_turns() {
     assert_eq!(list[0].spend, Some(Decimal::new(25, 2)));
     let picker = Picker::new(list);
     assert_eq!(
-        picker.lines(80, now)[2],
+        picker.lines(80, now)[3],
         format!("❯ {:<55}just now  $0.25 metered", "add a test")
     );
     for width in 1..40 {
-        let line = &picker.lines(width, now)[2];
+        let line = &picker.lines(width, now)[3];
         assert!(
             !line.contains('$') || line.contains("$0.25 metered"),
             "{line}"
@@ -1586,7 +1586,7 @@ async fn the_picker_marks_a_session_with_plan_turns() {
         assert_eq!(list[0].spend, Some(Decimal::new(25, 2)));
         let now = list[0].last;
         assert_eq!(
-            Picker::new(list).lines(80, now)[2],
+            Picker::new(list).lines(80, now)[3],
             if marked {
                 format!("❯ {:<55}just now  $0.25 metered", "add a test")
             } else {
@@ -1624,7 +1624,7 @@ async fn the_picker_shows_unknown_for_costs_that_overflow() {
     assert_eq!(list[0].spend, None);
     let now = list[0].last;
     assert_eq!(
-        Picker::new(list).lines(80, now)[2],
+        Picker::new(list).lines(80, now)[3],
         format!("❯ {:<61}just now  unknown", "add a test")
     );
 }
@@ -1983,6 +1983,35 @@ fn available(prompts: &[&str]) -> Picker {
 }
 
 #[test]
+fn resume_drops_the_leading_gap_first_and_restores_it_on_resize() {
+    let mut picker = available(&["first", "試験 second"]);
+    picker.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let now = Timestamp::now();
+    for width in [100, 60, 16] {
+        let full = picker.frame(width, 14, now);
+        assert_eq!(full[0], "");
+        assert!(full[1].starts_with("Resume a session"));
+        assert!(full[4].starts_with("❯ 試験"));
+        let height = picker.height(width);
+        assert_eq!(height, 7);
+        assert_eq!(picker.frame(width, height, now), full);
+        assert_eq!(picker.frame(width, height - 1, now), full[1..]);
+        for short in [height - 2, height - 3] {
+            assert_eq!(
+                picker.frame(width, short, now),
+                [
+                    full[1].clone(),
+                    full[3].clone(),
+                    full[4].clone(),
+                    full[6].clone()
+                ]
+            );
+        }
+        assert_eq!(picker.frame(width, 14, now), full);
+    }
+}
+
+#[test]
 fn resume_lists_the_prompt_first_and_keeps_the_columns_on_resize() {
     let mut picker = available(&[
         "Write the notes for v1.4.0",
@@ -2009,6 +2038,7 @@ fn resume_lists_the_prompt_first_and_keeps_the_columns_on_resize() {
         assert_eq!(
             lines,
             [
+                String::new(),
                 format!("{:<title$}4 in this folder", "Resume a session"),
                 String::new(),
                 format!("❯ {:<prompt$}just now  $0.00", "Write the notes for v1.4.0"),
@@ -2029,7 +2059,7 @@ fn resume_scrolls_ten_rows_in_fourteen_lines_and_counts_the_whole_folder() {
         choice.notice = None;
     }
     let now = Timestamp::now();
-    assert_eq!(picker.height(60), 14);
+    assert_eq!(picker.height(60), 15);
     for i in 0..12 {
         let lines = picker.frame(60, 14, now);
         assert_eq!(lines.len(), 14);
@@ -2054,11 +2084,11 @@ fn resume_uses_display_cells_and_keeps_metered_whole() {
     picker.choices[1].last = now - time::SignedDuration::hours(3);
     picker.choices[1].spend = None;
     let lines = picker.frame(60, 14, now);
-    assert!(lines[2].starts_with("❯ 試験 🌕 with words"));
-    assert!(lines[2].ends_with("just now  $12.78 metered"));
-    assert!(lines[3].ends_with("3h ago         unknown"));
-    assert!(lines[4].ends_with("just now           $0.00"));
-    for row in &lines[2..5] {
+    assert!(lines[3].starts_with("❯ 試験 🌕 with words"));
+    assert!(lines[3].ends_with("just now  $12.78 metered"));
+    assert!(lines[4].ends_with("3h ago         unknown"));
+    assert!(lines[5].ends_with("just now           $0.00"));
+    for row in &lines[3..6] {
         assert_eq!(crate::words::width(row), 60, "{row}");
     }
     for width in 1..60 {
@@ -2083,12 +2113,12 @@ fn resume_keeps_cost_below_the_prompt_if_they_cannot_share_a_row() {
     for width in [13, 16, 19] {
         let height = picker.height(width);
         let lines = picker.frame(width, height, now);
-        assert!(lines[2].starts_with("❯ wide"), "{lines:?}");
+        assert!(lines[3].starts_with("❯ wide"), "{lines:?}");
         assert_eq!(
-            lines[3],
+            lines[4],
             format!("{:>width$}", "$0.00 metered", width = usize::from(width))
         );
-        assert!(lines[4].ends_with("$0.00"), "{lines:?}");
+        assert!(lines[5].ends_with("$0.00"), "{lines:?}");
     }
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     for width in 0..5 {
@@ -2102,7 +2132,7 @@ fn resume_keeps_cost_below_the_prompt_if_they_cannot_share_a_row() {
         assert_eq!(picker.on_key(enter), Picked::Open);
     }
     let lines = picker.frame(60, 14, now);
-    assert!(lines[2].ends_with("just now  $0.00 metered"));
+    assert!(lines[3].ends_with("just now  $0.00 metered"));
     assert_eq!(picker.on_key(enter), Picked::Chosen(picker.choices[0].id));
 }
 
@@ -2128,15 +2158,16 @@ fn resume_marks_and_bolds_the_prompt_in_every_palette() {
         let area = Rect::new(0, 0, 60, 14);
         let mut buf = Buffer::empty(area);
         Paragraph::new(lines).render(area, &mut buf);
-        assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(0, 3)].symbol(), "❯");
-        assert!(buf[(2, 3)].modifier.contains(Modifier::BOLD));
-        assert!(!buf[(2, 2)].modifier.contains(Modifier::BOLD));
-        for cell in [(0, 3), (0, 5), (10, 5), (25, 5)] {
+        assert!((0..60).all(|x| buf[(x, 0)].symbol() == " "));
+        assert!(buf[(0, 1)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(0, 4)].symbol(), "❯");
+        assert!(buf[(2, 4)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(2, 3)].modifier.contains(Modifier::BOLD));
+        for cell in [(0, 4), (0, 6), (10, 6), (25, 6)] {
             assert_eq!(buf[cell].fg, colours.act.fg.unwrap_or(Color::Reset));
             assert!(buf[cell].modifier.contains(Modifier::BOLD));
         }
-        for cell in [(44, 0), (45, 3), (55, 3), (3, 5)] {
+        for cell in [(44, 1), (45, 4), (55, 4), (3, 6)] {
             assert_eq!(buf[cell].fg, colours.muted().fg.unwrap_or(Color::Reset));
         }
     }
@@ -2198,8 +2229,8 @@ fn a_window_too_short_for_the_picker_takes_no_answer_and_says_so() {
     let id = picker.choices[0].id;
     let (width, height) = (40, picker.height(40));
     // Too short: the words that ask for a larger window, and no row is chosen.
-    // Both gaps can go, but losing even one more line makes the picker incomplete.
-    for short in 1..height - 2 {
+    // All three gaps can go, but losing even one more line makes the picker incomplete.
+    for short in 1..height - 3 {
         let lines = picker.frame(width, short, Timestamp::now());
         assert_eq!(lines.concat(), "Enlarge the window to choose a session.");
         assert_eq!(picker.on_key(enter), Picked::Open);
@@ -2210,7 +2241,7 @@ fn a_window_too_short_for_the_picker_takes_no_answer_and_says_so() {
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(picker.on_key(esc), Picked::Cancelled);
     // Whole again: the rows, and Enter chooses.
-    for fits in height - 2..=height {
+    for fits in height - 3..=height {
         let lines = picker.frame(width, fits, Timestamp::now());
         assert!(lines.concat().contains("prompt 0"), "{lines:?}");
         assert_eq!(picker.on_key(enter), Picked::Chosen(id));

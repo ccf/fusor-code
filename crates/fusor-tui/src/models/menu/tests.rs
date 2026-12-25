@@ -403,7 +403,10 @@ async fn a_lead_change_to_the_critic_turns_it_off_and_says_why() {
     assert!(list.contains("Fable 5.2 is the lead, and"), "{list}");
     go_to(&mut c, "Opus 5.5");
     let list = shown(&mut c);
-    assert!(list.contains("anthropic:claude-opus-5-5 ·"), "{list}");
+    assert!(
+        list.contains("Uses     Anthropic, your API key · anthropic:claude-opus-5-5"),
+        "{list}"
+    );
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }
@@ -603,7 +606,7 @@ async fn a_critic_at_a_new_destination_is_asked_about_typed_or_picked() {
             c.send("/model critic");
             pick(&mut c, "GPT-6.3 Astra");
             let list = shown(&mut c);
-            let detail = "OpenAI, your API key · new destination";
+            let detail = "Uses     OpenAI, your API key · openai:gpt-6.3-astra · new destination";
             assert!(list.contains(detail), "{list}");
             press(&mut c, KeyCode::Enter);
         }

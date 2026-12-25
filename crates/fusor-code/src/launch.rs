@@ -3125,7 +3125,7 @@ pub(crate) mod tests {
         }
         async fn pick_models(
             &mut self,
-            models: fusor_tui::FirstModels<'_>,
+            models: fusor_tui::FirstScreen<'_>,
         ) -> fusor_tui::FirstAnswer {
             let (screen, answer) = crate::defaults::tests::pressed(models, self.keys);
             self.screens.push(screen);

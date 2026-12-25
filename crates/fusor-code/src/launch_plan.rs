@@ -12,7 +12,7 @@ use fusor_provider::pairing::{PlanModels, SIDEKICK, pairings, suggest};
 use fusor_provider::pricing::PriceTable;
 use fusor_supervisor::profile::LevelName;
 use fusor_tui::ask::{Answer, Question, Row};
-use fusor_tui::{FirstAnswer, FirstModels, model_name, sent_to};
+use fusor_tui::{FirstAnswer, FirstScreen, model_name, sent_to};
 
 use crate::access::{Access, Selection, SignIn, Stop};
 use crate::headless::{
@@ -291,7 +291,7 @@ pub(crate) fn check_plan(selection: &Selection, model: &ModelRef) -> Result<(), 
 pub(crate) trait Prompts {
     async fn question(&mut self, question: Question) -> Answer;
     /// The model screen. No key prompt follows it, so typing is not hidden.
-    async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer;
+    async fn pick_models(&mut self, models: FirstScreen<'_>) -> FirstAnswer;
     /// What the run holds for its new chats.
     fn models(&self) -> &Held;
     async fn keys(
@@ -318,8 +318,8 @@ impl Prompts for crate::prechat::Asker<'_> {
         self.pre.ask(question, self.input).await
     }
 
-    async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer {
-        let answer = fusor_tui::first_models(models, self.input).await;
+    async fn pick_models(&mut self, models: FirstScreen<'_>) -> FirstAnswer {
+        let answer = models.ask(self.input).await;
         answer.unwrap_or_else(|e| {
             eprintln!("fusor: cannot show the models: {e}");
             FirstAnswer::Interrupt
@@ -1583,7 +1583,7 @@ mod tests {
             self.answer.take().expect("unexpected question")
         }
 
-        async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer {
+        async fn pick_models(&mut self, models: FirstScreen<'_>) -> FirstAnswer {
             let keys = self.keys.take().expect("unexpected screen");
             let (screen, answer) = crate::defaults::tests::pressed(models, keys);
             self.screens.push(screen);

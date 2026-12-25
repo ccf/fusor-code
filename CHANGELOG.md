@@ -44,8 +44,12 @@ Entries are written for people who use Fusor or script against it.
 - `/extensions` shows each entry's state and description beside its name.
   The marked entry's details and file appear below the list.
 - `/resume` lists sessions by their first prompt, with time and cost lined
-  up on the right. In `/model`, the open column has a blue heading and
-  picked models appear in bold.
+  up on the right. The slash menu and `/resume` leave a blank row above
+  the list when space allows.
+- In `/model` and on first run, the Uses row shows the account followed
+  by the exact model. Picked names are bold. The open column, selected
+  effort and keys are blue. In a narrow window, press <kbd>Tab</kbd> to
+  see the other roles. Short windows give up blank rows first.
 - A new chat shows which models are working, who pays and where your code
   goes, including the host of any configured gateway. Project model choices
   and explicit overrides stay visible. The empty prompt suggests how to

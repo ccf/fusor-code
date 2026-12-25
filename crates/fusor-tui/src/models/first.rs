@@ -101,6 +101,7 @@ pub enum FirstAnswer {
 }
 
 pub struct FirstScreen<'a> {
+    scanner: fusor_secrets::Scanner,
     models: FirstModels<'a>,
     board: Board,
 }
@@ -128,9 +129,23 @@ impl<'a> FirstScreen<'a> {
             _ => Role::Lead,
         };
         Self {
+            scanner: fusor_secrets::Scanner::empty(),
             board: Board::hosted(host, role),
             models,
         }
+    }
+
+    /// Recheck combined and wrapped rows against the launch's known values.
+    pub fn with_scanner(mut self, scanner: &fusor_secrets::Scanner) -> Self {
+        self.scanner = scanner.clone();
+        self
+    }
+
+    /// Show the prepared screen with the same reader as the other launch questions.
+    pub async fn ask(self, input: &mut Input) -> io::Result<FirstAnswer> {
+        let mut asking = Asking::over(self, Instant::now());
+        let answer = read(&mut asking, input).await?;
+        Ok(asking.into_inner().answer(answer))
     }
 
     fn critic(&self, lead: &Column) -> FirstCritic {
@@ -181,17 +196,10 @@ impl<'a> FirstScreen<'a> {
     }
 
     fn row(&self, model: ModelRef, extra: Option<(&'static str, String)>) -> Row {
-        let (reason, detail, usable) = match (extra, (self.models.usable)(&model)) {
-            (Some((mark, why)), _) => (mark, why, false),
-            (None, Ok(access)) => {
-                let sent = sent_and_paid(&model, access);
-                (
-                    "",
-                    format!("{} · {sent}", shown_safely(&model.to_string())),
-                    true,
-                )
-            }
-            (None, Err(no)) => (no.mark, format!("{} {}.", label(&model), no.why), false),
+        let (reason, detail, account) = match (extra, (self.models.usable)(&model)) {
+            (Some((mark, why)), _) => (mark, why, None),
+            (None, Ok(access)) => ("", String::new(), Some(sent_and_paid(&model, access))),
+            (None, Err(no)) => (no.mark, format!("{} {}.", label(&model), no.why), None),
         };
         Row {
             name: label(&model),
@@ -199,8 +207,9 @@ impl<'a> FirstScreen<'a> {
             choice: Choice::Model(model),
             reason,
             detail,
-            usable,
-            dim: !usable,
+            usable: account.is_some(),
+            dim: account.is_none(),
+            account,
         }
     }
 
@@ -403,7 +412,12 @@ impl<'a> FirstScreen<'a> {
 
     fn wrapped(&self, columns: &Columns, width: usize) -> Vec<String> {
         let facts = self.facts(columns);
-        let rows = facts.iter().flat_map(|fact| words(fact, width));
+        let rows = facts.iter().flat_map(|fact| {
+            let safe = crate::words::Typed::Command.show(fact, Some(&self.scanner));
+            crate::words::wrap_line(&Line::from(safe), width as u16)
+                .into_iter()
+                .map(|row| row.to_string())
+        });
         rows.collect()
     }
 
@@ -446,21 +460,34 @@ fn once(key: KeyEvent) -> bool {
 }
 
 fn drawn_width(width: u16) -> usize {
-    usize::from(width.min(MAX_WIDTH))
+    usize::from(width.min(board::BOARD_WIDTH))
 }
 
 impl Ask for FirstScreen<'_> {
     fn lines(&self, width: u16, height: u16, waiting: bool) -> Vec<Line<'static>> {
-        let columns = self.columns();
+        let mut columns = self.columns();
         let scale = self.scale(&columns);
-        let width = drawn_width(width);
-        let facts = self.wrapped(&columns, width);
-        let size = (width, usize::from(height));
-        let mut lines =
-            self.board
-                .lines(&columns, &scale, facts, size, Palette::terminal().act, None);
+        let facts = self.wrapped(&columns, drawn_width(width));
+        for row in columns.iter_mut().flat_map(|c| &mut c.rows) {
+            let safe = |s: &str| crate::words::Typed::Command.show(s, Some(&self.scanner));
+            row.name = safe(&row.name);
+            row.detail = safe(&row.detail);
+        }
+        let size = (usize::from(width), usize::from(height));
+        let mut lines = self.board.lines(
+            &columns,
+            &scale,
+            facts,
+            size,
+            Palette::terminal().act,
+            Some(&self.scanner),
+        );
         if waiting && let Some(keys) = lines.last_mut() {
-            *keys = Line::from("keys active in a moment").style(Palette::DIM);
+            *keys = crate::words::menu_line(
+                Line::styled("keys active in a moment", Palette::DIM),
+                usize::from(width),
+                Some(&self.scanner),
+            );
         }
         lines
     }
@@ -471,7 +498,7 @@ impl Ask for FirstScreen<'_> {
         let width = drawn_width(width);
         // Room for a payer more than now, so that most picks move nothing.
         let facts = self.wrapped(&columns, width).len().max(3);
-        let rows = self.board.rows(&columns, &scale, facts, width);
+        let rows = self.board.first_rows(&columns, &scale, facts, width);
         u16::try_from(rows).unwrap_or(u16::MAX)
     }
 
@@ -530,10 +557,7 @@ impl Ask for FirstScreen<'_> {
 
 /// Show the screen on this process's terminal until it is answered. It leaves nothing behind.
 pub async fn first_models(models: FirstModels<'_>, input: &mut Input) -> io::Result<FirstAnswer> {
-    let screen = FirstScreen::new(models);
-    let mut asking = Asking::over(screen, Instant::now());
-    let answer = read(&mut asking, input).await?;
-    Ok(asking.into_inner().answer(answer))
+    FirstScreen::new(models).ask(input).await
 }
 
 #[cfg(test)]

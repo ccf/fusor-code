@@ -138,7 +138,7 @@ async fn the_chat_board_separates_the_price_note_focus_and_picks_after_a_resize(
         assert!(!buffer[(31, y)].modifier.contains(Modifier::BOLD));
         assert!(buffer[(3, y + 3)].modifier.contains(Modifier::BOLD));
         assert!(buffer[(34, y + 4)].modifier.contains(Modifier::BOLD));
-        assert!(buffer[(65, y + 1)].modifier.contains(Modifier::BOLD));
+        assert!(buffer[(67, y + 1)].modifier.contains(Modifier::BOLD));
         assert!(!buffer[(18, y + 3)].modifier.contains(Modifier::BOLD));
         assert!(!buffer[(3, y + 1)].modifier.contains(Modifier::BOLD));
     }
@@ -213,8 +213,10 @@ Lead                           Sidekick                       Critic
    GPT-6.2 Sol    $2/$10        ✓ GPT-6 Luna     $0.10/$0.50  ❯✓ GPT-6.3 Astra  $8/$40
                                   None                           Opus 5.5       lead
                                                                  GPT-6.2 Sol    $2/$10
-Effort     low ───── [medium] ───── high
-openai:gpt-6.3-astra · OpenAI, your API key · new destination
+
+Effort   low ───── [medium] ───── high
+Uses     OpenAI, your API key · openai:gpt-6.3-astra · new destination
+
 ↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel"
     );
     press(&mut c, KeyCode::Esc);
@@ -227,6 +229,7 @@ openai:gpt-6.3-astra · OpenAI, your API key · new destination
         "
 Choose models                                     USD per million tokens, in/out
 Enter: this chat. /model save: new chats. Type /model NAME for others.
+
 Lead                          Sidekick                 Critic
    Fable 5.2      $8/$40         Sonnet 5.5             ✓ None
    GPT-6.3 Astra  $8/$40         GPT-6.1 Terra            Auto
@@ -234,8 +237,10 @@ Lead                          Sidekick                 Critic
    GPT-6.2 Sol    $2/$10       ✓ GPT-6 Luna               GPT-6.3 Astra
                                  None                     Opus 5.5
                                                           GPT-6.2 Sol
-Effort     low ───── [medium] ───── high
-anthropic:claude-opus-5-5 · Anthropic, your API key
+
+Effort   low ───── [medium] ───── high
+Uses     Anthropic, your API key · anthropic:claude-opus-5-5
+
 ↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel"
     );
     press(&mut c, KeyCode::Esc);
@@ -258,9 +263,11 @@ Lead
    GPT-6.3 Astra  $8/$40
 ❯✓ Opus 5.5       $4/$20
    GPT-6.2 Sol    $2/$10
-Sidekick GPT-6 Luna · Critic None
-Effort     low ───── [medium] ───── high
-anthropic:claude-opus-5-5 · Anthropic, your API key
+Sidekick GPT-6 Luna · Critic None · Tab opens them
+
+Effort   low ───── [medium] ───── high
+Uses     Anthropic, your API key · anthropic:claude-opus-5-5
+
 ↑↓ move · Tab next · Space pick · Enter use · Esc cancel"
     );
     press(&mut c, KeyCode::Esc);
@@ -639,9 +646,12 @@ async fn the_sidekick_column_marks_the_one_in_use_and_offers_the_others() {
     for (name, detail) in [
         (
             "Sonnet 5.5",
-            "anthropic:claude-sonnet-5-5 · Anthropic, your API key · new destination",
+            "Uses     Anthropic, your API key · anthropic:claude-sonnet-5-5 · new destination",
         ),
-        ("GPT-6 Luna", "openai:gpt-6-luna · OpenAI, your API key"),
+        (
+            "GPT-6 Luna",
+            "Uses     OpenAI, your API key · openai:gpt-6-luna",
+        ),
     ] {
         pick(&mut c, name);
         let screen = shown(&mut c);
@@ -758,8 +768,7 @@ async fn a_row_uses_the_route_in_use_or_the_first_that_works() {
     let mut c = chat_sized(l, 96, 40);
     c.send("/model");
     go_to(&mut c, "Opus 5.5");
-    let routed =
-        "openrouter:anthropic/claude-opus-5.5 · Anthropic through OpenRouter, your API key";
+    let routed = "Uses     Anthropic through OpenRouter, your API key · openrouter:anthropic/claude-opus-5.5";
     assert!(shown(&mut c).contains(routed), "{}", shown(&mut c));
     press(&mut c, KeyCode::Esc);
     c.quit().await;
@@ -1164,6 +1173,167 @@ async fn the_lead_column_says_that_other_models_can_be_typed() {
         screen.contains("managed policy") && !screen.contains(hint),
         "{screen}"
     );
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn full_board_matches_the_wide_and_single_column_layouts() {
+    let e = env();
+    let mut c = sized(&e, 100, 24);
+    c.send("/model");
+    let wide = "
+Choose models                                                         USD per million tokens, in/out
+Enter uses your picks in this chat. /model save keeps them. Type /model NAME for others.
+
+Lead                           Sidekick                         Critic
+   Fable 5.2      $8/$40          Sonnet 5.5     $2/$10          ✓ None
+   GPT-6.3 Astra  $8/$40          GPT-6.1 Terra  $1/$5             Auto
+❯✓ Opus 5.5       $4/$20          Haiku 5.5      $0.10/$0.50       Fable 5.2      $8/$40
+   GPT-6.2 Sol    $2/$10        ✓ GPT-6 Luna     $0.10/$0.50       GPT-6.3 Astra  $8/$40
+                                  None                             Opus 5.5       lead
+                                                                   GPT-6.2 Sol    $2/$10
+
+Effort   low ───── [medium] ───── high
+Uses     Anthropic, your API key · anthropic:claude-opus-5-5
+
+↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel";
+    let narrow = "
+Choose models                 USD per million tokens, in/out
+Enter: this chat. /model save: new chats.
+
+Lead
+   Fable 5.2      $8/$40
+   GPT-6.3 Astra  $8/$40
+❯✓ Opus 5.5       $4/$20
+   GPT-6.2 Sol    $2/$10
+Sidekick GPT-6 Luna · Critic None · Tab opens them
+
+Effort   low ───── [medium] ───── high
+Uses     Anthropic, your API key · anthropic:claude-opus-5-5
+
+↑↓ move · Tab next · Space pick · Enter use · Esc cancel";
+    for (width, expected) in [(100, wide), (60, narrow)] {
+        c.term.backend_mut().resize(width, 24);
+        c.draw().unwrap();
+        assert_eq!(shown(&mut c), expected);
+        assert_eq!(
+            usize::from(c.height),
+            expected.lines().count(),
+            "{width} columns"
+        );
+        let content = |s: &str| {
+            s.lines()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for height in 14..=expected.lines().count() as u16 {
+            c.term.backend_mut().resize(width, height);
+            c.draw().unwrap();
+            let text = shown(&mut c);
+            assert_eq!(content(&text), content(expected), "{width}x{height}");
+            assert_eq!(
+                text.lines().count(),
+                usize::from(height),
+                "{width}x{height}"
+            );
+        }
+    }
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn full_board_marks_the_effort_keys_and_account_on_actual_cells() {
+    use crate::palette::Background::{Dark, Light, Unknown};
+    let e = env();
+    let mut c = sized(&e, 100, 24);
+    c.send("/model");
+    for width in [100, 60] {
+        c.term.backend_mut().resize(width, 24);
+        for (enabled, rgb, background) in [
+            (true, true, Dark),
+            (true, true, Light),
+            (true, true, Unknown),
+            (true, false, Unknown),
+            (false, false, Unknown),
+        ] {
+            c.app.colour_enabled = enabled;
+            c.app.true_colour = rgb;
+            c.app.background = background;
+            c.draw().unwrap();
+            let palette = c.app.palette();
+            let buf = c.term.backend().buffer();
+            let text = rows(buf);
+            let y = |s: &str| text.iter().position(|l| l.starts_with(s)).unwrap() as u16;
+            let action = |x, y| {
+                let cell = &buf[(x, y)];
+                assert_eq!(
+                    cell.fg,
+                    palette.act.fg.unwrap_or(Color::Reset),
+                    "{x},{y}: {text:?}"
+                );
+                assert!(cell.modifier.contains(Modifier::BOLD), "{x},{y}: {text:?}");
+            };
+            let quiet = |x, y| {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.fg, palette.muted().fg.unwrap_or(Color::Reset));
+                assert_eq!(cell.modifier, palette.muted().add_modifier);
+            };
+            for x in 19..27 {
+                action(x, y("Effort"));
+            }
+            quiet(0, y("Effort"));
+            quiet(0, y("Uses"));
+            quiet(35, y("Uses"));
+            assert_eq!(buf[(9, y("Uses"))].fg, Color::Reset);
+            assert!(!buf[(9, y("Uses"))].modifier.contains(Modifier::DIM));
+            let keys = y("↑↓");
+            let mut x = 0;
+            for part in text[keys as usize].split(" · ") {
+                let (key, _) = part.split_once(' ').unwrap();
+                for offset in 0..key.width() {
+                    action(x + offset as u16, keys);
+                }
+                quiet(x + key.width() as u16 + 1, keys);
+                x += part.width() as u16 + 3;
+            }
+            if width == 60 {
+                let other = y("Sidekick");
+                quiet(0, other);
+                action(36, other);
+                for x in [9, 29] {
+                    assert_eq!(buf[(x, other)].fg, Color::Reset);
+                    assert!(!buf[(x, other)].modifier.contains(Modifier::DIM));
+                }
+            } else {
+                action(0, y("❯"));
+                assert_eq!(buf[(1, y("❯"))].fg, palette.act.fg.unwrap_or(Color::Reset));
+                quiet(18, y("❯"));
+            }
+        }
+    }
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn full_board_scans_across_uses_and_the_role_hint() {
+    let e = env();
+    let mut c = sized(&e, 60, 24);
+    c.send("/model");
+    let scanner = fusor_secrets::Scanner::empty();
+    scanner.learn("USES", "your API key · anthropic:claude");
+    scanner.learn("HINT", "None · Tab opens");
+    c.app.scanner = Some(Arc::new(scanner.clone()));
+    c.draw().unwrap();
+    let text = shown(&mut c);
+    assert!(
+        text.contains("[redacted: USES]") && text.contains("[redacted: HINT]"),
+        "{text}"
+    );
+    assert!(scanner.scan(&text).is_empty());
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }

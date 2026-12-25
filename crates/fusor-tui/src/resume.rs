@@ -893,7 +893,7 @@ impl Picker {
     }
 
     /// How many lines the picker needs in a window `width` columns wide, whichever row is
-    /// selected and wherever its refusal is shown. Reserve the title, keys, two gaps,
+    /// selected and wherever its refusal is shown. Reserve the title, keys, three gaps,
     /// prompts, separate costs, a line for each refusal and the rest of the longest one.
     pub fn height(&self, width: u16) -> u16 {
         let notices = self.choices.iter().filter_map(|c| c.notice.as_ref());
@@ -910,7 +910,7 @@ impl Picker {
             .filter(|choice| choice.cost().len() + BEFORE_COST > usize::from(width))
             .take(rows)
             .count();
-        u16::try_from(rows + separate + count + extra + 4).unwrap_or(u16::MAX)
+        u16::try_from(rows + separate + count + extra + 5).unwrap_or(u16::MAX)
     }
 
     /// What to draw in a region of this size: [`Picker::lines`] when every one of them
@@ -1073,9 +1073,15 @@ impl Picker {
                 }
             }
         }
-        if out.len() + 3 <= height {
+        // Keep room for the keys and both existing gaps before adding space above
+        // the title. A refusal that replaces the title stays on the first row.
+        let spare = height.saturating_sub(out.len() + 1);
+        if spare >= 2 {
             out.insert(heading, Line::default());
             out.push(Line::default());
+        }
+        if spare >= 3 && self.notice.is_none() {
+            out.insert(0, Line::default());
         }
         out.push(Self::keys(cells, c));
         c.resolve(

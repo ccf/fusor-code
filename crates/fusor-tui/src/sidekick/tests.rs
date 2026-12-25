@@ -300,7 +300,7 @@ async fn a_sidekick_at_a_new_destination_is_asked_about_even_before_the_first_re
     pick(&mut c, "GPT-6 Luna");
     assert!(
         c.live_region()
-            .contains("OpenAI, your API key · new destination")
+            .contains("Uses     OpenAI, your API key · openai:gpt-6-luna · new destination")
     );
     assert_eq!(sup.sidekick_model().model, "claude-sonnet-5-5");
     press(&mut c, KeyCode::Enter);

@@ -830,7 +830,8 @@ fn a_terminal_one_row_taller_than_the_live_region_does_not_tear() {
 
 #[test]
 fn the_picker_opens_and_closes_on_a_real_terminal() {
-    let mut rig = Rig::start(100, false, vec![reply("hello")]);
+    // Room for the opening, the reply and the board with all its gaps.
+    let mut rig = Rig::spawn(open_size(100, 30), false, vec![reply("hello")], false);
     rig.send("start\r");
     rig.see("hello");
     rig.see(READY);
@@ -1763,11 +1764,16 @@ fn the_picker_and_chat_accept_late_cursor_replies() {
         } else {
             rig.see("earlier prompt");
             let screen = rig.parser.screen();
+            let gap = screen
+                .rows(0, screen.size().1.get())
+                .nth(usize::from(y))
+                .unwrap();
+            assert!(gap.trim().is_empty(), "{gap}");
             assert_eq!(
                 screen
                     .rows(0, screen.size().1.get())
                     .position(|line| line.starts_with("Resume a session")),
-                Some(usize::from(y)),
+                Some(usize::from(y) + 1),
                 "{}",
                 rig.screen()
             );
@@ -2759,10 +2765,9 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
 }
 
 // Closing the picker over a full screen leaves blank rows under the input: as many as the
-// picker is taller than the chat's own 10 rows. The picker takes 14, so 4 at most, however
-// many models it lists.
+// picker is taller than the chat's own 10 rows. The full board in this fixture takes 16 rows.
 #[test]
-fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
+fn a_picker_closed_over_a_full_screen_leaves_at_most_6_blank_rows_in_tmux() {
     let Some((mut rig, _before, open)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
@@ -2771,15 +2776,15 @@ fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
     let gap = top.expect("the picker's title") - 1;
     assert!(rows[gap].is_empty(), "{open}");
     let picker = rows.len() - gap;
-    assert!(picker <= 14, "the picker takes {picker} rows:\n{open}");
-    assert_eq!(picker, 14, "{open}");
+    assert!(picker <= 16, "the picker takes {picker} rows:\n{open}");
+    assert_eq!(picker, 16, "{open}");
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
         ready(pane) && !pane.contains("Choose models")
     });
     let pane = rig.pane();
     let blank = pane.lines().rev().take_while(|row| row.is_empty()).count();
-    assert!(blank <= 4, "{blank} blank rows under the chat:\n{pane}");
+    assert!(blank <= 6, "{blank} blank rows under the chat:\n{pane}");
     rig.quit();
 }
 

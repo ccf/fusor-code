@@ -268,7 +268,7 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
     rig.send("/model critic\r");
     rig.see("❯✓ None");
     rig.send("\x1b[B\x1b[B\x1b[B");
-    rig.see("OpenAI, your API key · new destination");
+    rig.see("Uses     OpenAI, your API key · openai:gpt-6.3-astra · new destination");
     rig.send(" ");
     rig.see("❯✓ GPT-6.3 Astra");
     rig.send("\r");
@@ -1674,8 +1674,8 @@ fn sign_in(rig: &mut Rig, failed: bool, keep: bool) {
     answer(rig, "1", "❯ 1. Yes, keep this sign-in");
     rig.see(FIRST_MODELS_NEEDED);
     rig.see("Sends code to OpenAI, your ChatGPT plan: lead GPT-6 Luna");
-    rig.see("GPT-6.3 Astra not on plan");
-    rig.see("Opus 5.5      no key");
+    rig.see("GPT-6.3 Astra  not on plan");
+    rig.see("Opus 5.5       no key");
     assert!(
         rig.output.contains(&format!("{SIGNED_IN}\r\n{NOTICE}\r\n")),
         "{}",
@@ -3314,7 +3314,7 @@ fn first_run_with_an_openai_key_starts_a_chat_on_astra_with_terra() {
     let mut rig = Rig::bare_fresh(home.clone(), &project, &[], &env, TRUST_FOOTER);
     yes(&mut rig);
     rig.see(FIRST_MODELS_NEEDED);
-    rig.see("❯✓ GPT-6.3 Astra $8/$40");
+    rig.see("❯✓ GPT-6.3 Astra  $8/$40");
     rig.see("✓ GPT-6.1 Terra");
     rig.see("Sends code to OpenAI, your API key: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra");
     rig.assert_no_chat();
