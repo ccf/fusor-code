@@ -778,6 +778,57 @@ fn sidekick(c: &str, task: u32) -> ApprovalRequest {
     )
 }
 
+#[test]
+fn sidekick_cards_keep_the_same_literal_title_and_scan_as_the_task_list() {
+    let (mut app, _rx) = crate::tests::app(&env());
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard  moonlight");
+    app.scanner = Some(scanner);
+    let mut task = crate::panel::tests::row(1, fusor_protocol::task::TaskState::Running);
+    task.title = "Re\u{202e}ad  [1].rs  orchard  moonlight".into();
+    app.on_tasks(vec![task], vec![]);
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(sidekick("make lint", 1), tx);
+    let card = app.card().unwrap();
+    let (_, task) = card.facts.iter().find(|(name, _)| *name == "Task").unwrap();
+    assert!(
+        task.to_string()
+            .ends_with(" · Read  [1].rs  [redacted: TEST]"),
+        "{task}"
+    );
+}
+
+#[test]
+fn delegation_cards_scan_literals_before_json_escaping_without_changing_the_request() {
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard\"  moonlight");
+    scanner.learn("SHOWN", "orchard?moonlight");
+    for request in [
+        req(
+            "Merge",
+            json!({"task":"t1", "paths":["[1]  orchard\"  moonlight.rs", "orchard\u{202e}moonlight"]}),
+            Asker::Runtime { task: TaskId(1) },
+        ),
+        req(
+            "Plan",
+            json!({"action":"retract", "step":"s1", "reason":"[1]  orchard\"  moonlight"}),
+            Asker::Lead,
+        ),
+    ] {
+        let (mut app, _rx) = crate::tests::app(&env());
+        app.scanner = Some(scanner.clone());
+        let (tx, _answer) = oneshot::channel();
+        app.on_request(request.clone(), tx);
+        let card = app.card().unwrap();
+        let line = card.command[0].to_string();
+        assert!(line.contains("[1]  [redacted: TEST]"), "{line}");
+        if request.tool == "Merge" {
+            assert!(line.contains("[redacted: SHOWN]"), "{line}");
+        }
+        assert_eq!(app.approvals.current(), Some(&request));
+    }
+}
+
 fn yes_rule(scope: GrantScope) -> Answered {
     Answered {
         answer: Answer::YesRule { scope },

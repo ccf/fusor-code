@@ -265,8 +265,18 @@ impl App {
         let p = self.approvals.items.front()?;
         let req = p.request();
         let details = &req.details;
+        let scanner = self.scanner.as_deref();
         let mut card = Card {
-            command: p.command.clone(),
+            command: if req.tool == "Merge"
+                || crate::tool_rows::ToolRows::is_delegation(&req.tool, &req.input)
+            {
+                vec![Line::from(crate::delegation::shown_json(
+                    req.input.clone(),
+                    scanner,
+                ))]
+            } else {
+                p.command.clone()
+            },
             ..Card::default()
         };
         // Sizing the viewport can itself wait for a cursor reply. Estimate
@@ -291,6 +301,7 @@ impl App {
                     Span::raw(format!(" · {name}")),
                 ]);
                 if let Some(title) = self.panel.title(*task) {
+                    let title = crate::delegation::task_title(title, scanner);
                     value.push_span(format!(" · {title}"));
                 }
                 card.facts.push(("Task", value));

@@ -133,6 +133,7 @@ fn an_asked_quiet_call_is_never_folded() {
             let (mut a, _rx) = app(&env());
             run(&mut a, "Read", "a", "", false);
             a.on_live(LiveEvent::ToolCall {
+                ts: fusor_protocol::Timestamp::now(),
                 id: "asked".into(),
                 name: name.into(),
                 input: json!({"file_path": arg, "url": arg}),

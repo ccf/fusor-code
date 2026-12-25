@@ -226,7 +226,7 @@ impl App {
             bell: false,
             delegating: false,
             panel: crate::panel::Panel::default(),
-            landings: crate::landings::LandingView::default(),
+            landings: crate::landings::LandingView::new(scanner.as_deref()),
             plan_prompt: Default::default(),
             scanner,
             user,
@@ -1035,7 +1035,9 @@ impl App {
 
     pub fn on_live(&mut self, ev: LiveEvent) {
         match ev {
-            LiveEvent::TextDelta(t) => self.transcript.delta(&t),
+            LiveEvent::TextDelta(t) | LiveEvent::Released { text: t, .. } => {
+                self.transcript.delta(&t)
+            }
             LiveEvent::BlockDone => self.transcript.block_done(),
             LiveEvent::Retrying(class) => self.transcript.retrying(&class),
             LiveEvent::ToolCall {
@@ -1045,6 +1047,7 @@ impl App {
                 decision,
                 before,
                 existing,
+                ..
             } => {
                 // An asked file change's prompt showed its diff.
                 let asked = matches!(decision, Decision::Ask { .. });
@@ -1056,6 +1059,7 @@ impl App {
                 id,
                 content,
                 is_error,
+                ..
             } => {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
@@ -1108,7 +1112,7 @@ impl App {
             }
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
-            LiveEvent::HumanSent(texts) => {
+            LiveEvent::HumanSent { texts, .. } => {
                 for text in texts {
                     self.show_sent(&text);
                 }

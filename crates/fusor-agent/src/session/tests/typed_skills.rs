@@ -182,7 +182,7 @@ async fn a_typed_command_follows_the_message_once_and_keeps_the_prefix() {
 }
 
 #[tokio::test]
-async fn human_sent_carries_the_queued_texts_together_and_excludes_the_first_prompt() {
+async fn human_sent_carries_a_first_skill_alone_and_the_queued_texts_together() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
     command(root, "ship", "Ship it now.");
@@ -193,11 +193,11 @@ async fn human_sent_carries_the_queued_texts_together_and_excludes_the_first_pro
     chat.run("/ship").await;
     let mut sent = Vec::new();
     while let Ok(event) = chat.live.try_recv() {
-        if matches!(event, LiveEvent::HumanSent(_)) {
-            sent.push(event);
+        if let LiveEvent::HumanSent { texts, .. } = event {
+            sent.push(texts);
         }
     }
-    assert_eq!(sent, [LiveEvent::HumanSent(batch.map(Into::into).into())]);
+    assert_eq!(sent, [vec!["/ship"], batch.to_vec()]);
 }
 
 #[tokio::test]
@@ -748,6 +748,35 @@ async fn a_refused_message_does_not_end_the_wait_before_a_review() {
         assert_eq!(*guard(&marked), vec![true; waits]);
         let refused = chat.refused();
         assert!(refused.len() == 1 && !refused[0].2, "{refused:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_first_skill_and_a_replacement_echo_their_history_time() {
+    for prompt in ["/ship", "try again"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        command(root, "ship", "Ship it now.");
+        let mut chat = Chat::new(root, 1, Script::default());
+        let cancel = CancellationToken::new();
+        if prompt == "try again" {
+            assert!(!chat.session.accept_prompt("/missing", &cancel).await);
+        }
+        assert!(chat.session.accept_prompt(prompt, &cancel).await);
+        chat.run(prompt).await;
+        let times: Vec<_> = std::iter::from_fn(|| chat.live.try_recv().ok())
+            .filter(|ev| matches!(ev, LiveEvent::HumanSent { .. }))
+            .map(|ev| ev.record_time())
+            .collect();
+        let history = chat.session.store.read_log(chat.session.id()).unwrap();
+        let sent = history
+            .iter()
+            .find(|r| {
+                matches!(&r.event,
+            LogEvent::HistoryMessage { typed: Some(t), .. } if !t.is_empty())
+            })
+            .unwrap();
+        assert_eq!(times, [Some(sent.ts)], "{prompt}");
     }
 }
 

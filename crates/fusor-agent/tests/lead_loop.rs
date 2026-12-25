@@ -1860,6 +1860,25 @@ async fn live_events_stream_text_then_tool_then_turn_done() {
     let out = s.run("read a".into(), CancellationToken::new()).await;
     assert_eq!(out, completed("done"));
     let evs = drain(&mut rx);
+    let log = e.store.read_log(s.id()).unwrap();
+    let times: Vec<_> = log
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.event,
+                LogEvent::ModelTurn { .. }
+                    | LogEvent::ToolCall { .. }
+                    | LogEvent::ToolResult { .. }
+            )
+        })
+        .map(|r| r.ts)
+        .collect();
+    assert_eq!(
+        evs.iter()
+            .filter_map(LiveEvent::record_time)
+            .collect::<Vec<_>>(),
+        times
+    );
     let cost = turn_cost(&price(), &usage(10));
     let measured = LiveEvent::Context(ContextReading {
         tokens: usage(10).prompt_tokens(),
@@ -1879,20 +1898,21 @@ async fn live_events_stream_text_then_tool_then_turn_done() {
             LiveEvent::BlockDone,
             measured.clone(),
             LiveEvent::TurnDone {
+                ts: times[0],
                 usage: usage(10),
                 cost_usd: cost,
             },
         ]
     );
     assert!(
-        matches!(&evs[7], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow, before: None, existing: false }
-            if id == "t1" && name == "Read" && *input == read),
+        matches!(&evs[7], LiveEvent::ToolCall { ts, id, name, input, decision: Decision::Allow, before: None, existing: false }
+            if *ts == times[1] && id == "t1" && name == "Read" && *input == read),
         "{:?}",
         evs[7]
     );
     assert!(
-        matches!(&evs[8], LiveEvent::ToolResult { id, content, is_error: false }
-            if id == "t1" && content.contains("alpha")),
+        matches!(&evs[8], LiveEvent::ToolResult { ts, id, content, is_error: false }
+            if *ts == times[2] && id == "t1" && content.contains("alpha")),
         "{:?}",
         evs[8]
     );
@@ -1907,6 +1927,7 @@ async fn live_events_stream_text_then_tool_then_turn_done() {
             LiveEvent::BlockDone,
             measured,
             LiveEvent::TurnDone {
+                ts: times[3],
                 usage: usage(10),
                 cost_usd: cost,
             },

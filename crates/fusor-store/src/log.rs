@@ -78,9 +78,18 @@ impl Record for LogRecord {
 impl SessionStore {
     /// Appends one record to the locked session's log, syncs it to disk and returns its seq.
     pub fn append(&self, lock: &LiveLock, ev: &LogEvent) -> Result<u64, StoreError> {
+        self.append_with_time(lock, ev).map(|(seq, _)| seq)
+    }
+
+    /// Like [`Self::append`], also returning the recorded time for live display.
+    pub fn append_with_time(
+        &self,
+        lock: &LiveLock,
+        ev: &LogEvent,
+    ) -> Result<(u64, Timestamp), StoreError> {
         self.check_lock(lock)?;
         let id = lock.id();
-        let seq = jsonl::append(&mut self.logs(), id, &self.log_path(id), ev)?;
+        let stamp = jsonl::append(&mut self.logs(), id, &self.log_path(id), ev)?;
         if let LogEvent::HistoryMessage {
             instructions: Some(placements),
             ..
@@ -89,7 +98,7 @@ impl SessionStore {
             // The log has committed. A cache failure must never cause an append retry.
             let _ = self.record_skill_usage(id, placements);
         }
-        Ok(seq)
+        Ok(stamp)
     }
 
     /// The session's log file, for readers that follow it as it grows. Only complete
@@ -107,17 +116,7 @@ impl SessionStore {
     /// Capture the exact stream boundary in the same read as the records
     /// used for recovery, before any recovery writes repair a torn tail.
     pub fn read_log_with_end(&self, id: &SessionId) -> Result<(Vec<LogRecord>, u64), StoreError> {
-        self.read_log_from(id, 0)
-    }
-
-    /// Follow the committed log from a previous read's end, as for
-    /// [`Self::read_journal_from`]. Leave a torn tail for the next read.
-    pub fn read_log_from(
-        &self,
-        id: &SessionId,
-        offset: u64,
-    ) -> Result<(Vec<LogRecord>, u64), StoreError> {
-        jsonl::read_from(&self.log_path(id), &self.session_dir(id), offset)
+        jsonl::read_from(&self.log_path(id), &self.session_dir(id), 0)
     }
 
     /// Reads the session's log. A torn final line is dropped; any other bad line is an error.

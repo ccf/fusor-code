@@ -142,7 +142,7 @@ fn only_the_chat_status_signals_readiness() {
     assert!(!ready("›\nReady\nStill drawing"));
     assert!(ready("›\nReady"));
     assert!(ready(
-        "›\n─────\n\n✓ t1  check make    delivered   4s  $0.00\n\nReady  $0.00\nDefault mode"
+        "›\n─────\n✓ t1  check make    delivered   4s  $0.00\n\nReady  $0.00\nDefault mode"
     ));
     assert!(!ready(
         "›\n\n✧ t1  Ready     running   4s\n\n✧ Working\nDefault mode"
@@ -389,14 +389,18 @@ fn a_sidekick_waits_above_the_status_rows_and_leaves_on_the_next_prompt() {
     rig.see(READY);
     rig.see("✓ t1  check make");
     rig.see("delivered");
+    let completed = rig.screen();
+    let rows: Vec<_> = completed.trim_end().lines().map(str::trim_end).collect();
+    let [.., "›", rule, task, "", state, _] = rows.as_slice() else {
+        panic!("{completed}");
+    };
+    assert!(rule.starts_with('─'), "{completed}");
     assert!(
-        rig.screen()
-            .lines()
-            .any(|r| r.starts_with("✓ t1  check make") && r.contains("delivered")),
-        "{}",
-        rig.screen()
+        task.starts_with("✓ t1  check make") && task.contains("delivered"),
+        "{completed}"
     );
-    assert!(!rig.screen().contains("Task approvals"), "{}", rig.screen());
+    assert!(state.starts_with("Ready"), "{completed}");
+    assert!(!completed.contains("Task approvals"), "{completed}");
     rig.send("thanks\r");
     rig.see("you're welcome");
     rig.see(READY);

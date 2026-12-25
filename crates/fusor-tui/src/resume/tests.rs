@@ -2346,6 +2346,7 @@ async fn delegation_redacts_the_decoded_row_once_in_live_chat_and_on_replay() {
     c.app.on_tasks(vec![], vec![note()]);
     let input = json!({"action":"accept","task":"t1"});
     c.app.on_live(LiveEvent::ToolCall {
+        ts: fusor_protocol::Timestamp::now(),
         id: "a".into(),
         name: "TaskReview".into(),
         input: input.clone(),
@@ -2354,6 +2355,7 @@ async fn delegation_redacts_the_decoded_row_once_in_live_chat_and_on_replay() {
         existing: false,
     });
     c.app.on_live(LiveEvent::ToolResult {
+        ts: fusor_protocol::Timestamp::now(),
         id: "a".into(),
         content: diagnostic.into(),
         is_error: true,

@@ -31,7 +31,7 @@ use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
 use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
 use fusor_provider::{ModelRequest, Provider, ProviderError, Providers, StreamEvent};
 use fusor_secrets::{KnownSecrets, Scanner};
-use fusor_supervisor::{Limits, ReloadPolicy, SidekickConfig, SupervisorDeps};
+use fusor_supervisor::{Limits, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps};
 use fusor_tools::envelope::Nonces;
 use fusor_tools::{LocalExec, ProcessGroups, StoredBlobs, ToolRegistry};
 use futures::stream::BoxStream;
@@ -252,6 +252,10 @@ pub(crate) fn row(id: u32, state: TaskState) -> TaskRow {
     }
 }
 
+pub(crate) fn full_panel() -> Vec<TaskRow> {
+    (1..=6).map(|i| row(i, TaskState::Running)).collect()
+}
+
 #[tokio::test]
 async fn task_rows_match_the_question_and_following_hold_at_both_widths() {
     use fusor_agent::Asker;
@@ -300,15 +304,15 @@ async fn task_rows_match_the_question_and_following_hold_at_both_widths() {
                 term.draw(|f| crate::render(&c.app, f)).unwrap();
                 let screen = crate::tests::rows(term.backend().buffer());
                 let top = usize::from(height) - 5;
-                assert_eq!(screen[top - 1], "", "{screen:?}");
                 assert_eq!(screen[top + 2], "", "{screen:?}");
                 assert_eq!(screen[top + 3..], c.app.status_rows(width), "{screen:?}");
                 assert!(!has(&screen, "Task approvals"));
                 assert!(!has(&screen, "y allow · Esc deny"));
                 if held {
-                    assert!(screen[top - 2].starts_with('─'), "{screen:?}");
-                    assert_eq!(screen[top - 3], "›", "{screen:?}");
+                    assert!(screen[top - 1].starts_with('─'), "{screen:?}");
+                    assert_eq!(screen[top - 2], "›", "{screen:?}");
                 } else {
+                    assert_eq!(screen[top - 1], "", "{screen:?}");
                     assert!(screen[top - 2].starts_with('▌'), "{screen:?}");
                     assert!(has(&screen, "▌   make lint"), "{screen:?}");
                     assert!(
@@ -412,7 +416,7 @@ fn folder_waits_belong_only_to_their_tasks_and_do_not_claim_a_partial_write_is_a
 }
 
 #[test]
-fn task_list_stands_between_input_and_status_with_a_blank_on_each_side() {
+fn task_list_follows_the_input_rule_and_leaves_a_blank_before_status() {
     let (mut app, _rx) = bare_app(&env(), true);
     let mut screen = layout(80, 24);
     for count in [0, 1, 3, MAX_ROWS + 2] {
@@ -427,13 +431,12 @@ fn task_list_stands_between_input_and_status_with_a_blank_on_each_side() {
         let height = if count == 0 {
             0
         } else {
-            2 + count.min(MAX_ROWS)
+            1 + count.min(MAX_ROWS)
         };
         assert_eq!(top - bottom - 1, height, "{rows:?}");
         if count > 0 {
-            assert_eq!(rows[bottom + 1], "");
             assert_eq!(rows[top - 1], "");
-            assert!(rows[bottom + 2].starts_with("⋅ t"));
+            assert!(rows[bottom + 1].starts_with("⋅ t"));
             assert!(!has(&rows, "Task approvals"));
         }
         if count > MAX_ROWS {
@@ -451,16 +454,16 @@ fn three_tasks_preserve_eight_streaming_rows_at_80_by_24() {
     );
     let lines: Vec<_> = (1..=9).map(|i| i.to_string().repeat(78)).collect();
     app.transcript.delta(&lines.concat());
-    for (rows, n) in [(24, 8), (16, 6)] {
+    for (rows, n) in [(24, 8), (16, 7)] {
         let screen = layout(80, rows)(&app);
         for line in &lines[lines.len() - n..] {
             assert!(has(&screen, line), "{screen:?}");
         }
         assert_eq!(screen[n + 1], "›");
-        assert!(screen[n + 8].starts_with("Ready"));
-        assert!(screen[n + 9].starts_with("Default mode"));
+        assert!(screen[n + 7].starts_with("Ready"));
+        assert!(screen[n + 8].starts_with("Default mode"));
         assert!(!has(&screen, "Task approvals"));
-        assert!(screen[n + 6].starts_with("⋅ t3"));
+        assert!(screen[n + 5].starts_with("⋅ t3"));
     }
 }
 
@@ -616,9 +619,9 @@ fn a_small_viewport_sacrifices_tasks_before_status_or_input() {
                 assert_eq!(screen[status + 1], app.status_rows(width)[1], "{screen:?}");
             }
             if width >= 8 && (4..=11).contains(&height) {
-                let hidden = 8 - height.saturating_sub(6);
+                let hidden = 8 - height.saturating_sub(5).min(5);
                 assert_eq!(
-                    screen[status - 1 - usize::from(height >= 6)],
+                    screen[status - 1 - usize::from(height >= 5)],
                     format!("… {hidden} more"),
                     "{screen:?}"
                 );
@@ -2978,10 +2981,12 @@ fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
 
 /// Draw the inline viewport on a terminal of the given size.
 fn layout(cols: u16, rows: u16) -> impl FnMut(&crate::app::App) -> Vec<String> {
-    let height = crate::live_height(rows, true);
-    let mut term =
-        crate::inline_terminal(ratatui::backend::TestBackend::new(cols, rows), height).unwrap();
     move |a| {
+        let area = ratatui::layout::Rect::new(0, 0, cols, rows);
+        let height =
+            crate::render::approval_height(a, area).unwrap_or_else(|| crate::live_height(rows, a));
+        let mut term =
+            crate::inline_terminal(ratatui::backend::TestBackend::new(cols, rows), height).unwrap();
         term.draw(|f| crate::render::render(a, f)).unwrap();
         let buf = term.backend().buffer();
         // The viewport is the terminal's top rows.
@@ -3063,7 +3068,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
         vec![],
     );
     type_and(&mut a, "/quit", KeyCode::Enter);
-    // A three-line draft and a shorter viewport each cost two list rows.
+    // A three-line draft costs two list rows, and a shorter viewport one.
     let labels = ["Park and quit", "Wait", "Cancel the tasks"];
     for (hidden, mode, draft) in [
         (3, PermissionMode::Auto, ""),
@@ -3074,7 +3079,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
         a.status.mode = mode;
         a.editor.set(draft);
         for choice in labels {
-            for (rows, hidden) in [(24, hidden), (16, hidden + 2)] {
+            for (rows, hidden) in [(24, hidden), (16, hidden + 1)] {
                 let s = layout(80, rows)(&a);
                 let all = s.join("\n");
                 assert!(has(&s, &format!("… {hidden} more")), "{all}");
@@ -3092,7 +3097,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
     assert!(has(&s, "› Park and quit"), "{}", s.join("\n"));
 }
 
-/// The chat requested eighteen rows, but the terminal has only ten. A short command
+/// The terminal has only ten rows. A short command
 /// must still be readable while answering, with the full card in scrollback.
 #[tokio::test]
 async fn a_short_terminal_with_a_full_panel_keeps_the_approval_command() {
@@ -3100,13 +3105,10 @@ async fn a_short_terminal_with_a_full_panel_keeps_the_approval_command() {
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
     c.term = crate::inline_terminal(
         ratatui::backend::TestBackend::new(120, 10),
-        crate::live_height(10, true),
+        crate::live_height(10, &c.app),
     )
     .unwrap();
-    c.app.on_tasks(
-        (1..=6).map(|i| row(i, TaskState::Running)).collect(),
-        vec![],
-    );
+    c.app.on_tasks(full_panel(), vec![]);
     let (tx, _rx) = tokio::sync::oneshot::channel();
     // Even the packed answers fit above one task row with a short reason.
     // Make the reason long enough to require the full card in scrollback.
@@ -3144,6 +3146,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
         "```rust\nlet half".into(),
     ));
     a.on_live(fusor_agent::LiveEvent::ToolCall {
+        ts: fusor_protocol::Timestamp::now(),
         id: "b1".into(),
         name: "Bash".into(),
         input: json!({"command": "cargo test --workspace"}),
@@ -3193,8 +3196,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert_eq!(s[n - 2], "… 3 more", "{all}");
     assert!(s[n - 6].starts_with("⋅ t5"), "{all}");
     assert!(s[n - 7].starts_with("⋅ t4"), "{all}");
-    assert_eq!(s[n - 8], "", "{all}");
-    let bottom = n - 9;
+    let bottom = n - 8;
     assert_eq!(s[bottom], "─".repeat(80), "{all}");
     assert_eq!(s[bottom - 5], "─".repeat(80), "{all}");
     assert!(s[bottom - 4].starts_with("L1 held: "), "{all}");
@@ -3202,9 +3204,10 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
         s[bottom - 1].ends_with("four") && s[bottom - 3].ends_with("two"),
         "{all}"
     );
-    // With room for both rules but fewer tasks, the count grows by one.
+    // At 16 rows the reclaimed gap makes room for all six task rows.
     let compact = layout(80, 16)(&a);
-    assert_eq!(compact[12], "… 4 more", "{compact:?}");
+    assert_eq!(compact[12], "… 3 more", "{compact:?}");
+    assert!(compact[7].starts_with("⋅ t4"), "{compact:?}");
     assert!(compact[8].starts_with("⋅ t5"), "{compact:?}");
     // One row shorter, the panel and draft both stay.
     let short = layout(80, 15)(&a);
@@ -3225,7 +3228,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let all = s.join("\n");
     assert!(has(&s, "/quit"), "{all}");
     assert!(has(&s, "… 3 more"), "{all}");
-    assert_eq!(s[n - 10], "› /", "{all}");
+    assert_eq!(s[n - 9], "› /", "{all}");
     let n = s
         .iter()
         .position(|row| row.starts_with("Default mode"))
@@ -3240,7 +3243,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let (tx, _waiter) = tokio::sync::oneshot::channel();
     // Even the packed answers and a reduced task list cannot fit beside
     // this path. The compact title must still show the start of the path.
-    let file = format!("{}/a.txt", "nested".repeat(188));
+    let file = format!("{}/a.txt", "nested".repeat(240));
     let edit = json!({"file_path": file, "old_string": "old", "new_string": "new"});
     a.on_request(sidekick_req(Path::new("/repo"), "Edit", edit), tx);
     let s = screen(&a);

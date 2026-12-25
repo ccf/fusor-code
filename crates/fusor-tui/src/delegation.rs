@@ -72,6 +72,14 @@ pub(crate) fn redacted(text: &str, scanner: Option<&Scanner>) -> String {
     scanner.map_or_else(|| text.to_owned(), |s| s.redact(text).text)
 }
 
+/// Scan a display copy before quoting can split a known value.
+pub(crate) fn shown_json(mut value: serde_json::Value, scanner: Option<&Scanner>) -> String {
+    if let Some(scanner) = scanner {
+        fusor_agent::scanning::redact_json(scanner, &mut value);
+    }
+    shown_text(&value.to_string(), scanner)
+}
+
 /// A valid id can still contain a known secret. Keep the original for
 /// matching the request to its result, and scan only the displayed label.
 pub(crate) fn id_label(id: &str, scanner: Option<&Scanner>) -> String {
@@ -81,14 +89,10 @@ pub(crate) fn id_label(id: &str, scanner: Option<&Scanner>) -> String {
     format!("{}  ", redacted(id, scanner))
 }
 
-/// The supervisor uses the first line of the goal as the title. Preserve
-/// its literal spaces and punctuation. Removing a control can join the
-/// halves of a secret, so check the displayed text too when it changes.
-pub(crate) fn task_title(title: &str, scanner: Option<&Scanner>) -> String {
-    let raw = redacted(title, scanner);
-    let drawn: String = crate::words::drawn(raw.trim())
-        .filter(|&ch| !fusor_config::direction_mark(ch))
-        .collect();
+/// Formatting a literal can both break a match and create a new one.
+fn literal(text: &str, scanner: Option<&Scanner>, format: impl FnOnce(&str) -> String) -> String {
+    let raw = redacted(text, scanner);
+    let drawn = format(&raw);
     if drawn != raw {
         redacted(&drawn, scanner)
     } else {
@@ -96,10 +100,29 @@ pub(crate) fn task_title(title: &str, scanner: Option<&Scanner>) -> String {
     }
 }
 
+/// Task titles and plan reasons keep their spaces and punctuation.
+pub(crate) fn task_title(title: &str, scanner: Option<&Scanner>) -> String {
+    literal(title, scanner, |text| {
+        // Titles normally come from the first line of the goal. If given
+        // multiple lines, mark controls visibly rather than joining words.
+        if text.contains(['\n', '\r']) {
+            return crate::shown_safely(text);
+        }
+        crate::words::drawn(text.trim())
+            .filter(|&ch| !fusor_config::direction_mark(ch))
+            .collect()
+    })
+}
+
+/// File names can contain terminal controls. Escape them only after scanning.
+pub(crate) fn shown_text(text: &str, scanner: Option<&Scanner>) -> String {
+    literal(text, scanner, crate::shown_safely)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoticeKind {
     Message,
-    Title,
+    Label,
     Evidence(TaskId),
     Restart(TaskId),
 }
@@ -119,8 +142,8 @@ impl Notice {
         Self::literal(mark, id, plain(text.as_ref()))
     }
 
-    /// Quotes and file names have already been escaped. Their spaces, brackets
-    /// and punctuation are part of the value, even if it looks like JSON.
+    /// Quotes and file names keep their spaces, brackets and punctuation,
+    /// even when they look like JSON. Escape controls when drawing.
     pub(crate) fn literal(mark: char, id: impl Display, text: impl Into<String>) -> Self {
         Self {
             kind: NoticeKind::Message,
@@ -128,6 +151,14 @@ impl Notice {
             id: id.to_string(),
             text: text.into(),
             resolution: None,
+        }
+    }
+
+    /// Use the task list's formatter for a goal or a plan reason.
+    pub(crate) fn label(mark: char, id: impl Display, text: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Label,
+            ..Self::literal(mark, id, text)
         }
     }
 
@@ -157,7 +188,7 @@ impl Notice {
     }
 
     pub(crate) fn draw(&self, c: &Palette, scanner: Option<&Scanner>) -> Row {
-        let text = if matches!(self.kind, NoticeKind::Title) {
+        let text = if matches!(self.kind, NoticeKind::Label) {
             let title = task_title(&self.text, scanner);
             if title.is_empty() {
                 "Task queued".into()
@@ -165,7 +196,7 @@ impl Notice {
                 title
             }
         } else {
-            redacted(&self.text, scanner)
+            shown_text(&self.text, scanner)
         };
         let mark = self.mark;
         let style = match mark {
@@ -207,6 +238,10 @@ impl Timeline {
 
     pub fn push(&mut self, at: Timestamp, note: Notice) {
         self.0.push_back((at, note));
+    }
+
+    pub fn waiting(&self) -> bool {
+        !self.0.is_empty()
     }
 
     pub fn through(&mut self, until: Option<Timestamp>) -> impl Iterator<Item = Notice> {
@@ -327,9 +362,7 @@ impl Progress {
         use JournalEntry::*;
         let mut note = match e {
             TaskClaimed { task, brief, .. } => {
-                let mut note = Notice::literal('→', task, brief.goal.lines().next().unwrap_or(""));
-                note.kind = NoticeKind::Title;
-                note
+                Notice::label('→', task, brief.goal.lines().next().unwrap_or(""))
             }
             TaskMoved {
                 task,
@@ -619,7 +652,7 @@ impl Progress {
 
 pub(crate) fn paths(list: &[std::path::PathBuf]) -> String {
     list.iter()
-        .map(|p| crate::shown_safely(&p.to_string_lossy()))
+        .map(|p| p.to_string_lossy())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -650,7 +683,7 @@ pub(crate) fn file_error(error: &str, files: &[std::path::PathBuf]) -> String {
     if !out.is_empty() {
         out.push(' ');
     }
-    out.push_str(&crate::shown_safely(name));
+    out.push_str(name);
     if after.starts_with(char::is_whitespace) {
         out.push(' ');
     }

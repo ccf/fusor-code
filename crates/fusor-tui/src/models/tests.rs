@@ -462,7 +462,8 @@ fn close_picker(c: &mut Chat<TestBackend>) {
 
 #[tokio::test]
 async fn the_picker_takes_its_rows_and_gives_them_back() {
-    for (delegating, usual, picker) in [(false, 10, 14), (true, 18, 20)] {
+    for delegating in [false, true] {
+        let (usual, picker) = (10, 14);
         let e = env();
         let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
         let mut c = chat(launch(&e, fake, None));
@@ -493,7 +494,8 @@ async fn the_area_is_capped_at_the_terminals_height_before_it_is_made() {
     let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
     let mut c = chat_sized(launch(&e, fake, None), 80, 12);
     c.app.delegating = true;
-    assert_eq!(c.wanted_height(12), 18);
+    c.app.on_tasks(crate::panel::tests::full_panel(), vec![]);
+    assert_eq!(c.wanted_height(12), 16);
     c.send("first");
     area(&mut c, 12);
     c.idle().await;
@@ -547,6 +549,7 @@ async fn a_short_terminal_that_grows_gets_the_usual_height_back() {
 
     let mut c = start(12);
     c.app.delegating = true;
+    c.app.on_tasks(crate::panel::tests::full_panel(), vec![]);
     c.draw().unwrap();
     area(&mut c, 12);
     c.send("/model");
@@ -554,7 +557,7 @@ async fn a_short_terminal_that_grows_gets_the_usual_height_back() {
     close_picker(&mut c);
     area(&mut c, 12);
     resize(&mut c, 40);
-    area(&mut c, 18);
+    area(&mut c, 17);
     c.quit().await;
 }
 
@@ -620,7 +623,7 @@ async fn the_task_panel_stays_above_the_open_picker() {
     c.app.delegating = true;
     c.app.on_tasks(vec![task(1, "first task")], vec![]);
     c.send("/model");
-    area(&mut c, 20);
+    area(&mut c, 15);
     let live = c.live_region();
     assert!(live.lines().next().unwrap().contains("first task"));
     assert_eq!(live.lines().nth(1), Some(TITLE));
@@ -636,12 +639,32 @@ async fn the_task_panel_stays_above_the_open_picker() {
 
     c.app
         .on_tasks((1..=6).map(|id| task(id, "task")).collect(), vec![]);
+    c.draw().unwrap();
+    area(&mut c, 20);
     let mut term = ratatui::Terminal::new(TestBackend::new(80, 10)).unwrap();
     term.draw(|f| crate::render(&c.app, f)).unwrap();
     let screen = rows(term.backend().buffer());
     assert_eq!(screen[0], TITLE);
     assert!(!has(&screen, "task"));
     close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn closing_the_picker_over_a_full_chat_returns_only_its_extra_rows() {
+    let e = env();
+    let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 80, 24);
+    c.app.delegating = true;
+    for i in 1..=30 {
+        c.app.transcript.note(&format!("line {i}"));
+    }
+    c.draw().unwrap();
+    let before = c.committed();
+    c.send("/model");
+    assert_eq!(area(&mut c, 14).bottom(), 24);
+    close_picker(&mut c);
+    assert_eq!(c.committed(), before);
+    assert_eq!(24 - c.term.get_frame().area().bottom(), 4);
     c.quit().await;
 }
 
@@ -2177,7 +2200,8 @@ async fn esc_on_a_typed_warning_closes_it_and_changes_nothing() {
 
 #[tokio::test]
 async fn a_typed_warning_re_creates_no_area() {
-    for (delegating, height) in [(false, 10), (true, 18)] {
+    for delegating in [false, true] {
+        let height = 10;
         let e = env();
         let mut c = chat(picker_launch(
             &e,

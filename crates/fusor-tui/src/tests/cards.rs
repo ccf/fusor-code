@@ -576,6 +576,36 @@ async fn a_rebuild_drains_the_cursor_readers_typeahead_in_order() {
 }
 
 #[tokio::test]
+async fn a_question_leaves_one_blank_after_a_tool_result_and_before_the_list() {
+    use crate::panel::tests::row;
+    use fusor_protocol::task::TaskState;
+
+    let e = env();
+    let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 100, 30);
+    c.app.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    c.on_live(call("b1", "Bash", json!({"command": "echo done"})));
+    c.on_live(result("b1", "finished command", false));
+    c.draw().unwrap();
+    let (tx, _rx) = oneshot::channel();
+    c.on_request(command("make"), tx);
+    c.draw().unwrap();
+    let screen = rows(c.term.backend().buffer());
+    let result = screen
+        .iter()
+        .position(|s| s.contains("finished command"))
+        .unwrap();
+    let card = screen.iter().position(|s| s.starts_with("▌")).unwrap();
+    let end = screen.iter().rposition(|s| s.starts_with("▌")).unwrap();
+    assert_eq!(card, result + 2, "{screen:?}");
+    assert_eq!(screen[result + 1], "");
+    assert_eq!(screen[end + 1], "");
+    assert!(screen[end + 2].contains("task number 1"), "{screen:?}");
+    c.on_event(key(KeyCode::Esc));
+    c.app.panel.update(vec![], std::time::SystemTime::now());
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn an_untouched_card_accepts_its_first_key_immediately_after_drawing() {
     let e = env();
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));

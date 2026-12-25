@@ -1375,7 +1375,9 @@ fn land(app: &mut App) {
         // A session resumed without delegation still has the landings of its earlier run.
         app.ctl
             .as_ref()
-            .and_then(|c| crate::landings::journal_lines(&c.store, c.lock.id()))
+            .and_then(|c| {
+                crate::landings::journal_lines(&c.store, c.lock.id(), app.scanner.as_deref())
+            })
             .unwrap_or_else(|| vec!["delegation is off: this session has no landings".into()])
     };
     notes(app, &lines);

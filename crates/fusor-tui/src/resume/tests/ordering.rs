@@ -42,14 +42,18 @@ impl Batch {
         self.fx.store.journal_append(&self.lock, &entry).unwrap();
     }
 
-    fn log(&self, event: LogEvent) {
-        self.fx.store.append(&self.lock, &event).unwrap();
+    fn log(&self, event: LogEvent) -> Timestamp {
+        self.fx
+            .store
+            .append_with_time(&self.lock, &event)
+            .unwrap()
+            .1
     }
 
-    fn plan(&self, step: u32, input: serde_json::Value) {
+    fn call(&self, name: &str, input: serde_json::Value) {
         let id = "p".to_string();
-        let name = "Plan".to_string();
-        self.log(LogEvent::ToolCall {
+        let name = name.to_owned();
+        let ts = self.log(LogEvent::ToolCall {
             id: id.clone(),
             name: name.clone(),
             input: input.clone(),
@@ -57,6 +61,7 @@ impl Batch {
         });
         self.tx
             .send(LiveEvent::ToolCall {
+                ts,
                 id,
                 name,
                 input,
@@ -65,6 +70,10 @@ impl Batch {
                 existing: false,
             })
             .unwrap();
+    }
+
+    fn plan(&self, step: u32, input: serde_json::Value) {
+        self.call("Plan", input);
         self.journal(JournalEntry::Plan {
             entry: PlanEntry::Add {
                 step: StepId(step),
@@ -76,7 +85,7 @@ impl Batch {
     }
 
     fn result(&self, content: &str) {
-        self.log(LogEvent::ToolResult {
+        let ts = self.log(LogEvent::ToolResult {
             id: "p".into(),
             content: content.into(),
             pointer: None,
@@ -87,11 +96,36 @@ impl Batch {
         });
         self.tx
             .send(LiveEvent::ToolResult {
+                ts,
                 id: "p".into(),
                 content: content.into(),
                 is_error: false,
             })
             .unwrap();
+    }
+
+    fn blocked(&self) {
+        self.journal(JournalEntry::TaskMoved {
+            task: TaskId(1),
+            from: TaskState::Running,
+            to: TaskState::LeadDecision,
+            event: "ReportBlocked { window: false }".into(),
+            attempt: 1,
+            elapsed: None,
+        });
+    }
+
+    fn prompt(&self, prompt: &str) -> Timestamp {
+        self.log(LogEvent::HistoryMessage {
+            review: None,
+            skill_catalog: None,
+            message: fusor_protocol::Message {
+                role: Role::User,
+                content: vec![text(prompt)],
+            },
+            instructions: None,
+            typed: Some(vec![0]),
+        })
     }
 
     async fn check(mut self, expected: &[&str]) {
@@ -106,46 +140,254 @@ impl Batch {
     }
 }
 
+const BLOCKED: &str = "→ t1  The sidekick is blocked, waiting for the lead";
+
+#[tokio::test]
+async fn a_complete_queued_reply_follows_even_an_unpolled_task_move() {
+    let e = env();
+    let turn = logged_turn(&e, &quarter_dollar_session(&e).await);
+    let b = Batch::new().await;
+    b.blocked();
+    let ts = b.log(turn);
+    b.tx.send(LiveEvent::TextDelta("done".into())).unwrap();
+    b.tx.send(LiveEvent::BlockDone).unwrap();
+    b.tx.send(LiveEvent::SpendChanged).unwrap();
+    b.tx.send(LiveEvent::TurnDone {
+        ts,
+        usage: Usage::default(),
+        cost_usd: Decimal::ZERO,
+    })
+    .unwrap();
+    b.check(&[BLOCKED, "", "● done"]).await;
+}
+
+#[tokio::test]
+async fn a_released_answer_precedes_a_later_move_even_at_the_end_of_the_queue() {
+    let mut b = Batch::new().await;
+    let e = env();
+    let ts = b.log(logged_turn(&e, &quarter_dollar_session(&e).await));
+    b.tx.send(LiveEvent::Released {
+        ts,
+        text: "done".into(),
+    })
+    .unwrap();
+    b.tx.send(LiveEvent::BlockDone).unwrap();
+    b.blocked();
+    b.chat.poll_tasks();
+    b.check(&["● done", "", BLOCKED]).await;
+}
+
+#[tokio::test]
+async fn an_ordinary_result_polls_for_an_earlier_task_move() {
+    let mut b = Batch::new().await;
+    b.call("Bash", json!({"command":"echo done"}));
+    b.chat.drain_before_prompt(crate::Chat::on_live);
+    b.chat.poll_tasks();
+    b.blocked();
+    b.result("done");
+    b.chat.drain_before_prompt(crate::Chat::on_live);
+    b.chat.draw().unwrap();
+    let rows = b.chat.committed();
+    assert_eq!(rows.first().map(String::as_str), Some(BLOCKED), "{rows:?}");
+    assert!(rows[2].starts_with("✓ Bash(echo done) · "), "{rows:?}");
+    assert_eq!(rows[3], "  └ done");
+    b.chat.quit().await;
+}
+
+#[tokio::test]
+async fn a_replacement_before_the_first_completed_turn_orders_both_task_moves() {
+    // The first request was interrupted. No turn or result precedes the replacement.
+    for poll in [false, true] {
+        let mut b = Batch::new().await;
+        b.prompt("start");
+        b.chat.app.transcript.user("start");
+        b.blocked();
+        let ts = b.prompt("replacement");
+        b.tx.send(LiveEvent::HumanSent {
+            texts: vec!["replacement".into()],
+            ts,
+        })
+        .unwrap();
+        b.blocked();
+        if poll {
+            b.chat.poll_tasks();
+        }
+        b.check(&["› start", "", BLOCKED, "", "› replacement", "", BLOCKED])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_draw_shows_the_held_notice_even_with_lead_events_queued() {
+    use fusor_protocol::journal::HoldReason;
+    let mut b = Batch::new().await;
+    b.plan(1, json!({"action":"add","text":"new"}));
+    b.result("added s1");
+    b.journal(JournalEntry::LandingHeld {
+        landing: LandingId(1),
+        reason: HoldReason::Requested,
+        stage_kept: None,
+    });
+    b.tx.send(LiveEvent::SpendChanged).unwrap();
+    b.chat.poll_tasks();
+    b.chat.draw().unwrap();
+    assert_eq!(
+        b.chat.committed(),
+        ["  Planned 1 step", "? L1 held: held as requested"]
+    );
+    b.chat.quit().await;
+}
+
+#[tokio::test]
+async fn a_missing_sent_echo_cannot_hold_later_notices() {
+    let mut b = Batch::new().await;
+    b.plan(1, json!({"action":"add","text":"new"}));
+    b.result("added s1");
+    b.chat.drain_before_prompt(crate::Chat::on_live);
+    // A failure writing the skill's system message ends the session before HumanSent.
+    b.prompt("/skill");
+    b.blocked();
+    assert!(b.chat.live.is_empty());
+    b.chat.poll_tasks();
+    b.chat.draw().unwrap();
+    assert_eq!(b.chat.committed(), ["  Planned 1 step", BLOCKED]);
+    b.chat.quit().await;
+}
+
+#[tokio::test]
+async fn a_queued_result_keeps_its_place_when_the_log_is_unavailable() {
+    let mut b = Batch::new().await;
+    b.plan(1, json!({"action":"add","text":"new"}));
+    b.result("added s1");
+    b.blocked();
+    let path = b.fx.store.log_path(&b.chat.id);
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    b.chat.poll_tasks();
+    std::fs::rename(saved, path).unwrap();
+    b.check(&["  Planned 1 step", BLOCKED]).await;
+}
+
+fn withdraw(b: &Batch) {
+    let task = TaskId(1);
+    b.journal(JournalEntry::ScoutChecked {
+        task,
+        sources: vec![],
+        dropped: 1,
+        withdrawn: true,
+    })
+}
+
+fn report(b: &Batch) {
+    let task = TaskId(1);
+    b.journal(JournalEntry::ScoutChecked {
+        task,
+        withdrawn: false,
+        dropped: 0,
+        sources: vec![
+            serde_json::from_value(json!({
+                "id":"t1a1e1", "source":"hidden source", "time":Timestamp::now(),
+                "body":{"sha256":"a".repeat(64),"len":5}, "start_line":1, "end_line":1,
+                "cut_after":[], "omissions":[], "stale":false
+            }))
+            .unwrap(),
+        ],
+    });
+    b.journal(JournalEntry::TaskResult {
+        task,
+        result: serde_json::from_value(json!({
+            "task_id":task, "plan_ref":{"step":"s1","version":1}, "status":"blocked",
+            "checks":{}, "flags":[],
+            "review":{"diffstat":[],"hunks":[],"omitted":[],"full":true,"sampled":false,"logs":{}},
+            "report":{"claimed_status":"blocked","open_questions":[], "notes":"hidden notes",
+                      "findings":[{"path":"t1a1e1","start_line":1,"end_line":1,"quote":"hidden quote"}]}
+        })).unwrap(),
+    });
+}
+
+#[tokio::test]
+async fn a_resize_rechecks_evidence_before_an_immediate_replay() {
+    let mut b = Batch::new().await;
+    report(&b);
+    b.chat.poll_tasks();
+    b.chat.draw().unwrap();
+    assert!(has(&b.chat.committed(), "hidden quote"));
+    b.chat.term.backend_mut().resize(70, 24);
+    withdraw(&b);
+    b.chat.app.transcript.user("next");
+    b.chat.draw().unwrap();
+    let rows: Vec<_> = b.chat.recent.iter().map(|r| r.text.as_str()).collect();
+    assert!(rows.iter().all(|s| !s.contains("hidden")), "{rows:?}");
+    assert!(
+        rows.iter().any(|s| s.contains("result withdrawn")),
+        "{rows:?}"
+    );
+    b.chat.quit().await;
+}
+
+#[tokio::test]
+async fn a_failed_journal_check_withholds_pending_evidence_until_a_retry() {
+    use std::io::Write;
+    let mut b = Batch::new().await;
+    report(&b);
+    b.chat.poll_tasks();
+    assert!(b.chat.app.transcript.has_evidence());
+    let path =
+        b.fx.store
+            .log_path(&b.chat.id)
+            .with_file_name("journal.jsonl");
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let end = file.metadata().unwrap().len();
+    writeln!(file, "{{}}").unwrap();
+    assert!(b.fx.store.read_journal(&b.chat.id).is_err());
+    b.chat.draw().unwrap();
+    assert!(b.chat.committed().is_empty());
+    assert!(b.chat.app.transcript.has_evidence());
+    file.set_len(end).unwrap();
+    withdraw(&b);
+    b.check(&["  Scout · t1 · result withdrawn · 1 dropped"])
+        .await;
+}
+
+#[tokio::test]
+async fn the_final_poll_flushes_a_cancel_without_a_following_reason() {
+    let mut b = Batch::new().await;
+    b.journal(JournalEntry::TaskMoved {
+        task: TaskId(1),
+        from: TaskState::Running,
+        to: TaskState::Cancelled,
+        event: "Cancel".into(),
+        attempt: 1,
+        elapsed: None,
+    });
+    b.chat.final_poll();
+    assert_eq!(
+        crate::tests::rows(&b.chat.shutdown_rows(70)),
+        ["✗ t1  Cancelled"]
+    );
+    b.chat.quit().await;
+}
+
+#[tokio::test]
+async fn shutdown_after_a_missed_resize_filters_withdrawn_rows() {
+    let mut b = Batch::new().await;
+    report(&b);
+    b.chat.poll_tasks();
+    assert!(b.chat.app.transcript.has_evidence());
+    b.chat.term.backend_mut().resize(70, 24);
+    withdraw(&b);
+    b.chat.final_poll();
+    let rows = crate::tests::rows(&b.chat.shutdown_rows(70));
+    assert_eq!(rows, ["  Scout · t1 · result withdrawn · 1 dropped"]);
+    b.chat.quit().await;
+}
+
 #[tokio::test]
 async fn withdrawn_evidence_across_a_plan_change_matches_replay() {
     for (withdrawal_first, poll_between) in
         [(false, false), (true, false), (true, true), (false, true)]
     {
         let mut b = Batch::new().await;
-        let task = TaskId(1);
-        let withdraw = |b: &Batch| {
-            b.journal(JournalEntry::ScoutChecked {
-                task,
-                sources: vec![],
-                dropped: 1,
-                withdrawn: true,
-            })
-        };
-        let report = |b: &Batch| {
-            b.journal(JournalEntry::ScoutChecked {
-                task,
-                withdrawn: false,
-                dropped: 0,
-                sources: vec![
-                    serde_json::from_value(json!({
-                        "id":"t1a1e1", "source":"hidden source", "time":Timestamp::now(),
-                        "body":{"sha256":"a".repeat(64),"len":5}, "start_line":1, "end_line":1,
-                        "cut_after":[], "omissions":[], "stale":false
-                    }))
-                    .unwrap(),
-                ],
-            });
-            b.journal(JournalEntry::TaskResult {
-                task,
-                result: serde_json::from_value(json!({
-                    "task_id":task, "plan_ref":{"step":"s1","version":1}, "status":"blocked",
-                    "checks":{}, "flags":[],
-                    "review":{"diffstat":[],"hunks":[],"omitted":[],"full":true,"sampled":false,"logs":{}},
-                    "report":{"claimed_status":"blocked","open_questions":[], "notes":"hidden notes",
-                              "findings":[{"path":"t1a1e1","start_line":1,"end_line":1,"quote":"hidden quote"}]}
-                })).unwrap(),
-            });
-        };
         if withdrawal_first {
             withdraw(&b)
         } else {

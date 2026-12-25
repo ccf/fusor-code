@@ -2991,13 +2991,73 @@ async fn live_human_messages_show_after_the_tool_results_they_follow() {
         .unwrap();
     let human = seen
         .iter()
-        .position(|ev| *ev == LiveEvent::HumanSent(vec!["also do b".into()]))
+        .position(
+            |ev| matches!(ev, LiveEvent::HumanSent { texts, .. } if *texts == ["also do b".to_owned()]),
+        )
         .expect("the person's message is shown, the runtime event is not");
     let answer = seen
         .iter()
         .rposition(|ev| matches!(ev, LiveEvent::TextDelta(_)))
         .unwrap();
     assert!(result < human && human < answer, "{seen:?}");
+}
+
+#[tokio::test]
+async fn live_sent_messages_follow_their_own_history_records() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let review = |id| {
+        let mut event = LeadEvent::runtime("task review");
+        event.review = Some(id);
+        event
+    };
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(Arc::new(ScriptInbox::new(
+        vec![],
+        vec![
+            Some(vec![
+                review(1),
+                LeadEvent::human("first"),
+                review(2),
+                LeadEvent::human("second"),
+                LeadEvent::human("third"),
+            ]),
+            None,
+        ],
+    )));
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("two"));
+    let times: Vec<_> = e
+        .store
+        .read_log(s.id())
+        .unwrap()
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r.event,
+                LogEvent::HistoryMessage {
+                    review: Some(_),
+                    ..
+                }
+            )
+        })
+        .map(|r| r.ts)
+        .collect();
+    let sent: Vec<_> = std::iter::from_fn(|| live.try_recv().ok())
+        .filter_map(|ev| match ev {
+            LiveEvent::HumanSent { ts, texts } => Some((ts, texts)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (times[0], vec!["first".into()]),
+            (times[1], vec!["second".into(), "third".into()])
+        ]
+    );
 }
 
 #[tokio::test]

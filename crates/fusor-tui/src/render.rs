@@ -56,9 +56,9 @@ fn render_status(
         );
         let capacity = capacity - u16::from(chat > 0 && capacity > 1);
         let c = app.palette();
-        // Leave a blank on each side of the list. Even a single spare
-        // row can still carry the hidden count.
-        let gaps = capacity.saturating_sub(1).min(2);
+        // The input rule separates the list from the draft. A card
+        // needs a blank instead. Keep a row for the hidden count.
+        let gaps = capacity.saturating_sub(1).min(1 + u16::from(prompt));
         let tasks = app.panel.lines(
             area.width,
             capacity - gaps,
@@ -66,8 +66,8 @@ fn render_status(
             app,
         );
         if !tasks.is_empty() {
-            let above = (gaps > 0).then(Line::default);
-            let below = (gaps == 2).then(Line::default);
+            let above = (prompt && gaps > 0).then(Line::default);
+            let below = (gaps > u16::from(prompt)).then(Line::default);
             rows.splice(..0, above.into_iter().chain(tasks).chain(below));
         }
         if let Some(notice) = &app.update_notice
@@ -521,12 +521,7 @@ pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
 fn prompt_body(app: &App, area: Rect) -> Option<Layout> {
     let card = app.card()?;
     let room = area.height.saturating_sub(footer(app, area, &card));
-    let mut body = card.layout(app, area.width, usize::from(room));
-    // The task list already supplies the card's trailing blank.
-    if app.panel.height() > 0 && body.lines.last().is_some_and(|l| l.spans.is_empty()) {
-        body.lines.pop();
-    }
-    Some(body)
+    Some(card.layout(app, area.width, usize::from(room)))
 }
 
 /// Whether the full prompt fits in the live region. True without a prompt.
@@ -1438,6 +1433,7 @@ mod tests {
         let e = env();
         let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
         c.app.on_live(fusor_agent::LiveEvent::ToolCall {
+            ts: fusor_protocol::Timestamp::now(),
             id: "r1".into(),
             name: "Read".into(),
             input: serde_json::json!({"file_path": "a.txt"}),

@@ -471,6 +471,68 @@ pub(crate) fn has(lines: &[String], s: &str) -> bool {
 }
 
 #[tokio::test]
+async fn a_delegating_chat_keeps_start_notes_on_the_first_100_by_24_screen() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let fx = fixture();
+    let provider = Arc::new(FakeProvider::default());
+    let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
+    launch.banner = Some(Banner::Static);
+    let note = "Saved to ~/.fusor/settings.json: lead openai:gpt-6.3-astra";
+    launch.first_run.notes.extend([
+        note.to_owned(),
+        "Lead Opus 5.5\nSidekick Haiku 5.5\nCritic None\nsending code to anthropic".into(),
+        "The permission mode comes from a file in this folder.".into(),
+    ]);
+    let mut c = chat_sized(launch, 100, 24);
+    c.draw().unwrap();
+    let visible = rows(c.term.backend().buffer());
+    assert!(has(&visible, note), "{visible:?}");
+    assert!(
+        has(&visible, "Ready") && has(&visible, "Sidekick Haiku"),
+        "{visible:?}"
+    );
+    assert_eq!(c.committed().iter().filter(|l| l.contains(note)).count(), 1);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_list_grows_by_task_count_and_shrinks_without_reprinting_the_chat() {
+    use crate::panel::tests::row;
+    use fusor_protocol::task::TaskState::{Delivered, Running};
+
+    let e = env();
+    let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 100, 24);
+    c.app.delegating = true;
+    for i in 1..=30 {
+        c.app.transcript.note(&format!("earlier line {i}"));
+    }
+    c.draw().unwrap();
+    let base = c.height;
+    let mut expected = c.committed();
+    c.app.busy = true;
+    for (count, state) in [(1, Running), (2, Running), (8, Running), (8, Delivered)] {
+        let note = format!("snapshot {count} {state:?}");
+        c.app.transcript.note(&note);
+        expected.extend([String::new(), format!("  {note}")]);
+        c.app
+            .on_tasks((1..=count).map(|i| row(i, state)).collect(), vec![]);
+        c.draw().unwrap();
+        assert_eq!(c.height, base + c.app.panel.height() + 1);
+        assert_eq!(c.committed(), expected);
+    }
+    c.app.busy = false;
+    c.app.panel.prompt_sent();
+    c.app.transcript.note("after dismissal");
+    expected.extend([String::new(), "  after dismissal".into()]);
+    c.draw().unwrap();
+    assert_eq!(c.height, base);
+    assert_eq!(c.committed(), expected);
+    assert!(!c.live_region().contains("task number"));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn a_finished_answer_stays_on_screen_with_delegation_at_18_and_19_rows() {
     use crate::panel::tests::{delegating, fixture};
 
@@ -499,7 +561,8 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
     let provider = Arc::new(FakeProvider::default());
     let plain = launch(&e, provider.clone(), None);
     let (with_panel, _) = delegating(&fx, provider.clone(), provider, None).await;
-    for (launch, live) in [(plain, LIVE_HEIGHT), (with_panel, 16)] {
+    let live = LIVE_HEIGHT;
+    for launch in [plain, with_panel] {
         let mut chat = Chat::start(
             launch,
             TestBackend::new(80, live + 1),
@@ -511,12 +574,21 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
         assert_eq!(chat.term.get_frame().area().height, live + 1);
         let mut sizes = vec![(live + 2, live), (live + 1, live + 1), (live, live)];
         if chat.app.delegating {
-            sizes.extend([(20, 18), (19, 16), (18, 16)]);
+            sizes.extend([(20, 10), (19, 10), (18, 10)]);
         }
         for (rows, expected) in sizes {
             chat.term.backend_mut().resize(80, rows);
             chat.draw().unwrap();
             assert_eq!(chat.term.get_frame().area().height, expected, "{rows} rows");
+        }
+        if chat.app.delegating {
+            chat.app.on_tasks(crate::panel::tests::full_panel(), vec![]);
+            for (rows, expected) in [(20, 17), (19, 16), (18, 16), (17, 17)] {
+                chat.term.backend_mut().resize(80, rows);
+                chat.draw().unwrap();
+                assert_eq!(chat.term.get_frame().area().height, expected, "{rows} rows");
+            }
+            chat.app.on_tasks(vec![], vec![]);
         }
         chat.quit().await;
     }
@@ -700,11 +772,11 @@ async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
 }
 
 #[tokio::test]
-async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
+async fn an_empty_task_list_leaves_room_for_the_whole_banner() {
     use crate::panel::tests::{delegating, fixture};
 
     let fx = fixture();
-    let live = 18;
+    let live = LIVE_HEIGHT;
     for (rows, mode) in [
         (21, Banner::Animated),
         (22, Banner::Static),
@@ -728,16 +800,19 @@ async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
         .unwrap();
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live, "{rows} rows");
-        if rows < 29 {
-            assert!(chat.banner.is_none(), "{rows} rows");
-            let committed = chat.committed();
-            assert_eq!(committed.len(), 11);
-            assert!(has(&committed, "sidekicks do the legwork"));
-            assert_eq!(committed[9], "  Fusor Code vtest");
-            assert!(committed[10].ends_with("/user"));
-        } else {
-            assert!(chat.banner.is_some(), "{rows} rows");
-        }
+        assert_eq!(
+            chat.banner.is_some(),
+            mode == Banner::Animated,
+            "{rows} rows"
+        );
+        chat.finish_banner();
+        chat.draw().unwrap();
+        assert!(chat.banner.is_none(), "{rows} rows");
+        let committed = chat.committed();
+        assert_eq!(committed.len(), 11);
+        assert!(has(&committed, "sidekicks do the legwork"));
+        assert_eq!(committed[9], "  Fusor Code vtest");
+        assert!(committed[10].ends_with("/user"));
         chat.quit().await;
     }
 }
@@ -2252,7 +2327,10 @@ async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
     press(&mut a, key(KeyCode::Enter));
     assert!(rx.try_recv().is_err(), "nothing went to an idle lead");
     assert_eq!(a.queued(), ["more"]);
-    a.on_live(LiveEvent::HumanSent(vec!["queued".into()]));
+    a.on_live(LiveEvent::HumanSent {
+        texts: vec!["queued".into()],
+        ts: fusor_protocol::Timestamp::now(),
+    });
     press(&mut a, key(KeyCode::Esc));
     assert!(a.interrupting);
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
@@ -2709,6 +2787,7 @@ async fn long_output_shows_five_lines_until_ctrl_o() {
 
 fn call(id: &str, name: &str, input: serde_json::Value) -> LiveEvent {
     LiveEvent::ToolCall {
+        ts: fusor_protocol::Timestamp::now(),
         id: id.into(),
         name: name.into(),
         input,
@@ -2720,6 +2799,7 @@ fn call(id: &str, name: &str, input: serde_json::Value) -> LiveEvent {
 
 fn result(id: &str, content: &str, is_error: bool) -> LiveEvent {
     LiveEvent::ToolResult {
+        ts: fusor_protocol::Timestamp::now(),
         id: id.into(),
         content: content.into(),
         is_error,

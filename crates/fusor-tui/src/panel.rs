@@ -1,21 +1,20 @@
 //! The task panel: one row per delegated task, above the status rows, and the labelled
 //! transcript rows the supervisor's journal gives (Ruling T9).
 //!
-//! The rows come from [`Supervisor::task_rows`], polled beside a cursor over the lead
+//! The rows come from [`fusor_supervisor::Supervisor::task_rows`], polled beside a cursor over the lead
 //! session's journal, which reads only the entries written since the last poll: the journal
 //! carries no per-task model or spend, and the supervisor has no event bus.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use fusor_agent::LiveEvent;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, Role, StopReason, Timestamp};
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore};
+use fusor_supervisor::TaskRow;
 use fusor_supervisor::events::state_name;
-use fusor_supervisor::{Supervisor, TaskRow};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -497,115 +496,14 @@ fn clock(d: Duration) -> String {
     }
 }
 
-/// The supervisor's task rows and the two streams of delegation events.
-pub struct Watcher {
-    sup: Arc<Supervisor>,
-    pub cursor: JournalCursor,
-    pub log_offset: u64,
-    // Times of logged prompts, turns and results awaiting their live
-    // events. Both streams keep their order even if call ids repeat.
-    lead: VecDeque<Timestamp>,
-    logged: usize,
-    shown: usize,
-    timeline: Timeline,
-}
-
-impl Watcher {
-    pub fn new(sup: Arc<Supervisor>, store: Arc<SessionStore>, id: SessionId) -> Self {
-        Self {
-            sup,
-            cursor: JournalCursor::new(store, id),
-            log_offset: 0,
-            lead: VecDeque::new(),
-            logged: 0,
-            shown: 0,
-            timeline: Timeline::default(),
-        }
-    }
-
-    pub fn poll(
-        &mut self,
-        landings: &mut crate::landings::LandingView,
-    ) -> (Vec<TaskRow>, Vec<Notice>, bool) {
-        let notes = self.cursor.poll();
-        if !notes.is_empty() {
-            self.follow_lead();
-            // Account for outcomes on receipt, even if an earlier lead
-            // result still has to appear above them in the transcript.
-            for (ts, mut note) in notes {
-                if note.register(landings) {
-                    self.timeline.push(ts, note);
-                }
-            }
-        }
-        (
-            self.sup.task_rows(),
-            self.ready(),
-            self.sup.accepting_tasks(),
-        )
-    }
-
-    /// Read the log after the journal. Events preceding a new notice
-    /// are already recorded, even if their live copies are in flight.
-    fn follow_lead(&mut self) {
-        let Ok((log, end)) = self
-            .cursor
-            .store
-            .read_log_from(&self.cursor.id, self.log_offset)
-        else {
-            return;
-        };
-        self.log_offset = end;
-        for record in log {
-            let count = match record.event {
-                LogEvent::ToolResult { .. }
-                | LogEvent::ModelTurn {
-                    compaction: None, ..
-                } => 1,
-                // Chat itself shows the initial prompt. Thereafter the
-                // lead acknowledges typed messages in batches.
-                LogEvent::HistoryMessage {
-                    typed: Some(typed), ..
-                } if self.logged > 0 => typed.len(),
-                _ => continue,
-            };
-            for _ in 0..count {
-                self.logged += 1;
-                if self.logged > self.shown {
-                    self.lead.push_back(record.ts);
-                }
-            }
-        }
-    }
-
-    fn ready(&mut self) -> Vec<Notice> {
-        // Withdraw queued evidence before it can separate neighbouring
-        // additions or start a new block in the transcript.
-        self.timeline
-            .through(self.lead.front().copied())
-            .filter(|n| !n.withdrawn(&self.cursor.progress.queries.withdrawn))
-            .collect()
-    }
-
-    /// The same boundaries as follow_lead. A quiet journal can leave
-    /// display ahead of our next log read.
-    pub fn after(&mut self, event: &LiveEvent) -> Vec<Notice> {
-        let count = match event {
-            LiveEvent::ToolResult { .. } | LiveEvent::TurnDone { .. } => 1,
-            LiveEvent::HumanSent(texts) if self.shown > 0 => texts.len(),
-            _ => return Vec::new(),
-        };
-        self.shown += count;
-        self.lead.drain(..count.min(self.lead.len()));
-        self.ready()
-    }
-}
-
 /// Reads the lead session's journal from where it last stopped (Ruling T9).
 pub struct JournalCursor {
     store: Arc<SessionStore>,
     id: SessionId,
     offset: u64,
+    pub timeline: Timeline,
+    /// An unreadable journal cannot confirm that queued evidence still stands.
+    pub read_failed: bool,
     pub progress: Progress,
 }
 
@@ -615,13 +513,43 @@ impl JournalCursor {
             store,
             id,
             offset: 0,
+            timeline: Timeline::default(),
+            read_failed: false,
             progress: Progress::default(),
         }
     }
 
+    /// Register outcomes as soon as they arrive, even when an earlier
+    /// live event is still queued ahead of the notice.
+    pub fn collect(&mut self, landings: &mut crate::landings::LandingView) {
+        for (ts, mut note) in self.poll() {
+            if note.register(landings) {
+                self.timeline.push(ts, note);
+            }
+        }
+    }
+
+    pub fn through(&mut self, until: Option<Timestamp>) -> Vec<Notice> {
+        self.timeline
+            .through(until)
+            .filter(|n| !n.withdrawn(&self.progress.queries.withdrawn))
+            .collect()
+    }
+
+    /// A cancellation normally waits one batch for its reason or a
+    /// replacement. At shutdown there will be no next batch.
+    pub fn finish(&mut self) -> Vec<Notice> {
+        for (ts, note) in self.progress.notes(&[], true) {
+            self.timeline.push(ts, note);
+        }
+        self.through(None)
+    }
+
     /// A journal that cannot be read now is read again at the next poll.
     fn read(&mut self) -> Vec<JournalRecord> {
-        let Ok((records, offset)) = self.store.read_journal_from(&self.id, self.offset) else {
+        let read = self.store.read_journal_from(&self.id, self.offset);
+        self.read_failed = read.is_err();
+        let Ok((records, offset)) = read else {
             return Vec::new();
         };
         self.offset = offset;

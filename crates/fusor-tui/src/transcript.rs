@@ -404,8 +404,12 @@ impl Transcript {
         self.pending.push(Row::new(Kind::Under, text.to_string()));
     }
 
+    pub fn streaming(&self) -> bool {
+        !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0
+    }
+
     pub fn interrupted(&mut self) {
-        let cut = !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0;
+        let cut = self.streaming();
         // The calls that ran before the interrupt are committed above its notice, so they
         // do not read as if they ran after it.
         self.finish();
@@ -443,6 +447,13 @@ impl Transcript {
 
     pub fn has_evidence(&self) -> bool {
         self.pending.iter().any(Row::is_evidence)
+    }
+
+    /// Keep only unverified scout reports waiting for the next journal check.
+    pub fn take_without_evidence(&mut self) -> Vec<Row> {
+        self.pending
+            .extract_if(.., |row| !row.is_evidence())
+            .collect()
     }
 
     pub fn take_pending(&mut self) -> Vec<Row> {

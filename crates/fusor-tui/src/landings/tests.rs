@@ -426,6 +426,131 @@ async fn apply_during_plan_add(queued: bool) {
 }
 
 #[tokio::test]
+async fn landing_names_are_literal_and_scanned_on_the_row_in_view_and_in_land() {
+    let e = env();
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard  moonlight");
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::default()),
+        Some(scanner),
+    ));
+    c.app.delegating = true;
+    let name = "[1]  orchard  moonlight.rs";
+    let mut held = info(
+        1,
+        1,
+        LandingState::Held(HoldReason::TreeMoved {
+            paths: vec![name.into()],
+            landed_paths: vec!["already\norchard  moonlight".into()],
+        }),
+    );
+    held.landed.push("a  b\norchard  moonlight".into());
+    c.app.on_landings(vec![held]);
+    let row = c.app.landings.row().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('v')));
+    c.draw().unwrap();
+    let view = c.committed().join("\n");
+    c.on_event(key(KeyCode::Esc));
+    let before = c.committed().len();
+    c.send("/land");
+    let listing = c.committed()[before..].join("\n");
+    for text in [&row, &view, &listing] {
+        assert!(text.contains("[1]  [redacted: TEST].rs"), "{text}");
+        assert!(
+            !text.contains("orchard") && !text.contains("moonlight"),
+            "{text}"
+        );
+    }
+    for text in [&view, &listing] {
+        assert!(text.contains("landed already?[redacted: TEST]"), "{text}");
+    }
+    assert!(view.contains("written a  b?[redacted: TEST]"), "{view}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn landing_notices_scan_the_original_name_as_well_as_the_escaped_name() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution};
+
+    let e = env();
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("ORIGINAL", "orchard\nmoonlight");
+    scanner.learn("SHOWN", "orchard?moonlight");
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::default()),
+        Some(scanner),
+    ));
+    let landing = LandingId(1);
+    let paths = vec![
+        "orchard\nmoonlight.rs".into(),
+        "orchard\u{202e}moonlight.rs".into(),
+    ];
+    let note = crate::delegation::Progress::default()
+        .note(&JournalEntry::Landed {
+            landing,
+            fallback: vec![],
+            stage_kept: None,
+            not_landed: paths.clone(),
+        })
+        .unwrap();
+    c.app.on_tasks(vec![], vec![note]);
+    c.app.on_resolved(&(
+        landing,
+        Resolution::Apply,
+        Ok(LandingOutcome::Landed {
+            landing,
+            paths,
+            fallback: vec![],
+            stage_kept: None,
+            not_landed: vec![],
+        }),
+    ));
+    let rows = c.app.transcript.take_pending();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(
+            row.text
+                .ends_with("[redacted: ORIGINAL].rs, [redacted: SHOWN].rs"),
+            "{}",
+            row.text
+        );
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn held_rows_scan_before_clipping_and_escaping_flag_names() {
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard\"  moonlight");
+    let e = env();
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::default()),
+        Some(scanner),
+    ));
+    let flag = Flag::ProtectedPath {
+        path: format!("{}orchard\"  moonlight.rs", "a".repeat(85)).into(),
+        class: ProtectedClass::BuildScripts,
+    };
+    c.app.on_landings(vec![info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![flag])),
+    )]);
+    let row = c.app.landings.row().unwrap();
+    assert!(
+        row.contains("[redacted:") && !row.contains("orchard"),
+        "{row}"
+    );
+    let listing = c.app.landings.list_lines().join("\n");
+    assert_eq!(listing.matches("[redacted: TEST]").count(), 2, "{listing}");
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn land_command_lists_every_landing() {
     let e = env();
     let mut c = chat(crate::tests::launch(
@@ -1129,6 +1254,22 @@ async fn resumed_without_supervisor(fx: &Fx) -> (Chat<TestBackend>, fusor_store:
     (chat(l), id)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn land_without_a_supervisor_scans_the_saved_file_names_again() {
+    let fx = fixture();
+    let (mut c, _) = resumed_without_supervisor(&fx).await;
+    let scanner = fusor_secrets::Scanner::empty();
+    scanner.learn("TEST", "build.rs");
+    c.app.scanner = Some(Arc::new(scanner));
+    c.draw().unwrap();
+    let before = c.committed().len();
+    c.send("/land");
+    let listing = c.committed()[before..].join("\n");
+    assert!(!listing.contains("build.rs"), "{listing}");
+    assert!(listing.contains("[redacted: TEST]"), "{listing}");
+    c.quit().await;
+}
+
 /// Without a live supervisor the resume note names the held landing and `/land` lists it
 /// from the journal, with the command that lands it.
 #[tokio::test(flavor = "multi_thread")]
@@ -1278,6 +1419,32 @@ async fn chat_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {
     c.pump_until(|c| has(&c.committed(), "› thanks") && !c.app.busy)
         .await;
     c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_does_not_repeat_an_apply_already_in_the_journal() {
+    let fx = fixture();
+    let mut c = chat_with_a_held_landing(&fx).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("a");
+    c.send("/quit");
+    let outcome = tokio::time::timeout(WAIT_LIMIT, &mut c.session)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::tests::wait_until("L1 applied", || {
+        c.landings.as_ref().unwrap().list()[0].state == LandingState::Landed
+    })
+    .await;
+    // Leave the worker completion queued. Only finish reads the journal and the reply.
+    let ended = c.finish(outcome, false, None).await;
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert!(
+        ended.landing_outcomes.is_empty(),
+        "{:?}",
+        ended.landing_outcomes
+    );
 }
 
 async fn park_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {

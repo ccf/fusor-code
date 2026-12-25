@@ -146,7 +146,7 @@ impl Request<'_> {
                     text.push_str(" · ");
                     text.push_str(reason);
                 }
-                Notice::new(' ', "", text)
+                Notice::label(' ', "", text)
             }
             ("Delegate", "status") => Notice::new('✓', id, "The lead checked the task status"),
             ("TaskReview", "split" | "rebrief") => return self.failed_claims(content),
@@ -159,7 +159,7 @@ impl Request<'_> {
                 let mut text = "The lead requested the diff".to_owned();
                 if let Some(path) = input["path"].as_str() {
                     text.push_str(" for ");
-                    text.push_str(&crate::shown_safely(path));
+                    text.push_str(path);
                 }
                 // Only the runtime's one-line refusal can supply a flag.
                 // A diff can quote the same words inside its envelope.
@@ -291,6 +291,26 @@ mod tests {
                         "✓ t2  The lead requested the diff for file.rs"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_reasons_are_literal_and_scanned_live_and_on_replay() {
+        let scanner = fusor_secrets::Scanner::empty();
+        scanner.learn("TEST", "orchard  moonlight");
+        for (action, verb) in [("supersede", "replaced"), ("retract", "withdrew")] {
+            for logged in [None, Some(Duration::ZERO)] {
+                let mut tools = ToolRows::new(Default::default(), Some(&scanner));
+                let input = json!({"action":action,"step":"s1","text":"new",
+                    "reason":"Re\u{202e}ad  [1]  24 bytes  orchard  moonlight"});
+                tools.call("a", "Plan", input, (None, false), false, Path::new("."));
+                let rows = tools.result_took("a", false, "", logged);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].text,
+                    format!("  The lead {verb} s1 · Read  [1]  24 bytes  [redacted: TEST]")
+                );
             }
         }
     }
