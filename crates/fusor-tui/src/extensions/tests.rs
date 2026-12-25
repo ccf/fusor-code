@@ -23,7 +23,7 @@ fn omitted_details_mark_the_word_end_without_a_space() {
     assert_eq!(cut("one… another", 8, 1), ["one…"]);
 }
 
-fn put(base: &Path, path: &str, text: &str) {
+pub(crate) fn put(base: &Path, path: &str, text: &str) {
     let path = base.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
@@ -41,7 +41,7 @@ fn catalog(e: &Env) -> SkillCatalog {
 }
 
 /// A chat over the files under `home` and `project`, with no rule for `Skill`.
-fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
+pub(crate) fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
     let mut l = launch(e, provider, None);
     let home = e.base.join("home");
     let now = l.deps.clock.utc_now();
@@ -358,6 +358,40 @@ fn a_scrolled_extension_keeps_its_full_detail_and_file() {
             assert!(shown.contains("skills/界面19/SKILL.md"), "{shown}");
         }
     }
+}
+
+#[test]
+fn a_scrolling_title_keeps_its_place_and_the_refresh_message_in_a_narrow_window() {
+    let mut view = View::default();
+    for i in 0..22 {
+        view.entries.push(Entry {
+            kind: Kind::Skill,
+            name: format!("skill-{i:02}"),
+            description: "Checks a page.".into(),
+            tools: String::new(),
+            source: format!("skills/{i}/SKILL.md"),
+            scope: Some(Scope::User),
+            state: State::On,
+            reach: Some(Reach::Listed),
+        });
+    }
+    let screen = Screen {
+        cursor: 19,
+        refreshed: true,
+        ..Default::default()
+    };
+    let title = |width| {
+        let lines = screen.lines(&view, (width, 14), Style::new(), Path::new(""), None);
+        lines[1].to_string()
+    };
+    let wide = "20 of 22 · Read again: 22 skills and 0 commands on";
+    assert!(title(100).ends_with(wide), "{}", title(100));
+    assert_eq!(
+        title(60),
+        format!("{:<39}20 of 22 · Read again", "Skills and commands")
+    );
+    // The place comes first where both do not fit.
+    assert_eq!(title(30), format!("{:<22}20 of 22", "Skills and commands"));
 }
 
 #[test]

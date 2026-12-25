@@ -482,3 +482,6 @@ fn hint_width(width: usize, name: &str, hint: &str) -> usize {
         0
     }
 }
+
+#[cfg(test)]
+mod tests;

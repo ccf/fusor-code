@@ -1385,8 +1385,7 @@ pub(crate) fn close_answered(app: &mut App) {
 pub(crate) fn board_rows(app: &App, width: u16) -> Option<u16> {
     let board = app.picker.as_ref()?;
     let ctl = app.ctl.as_ref()?;
-    let columns = columns(ctl, board, ctl.waiting().as_ref());
-    let scale = scale(ctl, app.has_answered);
+    let (columns, scale) = shown_board(app, ctl, board, ctl.waiting().as_ref());
     let rows = board.chat_rows(
         &columns,
         &scale,
@@ -1394,6 +1393,26 @@ pub(crate) fn board_rows(app: &App, width: u16) -> Option<u16> {
         app.scanner.as_deref(),
     );
     Some(u16::try_from(rows).unwrap_or(u16::MAX))
+}
+
+/// The board as it is measured and drawn. Display copies are scanned before a custom name
+/// is clipped or a detail wraps. The actual choices are also used for navigation and stay
+/// untouched.
+fn shown_board(
+    app: &App,
+    ctl: &Controls,
+    board: &Board,
+    waiting: Option<&ModelRef>,
+) -> (Columns, board::Scale) {
+    let mut columns = columns(ctl, board, waiting);
+    let mut scale = scale(ctl, app.has_answered);
+    let safe = |text: &str| crate::words::Typed::Command.show(text, app.scanner.as_deref());
+    for row in columns.iter_mut().flat_map(|c| &mut c.rows) {
+        row.name = safe(&row.name);
+        row.detail = safe(&row.detail);
+    }
+    scale.detail = safe(&scale.detail);
+    (columns, scale)
 }
 
 pub(crate) fn render(app: &App, frame: &mut Frame) {
@@ -1465,21 +1484,12 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         return;
     }
     let Some(board) = &app.picker else { return };
-    let mut columns = columns(ctl, board, waiting.as_ref());
+    let (columns, scale) = shown_board(app, ctl, board, waiting.as_ref());
     let size = (usize::from(rect.width), usize::from(rect.height));
-    let mut scale = scale(ctl, app.has_answered);
-    // Scan display copies before a custom name is clipped or a detail wraps.
-    // The actual choices are also used for navigation and stay untouched.
     let scanner = app.scanner.as_deref();
-    let safe = |text: &str| crate::words::Typed::Command.show(text, scanner);
-    for row in columns.iter_mut().flat_map(|c| &mut c.rows) {
-        row.name = safe(&row.name);
-        row.detail = safe(&row.detail);
-    }
-    scale.detail = safe(&scale.detail);
     let lines = board.lines(&columns, &scale, vec![], size, style, scanner);
     draw(lines);
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

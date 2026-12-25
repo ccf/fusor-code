@@ -2788,6 +2788,88 @@ fn a_picker_closed_over_a_full_screen_leaves_at_most_6_blank_rows_in_tmux() {
     rig.quit();
 }
 
+// A person types `/` and looks at the menu before they finish the name. The menu is taller
+// than the picker, and a frame between any two letters must cost the screen nothing.
+#[test]
+fn a_picker_opened_from_the_slash_menu_leaves_no_more_blank_rows_in_tmux() {
+    let Some(mut rig) = Rig::tmux_sized(120, 24, vec![reply(&long_reply())]) else {
+        return;
+    };
+    rig.send("start\r");
+    rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
+    let before = rig.pane();
+    let menu = |pane: &str| pane.contains("/quit ") && pane.contains("› /");
+    rig.send("/");
+    rig.pane_shows("the menu under the end of the reply", |pane| {
+        menu(pane) && pane.contains("line-30.")
+    });
+    rig.send("\x7f");
+    rig.pane_shows("the chat", |pane| ready(pane) && !menu(pane));
+    assert_eq!(rig.pane(), before);
+    assert_one_copy_in_tmux(&rig, "the menu closed");
+    for typed in ["/", "/m", "/mo", "/mod", "/mode", "/model"] {
+        rig.send(&typed[typed.len() - 1..]);
+        let draft = format!("› {typed}\n");
+        rig.pane_shows(typed, |pane| pane.contains(&draft));
+    }
+    rig.send("\r");
+    rig.pane_shows("the picker", |pane| pane.contains("❯✓ Opus 5.5"));
+    let open = rig.pane();
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        ready(pane) && !pane.contains("Choose models")
+    });
+    assert_eq!(rig.pane(), closed_over(&before, &open));
+    assert_one_copy_in_tmux(&rig, "the picker closed");
+    rig.quit();
+}
+
+// `/extensions` is taller than a menu of three names, so the rows the menu covers scroll up
+// when it opens: each one once, and in order.
+#[test]
+fn a_taller_screen_chosen_from_the_slash_menu_keeps_one_copy_of_every_row_in_tmux() {
+    if !Rig::has_tmux() {
+        return;
+    }
+    let home = Rig::home(false, vec![reply(&long_reply())]);
+    let commands = home.path().join(".claude/commands");
+    fs::create_dir_all(&commands).unwrap();
+    fs::write(commands.join("every.md"), "Check it all.").unwrap();
+    let mut rig = Rig::spawn_in(open_size(120, 25), true, home, &[]);
+    assert_eq!(rig.pane_size(), "120x24");
+    rig.send("start\r");
+    rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
+    rig.send("/e");
+    rig.pane_shows("the menu", |pane| {
+        pane.contains("/every") && pane.contains("/effort") && pane.contains("› /e\n")
+    });
+    for _ in 0..3 {
+        if rig.pane().contains("❯ /extensions") {
+            break;
+        }
+        let before = rig.pane();
+        rig.send("\x1b[B");
+        rig.pane_shows("the mark moved", |pane| pane != before);
+    }
+    rig.send("\r");
+    rig.pane_shows("the screen", |pane| pane.contains("Skills and commands"));
+    let in_order = |history: &str| {
+        let lines = history.lines().filter_map(|row| {
+            let at = row.find("line-")?;
+            Some(row[at..].to_owned())
+        });
+        assert!(lines.eq(long_reply().lines()), "{history}");
+    };
+    in_order(&rig.pane_history());
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        ready(pane) && !pane.contains("Skills and commands")
+    });
+    assert_one_copy_in_tmux(&rig, "the screen closed");
+    in_order(&rig.pane_history());
+    rig.quit();
+}
+
 /// Nothing of the closed picker, and one copy of everything else, in the pane and its history.
 fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
     let history = rig.pane_history();

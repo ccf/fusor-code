@@ -901,6 +901,47 @@ fn scroll_lines<B: Backend>(
     Ok(())
 }
 
+/// Writes whole rows in place, from row `y` down.
+fn paint_rows<B: Backend>(
+    term: &mut Terminal<B>,
+    lines: &[ratatui::text::Line<'_>],
+    y: u16,
+) -> Result<(), B::Error> {
+    let area = Rect::new(0, y, term.get_frame().area().width, lines.len() as u16);
+    let blank = Buffer::empty(area);
+    let mut rows = blank.clone();
+    draw_lines(lines, &mut rows);
+    for y in area.rows().map(|row| row.y) {
+        term.set_cursor_position(Position::new(0, y))?;
+        term.backend_mut().clear_region(ClearType::CurrentLine)?;
+    }
+    term.backend_mut().draw(blank.diff_iter(&rows))
+}
+
+/// Rows laid out for a wider window, wrapped again where they no longer fit.
+fn narrowed(
+    lines: Vec<ratatui::text::Line<'static>>,
+    width: u16,
+) -> Vec<ratatui::text::Line<'static>> {
+    let fits = |line: &_| words::line_width(line) <= usize::from(width);
+    if lines.iter().all(fits) {
+        return lines;
+    }
+    lines
+        .iter()
+        .flat_map(|line| words::wrap_line(line, width))
+        .collect()
+}
+
+/// Finished rows that the slash menu took the place of. A terminal cannot pull rows back
+/// out of its history, so the menu does not push them there: it covers them, and they go
+/// back when it closes.
+struct Covered {
+    lines: Vec<ratatui::text::Line<'static>>,
+    /// How many of the last ones are painted above the area meanwhile.
+    shown: u16,
+}
+
 /// A running chat: the app, its terminal and the session task.
 struct Chat<B: Backend> {
     app: App,
@@ -910,6 +951,10 @@ struct Chat<B: Backend> {
     banner: Option<banner::Opening>,
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
+    /// The rows last written right above the area, at most a screen of them. Empty when a
+    /// change of width may have wrapped or cut them.
+    above: Vec<ratatui::text::Line<'static>>,
+    covered: Option<Covered>,
     last_size: ratatui::layout::Size,
     /// The size last seen, and from when it can be drawn at.
     seen: (ratatui::layout::Size, Instant),
@@ -1233,6 +1278,8 @@ impl<B: Backend + Clone> Chat<B> {
             height,
             banner,
             recent: Vec::new(),
+            above: Vec::new(),
+            covered: None,
             last_size: size,
             seen: (size, Instant::now()),
             moved: None,
@@ -1617,6 +1664,88 @@ impl<B: Backend + Clone> Chat<B> {
         Ok(())
     }
 
+    /// Gives the slash menu an area `given` rows high, over the finished rows above it where
+    /// it needs their room, or gives them back what a smaller menu leaves.
+    fn cover(&mut self, given: u16) -> Result<(), B::Error> {
+        let rows = self.last_size.height;
+        let top = self.term.get_frame().area().y;
+        let (n, shown) = match &self.covered {
+            Some(c) => (c.lines.len(), c.shown),
+            None => {
+                let n = self.above.len().min(usize::from(top));
+                (n, n as u16)
+            }
+        };
+        let first = top.saturating_sub(shown);
+        // Under all of the rows, or as far up as the menu needs.
+        let under = usize::from(first) + n;
+        let start = under.min(usize::from(rows.saturating_sub(given))) as u16;
+        if let Err(e) = self.remake(given, Position::new(0, start.max(first))) {
+            // The area is where it was. A resize counts its top from the cursor.
+            let _ = self.term.set_cursor_position(Position::new(0, top));
+            return Err(e);
+        }
+        let mut covered = self.covered.take().unwrap_or_else(|| Covered {
+            lines: self.above.split_off(self.above.len() - n),
+            shown,
+        });
+        covered.shown = start.saturating_sub(first);
+        let painted = self.paint_covered(&covered);
+        if usize::from(covered.shown) < n {
+            self.covered = Some(covered);
+        } else {
+            self.above = covered.lines;
+        }
+        painted
+    }
+
+    /// The last of the covered rows, right above the area.
+    fn paint_covered(&mut self, covered: &Covered) -> Result<(), B::Error> {
+        let top = self.term.get_frame().area().as_position();
+        let from = covered.lines.len() - usize::from(covered.shown);
+        let y = top.y - covered.shown;
+        paint_rows(&mut self.term, &covered.lines[from..], y)?;
+        self.term.set_cursor_position(top)?;
+        self.cursor_row = 0;
+        Ok(())
+    }
+
+    /// Puts all of the covered rows back above the area, in their order. It asks the
+    /// terminal nothing, so it also works while the chat leaves.
+    fn uncover(&mut self) -> Result<(), B::Error> {
+        let Some(Covered { lines, shown }) = self.covered.take() else {
+            return Ok(());
+        };
+        let area = self.term.get_frame().area();
+        let (top, lines) = (area.y, narrowed(lines, area.width));
+        let (first, rest) = lines.split_at(usize::from(shown.min(top)));
+        paint_rows(&mut self.term, first, top - first.len() as u16)?;
+        self.write_above(rest)?;
+        self.above = lines;
+        self.park()
+    }
+
+    /// Gives the rows under the slash menu back while the area's top is at row `top`. They go
+    /// over their painted copies, in an area of the chat's own height: a taller one would
+    /// scroll the copies into the history first.
+    fn give_back(&mut self, size: ratatui::layout::Size, top: u16) -> Result<(), B::Error> {
+        let Some(shown) = self.covered.as_ref().map(|c| c.shown) else {
+            return Ok(());
+        };
+        let own = live_height(size.height, &self.app).min(size.height);
+        if let Err(e) = self.remake(own, Position::new(0, top.saturating_sub(shown))) {
+            // The area is where it was. A retry counts its top from the cursor.
+            let _ = self.term.set_cursor_position(Position::new(0, top));
+            return Err(e);
+        }
+        self.last_size = size;
+        if let Some(covered) = &mut self.covered {
+            // The area is where they began now.
+            covered.shown = 0;
+        }
+        self.uncover()
+    }
+
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
         let size = self.term.size().map_err(io)?;
@@ -1643,12 +1772,19 @@ impl<B: Backend + Clone> Chat<B> {
             } else {
                 None
             };
-            if let Some(row) = top {
-                self.remake(given, Position::new(0, row)).map_err(io)?;
-            } else {
-                // insert_before needs the new viewport before draw's automatic resize, which
-                // does nothing for a size that changed and came back.
-                self.term.resize(size.into()).map_err(io)?;
+            // Rows under the slash menu go back first. A menu that is still open covers them
+            // again below. The terminal may have moved painted copies into its history when
+            // the window got shorter: those rows are there again, out of their order.
+            match top {
+                Some(row) if self.covered.is_some() => self.give_back(size, row).map_err(io)?,
+                Some(row) => self.remake(given, Position::new(0, row)).map_err(io)?,
+                None => {
+                    // insert_before needs the new viewport before draw's automatic resize,
+                    // which does nothing for a size that changed and came back.
+                    self.term.resize(size.into()).map_err(io)?;
+                    let row = self.term.get_frame().area().y;
+                    self.give_back(size, row).map_err(io)?;
+                }
             }
             self.last_size = size;
             if self.app.start_rows > 0 && old.width != size.width {
@@ -1660,6 +1796,9 @@ impl<B: Backend + Clone> Chat<B> {
                 self.app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             }
             let narrowest = self.moved.take().unwrap_or(size.width);
+            if old.width != size.width || narrowest < size.width {
+                self.above.clear();
+            }
             // A taller window leaves the rows as they are. Another copy would only repeat them.
             let reorder = size.height < old.height
                 && self
@@ -1680,10 +1819,18 @@ impl<B: Backend + Clone> Chat<B> {
         }
         // Asking for more rows than fit scrolls blank lines into the history.
         let given = self.wanted_height(size.height).min(size.height);
-        let top = self.term.get_frame().area().as_position();
-        if given != self.height
-            && let Err(e) = self.remake(given, top)
-        {
+        // The menu's area is made after the finished rows are written, so it can cover them.
+        let menu = render::slash_height(&self.app, self.term.get_frame().area()) > 0;
+        let mut made = Ok(());
+        if !menu {
+            let top = self.term.get_frame().area().y;
+            made = self.give_back(size, top);
+            if made.is_ok() && given != self.height {
+                let top = self.term.get_frame().area().as_position();
+                made = self.remake(given, top);
+            }
+        }
+        if let Err(e) = made {
             // The picker is not left open over an area that was never made for it. The
             // area is as it was, so this draw goes on in it and shows why the picker closed.
             if !self.app.list_open() {
@@ -1721,6 +1868,9 @@ impl<B: Backend + Clone> Chat<B> {
             }
         }
         self.flush_transcript(area.width)?;
+        if menu && given != self.height {
+            self.cover(given).map_err(io)?;
+        }
         let app = &self.app;
         let mut placed = None;
         self.term
@@ -1793,7 +1943,12 @@ impl<B: Backend + Clone> Chat<B> {
                     .draw(&mut self.term)
                     .map_err(|e| std::io::Error::other(e.to_string()))?
             {
-                return self.park();
+                return self
+                    .park()
+                    .map_err(|e| std::io::Error::other(e.to_string()));
+            }
+            if !full_height && width >= banner::MIN_WIDTH {
+                self.above = banner.settled(width);
             }
             self.banner = None;
             if width >= banner::MIN_WIDTH {
@@ -1803,19 +1958,33 @@ impl<B: Backend + Clone> Chat<B> {
         let lines = self.take_lines(width, true);
         if !lines.is_empty() {
             let io = |e: B::Error| std::io::Error::other(e.to_string());
-            if full_height {
-                scroll_lines(&mut self.term, &lines).map_err(io)?;
-            } else {
-                // Each insertion has a u16 height and allocates a cell for
-                // every column of every row. Bound both, even on a wide tty.
-                let batch = (usize::from(u16::MAX) / usize::from(width.max(1))).max(1);
-                for rows in lines.chunks(batch) {
-                    self.term
-                        .insert_before(rows.len() as u16, |buf| draw_lines(rows, buf))
-                        .map_err(io)?;
-                }
+            if let Some(mut covered) = self.covered.take() {
+                // Under the menu too, until it closes.
+                covered.lines.extend(lines);
+                let painted = self.paint_covered(&covered);
+                self.covered = Some(covered);
+                return painted.map_err(io);
             }
-            self.park()?;
+            self.write_above(&lines).map_err(io)?;
+            self.above.extend(lines);
+            let rows = usize::from(self.last_size.height);
+            self.above.drain(..self.above.len().saturating_sub(rows));
+            self.park().map_err(io)?;
+        }
+        Ok(())
+    }
+
+    fn write_above(&mut self, lines: &[ratatui::text::Line<'_>]) -> Result<(), B::Error> {
+        let area = self.term.get_frame().area();
+        if area.height == self.last_size.height {
+            return scroll_lines(&mut self.term, lines);
+        }
+        // Each insertion has a u16 height and allocates a cell for
+        // every column of every row. Bound both, even on a wide tty.
+        let batch = (usize::from(u16::MAX) / usize::from(area.width.max(1))).max(1);
+        for rows in lines.chunks(batch) {
+            self.term
+                .insert_before(rows.len() as u16, |buf| draw_lines(rows, buf))?;
         }
         Ok(())
     }
@@ -1823,12 +1992,10 @@ impl<B: Backend + Clone> Chat<B> {
     /// Takes the cursor back from the rows just written above the area to where the last frame
     /// left it. The window can change before the next frame, and a resize places the area
     /// from the cursor.
-    fn park(&mut self) -> std::io::Result<()> {
+    fn park(&mut self) -> Result<(), B::Error> {
         let mut at = self.term.get_frame().area().as_position();
         at.y += self.cursor_row;
-        self.term
-            .set_cursor_position(at)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+        self.term.set_cursor_position(at)
     }
 
     /// Reads keys from `events` and the session's live events, drawing at most 60 frames a
@@ -1981,6 +2148,7 @@ impl<B: Backend + Clone> Chat<B> {
     /// Writes the last finished rows and takes the live area off the screen.
     fn leave_area(&mut self) {
         let width = self.term.get_frame().area().width;
+        let _ = self.uncover();
         let _ = self.flush_transcript(width);
         // The live region is cleared from its top, where the shell's prompt then appears. Not
         // `Terminal::clear`, which asks the terminal where its cursor is.
@@ -1992,7 +2160,9 @@ impl<B: Backend + Clone> Chat<B> {
 
     /// A missed resize rules out querying the cursor to rebuild the viewport.
     fn shutdown_rows(&mut self, width: u16) -> Buffer {
-        let lines = self.take_lines(width, false);
+        let covered = self.covered.take().map_or(Vec::new(), |c| c.lines);
+        let mut lines = narrowed(covered, width);
+        lines.extend(self.take_lines(width, false));
         let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         let mut rows = Buffer::empty(Rect::new(0, 0, width, height));
         draw_lines(&lines, &mut rows);
@@ -2081,8 +2251,9 @@ impl<B: Backend + Clone> Chat<B> {
         let missed = self.moved.is_some() || self.term.size().is_ok_and(|s| s != self.last_size);
         if self.sync && missed {
             let width = self.term.size().map_or(self.last_size.width, |s| s.width);
+            let painted = self.covered.as_ref().map_or(0, |c| c.shown);
             let rows = self.shutdown_rows(width);
-            let _ = tty::replace_area(std::io::stdout(), self.cursor_row, &rows);
+            let _ = tty::replace_area(std::io::stdout(), self.cursor_row + painted, &rows);
         } else {
             self.leave_area();
         }

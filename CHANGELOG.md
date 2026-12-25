@@ -41,7 +41,8 @@ Entries are written for people who use Fusor or script against it.
   <kbd>Tab</kbd> to fill in the name or <kbd>Enter</kbd> to run it.
   <kbd>Esc</kbd> closes the menu and keeps your draft. While the lead works,
   the status row says so, and that <kbd>Ctrl</kbd>+<kbd>C</kbd> stops the lead.
-  Without moving, completion and Enter work as before.
+  Without moving, completion and Enter work as before. When the menu closes,
+  the conversation it covered is back in place.
 - A message that comes back to the prompt, because you interrupted the lead
   or it was refused, is shown before <kbd>Enter</kbd> can send it again.
 - `/extensions` shows each entry's state and description beside its name.
@@ -55,7 +56,8 @@ Entries are written for people who use Fusor or script against it.
 - In `/model` and on first run, the Uses row shows the account followed
   by the exact model. Picked names are bold. The open column, selected
   effort and keys are blue. In a narrow window, press <kbd>Tab</kbd> to
-  see the other roles. Short windows give up blank rows first.
+  see the other roles. Short windows give up blank rows first. In chat the
+  list and the keys stay in place while you move between models.
 - A new chat shows which models are working, who pays and where your code
   goes, including the host of any configured gateway. Project model choices
   and explicit overrides stay visible. The empty prompt suggests how to

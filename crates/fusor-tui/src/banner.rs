@@ -325,17 +325,13 @@ impl Opening {
             .then_some(self.step as f64 / STEPS as f64)
     }
 
-    /// Insert once, then repaint only changing cells in place. The usual live draw
-    /// restores the editor cursor. Returns true while transcript insertion must wait.
-    pub fn draw<B: Backend>(&mut self, term: &mut Terminal<B>) -> Result<bool, B::Error> {
-        let area = term.get_frame().area();
-        // Ratatui clears the screen on a horizontal shrink. Don't reinsert a
-        // clipped wordmark if the new terminal is too narrow.
-        if area.width < MIN_WIDTH {
-            return Ok(false);
-        }
-        let t = self.time_at(Instant::now());
-        let mut lines = frame(t, area.width, self.version, &self.directory);
+    /// The rows as they stay once the banner has settled.
+    pub fn settled(&self, width: u16) -> Vec<Line<'static>> {
+        self.lines(None, width)
+    }
+
+    fn lines(&self, t: Option<f64>, width: u16) -> Vec<Line<'static>> {
+        let mut lines = frame(t, width, self.version, &self.directory);
         if let Some(scanner) = &self.scanner {
             for line in &mut lines[7..] {
                 *line = crate::words::redact_line(std::mem::take(line), scanner);
@@ -346,7 +342,20 @@ impl Opening {
                 *line = Line::from(line.to_string());
             }
         }
+        lines
+    }
 
+    /// Insert once, then repaint only changing cells in place. The usual live draw
+    /// restores the editor cursor. Returns true while transcript insertion must wait.
+    pub fn draw<B: Backend>(&mut self, term: &mut Terminal<B>) -> Result<bool, B::Error> {
+        let area = term.get_frame().area();
+        // Ratatui clears the screen on a horizontal shrink. Don't reinsert a
+        // clipped wordmark if the new terminal is too narrow.
+        if area.width < MIN_WIDTH {
+            return Ok(false);
+        }
+        let t = self.time_at(Instant::now());
+        let lines = self.lines(t, area.width);
         if let Some(old) = &mut self.previous
             && area.width >= old.area.width
         {

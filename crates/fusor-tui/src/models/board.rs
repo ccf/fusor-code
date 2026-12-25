@@ -488,7 +488,7 @@ impl Board {
     }
 
     /// In chat the viewport can follow a change of column or detail.
-    /// Only ask for rows the current view can fill.
+    /// Only ask for rows the open column can fill.
     pub(super) fn chat_rows(
         &self,
         columns: &Columns,
@@ -502,8 +502,26 @@ impl Board {
         let row = &column.rows[self.position(self.column, column)];
         let grid = Grid::new(column, widths[focus], true);
         let detail = self.explanation(row, &grid, scale, width, usize::MAX, scanner);
-        // Title, subtitle, column headings, scale and keys, plus four gaps.
-        9 + usize::from(width < SIDE_BY_SIDE) + visible_rows(columns, widths) + detail.len()
+        let detail = self.detail_rows(column, &grid, width, detail.len(), scanner);
+        // Title, subtitle, column headings, scale and keys, plus three gaps. A detail of one
+        // row leaves a fourth above the keys, and a longer one is shown in its place.
+        8 + usize::from(width < SIDE_BY_SIDE) + visible_rows(columns, widths) + detail.max(2)
+    }
+
+    /// The rows kept for the detail. In chat the longest one in the open column counts, so
+    /// moving the mark moves neither the list nor the area. Elsewhere the area is made once.
+    fn detail_rows(
+        &self,
+        column: &Column,
+        grid: &Grid,
+        width: usize,
+        shown: usize,
+        scanner: Option<&fusor_secrets::Scanner>,
+    ) -> usize {
+        let rows = column.rows.iter();
+        let rows = rows.filter(|_| matches!(self.host, Host::Chat));
+        rows.map(|row| grid.detail(row, width, usize::MAX, scanner).len())
+            .fold(shown, usize::max)
     }
 
     fn explanation(
@@ -589,8 +607,13 @@ impl Board {
             let last = &mut detail[most - 1];
             *last = Line::from(marked(&last.to_string(), width));
         }
-        let reserved = detail.len();
         let all = visible_rows(columns, widths);
+        // Rows kept for a longer detail never come from the list.
+        let longest =
+            self.detail_rows(&columns[focus], &grids[focus], width, detail.len(), scanner);
+        let reserved = longest
+            .min(height.saturating_sub(frame + all))
+            .max(detail.len());
         let spare = height.saturating_sub(frame + all + reserved);
         let subtitle = spare >= 1;
         let top = spare >= 2;
@@ -669,7 +692,10 @@ impl Board {
                 picks.push_span(Span::styled(format!("{} ", role.title()), Palette::DIM));
                 picks.push_span(columns[role as usize].marked());
             }
-            if cells::line_width(&picks) + " · Tab opens them".width() <= width {
+            // From the critic Tab goes on to the scale, and from the scale to the lead.
+            let next = self.focus.turn(1);
+            let opens = matches!(next, Focus::Column(role) if role != self.column);
+            if opens && cells::line_width(&picks) + " · Tab opens them".width() <= width {
                 picks.push_span(Span::styled(" · ", Palette::DIM));
                 picks.push_span(Span::styled("Tab", style).bold());
                 picks.push_span(Span::styled(" opens them", Palette::DIM));
@@ -683,7 +709,9 @@ impl Board {
             lines.push(self.scale_line(scale, width, style));
         }
         lines.extend(facts.into_iter().map(Line::from));
+        let kept = reserved - detail.len();
         lines.extend(detail);
+        lines.extend(std::iter::repeat_n(Line::default(), kept));
         if blanks > 2 {
             lines.push(Line::default());
         }

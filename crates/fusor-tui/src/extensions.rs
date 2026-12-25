@@ -391,18 +391,24 @@ impl Screen {
         let spare = capacity.saturating_sub(rows.len());
         let mut heading = Line::from(Span::raw("Skills and commands").bold());
         let mut count = counts(view, |n| n.to_string());
-        let mut short = String::new();
+        let mut shorter = Vec::new();
         if self.refreshed {
             count = format!("Read again: {count}");
-            short = "Read again".into();
+            shorter.push("Read again".to_owned());
         }
         if rows.len() > capacity {
             let position = format!("{} of {}", index + 1, entries.len());
             count = format!("{position} · {count}");
-            short = position;
+            for form in &mut shorter {
+                *form = format!("{position} · {form}");
+            }
+            shorter.push(position);
         }
-        if heading.width() + words::width(&count) >= width {
-            count = short;
+        let room = width.saturating_sub(heading.width() + 1);
+        if words::width(&count) > room {
+            let last = shorter.pop().unwrap_or_default();
+            let fits = |form: &String| words::width(form) <= room;
+            count = shorter.into_iter().find(fits).unwrap_or(last);
         }
         counted(&mut heading, count, width);
         let mut lines = vec![Line::default(), heading];
@@ -478,4 +484,4 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

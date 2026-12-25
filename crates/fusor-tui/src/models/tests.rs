@@ -699,15 +699,15 @@ async fn a_closed_picker_leaves_nothing_in_the_scrollback() {
 
 /// A terminal that can stop answering where its cursor is, as a real one's query times out.
 #[derive(Clone)]
-struct Flaky {
-    inner: TestBackend,
-    silent: Arc<AtomicBool>,
+pub(crate) struct Flaky {
+    pub(crate) inner: TestBackend,
+    pub(crate) silent: Arc<AtomicBool>,
     /// How many more times it answers before it stops.
-    answers: Arc<AtomicU64>,
+    pub(crate) answers: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
-struct NoAnswer;
+pub(crate) struct NoAnswer;
 
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -894,7 +894,7 @@ fn shorten(term: &mut TestBackend, rows: u16) {
     term.set_cursor_position((at.x, rows - 1)).unwrap();
 }
 
-fn everything(term: &TestBackend) -> Vec<String> {
+pub(crate) fn everything(term: &TestBackend) -> Vec<String> {
     let mut all = rows(term.scrollback());
     all.extend(rows(term.buffer()));
     all
@@ -2135,9 +2135,10 @@ async fn a_too_large_entry_opens_the_warning_with_compact_first_only() {
     assert!(picker.contains(detail), "{picker}");
     assert!(picker.contains("compacted first"), "{picker}");
     assert!(picker.contains("$8/$40 per million"), "{picker}");
-    let before = area(&mut c, 17);
+    // Its two rows of detail take the blank row above the keys, as every other row's could.
+    let before = area(&mut c, 16);
     press(&mut c, KeyCode::Enter);
-    assert_eq!(area(&mut c, 17), before);
+    assert_eq!(area(&mut c, 16), before);
     c.app.pause();
     let screen = rendered(&c.app, 80, 12);
     assert_eq!(

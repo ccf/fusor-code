@@ -1337,3 +1337,73 @@ async fn full_board_scans_across_uses_and_the_role_hint() {
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }
+
+// Tab goes on from the critic to the effort scale, and from the scale to the lead.
+#[tokio::test]
+async fn the_narrow_board_offers_tab_only_where_it_opens_a_named_role() {
+    let e = env();
+    let mut c = sized(&e, 60, 24);
+    let offers = |c: &mut Chat<TestBackend>| shown(c).contains("Tab opens them");
+    c.send("/model");
+    let named = [
+        ("Sidekick GPT-6 Luna · Critic None", true),
+        ("Lead Opus 5.5 · Critic None", true),
+        ("Lead Opus 5.5 · Sidekick GPT-6 Luna", false),
+        // The scale keeps the critic's column open, and Tab opens the lead next.
+        ("Lead Opus 5.5 · Sidekick GPT-6 Luna", true),
+    ];
+    for (picks, offered) in named {
+        let screen = shown(&mut c);
+        assert!(screen.contains(picks), "{screen}");
+        assert_eq!(offers(&mut c), offered, "{screen}");
+        press(&mut c, KeyCode::Tab);
+    }
+    press(&mut c, KeyCode::Esc);
+    c.send("/effort");
+    let screen = shown(&mut c);
+    assert!(screen.contains(named[0].0), "{screen}");
+    assert!(!offers(&mut c), "{screen}");
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+// The first row and the keys stay where they are while the mark moves.
+#[tokio::test]
+async fn the_board_stays_still_between_details_of_one_and_two_rows() {
+    let e = env();
+    let mut c = sized(&e, 80, 24);
+    c.send("/model");
+    for (width, height) in [(80, 40), (80, 24), (80, 18), (70, 24), (60, 24), (100, 24)] {
+        c.term.backend_mut().resize(width, height);
+        c.draw().unwrap();
+        for _ in 0..3 {
+            let mut places = Vec::new();
+            let mut details = Vec::new();
+            for _ in 0..8 {
+                press(&mut c, KeyCode::Up);
+            }
+            for _ in 0..8 {
+                let live = c.live_region();
+                let at = |text: &str| live.lines().position(|l| l.contains(text));
+                let (effort, keys) = (at("Effort ").unwrap(), at("Esc cancel").unwrap());
+                places.push((c.height, at("Choose models"), effort, keys));
+                let detail = live.lines().skip(effort + 1).take(keys - effort - 1);
+                details.push(detail.filter(|l| !l.trim().is_empty()).count());
+                press(&mut c, KeyCode::Down);
+            }
+            assert!(
+                places.iter().all(|p| *p == places[0]),
+                "{width}x{height}: {places:?} {details:?}"
+            );
+            if (width, height) == (80, 24)
+                && c.app.picker.as_ref().unwrap().column == super::Role::Lead
+            {
+                assert!(details.contains(&1) && details.contains(&2), "{details:?}");
+            }
+            press(&mut c, KeyCode::Tab);
+        }
+        press(&mut c, KeyCode::Tab);
+    }
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
