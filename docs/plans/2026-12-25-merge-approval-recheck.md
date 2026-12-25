@@ -41,7 +41,7 @@ uses the original session's flag.
   current text. Keep the actual mode change, preview limits and redaction.
 - Finding 4. Reconciliation has no approver, so it parks the task
   before the live queue can ask. On attended resume, restart that
-  task only if its latest matching answer was an old yes. A gate
+  task only if its latest matching answer was a yes, in either form. A gate
   override can also put the same task back in the queue. In both
   cases wait for the patch ID check and ask once about all the files
   that need approval as they would merge now. Preserve refusals and

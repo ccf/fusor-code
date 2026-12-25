@@ -170,6 +170,12 @@ fn legacy_script_key(mode: u32, after: &str) -> String {
 }
 
 async fn legacy_mode_change(answer: RecordedAnswer) -> H {
+    mode_change(answer, true).await
+}
+
+/// A crash after the answer about a mode change, when another change has
+/// already merged new text.
+async fn mode_change(answer: RecordedAnswer, legacy: bool) -> H {
     use fusor_git::merge::{Edit, commit_edits};
 
     let repo = Repo::with(&[("build.rs", "old\n")]);
@@ -187,6 +193,17 @@ async fn legacy_mode_change(answer: RecordedAnswer) -> H {
 
     let repo = &h.repo.harness;
     let old = repo.hash_blob(b"old\n").unwrap();
+    let key = if legacy {
+        legacy_script_key(0o100755, old.as_str())
+    } else {
+        let side = |mode| Some((mode, old.to_string()));
+        let change = fusor_protocol::journal::FileChange {
+            path: "build.rs".into(),
+            before: side(0o100644),
+            after: side(0o100755),
+        };
+        fusor_supervisor::flags::exec_key(&["build.rs".into()], &[change])
+    };
     append(
         &h,
         J::Approval {
@@ -196,7 +213,7 @@ async fn legacy_mode_change(answer: RecordedAnswer) -> H {
                 answer,
                 source: AnswerSource::User,
             },
-            exec_key: Some(legacy_script_key(0o100755, old.as_str())),
+            exec_key: Some(key),
         },
     );
     let branch = h.sup.integration_ref();
@@ -316,6 +333,13 @@ async fn check_confirmation(h: &H) {
 #[tokio::test]
 async fn a_legacy_yes_before_a_crash_needs_one_confirmation_after_reconcile() {
     let h = legacy_mode_change(RecordedAnswer::Yes).await;
+    let h = resume_legacy(h, Opts::default()).await;
+    check_confirmation(&h).await;
+}
+
+#[tokio::test]
+async fn a_crash_during_the_second_question_asks_only_that_one_again() {
+    let h = mode_change(RecordedAnswer::Yes, false).await;
     let h = resume_legacy(h, Opts::default()).await;
     check_confirmation(&h).await;
 }

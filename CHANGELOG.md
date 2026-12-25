@@ -208,8 +208,9 @@ Entries are written for people who use Fusor or script against it.
   will change. It shows what changed since your yes, or the current
   text if the earlier version is unreadable. Fusor keeps the text
   hidden if a task flagged the file for a secret, even after a restart.
-  When you resume an unfinished merge approved in an older version,
-  Fusor asks once about the files as they would merge now. It honors
+  When you resume an unfinished merge, because Fusor stopped during that
+  second question or you approved it in an older version, Fusor asks once
+  about the files as they would merge now. It honors
   your latest refusal even if you gave it in an older version.
   In unattended runs, `--approve-exec-config` still covers every version
   of the file, including after a restart.

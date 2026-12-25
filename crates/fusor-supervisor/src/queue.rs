@@ -158,6 +158,12 @@ impl QueueState {
             .map(|a| a.yes)
     }
 
+    /// Whether the last answer about these files, in either form, was a yes.
+    pub(crate) fn said_yes(&self, task: TaskId, files: &ExecFiles) -> bool {
+        self.latest(task, &files.key(), files)
+            .is_some_and(|a| a.yes)
+    }
+
     pub(crate) fn legacy_yes(&self, task: TaskId, files: &ExecFiles) -> bool {
         let key = files.key();
         self.latest(task, &key, files)

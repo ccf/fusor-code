@@ -624,7 +624,8 @@ impl Supervisor {
                     match st.parked_reasons.get(&id).map(String::as_str) {
                         Some("orphaned" | "user_quit") => {}
                         // Reconcile has no approver. Only restart an exec_config
-                        // hold for a person replacing a matching old yes.
+                        // hold for a person who said yes before. The live queue
+                        // asks about whatever that yes does not cover.
                         Some("exec_config")
                             if self.attended
                                 && task.cx.saved == Some(S::MergeQueue)
@@ -677,7 +678,7 @@ impl Supervisor {
             return false;
         };
         let paths = needs_merge_approval(&flags);
-        !paths.is_empty() && queue.legacy_yes(task.id, &ExecFiles::new(&paths, &changes))
+        !paths.is_empty() && queue.said_yes(task.id, &ExecFiles::new(&paths, &changes))
     }
 
     /// A sidekick that reached Gates or CitationCheck has already finished. Its

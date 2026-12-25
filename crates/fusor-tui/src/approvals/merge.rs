@@ -126,10 +126,12 @@ pub(super) fn preview(
 fn why(cause: &MergeCause, scanner: Option<&Scanner>) -> String {
     use ProtectedClass::*;
     match cause {
-        MergeCause::ChangedAfterApproval => "changed after you said yes, so Fusor asks again.",
+        MergeCause::ChangedAfterApproval => {
+            "is not the version you said yes to, so Fusor asks again."
+        }
         MergeCause::PermissionsOnly {
             approved_text: true,
-        } => "Text changed since your yes. This merge changes only permissions.",
+        } => "The text differs from the one you said yes to. This merge changes only permissions.",
         MergeCause::PermissionsOnly {
             approved_text: false,
         } => "The text as it is now. This merge changes only permissions.",
@@ -314,7 +316,8 @@ fn mode_recheck_request() -> ApprovalRequest {
 fn a_mode_recheck_labels_the_text_above_the_diff_without_colour() {
     let (mut app, _rx) = crate::tests::app(&crate::tests::env());
     app.set_colours(false, false, false);
-    let changed = "Text changed since your yes. This merge changes only permissions.";
+    let changed =
+        "The text differs from the one you said yes to. This merge changes only permissions.";
     for (before, approved_text, label) in [
         ("old\n", true, changed),
         ("", true, changed),
@@ -374,7 +377,7 @@ fn a_second_merge_question_explains_what_changed_alongside_the_original_reason()
     let mut req = mode_recheck_request();
     let facts = card(&req, "/repo", None).facts;
     for reason in [
-        "build.sh changed after you said yes, so Fusor asks again.",
+        "build.sh is not the version you said yes to, so Fusor asks again.",
         "build.sh can run commands on your computer, so you decide.",
     ] {
         assert!(facts.iter().any(|(_, line)| line.to_string() == reason));
