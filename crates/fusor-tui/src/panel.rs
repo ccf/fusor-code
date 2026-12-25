@@ -525,17 +525,28 @@ impl JournalCursor {
 
     /// Register outcomes as soon as they arrive, even when an earlier
     /// live event is still queued ahead of the notice.
-    pub fn collect(&mut self, landings: &mut crate::landings::LandingView, refreshed: bool) {
+    pub fn collect(
+        &mut self,
+        landings: &mut crate::landings::LandingView,
+        refreshed: Option<&fusor_supervisor::Supervisor>,
+    ) {
         // An event read between polls can predate publication of the hold.
         // Give the next landing snapshot a chance to supply its reminder.
-        if refreshed {
+        let notes = if let Some(sup) = refreshed {
             for (ts, mut note) in self.awaiting.drain(..) {
                 if note.register(landings) {
                     self.timeline.push(ts, note);
                 }
             }
-        }
-        for (ts, mut note) in self.poll() {
+            let records = self.read();
+            self.progress
+                .notes_at(&records, false, std::time::Instant::now(), || {
+                    sup.landings().failed_queue_head()
+                })
+        } else {
+            self.poll()
+        };
+        for (ts, mut note) in notes {
             if note.awaiting_reminder(landings) {
                 self.awaiting.push((ts, note));
             } else if note.register(landings) {

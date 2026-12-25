@@ -1,12 +1,13 @@
 //! The reminder, folder questions and full details use the same reasons.
 //! The full question and details keep the names omitted from the reminder.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fusor_protocol::journal::{FileChange, HoldReason, LandingKind, NotLanded};
 use fusor_protocol::task::{Flag, ProtectedClass};
 use fusor_secrets::Scanner;
-use fusor_supervisor::landing::{LandingInfo, LandingState, Resolution};
+use fusor_supervisor::landing::{ChatChange, LandingInfo, LandingState, Resolution};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
@@ -50,6 +51,41 @@ fn marked(value: String) -> Span<'static> {
     Span::styled(value, Modifier::BOLD | Modifier::UNDERLINED)
 }
 
+const RECHECK: &str = "Names in your folder may have changed. Fusor checks again when applying.";
+
+// Planning can raise these flags after following a rename, before there
+// is an intent to recover on resume.
+fn destination(flag: &Flag) -> Option<&Path> {
+    match flag {
+        Flag::ProtectedPath {
+            path,
+            class: ProtectedClass::Instructions | ProtectedClass::GitMeta,
+        }
+        | Flag::Submodule { path } => Some(path),
+        _ => None,
+    }
+}
+
+fn possible<'a>(
+    l: &'a LandingInfo,
+    files: &'a ChatChange,
+) -> (BTreeMap<&'a Path, Option<&'a FileChange>>, bool) {
+    let changes = files.comparison.as_deref().unwrap_or_default();
+    let plan = files.plan.as_deref().unwrap_or_default();
+    let mut paths: BTreeMap<_, _> = l
+        .flags
+        .iter()
+        .filter_map(destination)
+        .map(|p| (p, None))
+        .collect();
+    for c in changes.iter().chain(plan) {
+        paths.insert(c.path.as_path(), Some(c));
+    }
+    let different =
+        paths.len() != changes.len() || files.plan.is_some() && paths.len() != plan.len();
+    (paths, different)
+}
+
 /// Review reasons can survive a rebase. Even a path that still occurs
 /// in the comparison need no longer change mode, become a link or go away.
 fn earlier(flag: &Flag, changes: &[FileChange]) -> bool {
@@ -70,7 +106,7 @@ fn earlier(flag: &Flag, changes: &[FileChange]) -> bool {
         .into_iter()
         .any(|path| {
             let Some(change) = changes.iter().find(|c| c.path == path) else {
-                return true;
+                return destination(flag).is_none();
             };
             let before = change.before.as_ref().map(|s| s.0);
             let after = change.after.as_ref().map(|s| s.0);
@@ -93,7 +129,7 @@ fn flag_line(
     flag: &Flag,
     scanner: Option<&Scanner>,
     short: bool,
-    changes: Option<&[FileChange]>,
+    changes: Option<&ChatChange>,
 ) -> Line<'static> {
     let literal = |s: &str| shown_text(s, scanner);
     let file = |prefix: &str, path: &Path, suffix: &str| {
@@ -103,7 +139,11 @@ fn flag_line(
             Span::raw(suffix.to_owned()),
         ])
     };
-    let old = changes.is_some_and(|files| earlier(flag, files));
+    let comparison = changes.and_then(|f| f.comparison.as_deref());
+    let old = comparison.is_some_and(|list| earlier(flag, list))
+        && changes
+            .and_then(|f| f.plan.as_deref())
+            .is_none_or(|list| earlier(flag, list));
     let mut line = match flag {
         Flag::ProtectedPath { path, .. } if old => {
             file("an earlier version changed the protected file ", path, ".")
@@ -116,12 +156,12 @@ fn flag_line(
         Flag::ModeChange { path } if old => {
             file("an earlier version changed permission to run ", path, ".")
         }
-        Flag::Symlink { path } if changes.is_none() => file(
+        Flag::Symlink { path } if comparison.is_none() => file(
             "a reviewed version created or updated a symbolic link at ",
             path,
             ".",
         ),
-        Flag::ModeChange { path } if changes.is_none() => {
+        Flag::ModeChange { path } if comparison.is_none() => {
             file("a reviewed version changed permission to run ", path, ".")
         }
         Flag::ProtectedPath { path, .. } => file("", path, " is a protected file."),
@@ -191,7 +231,7 @@ fn reasons(
     reason: &HoldReason,
     scanner: Option<&Scanner>,
     short: bool,
-    changes: Option<&[FileChange]>,
+    changes: Option<&ChatChange>,
 ) -> Vec<Line<'static>> {
     let mut lines = vec![];
     let flags = match reason {
@@ -264,7 +304,7 @@ pub(crate) fn shown_reason(reason: &HoldReason, scanner: Option<&Scanner>) -> St
 fn reason_text(
     reason: &HoldReason,
     scanner: Option<&Scanner>,
-    changes: Option<&[FileChange]>,
+    changes: Option<&ChatChange>,
 ) -> String {
     let lines = reasons(reason, scanner, false, changes);
     shown_text(
@@ -298,7 +338,7 @@ pub(super) fn details(
     l: &LandingInfo,
     written: bool,
     scanner: Option<&Scanner>,
-    changes: Option<&[FileChange]>,
+    chat: Option<&ChatChange>,
 ) -> Vec<String> {
     let label = match &l.kind {
         LandingKind::Merge { task, .. } => format!("{} ({task})", l.id),
@@ -307,7 +347,7 @@ pub(super) fn details(
     };
     let state = match &l.state {
         LandingState::Queued => "queued".into(),
-        LandingState::Held(h) => format!("held: {}", reason_text(h, scanner, changes)),
+        LandingState::Held(h) => format!("held: {}", reason_text(h, scanner, chat)),
         LandingState::Landed => "landed".into(),
         LandingState::Reverted => "reverted".into(),
         LandingState::Interrupted => {
@@ -350,10 +390,7 @@ pub(super) fn details(
         };
         for f in flags {
             if !described {
-                out.push(format!(
-                    "    Also, {}",
-                    flag_line(f, scanner, false, changes)
-                ));
+                out.push(format!("    Also, {}", flag_line(f, scanner, false, chat)));
             }
             match f {
                 Flag::ProtectedPath { path, class } => out.push(format!(
@@ -371,30 +408,30 @@ pub(super) fn details(
         }
     }
     if written {
-        if let Some(changes) = changes {
-            if changes.is_empty() {
-                out.push("    No files changed in this comparison.".into());
-            } else {
-                out.push(
-                    "    Fusor checks your folder again when applying and may follow renames."
-                        .into(),
-                );
-            }
-            for change in changes {
-                let path = name(&change.path, scanner);
-                if fusor_supervisor::landing::gitlink(change) {
-                    out.push(format!("    Submodule, not written: {path}"));
-                } else if !l.landed.contains(&change.path) {
-                    let action = if change.after.is_none() {
-                        "To delete"
-                    } else {
-                        "To apply"
-                    };
-                    out.push(format!("    {action}: {path}"));
-                }
-            }
-        } else {
+        let changes = chat.and_then(|f| f.comparison.as_deref());
+        let (paths, different) = chat.map(|f| possible(l, f)).unwrap_or_default();
+        if changes.is_none() {
             out.push("    The complete file list is unavailable.".into());
+        }
+        if different {
+            out.push(format!("    {RECHECK}"));
+        } else if changes.is_some() {
+            out.push(if paths.is_empty() {
+                "    No files changed in this comparison.".into()
+            } else {
+                "    Fusor checks your folder again when applying and may follow renames.".into()
+            });
+        }
+        for (path, change) in paths {
+            let action = match change {
+                Some(c) if fusor_supervisor::landing::gitlink(c) => "Submodule, not written",
+                Some(c) if l.landed.contains(&c.path) => continue,
+                Some(c) if c.after.is_none() && different => "Possible deletion",
+                Some(c) if c.after.is_none() => "To delete",
+                _ if different => "Possible file",
+                _ => "To apply",
+            };
+            out.push(format!("    {action}: {}", name(path, scanner)));
         }
         for path in &l.landed {
             out.push(format!("    written {}", name(path, scanner)));
@@ -435,10 +472,14 @@ fn before_write(reason: &HoldReason) -> bool {
 
 impl App {
     fn folder_subject(&self, l: &LandingInfo) -> Option<String> {
-        let [change] = self.landings.changes(l.id)? else {
+        let files = self.landings.changes(l.id)?;
+        let [change] = files.comparison.as_deref()? else {
             return None;
         };
-        if fusor_supervisor::landing::gitlink(change) || !l.landed.is_empty() {
+        if possible(l, files).1
+            || fusor_supervisor::landing::gitlink(change)
+            || !l.landed.is_empty()
+        {
             return None;
         }
         let file = name(&change.path, self.scanner.as_deref());
@@ -604,15 +645,17 @@ impl App {
         };
         let scanner = self.scanner.as_deref();
         let revert = self.landings.confirming_revert();
-        let what = self
-            .folder_subject(l)
-            .unwrap_or_else(|| "this change".into());
+        let files = self.landings.changes(l.id);
+        let subject = self.folder_subject(l);
+        let (paths, different) = files
+            .filter(|_| !revert && subject.is_none())
+            .map(|f| possible(l, f))
+            .unwrap_or_default();
+        let what = subject.as_deref().unwrap_or("this change");
         let title = if revert {
             format!("Revert {what}?")
-        } else if let Some(files) = self.landings.changes(l.id)
-            && files.len() > 1
-        {
-            format!("Apply this {}-file change to your folder?", files.len())
+        } else if !different && paths.len() > 1 {
+            format!("Apply this {}-file change to your folder?", paths.len())
         } else {
             format!("Put {what} in your folder?")
         };
@@ -705,7 +748,7 @@ impl App {
                 format!("{folder}. Fusor will try to restore {files}.")
             }
         } else {
-            for (i, mut line) in reasons(reason, scanner, false, self.landings.changes(l.id))
+            for (i, mut line) in reasons(reason, scanner, false, files)
                 .into_iter()
                 .enumerate()
             {
@@ -719,6 +762,17 @@ impl App {
                 let safe = shown_text(&text, scanner);
                 card.facts
                     .push((label, if safe == text { line } else { Line::from(safe) }));
+            }
+            if !paths.is_empty() {
+                let text = paths
+                    .into_keys()
+                    .map(|p| name(p, scanner))
+                    .collect::<Vec<_>>();
+                card.facts
+                    .push(("Files", Line::from(shown_text(&text.join(", "), scanner))));
+            }
+            if different {
+                card.facts.push(("", Line::from(RECHECK)));
             }
             let apply = if matches!(l.kind, LandingKind::Final { .. })
                 && matches!(
@@ -757,7 +811,10 @@ impl App {
         };
         card.facts
             .push(("Folder", Line::from(shown_text(&location, scanner))));
-        if self.landings.revert_releases_queue() {
+        if super::LandingView::queued(&self.landings.list, l.id)
+            .next()
+            .is_some()
+        {
             card.facts
                 .push(("", Line::from("Other queued changes may now be written.")));
         }

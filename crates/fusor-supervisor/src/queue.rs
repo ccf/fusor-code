@@ -372,7 +372,7 @@ pub(crate) fn flags_between(
     brief: &TaskBrief,
     seed: Vec<Flag>,
     limits: &Limits,
-) -> Result<Vec<Flag>, String> {
+) -> Result<(Vec<Flag>, Vec<FileChange>), String> {
     let changes = diff::changes(h, from, to).map_err(|e| e.to_string())?;
     let programs = user.program_paths().map_err(|e| e.to_string())?;
     let read = |sha: &str| GitSha::parse(sha).ok().and_then(|s| h.read_blob(&s).ok());
@@ -397,7 +397,7 @@ pub(crate) fn flags_between(
             f.push(g);
         }
     }
-    Ok(f)
+    Ok((f, changes))
 }
 
 /// The steps of the merges recorded in the session that are ancestors of `base`: those the
@@ -970,7 +970,7 @@ impl Supervisor {
                 return;
             }
             // The merged diff's own flags: what lands is judged on these.
-            let merged_flags = match self
+            let (merged_flags, changes) = match self
                 .merge_flags(&tip, &commit, &e.brief, flags.clone())
                 .await
             {
@@ -1074,8 +1074,10 @@ impl Supervisor {
             if !e.overridden.is_empty() && !flags.contains(&Flag::GateOverride) {
                 flags.push(Flag::GateOverride);
             }
-            self.merged(id, &e, tip, commit, patch_id, flags, &checks, &order, logs)
-                .await;
+            self.merged(
+                id, &e, tip, commit, patch_id, flags, changes, &checks, &order, logs,
+            )
+            .await;
             return;
         }
         self.merge_failed(
@@ -1361,7 +1363,7 @@ impl Supervisor {
         commit: &GitSha,
         brief: &TaskBrief,
         seed: Vec<Flag>,
-    ) -> Result<Vec<Flag>, String> {
+    ) -> Result<(Vec<Flag>, Vec<FileChange>), String> {
         if let Some(e) = lock(&self.merge_flags_fault).clone() {
             return Err(e);
         }
@@ -1417,6 +1419,7 @@ impl Supervisor {
         let flags = self
             .merge_flags(tip, commit, &e.brief, flags.clone())
             .await
+            .map(|(flags, _)| flags)
             .unwrap_or(flags);
         let checks = {
             let mut st = lock(&self.state);
@@ -1741,6 +1744,7 @@ impl Supervisor {
         commit: GitSha,
         patch_id: String,
         flags: Vec<Flag>,
+        changes: Vec<FileChange>,
         checks: &BTreeMap<String, CheckOutcome>,
         order: &[String],
         logs: Vec<StoredLog>,
@@ -1803,9 +1807,11 @@ impl Supervisor {
             // lead's next safe point or wait (Task 18); `-p` lands once, at the end (Ruling
             // 34).
             if self.attended
-                && let Err(err) = self.landings.enqueue_merge_with(&entry, e.step, |je| {
-                    self.append(&mut st, je).map_err(|s| s.message())
-                })
+                && let Err(err) =
+                    self.landings
+                        .enqueue_merge_with(&entry, e.step, changes.into(), |je| {
+                            self.append(&mut st, je).map_err(|s| s.message())
+                        })
             {
                 tracing::error!(task = %id, error = %err, "the landing could not be queued");
             }
@@ -2272,7 +2278,7 @@ impl Pending<'_> {
                 t.flags.clone(),
                 &self.deps.limits,
             ) {
-                Ok(f) => f,
+                Ok((f, _)) => f,
                 Err(e) => {
                     let flags = t.flags.clone();
                     self.journal(&JournalEntry::Reconciled {
@@ -2317,7 +2323,7 @@ impl Pending<'_> {
             t.flags.clone(),
             &self.deps.limits,
         ) {
-            Ok(f) => f,
+            Ok((f, _)) => f,
             Err(e) => return self.park_why(id, "flags", &e),
         };
         let paths = needs_merge_approval(&flags);
@@ -2381,7 +2387,7 @@ impl Pending<'_> {
                 flags.clone(),
                 &self.deps.limits,
             ) {
-                Ok(f) => f,
+                Ok((f, _)) => f,
                 Err(e) => return self.park_why(id, "flags", &e),
             };
             // Step 4.

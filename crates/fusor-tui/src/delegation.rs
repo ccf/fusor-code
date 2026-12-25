@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Display;
+use std::time::{Duration, Instant};
 
 use fusor_protocol::Timestamp;
 use fusor_protocol::journal::{
@@ -283,8 +284,9 @@ pub(crate) struct Progress {
     checks: BTreeMap<TaskId, Checks>,
     landings: BTreeMap<LandingId, String>,
     // A queued change usually gets its own outcome on the next safe point.
-    // Keep its place until it does, or a hold blocks it, or the run ends.
+    // Keep its place only while the queue is making progress.
     queued: BTreeMap<LandingId, (u64, Timestamp, Notice)>,
+    waiting_since: Option<Instant>,
     files: BTreeMap<LandingId, Vec<std::path::PathBuf>>,
     held: BTreeSet<LandingId>,
 }
@@ -294,6 +296,16 @@ impl Progress {
         &mut self,
         records: &[JournalRecord],
         replay: bool,
+    ) -> Vec<(Timestamp, Notice)> {
+        self.notes_at(records, replay, Instant::now(), || None)
+    }
+
+    pub(crate) fn notes_at(
+        &mut self,
+        records: &[JournalRecord],
+        replay: bool,
+        now: Instant,
+        failed_head: impl FnOnce() -> Option<LandingId>,
     ) -> Vec<(Timestamp, Notice)> {
         let mut notes = Vec::new();
         let mut pending = std::mem::take(&mut self.cancelled);
@@ -345,6 +357,7 @@ impl Progress {
                         note.resolution
                     {
                         self.queued.remove(&id);
+                        self.waiting_since = None;
                     }
                     notes.push((r.seq, r.ts, note));
                 }
@@ -370,10 +383,16 @@ impl Progress {
             pending.append(&mut self.cancelled);
         }
         let blocked = self.held.first().copied();
-        if !pending.is_empty() || (!self.queued.is_empty() && (replay || blocked.is_some())) {
+        let flush = replay
+            || self.queued.first_key_value().is_some_and(|(&next, _)| {
+                let since = *self.waiting_since.get_or_insert(now);
+                now.duration_since(since) >= Duration::from_secs(1)
+                    || failed_head().is_some_and(|id| id <= next)
+            });
+        if !pending.is_empty() || (!self.queued.is_empty() && (flush || blocked.is_some())) {
             notes.extend(
                 self.queued
-                    .extract_if(.., |id, _| replay || blocked.is_some_and(|b| b < *id))
+                    .extract_if(.., |id, _| flush || blocked.is_some_and(|b| b < *id))
                     .map(|(_, n)| n),
             );
             notes.extend(
@@ -382,6 +401,9 @@ impl Progress {
                     .map(|(id, (seq, ts))| (seq, ts, Notice::new('✗', id, "Cancelled"))),
             );
             notes.sort_by_key(|(seq, ..)| *seq);
+        }
+        if self.queued.is_empty() {
+            self.waiting_since = None;
         }
         notes.into_iter().map(|(_, ts, n)| (ts, n)).collect()
     }
@@ -577,6 +599,9 @@ impl Progress {
                 note
             }
             LandingIntent { landing, files, .. } => {
+                if self.queued.contains_key(landing) {
+                    self.waiting_since = None;
+                }
                 self.files
                     .insert(*landing, files.iter().map(|f| f.path.clone()).collect());
                 return None;

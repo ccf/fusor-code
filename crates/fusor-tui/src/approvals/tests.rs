@@ -2620,6 +2620,10 @@ fn merge_counts_all_other_files_and_fits_whole_scanned_names() {
     app.on_request(request, tx);
     for width in [60, 100] {
         let rows = app.card().unwrap().full(&app, width);
+        assert!(
+            rows.iter()
+                .any(|row| row.to_string() == "▌ Shown   Files that need your approval.")
+        );
         let line = rows
             .iter()
             .map(ToString::to_string)

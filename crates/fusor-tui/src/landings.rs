@@ -14,12 +14,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{FileChange, HoldReason, JournalEntry, LandingId, LandingKind};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{
-    ChatFiles, JournalLandings, LandingError, LandingInfo, LandingOutcome, LandingState,
-    Resolution, RevertOutcome, inspection_note, journal_landings,
+    ChatChange, ChatFiles, JournalLandings, LandingError, LandingInfo, LandingOutcome,
+    LandingState, Resolution, RevertOutcome, inspection_note, journal_landings,
 };
 use fusor_supervisor::{RunReport, Supervisor, reconcile};
 use tokio::sync::mpsc;
@@ -95,17 +95,16 @@ impl LandingView {
     /// Takes the landings as they are now. Returns whether a held landing's row has just
     /// appeared, for the bell.
     pub fn update(&mut self, list: Vec<LandingInfo>, last_key: Option<Instant>) -> bool {
-        let warned = self.revert_releases_queue();
         let old = std::mem::replace(&mut self.list, list);
         let held: BTreeSet<LandingId> = self.held().map(|l| l.id).collect();
         self.later.retain(|id| held.contains(id));
         let now = self.current().map(|l| l.id);
         // A previous write can finish or a retry can change the reason
-        // without allocating another id. A new queued write can also
-        // change the warning on a revert already on screen.
+        // without allocating another id. Each queued change can add
+        // more writes, even if the warning is already on screen.
         if let Some(current) = self.current()
             && (old.iter().find(|l| l.id == current.id) != Some(current)
-                || warned != self.revert_releases_queue())
+                || Self::queued(&old, current.id).ne(Self::queued(&self.list, current.id)))
         {
             self.disarm();
             self.announced = false;
@@ -126,8 +125,8 @@ impl LandingView {
         true
     }
 
-    fn changes(&self, id: LandingId) -> Option<&[FileChange]> {
-        self.files.get(&id).map(AsRef::as_ref)
+    fn changes(&self, id: LandingId) -> Option<&ChatChange> {
+        self.files.get(&id)
     }
 
     fn held(&self) -> impl Iterator<Item = &LandingInfo> {
@@ -247,18 +246,14 @@ impl LandingView {
         self.confirm.is_some()
     }
 
-    /// After a successful revert the supervisor runs the first unsettled
-    /// landing if it is queued. Another hold in front still blocks it.
-    fn revert_releases_queue(&self) -> bool {
-        let Some(id) = self.confirm else {
-            return false;
-        };
-        self.list
-            .iter()
-            .find(|l| {
+    /// Either answer can run the queue up to the next hold. An earlier
+    /// unsettled landing still blocks everything behind it.
+    fn queued(list: &[LandingInfo], id: LandingId) -> impl Iterator<Item = &LandingInfo> {
+        list.iter()
+            .filter(move |l| {
                 l.id != id && !matches!(l.state, LandingState::Landed | LandingState::Reverted)
             })
-            .is_some_and(|next| next.id > id && next.state == LandingState::Queued)
+            .take_while(move |l| l.id > id && l.state == LandingState::Queued)
     }
 
     /// A running apply or revert replaces the question with a progress row.
@@ -309,6 +304,8 @@ impl LandingView {
         };
         let id = l.id;
         if !self.focused {
+            // Tab can reopen a hold after /land before the next poll.
+            self.shown = Some(id);
             self.focused = key.code == KeyCode::Tab;
             self.disarm();
             return (self.focused, Vec::new());
@@ -316,10 +313,13 @@ impl LandingView {
         match key.code {
             KeyCode::Char('v' | 'a' | 'r' | 'l') if !ready => return (true, Vec::new()),
             KeyCode::Char('v') => {
-                return (
-                    true,
-                    details(l, true, self.scanner.as_ref(), self.changes(id)),
-                );
+                let lines = std::iter::once(l)
+                    .chain(Self::queued(&self.list, id))
+                    .flat_map(|change| {
+                        details(change, true, self.scanner.as_ref(), self.changes(change.id))
+                    })
+                    .collect();
+                return (true, lines);
             }
             KeyCode::Char('a') => self.request = Some((l.clone(), Resolution::Apply)),
             KeyCode::Char('r') => self.confirm = Some(id),

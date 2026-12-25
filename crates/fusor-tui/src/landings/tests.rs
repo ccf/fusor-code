@@ -1164,6 +1164,93 @@ async fn an_approval_prompt_closes_the_revert_question() {
 }
 
 #[tokio::test]
+async fn a_new_plan_for_the_same_hold_needs_a_fresh_draw() {
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, _) = delegating(&fx, fake.clone(), fake, None).await;
+    let mut c = chat(launch);
+    let poll = |c: &mut Chat<TestBackend>, path| {
+        let mut files = super::ChatChange::from(vec![chat_file("original")]);
+        files.plan = Some(vec![chat_file(path)].into());
+        c.poll_tasks_with(|_| {
+            (
+                vec![info(1, 1, LandingState::Held(HoldReason::Requested))],
+                [(LandingId(1), files)].into(),
+            )
+        });
+    };
+    poll(&mut c, "first");
+    c.app.pause();
+    open_card(&mut c);
+    poll(&mut c, "next");
+    let apply = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+    c.app.on_key(apply);
+    assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("next"), "{}", c.screen());
+    poll(&mut c, "next");
+    c.app.on_key(apply);
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), super::Resolution::Apply))
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn both_folder_answers_wait_for_each_new_queued_change_and_view_lists_its_files() {
+    let e = env();
+    for (answer, action) in [
+        ('a', super::Resolution::Apply),
+        ('y', super::Resolution::Revert),
+    ] {
+        let mut c = chat_with_held_row(&e);
+        let mut list = vec![info(1, 1, LandingState::Held(HoldReason::Requested))];
+        c.app.on_landings(list.clone());
+        open_card(&mut c);
+        let warning = "Other queued changes may now be written.";
+        assert!(!c.live_region().contains(warning));
+        if answer == 'y' {
+            c.on_event(key(KeyCode::Char('r')));
+            c.draw().unwrap();
+        }
+        for n in [2, 3] {
+            list.push(info(n, n, LandingState::Queued));
+            c.app.on_landings(list.clone());
+            c.on_event(key(KeyCode::Char(answer)));
+            assert_eq!(c.app.landings.take_request(), None, "L{n}, {answer}");
+            c.draw().unwrap();
+            assert!(c.live_region().contains(warning), "{}", c.screen());
+        }
+        if answer == 'a' {
+            c.app
+                .landings
+                .files
+                .insert(LandingId(2), vec![chat_file("b.txt")].into());
+            list.push(info(4, 4, LandingState::Held(HoldReason::Requested)));
+            list.push(info(5, 5, LandingState::Queued));
+            c.app.on_landings(list);
+            c.draw().unwrap();
+            c.on_event(key(KeyCode::Char('v')));
+            c.draw().unwrap();
+            let view = c.committed().join("\n");
+            for term in [
+                "L2 (t2) queued",
+                "b.txt",
+                "L3 (t3) queued",
+                "file list is unavailable",
+            ] {
+                assert!(view.contains(term), "{view}");
+            }
+            assert!(!view.contains("L5"), "{view}");
+        }
+        c.on_event(key(KeyCode::Char(answer)));
+        assert_eq!(c.app.landings.take_request(), Some((LandingId(1), action)));
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn a_revert_warns_only_about_queued_changes_it_can_release() {
     let e = env();
     let mut c = chat_with_held_row(&e);
@@ -1757,6 +1844,61 @@ async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
     // The run is over: its supervisor lets go of the session.
     drop(first);
     id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_arrival_after_the_last_poll_disarms_both_folder_answers() {
+    let fx = fixture();
+    let id = quit_with_held_landing(&fx).await;
+    let journal = fx.store.read_journal(&id).unwrap();
+    let tip = journal
+        .iter()
+        .find_map(|record| match &record.entry {
+            JournalEntry::Merged { commit, .. } => Some(commit.clone()),
+            _ => None,
+        })
+        .unwrap();
+    fx.store
+        .journal_append(
+            &fx.store.lock_session(&id).unwrap().unwrap(),
+            &JournalEntry::LandingQueued {
+                landing: LandingId(2),
+                kind: LandingKind::Final {
+                    tip,
+                    tasks: vec![TaskId(1)],
+                },
+            },
+        )
+        .unwrap();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, sup) =
+        crate::panel::tests::delegating_at(&fx, fake.clone(), fake, None, Some(id)).await;
+    let mut c = chat(launch);
+    let list = sup.landings().list();
+    assert_eq!(list[1].state, LandingState::Queued);
+    c.app.pause();
+    open_card(&mut c);
+    for answer in ['a', 'y'] {
+        if answer == 'y' {
+            c.on_event(key(KeyCode::Char('r')));
+        }
+        // Show exactly the snapshot the poll would have got before L2 joined.
+        c.app.on_landings(list[..1].to_vec());
+        c.draw().unwrap();
+        c.on_event(key(KeyCode::Char(answer)));
+        assert!(c.app.landings.open(), "{answer} used the old card");
+        assert!(c.app.landings.running.is_none());
+        c.draw().unwrap();
+        assert!(
+            c.live_region().contains("Other queued changes"),
+            "{}",
+            c.screen()
+        );
+    }
+    assert_eq!(sup.landings().list(), list);
+    c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
+    c.quit().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2371,6 +2513,125 @@ fn a_folder_conflict_names_the_files_and_only_known_prerequisites() {
             && text.contains("disk full"),
         "{text}"
     );
+}
+
+#[test]
+fn a_retry_keeps_the_comparison_plan_and_unconfirmed_folder_name_visible() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    let mut held = info(
+        1,
+        1,
+        LandingState::Held(HoldReason::SnapshotFailed {
+            reason: "cannot read folder".into(),
+        }),
+    );
+    held.flags.push(Flag::ProtectedPath {
+        path: "AGENTS.md".into(),
+        class: ProtectedClass::Instructions,
+    });
+    // The original flag is absent from the comparison but present in the plan.
+    held.flags.push(Flag::ProtectedPath {
+        path: "build.rs".into(),
+        class: ProtectedClass::BuildScripts,
+    });
+    a.on_landings(vec![held]);
+    a.landings.files.insert(
+        LandingId(1),
+        super::ChatChange {
+            comparison: Some(vec![chat_file("guide.md"), chat_file("matched.txt")].into()),
+            plan: Some(vec![chat_file("build.rs")].into()),
+        },
+    );
+    a.landings.focused = true;
+    let facts = a
+        .folder_card()
+        .unwrap()
+        .facts
+        .into_iter()
+        .map(|(_, line)| line.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    a.landings.rendered(true);
+    a.landings.drawn();
+    let (_, view) = a
+        .landings
+        .on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    for text in [facts, view.join(" ")] {
+        for term in [
+            "guide.md",
+            "matched.txt",
+            "build.rs",
+            "AGENTS.md",
+            "may have changed",
+            "checks again",
+        ] {
+            assert!(text.contains(term), "{term} absent from {text}");
+        }
+        assert!(!text.contains("earlier version"), "{text}");
+    }
+}
+
+#[test]
+fn the_resumed_folder_question_keeps_both_possible_names_without_dating_the_flag() {
+    let (mut a, _rx) = crate::tests::app(&env());
+    let flag = Flag::ProtectedPath {
+        path: "AGENTS.md".into(),
+        class: ProtectedClass::Instructions,
+    };
+    let mut held = info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![flag.clone()])),
+    );
+    held.flags.push(flag);
+    a.on_landings(vec![held]);
+    a.landings
+        .files
+        .insert(LandingId(1), vec![chat_file("notes/guide.md")].into());
+    let reminder = a
+        .folder_reminder(120)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<String>();
+    assert!(
+        !reminder.contains("earlier version") && !reminder.contains("The notes/guide.md change"),
+        "{reminder}"
+    );
+    a.landings.focused = true;
+    let card = a.folder_card().unwrap();
+    let facts = card
+        .facts
+        .iter()
+        .map(|(_, line)| line.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    a.landings.rendered(true);
+    a.landings.drawn();
+    let (_, view) = a
+        .landings
+        .on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    for text in [facts, view.join(" ")] {
+        for term in [
+            "notes/guide.md",
+            "AGENTS.md",
+            "may have changed",
+            "checks again",
+        ] {
+            assert!(text.contains(term), "{text}");
+        }
+        assert!(
+            !text.contains("earlier version") && !text.contains("To apply: notes/guide.md"),
+            "{text}"
+        );
+    }
+}
+
+fn chat_file(path: &str) -> fusor_protocol::journal::FileChange {
+    fusor_protocol::journal::FileChange {
+        path: path.into(),
+        before: None,
+        after: Some((0o100644, "a".repeat(40))),
+    }
 }
 
 #[test]

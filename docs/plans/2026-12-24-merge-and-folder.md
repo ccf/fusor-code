@@ -49,15 +49,24 @@ to models, charges, journal records and noninteractive output.
   an absent path from a failed read. Name the change for a file only when
   it is the entire change. Otherwise use the title or count. On v, list
   the files in the comparison, distinguishing deletions, skipped
-  submodules and files already written. Use the actual plan when available.
+  submodules and files already written. Keep the full comparison alongside
+  the last plan. A plan can skip a matching file or follow a rename. A hold
+  before the write intent can leave only a flag for the new name. Show all
+  possible names on the card and in the view, including after a retry or
+  resume. When names differ, explain that Fusor checks again on Apply.
+  Say “earlier version” only when the comparison and any recorded plan
+  show that the reason no longer applies.
   Check the displayed state again after waiting for a concurrent retry.
 - Bound the confirmation by giving the landing ID and task count. Keep
   the facts and both answers visible at 60×14 however many tasks merged.
-  Say what this change wrote and whether reverting it could let other
-  queued changes reach the folder. In smaller windows use a compact
+  Say what this change wrote. Warn on both Apply and Revert when either
+  can release queued changes. List them and their known files on v, up
+  to the next hold. Check for arrivals before taking the answer. A changed
+  queue or plan needs a fresh draw. In smaller windows use a compact
   confirmation only if it can carry every fact and both answers.
 - Keep the merge result in chat. Omit a queue notice when the outcome
-  accounts for it. Keep the notice for changes left queued. Let the
+  accounts for it right away. Show the notice after a second without
+  progress, or as soon as a poll detects a failed landing. Let the
   live reminder explain a hold once. On replay and in a read-only chat,
   explain outstanding holds even when the original line fell outside
   the replay window.
@@ -77,9 +86,11 @@ to models, charges, journal records and noninteractive output.
 
 ## Tests
 
-Start with failing examples. Check selected files against immutable versions,
-multiple causes, unavailable previews, redaction and replacement or withdrawal
-while waiting. Check every hold and flag, combined and deferred changes,
+Start with failing examples. Check that the merge question has a `Shown` row
+only when the merge includes other files. Check selected files against
+immutable versions, multiple causes, unavailable previews, redaction and
+replacement or withdrawal while waiting. Check every hold and flag,
+combined and deferred changes,
 failed snapshots, partial writes, conflicts, read-only sessions and keys
 read before a redraw. Check the draft, task rows, overflow and status at
 60 and 100 columns, 14 rows and very small sizes, with wide text, light
@@ -89,6 +100,14 @@ lint configurations and the offline suites for all changed crates.
 
 ## Deferred
 
+- Finding 3 in the last review affects two-row terminals. The reminder
+  and status each take a row. After Esc the next draw releases the input
+  guard even though it drew no editor. Enter can send the unseen draft,
+  paste can change it and Ctrl+C can clear it.
+- Finding 5 in the last review affects a symbolic link replacing a binary
+  file. The preview classifies the two versions together. A NUL byte or
+  invalid UTF-8 in the old file makes both sides binary, so the question
+  identifies the link but loses its readable target.
 - Finding 2 predates this work. The queue computes the approval key
   from the reviewed paths, modes and objects before rebasing. After a
   clean rebase it compares patch IDs. A mode-only edit can keep the
