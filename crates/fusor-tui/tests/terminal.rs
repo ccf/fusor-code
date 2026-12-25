@@ -1552,28 +1552,27 @@ fn the_summary_is_committed_once() {
 #[test]
 fn a_running_call_uses_the_working_spark() {
     let (mut rig, mut release) = gated_tool(open(120));
-    let tool = " Bash read line < gate && echo \"$line\" · ";
+    // The rig sets launchBanner to off. Work time still advances.
+    assert_eq!(rig.working_spark(), '✦');
+    let running = "✦ Bash read line < gate && echo \"$line\" · ";
     rig.wait_for("a running duration of at least a second", |rig| {
         rig.screen().lines().any(|l| {
             l.trim_end()
-                .strip_prefix(['⋅', '✧', '✦'])
-                .and_then(|rest| rest.strip_prefix(tool))
+                .strip_prefix(running)
                 .is_some_and(|time| time.ends_with('s') && !time.starts_with("0."))
         })
     });
-    let spark = rig.working_spark();
-    let running = format!("{spark}{tool}");
+    assert_eq!(rig.working_spark(), '✦');
     let screen = rig.screen();
     let first = screen
         .lines()
-        .find_map(|l| l.trim_end().strip_prefix(&running))
+        .find_map(|l| l.trim_end().strip_prefix(running))
         .unwrap_or_else(|| panic!("missing running duration:\n{screen}"));
     assert!(first.ends_with('s'), "{screen}");
     rig.wait_for("running duration to advance", |rig| {
         rig.screen().lines().any(|l| {
             l.trim_end()
-                .strip_prefix(['⋅', '✧', '✦'])
-                .and_then(|rest| rest.strip_prefix(tool))
+                .strip_prefix(running)
                 .is_some_and(|time| time.ends_with('s') && time != first)
         })
     });
@@ -1585,7 +1584,7 @@ fn a_running_call_uses_the_working_spark() {
         history.contains("✓ Bash read line < gate && echo \"$line\" · "),
         "{history}"
     );
-    assert!(!history.contains(&running), "{history}");
+    assert!(!history.contains(running), "{history}");
     rig.quit();
 }
 
@@ -1597,7 +1596,13 @@ fn the_spark_pulses_while_the_lead_works() {
         &[("COLORTERM", "256color")],
         &[("COLORFGBG", "0;15")],
     ] {
-        let mut rig = Rig::launch(open(100), false, Rig::home(true, held()), &[], None, env);
+        let home = Rig::home(true, held());
+        fs::write(
+            home.path().join(".fusor/settings.json"),
+            r#"{"launchBanner":"animated"}"#,
+        )
+        .unwrap();
+        let mut rig = Rig::launch(open(100), false, home, &[], None, env);
         rig.send("start\r");
         rig.see("first stream");
         let first = rig.working_spark();

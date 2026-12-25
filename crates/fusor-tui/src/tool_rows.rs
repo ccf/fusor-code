@@ -472,6 +472,42 @@ impl ToolRows {
         !self.running.is_empty()
     }
 
+    /// Without the pulse, refresh only the elapsed times that fit. Keep
+    /// the usual cadence for tenths, then wake at whole seconds.
+    pub fn next_clock(&self, visible: usize, width: u16, now: Instant) -> Option<Instant> {
+        self.running
+            .iter()
+            .rev()
+            .take(visible)
+            .filter_map(|call| {
+                if call.request().is_some() {
+                    return None;
+                }
+                let elapsed = now.saturating_duration_since(call.started);
+                let seconds = elapsed.as_secs();
+                let next = call.started + Duration::from_secs(seconds + 1);
+                let fits = |time| words::width(&duration_suffix(time)) + 2 < usize::from(width);
+                if !fits(next - call.started) {
+                    // Whole seconds need less room than tenths. Minutes
+                    // need more, so repaint once when that suffix disappears.
+                    let ten = Duration::from_secs(10);
+                    if seconds < 10 && fits(ten) {
+                        return Some(call.started + ten);
+                    }
+                    if seconds > 0 && fits(elapsed) {
+                        return Some(next);
+                    }
+                    return None;
+                }
+                Some(if (1..10).contains(&seconds) {
+                    next.min(now + crate::banner::SPARK_STEP)
+                } else {
+                    next
+                })
+            })
+            .min()
+    }
+
     /// Every call still running, as unfinished rows.
     pub fn finish(&mut self) -> Vec<Row> {
         std::mem::take(&mut self.running)
@@ -606,6 +642,34 @@ mod tests {
         let mut tools = ToolRows::default();
         tools.call("call", name, input, (None, false), false, Path::new("/r"));
         tools.result_took("call", error, output, Some(Duration::from_millis(1200)))
+    }
+
+    #[test]
+    fn motion_off_still_refreshes_the_visible_elapsed_time() {
+        let mut tools = ToolRows::default();
+        bash(&mut tools, "t1");
+        let start = tools.running[0].started;
+        assert_eq!(tools.next_clock(0, 100, start), None);
+        assert_eq!(tools.next_clock(1, 5, start), None);
+        // Only the whole-second suffix fits in nine columns.
+        assert_eq!(
+            tools.next_clock(1, 9, start),
+            Some(start + Duration::from_secs(10))
+        );
+        assert_eq!(
+            tools.next_clock(1, 9, start + Duration::from_secs(59)),
+            Some(start + Duration::from_secs(60))
+        );
+        assert_eq!(
+            tools.next_clock(1, 9, start + Duration::from_secs(60)),
+            None
+        );
+        for (ms, next) in [(0, 1000), (500, 1000), (12100, 13000)] {
+            assert_eq!(
+                tools.next_clock(1, 100, start + Duration::from_millis(ms)),
+                Some(start + Duration::from_millis(next))
+            );
+        }
     }
 
     #[test]

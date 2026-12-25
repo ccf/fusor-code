@@ -53,6 +53,8 @@ pub struct LandingView {
     read_only: Option<String>,
     /// Held landings the person put off with `l`; `/land` brings them back.
     later: BTreeSet<LandingId>,
+    /// First openings of the folder question and its revert confirmation.
+    opened: BTreeSet<(LandingId, bool)>,
     /// A revert waiting for the person's yes.
     confirm: Option<LandingId>,
     /// Whether the person pressed Tab to act on the row, so its letters act.
@@ -78,6 +80,10 @@ pub struct LandingView {
 }
 
 impl LandingView {
+    pub(crate) fn changed(&self, list: &[LandingInfo], files: &ChatFiles) -> bool {
+        self.list != list || &self.files != files
+    }
+
     pub(crate) fn new(scanner: Option<&Scanner>) -> Self {
         Self {
             scanner: scanner.cloned(),
@@ -98,6 +104,7 @@ impl LandingView {
         let old = std::mem::replace(&mut self.list, list);
         let held: BTreeSet<LandingId> = self.held().map(|l| l.id).collect();
         self.later.retain(|id| held.contains(id));
+        self.opened.retain(|(id, _)| held.contains(id));
         let now = self.current().map(|l| l.id);
         // A previous write can finish or a retry can change the reason
         // without allocating another id. Each queued change can add
@@ -191,6 +198,13 @@ impl LandingView {
 
     pub(crate) fn open(&self) -> bool {
         (self.focused || self.confirming_revert()) && self.offers_actions()
+    }
+
+    pub(crate) fn first_draw(&mut self) -> bool {
+        let Some(id) = self.current().map(|l| l.id) else {
+            return false;
+        };
+        self.opened.insert((id, self.confirming_revert()))
     }
 
     pub(crate) fn announce(&mut self) -> bool {

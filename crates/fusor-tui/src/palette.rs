@@ -54,6 +54,14 @@ pub(crate) struct Palette {
 impl Palette {
     pub const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 
+    pub fn resting_spark(&self) -> Style {
+        if self.code == Code::Dark {
+            Style::new().fg(banner::RESTING_SPARK.1)
+        } else {
+            self.muted()
+        }
+    }
+
     /// Inline and fenced code share a tint only on a measured true-colour background.
     pub fn code_background(&self) -> Option<Color> {
         match self.background {

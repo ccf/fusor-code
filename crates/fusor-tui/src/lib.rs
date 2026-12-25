@@ -23,6 +23,7 @@ mod keys;
 mod landings;
 mod markdown;
 mod models;
+mod motion;
 mod palette;
 mod panel;
 mod plan_prompt;
@@ -360,6 +361,8 @@ pub struct TuiLaunch {
     pub version: &'static str,
     /// The first chat may show the logo. A changed clear can reuse its heading.
     pub banner: Option<Banner>,
+    /// Also applies in chats with no logo, and on plain terminals.
+    pub motion: bool,
     /// Start on a clear screen, at the top: set for the first chat of this process.
     pub fresh_screen: bool,
     pub first_run: FirstRun,
@@ -682,6 +685,11 @@ pub async fn run(
             return failed(code);
         }
     };
+    // After a timeout in an earlier chat, cursor placement uses a
+    // fallback and no longer measures a real round trip.
+    if chat.term.backend().timed_out() {
+        chat.bar = motion::Bar::default();
+    }
     pending.show(chat.id, &mut chat.app);
     let mut events = input.events();
     let ended = chat
@@ -949,6 +957,8 @@ struct Chat<B: Backend> {
     /// The height passed to ratatui, which it keeps across resizes.
     height: u16,
     banner: Option<banner::Opening>,
+    bar: motion::Bar,
+    activity: motion::Activity,
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
     /// The rows last written right above the area, at most a screen of them. Empty when a
@@ -1031,6 +1041,7 @@ impl<B: Backend + Clone> Chat<B> {
             update_notice,
             version,
             banner,
+            motion,
             fresh_screen: _,
             mut first_run,
             switch_extension,
@@ -1082,6 +1093,10 @@ impl<B: Backend + Clone> Chat<B> {
             history,
         );
         let mut app = app;
+        app.motion = motion;
+        if !motion {
+            app.spark = banner::RESTING_SPARK;
+        }
         app.plan_prompt.go = inbox.plan_go();
         app.delegating = delegating;
         app.update_notice = update_notice;
@@ -1264,19 +1279,23 @@ impl<B: Backend + Clone> Chat<B> {
             && size.height >= banner::MIN_HEIGHT
         {
             // Only animate when the whole banner can be repainted above the live region.
-            if size.height < height + banner::HEIGHT {
+            if !motion || size.height < height + banner::HEIGHT {
                 opening.finish();
             }
             Some(opening)
         } else {
             None
         };
+        let query = Instant::now();
         let term = inline_terminal(backend, height).map_err(cannot_draw)?;
+        let bar = motion::Bar::new(motion, sync && motion::remote(), query.elapsed());
         Ok(Self {
             app,
             term,
             height,
             banner,
+            bar,
+            activity: motion::Activity::default(),
             recent: Vec::new(),
             above: Vec::new(),
             covered: None,
@@ -1305,34 +1324,51 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     /// Reads the supervisor's task rows and its journal's new entries into the app.
-    fn poll_tasks(&mut self) {
-        self.poll_tasks_with(landings::Driver::list_for_chat);
+    fn poll_tasks(&mut self) -> bool {
+        self.poll_tasks_with(landings::Driver::list_for_chat)
     }
 
-    fn poll_tasks_with(&mut self, list: impl FnOnce(&landings::Driver) -> landings::DisplayList) {
+    fn poll_tasks_with(
+        &mut self,
+        list: impl FnOnce(&landings::Driver) -> landings::DisplayList,
+    ) -> bool {
+        let mut changed = false;
+        let pending = self.app.transcript.pending_len();
         // The supervisor journals a hold before publishing it. Read in reverse order
         // so a prompt's first hold note is seen before an apply can suppress a repeat.
         if let Some(d) = &self.landings {
-            self.show_landings(list(d));
+            let snapshot = list(d);
+            changed = self.app.landings.changed(&snapshot.0, &snapshot.1);
+            self.show_landings(snapshot);
         }
         // A plan stop closes delegation. Read first, its prompt never shows beside a status
         // that still has delegation open.
         let stops = self.sup.as_ref().map(|sup| sup.plan_stops());
         if let (Some(sup), Some(journal)) = (&self.sup, &mut self.journal) {
+            let failed = journal.read_failed;
             journal.collect(&mut self.app.landings, Some(sup));
+            changed |= failed && !journal.read_failed && self.app.transcript.has_evidence();
             // Check after reading. A live event may have arrived during the poll.
             let notes = if self.live.is_empty() {
                 journal.through(None)
             } else {
                 Vec::new()
             };
-            self.app.panel.scouts = journal.progress.queries.active();
-            self.app.status.delegating = sup.accepting_tasks();
-            self.app.on_tasks(sup.task_rows(), notes);
+            let scouts = journal.progress.queries.active();
+            let delegating = sup.accepting_tasks();
+            let rows = sup.task_rows();
+            changed |= self.app.panel.scouts != scouts
+                || self.app.status.delegating != delegating
+                || self.app.panel.changed(&rows)
+                || journal.timeline.len() > 0;
+            self.app.panel.scouts = scouts;
+            self.app.status.delegating = delegating;
+            self.app.on_tasks(rows, notes);
         }
         if let Some(stops) = stops {
             self.app.on_plan_stops(stops);
         }
+        changed || self.app.transcript.pending_len() != pending
     }
 
     fn show_landings(&mut self, (list, files): landings::DisplayList) {
@@ -1439,6 +1475,7 @@ impl<B: Backend + Clone> Chat<B> {
 
     fn on_event_at(&mut self, ev: Event, read: Instant) {
         if matches!(ev, Event::Key(_) | Event::Paste(_)) {
+            self.bar.finish();
             self.app.start_rows = 0;
         }
         self.app.close_if_idle(&self.live);
@@ -1516,10 +1553,12 @@ impl<B: Backend + Clone> Chat<B> {
         let result = self.draw_frame();
         if result.is_err() {
             self.app.slash.disarm();
+            self.bar.finish();
             self.app.card_draw_failed();
         } else {
             let area = self.term.get_frame().area();
             if !render::can_draw(area) {
+                self.bar.finish();
                 // A blank frame clears the landing but doesn't reveal the draft.
                 self.app.slash.disarm();
                 self.app.approvals.hidden();
@@ -1578,6 +1617,7 @@ impl<B: Backend + Clone> Chat<B> {
     /// failures in a row it waits for the next event, so a terminal that never answers does
     /// not keep the loop asking. A window that is changing size is not drawn in.
     fn redraw(&mut self, failed: &mut u8) -> bool {
+        let quit_waiting = self.app.quit_dialog.as_ref().is_some_and(|d| !d.drawn);
         let resizing = self.resizing();
         if !matches!(resizing, Ok(false)) {
             self.app.disarm();
@@ -1587,13 +1627,23 @@ impl<B: Backend + Clone> Chat<B> {
                 self.app.hold_answers();
                 return true;
             }
-            Ok(false) => self.draw(),
+            Ok(false) => {
+                // Only the frame scheduler can start a bar. A standalone
+                // draw has no next tick to complete it.
+                self.bar.prepare(&mut self.app);
+                self.draw()
+            }
             Err(e) => Err(e),
         };
         if drawn.is_ok() {
             *failed = 0;
-            return false;
+            // The first successful frame arms the quit keys. Show their
+            // active style once, even if the task list never changes.
+            return quit_waiting
+                && self.app.colour_enabled
+                && self.app.quit_dialog.as_ref().is_some_and(|d| d.drawn);
         }
+        self.bar.finish();
         *failed = failed.saturating_add(1);
         *failed < DRAW_RETRIES
     }
@@ -1611,6 +1661,7 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn size_changed(&mut self, size: ratatui::layout::Size) {
+        self.bar.finish();
         self.seen = (size, Instant::now() + STILL);
         let narrowest = self.moved.unwrap_or(self.last_size.width);
         self.moved = Some(narrowest.min(size.width));
@@ -1752,6 +1803,7 @@ impl<B: Backend + Clone> Chat<B> {
         let old = self.last_size;
         if old != size || self.moved.is_some() {
             self.finish_banner();
+            self.bar.finish();
             self.app.set_rows(size.height);
             // ratatui's resize scrolls by the old height, which puts the top rows of an
             // area that no longer fits into the scrollback. Make the shorter area from
@@ -1874,7 +1926,7 @@ impl<B: Backend + Clone> Chat<B> {
         let app = &self.app;
         let mut placed = None;
         self.term
-            .draw(|f| placed = render::render_cursor(app, f))
+            .draw(|f| placed = render::live_frame(app, f, &mut self.bar, &mut self.activity))
             .map_err(io)?;
         let top = self.term.get_frame().area().as_position();
         if placed.is_none() {
@@ -2021,7 +2073,13 @@ impl<B: Backend + Clone> Chat<B> {
         let mut joined = None;
         let mut ending: Option<JoinHandle<RunReport>> = None;
         let (joined, report) = loop {
-            sync_pulse(&mut pulse, &mut self.app, tokio::time::Instant::now());
+            let retry = failed < DRAW_RETRIES;
+            let scheduled = self.replay_at.is_some() || self.banner.is_some() || self.bar.active();
+            if dirty || (self.activity.spark && retry) {
+                sync_pulse(&mut pulse, &mut self.app, tokio::time::Instant::now());
+            } else {
+                pulse = None;
+            }
             tokio::select! {
                 ev = events.next(), if keys_open => match ev {
                     Some((read, Ok(ev))) => { self.on_event_at(ev, read); dirty = true; }
@@ -2061,15 +2119,17 @@ impl<B: Backend + Clone> Chat<B> {
                     start.elapsed()
                 }, if pulse.is_some() => {
                     self.app.spark = banner::spark(elapsed);
-                    dirty |= self.app.shows_spark() || self.app.tools.is_running() || self.app.task_pulsing();
+                    dirty = true;
                 }
+                _ = async {
+                    tokio::time::sleep_until(self.activity.clock.expect("guarded").into()).await;
+                }, if !dirty && retry && self.activity.clock.is_some() => dirty = true,
                 Some(done) = next_resolved(&mut self.landings) => {
                     self.on_resolved(done);
                     dirty = true;
                 }
                 _ = tasks.tick(), if self.journal.is_some() => {
-                    self.poll_tasks();
-                    dirty = true;
+                    dirty |= self.poll_tasks();
                 }
                 r = &mut self.session, if joined.is_none() => match self.end_run(&r) {
                     // Prompts and the panel stay live while the run ends: a merge may ask.
@@ -2083,8 +2143,9 @@ impl<B: Backend + Clone> Chat<B> {
                 rep = async { ending.as_mut().expect("guarded").await }, if ending.is_some() => {
                     break (joined.take().expect("set with ending"), rep.ok());
                 }
-                _ = tick.tick(), if dirty || self.replay_at.is_some() || self.banner.is_some() => {
-                    if dirty || self.replay_due() || self.banner.as_ref().is_some_and(banner::Opening::due) {
+                _ = tick.tick(), if dirty || retry && scheduled => {
+                    if dirty || self.replay_due() || self.banner.as_ref().is_some_and(banner::Opening::due)
+                        || self.bar.due(Instant::now()) {
                         dirty = self.redraw(&mut failed);
                     }
                 }
@@ -2283,7 +2344,12 @@ fn sync_pulse(
     app: &mut App,
     now: tokio::time::Instant,
 ) {
-    if (app.busy || app.tools.is_running() || app.task_pulsing()) && !app.ending {
+    if app.motion
+        && !app.ending
+        && (app.shows_spark()
+            || (app.tools.is_running() && !app.showing_card())
+            || app.task_pulsing())
+    {
         pulse.get_or_insert_with(|| {
             app.spark = banner::spark(Duration::ZERO);
             let step = banner::SPARK_STEP;

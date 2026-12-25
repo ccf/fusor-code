@@ -90,6 +90,7 @@ pub struct App {
     last_response: Option<Timestamp>,
     /// The current pulse frame, shared by status layout and drawing.
     pub spark: (char, Color),
+    pub motion: bool,
     pub true_colour: bool,
     pub colour_enabled: bool,
     pub light_background: bool,
@@ -215,6 +216,7 @@ impl App {
             turn_started: None,
             last_response: None,
             spark,
+            motion: true,
             true_colour,
             colour_enabled: enabled,
             light_background: light,

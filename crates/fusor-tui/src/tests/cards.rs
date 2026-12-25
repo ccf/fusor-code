@@ -29,6 +29,265 @@ fn deliver(a: &mut App, input: Event, read: Instant) {
 }
 
 #[tokio::test]
+async fn motion_only_holds_back_the_bar_and_never_an_answer() {
+    let e = env();
+    let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 100, 24);
+    let (tx, mut answer) = oneshot::channel();
+    c.on_request(command("make 大"), tx);
+    let before = Instant::now();
+    assert!(!c.redraw(&mut 0));
+    let first = c.live_region();
+    assert!(
+        first.contains("▌ The lead wants to run a command"),
+        "{first}"
+    );
+    assert!(first.contains("    make 大"), "{first}");
+    assert!(first.contains("  Tab  No, and say why"), "{first}");
+    assert!(!first.contains("▌ Tab"), "{first}");
+    assert!(c.app.approvals.too_early(before));
+    c.on_event(key(KeyCode::Char('n')));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No { comment: None }
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn motion_runs_once_per_front_even_when_the_count_or_view_changes() {
+    let e = env();
+    let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 100, 24);
+    let ask = |c: &mut Chat<TestBackend>, text: &str| {
+        let (tx, answer) = oneshot::channel();
+        c.on_request(command(text), tx);
+        answer
+    };
+    let front = ask(&mut c, "make 大");
+    assert!(!c.redraw(&mut 0));
+    assert!(c.bar.active());
+    c.on_event(Event::Resize(60, 14));
+    c.term.backend_mut().resize(60, 14);
+    c.seen.1 = Instant::now();
+    assert!(!c.redraw(&mut 0));
+    assert!(!c.bar.active());
+    let mut next = ask(&mut c, "make next");
+    assert!(!c.redraw(&mut 0));
+    assert!(c.live_region().contains("1 of 2"));
+    assert!(!c.bar.active());
+    let joined = ask(&mut c, "make 大");
+    assert!(!c.redraw(&mut 0));
+    assert!(!c.bar.active());
+    c.app.pause();
+    for code in [KeyCode::Tab, KeyCode::Esc] {
+        c.on_event(key(code));
+        assert!(!c.redraw(&mut 0));
+        assert!(!c.bar.active());
+    }
+    drop((front, joined));
+    assert!(c.app.withdraw());
+    assert!(!c.redraw(&mut 0));
+    assert!(c.bar.active());
+    assert!(c.live_region().contains("make next"));
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(next.try_recv().is_err());
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('n')));
+    assert_eq!(
+        next.try_recv().unwrap().answer,
+        fusor_agent::Answer::No { comment: None }
+    );
+    c.app.editor.take();
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn motion_checks_rows_with_the_bar_both_absent_and_present() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("SPACES", "    make me");
+    scanner.learn("MARK", "▌   one two");
+    scanner.learn("JOINED", "Folder  /repo");
+    scanner.learn("WRAPPED", "mock-secret-with-大-in-it");
+    let mut c = chat_sized(
+        launch(&e, Arc::new(FakeProvider::default()), Some(scanner)),
+        100,
+        24,
+    );
+    let (tx, _answer) = oneshot::channel();
+    c.on_request(command("make me\none two"), tx);
+    assert!(!c.redraw(&mut 0));
+    let first = c.live_region();
+    assert!(
+        !first.contains("make me") && !first.contains("one two"),
+        "{first}"
+    );
+    assert!(!first.contains("Folder  /repo"), "{first}");
+    c.bar.finish();
+    assert!(!c.redraw(&mut 0));
+    let last = c.live_region();
+    assert!(
+        !last.contains("make me") && !last.contains("one two"),
+        "{last}"
+    );
+    let text = |s: &str| {
+        s.replace('▌', " ")
+            .lines()
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(text(&first), text(&last));
+    c.on_event(key(KeyCode::Tab));
+    assert!(!c.redraw(&mut 0));
+    let secret = format!("ghp_{}", "b".repeat(36));
+    c.on_event(Event::Paste(secret.clone()));
+    assert!(!c.redraw(&mut 0));
+    assert!(!c.live_region().contains(&secret));
+    c.on_event(key(KeyCode::Esc));
+    c.on_event(key(KeyCode::Char('n')));
+    c.term.backend_mut().resize(10, 14);
+    c.draw().unwrap();
+    let (tx, _next) = oneshot::channel();
+    c.on_request(command("mock-secret-with-大-in-it"), tx);
+    c.draw().unwrap();
+    assert!(!c.screen().contains("mock-"));
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('n')));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn motion_checks_the_fitted_task_and_status_spark_rows() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("WORK", "✦ Working");
+    scanner.learn("TASK", "✦ t1  task");
+    scanner.learn("CALL", "✦ Read 大");
+    scanner.learn("DONE", "✦ Done in 4s");
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), Some(scanner));
+    l.motion = false;
+    let mut c = chat_sized(l, 60, 14);
+    c.app.busy = true;
+    c.app.on_live(call("r", "Read", json!({"file_path": "大"})));
+    c.draw().unwrap();
+    assert!(!c.live_region().contains("✦ Read 大"));
+    assert!(c.activity.clock.is_some());
+    c.app.on_live(result("r", "", false));
+    c.app.on_tasks(
+        vec![crate::panel::tests::row(
+            1,
+            fusor_protocol::task::TaskState::Running,
+        )],
+        vec![],
+    );
+    assert!(!c.redraw(&mut 0));
+    let screen = c.live_region();
+    assert!(
+        !screen.contains("✦ Working") && !screen.contains("✦ t1  task"),
+        "{screen}"
+    );
+    c.app.busy = false;
+    c.app.on_tasks(vec![], vec![]);
+    let end = fusor_protocol::Timestamp::now();
+    c.app
+        .transcript
+        .completed(Some((end - time::SignedDuration::seconds(4), end)));
+    c.draw().unwrap();
+    assert!(!c.screen().contains("✦ Done in 4s"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn motion_checks_the_last_visible_status_row_after_the_ellipsis() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), Some(scanner.clone()));
+    l.motion = false;
+    let mut c = chat_sized(l, 10, 2);
+    c.app.busy = true;
+    c.draw().unwrap();
+    assert!(c.live_region().contains("✦ Working…"));
+    scanner.learn("FITTED", "✦ Working…");
+    c.draw().unwrap();
+    assert!(!c.live_region().contains("✦ Working…"));
+    c.app.busy = false;
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn motion_needs_no_pulse_behind_a_question() {
+    let (mut a, _rx) = app(&env());
+    a.busy = true;
+    a.on_live(call("r", "Read", json!({"file_path": "hidden"})));
+    let (tx, _answer) = oneshot::channel();
+    a.on_request(command("make"), tx);
+    let mut pulse = None;
+    sync_pulse(&mut pulse, &mut a, tokio::time::Instant::now());
+    assert!(pulse.is_none());
+}
+
+#[tokio::test]
+async fn motion_off_uses_the_resting_spark_everywhere_and_a_complete_bar() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.motion = false;
+    let mut c = chat_sized(l, 100, 24);
+    c.app.busy = true;
+    c.app.on_live(call("r", "Read", json!({"file_path": "大"})));
+    c.app.on_tasks(
+        vec![crate::panel::tests::row(
+            1,
+            fusor_protocol::task::TaskState::Running,
+        )],
+        vec![],
+    );
+    let mut pulse = None;
+    sync_pulse(&mut pulse, &mut c.app, tokio::time::Instant::now());
+    assert!(pulse.is_none());
+    assert!(!c.redraw(&mut 0));
+    let screen = c.live_region();
+    for row in ["✦ Working", "✦ Read 大", "✦ t1"] {
+        assert!(screen.contains(row), "{screen}");
+    }
+    assert!(!c.activity.spark);
+    assert!(c.activity.clock.is_some());
+    let (tx, _answer) = oneshot::channel();
+    c.on_request(command("make"), tx);
+    assert!(!c.redraw(&mut 0));
+    assert!(c.live_region().contains("▌ Tab  No, and say why"));
+    assert!(!c.bar.active());
+    assert!(!c.activity.spark);
+    c.on_event(key(KeyCode::Char('n')));
+    c.app.busy = false;
+    c.app.on_live(result("r", "", false));
+    c.app.on_tasks(vec![], vec![]);
+    c.draw().unwrap();
+    assert!(c.activity.clock.is_none());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn motion_stops_for_hidden_sparks_and_unchanged_task_polls() {
+    use crate::panel::tests::{delegating, fixture};
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (l, _) = delegating(&fx, fake.clone(), fake, None).await;
+    let mut c = chat_sized(l, 60, 14);
+    c.poll_tasks();
+    c.draw().unwrap();
+    assert!(!c.poll_tasks());
+    c.app.busy = true;
+    c.draw().unwrap();
+    assert!(c.activity.spark);
+    c.term.backend_mut().resize(4, 14);
+    c.draw().unwrap();
+    assert!(!c.activity.spark && c.activity.clock.is_none());
+    c.app.busy = false;
+    c.term.backend_mut().resize(60, 14);
+    c.draw().unwrap();
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn a_question_follows_the_text_queued_when_lookahead_started() {
     use crate::panel::tests::{delegating, fixture};
 

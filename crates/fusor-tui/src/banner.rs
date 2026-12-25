@@ -72,6 +72,7 @@ const BANNER_DOT: char = '·';
 const WORKING_DOT: char = '⋅';
 
 pub(crate) const SPARK_STEP: Duration = Duration::from_millis(220);
+pub(crate) const RESTING_SPARK: (char, Color) = ('✦', Color::Rgb(255, 209, 102));
 
 /// A pulse from sun yellow up to the resting spark in the U, then back down. It is never
 /// the orange that says Fusor needs the person.

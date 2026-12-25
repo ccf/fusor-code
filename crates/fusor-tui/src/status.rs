@@ -233,13 +233,17 @@ impl App {
     }
 
     pub(crate) fn palette(&self) -> Palette {
-        Palette::new(
+        let mut palette = Palette::new(
             self.colour_enabled,
             self.true_colour,
             self.light_background,
             self.background,
             self.spark.1,
-        )
+        );
+        if !self.motion {
+            palette.spark = palette.resting_spark();
+        }
+        palette
     }
 
     fn context_fact(&self, c: &Palette) -> Line<'static> {

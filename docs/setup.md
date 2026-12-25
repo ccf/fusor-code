@@ -1202,12 +1202,25 @@ To turn it off, export `FUSOR_NO_UPDATE_CHECK=1` or set `"updateCheck": false` i
 ## Launch banner
 
 The first chat shows the Fusor logo, including when you use `--continue` or `--resume`.
-In `~/.fusor/settings.json`, set `"launchBanner": "static"` to skip the animation
-or `"launchBanner": "off"` to hide the logo. The default is `"animated"`. Typing,
-pasting or resizing the terminal ends the animation immediately.
+The `launchBanner` setting in `~/.fusor/settings.json` controls motion throughout
+chat, including after `/clear` and `/resume`.
 
-Colour and animation require `COLORTERM=truecolor` or `COLORTERM=24bit`. Otherwise,
-or when `NO_COLOR` is nonempty, the logo is plain and still. Fusor skips it in
-terminals smaller than 45 columns or 21 rows, with `TERM=dumb`, and in print mode.
+- With `"animated"` (the default), the logo lights up, a spark pulses beside
+  running work and the bar beside a new question draws down once in about
+  a tenth of a second. The question and its keys appear together. You can
+  answer as soon as the keys are active, even while the bar is drawing.
+- Set `"launchBanner": "static"` for a still logo, a steady ✦ beside running
+  work and a complete question bar from the first frame.
+- Set `"launchBanner": "off"` to hide the logo and keep the spark and bar still.
+
+Typing, pasting or resizing ends the logo or bar animation immediately.
+Over SSH or when the terminal is slow to respond, Fusor shows the whole bar
+at once. Elapsed times keep updating with any setting.
+
+The moving logo requires `COLORTERM=truecolor` or `COLORTERM=24bit`. Otherwise,
+or when `NO_COLOR` is nonempty, the logo is plain and still. The spark and
+bar can still move without colour. Fusor skips the logo in terminals smaller
+than 45 columns or 21 rows. With `TERM=dumb` or in print mode there is no
+logo or motion.
 
 [Back to the README](../README.md)
