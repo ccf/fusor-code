@@ -38,6 +38,8 @@ pub enum Kind {
     Start(usize),
     /// A diagnostic can quote a rejected project value. Mark every line.
     StartDiagnostic,
+    /// One row of a longer list available in /status.
+    StartPreview,
     /// Repeated on a changed clear, without reserving space for a logo.
     StartTitle {
         version: &'static str,
@@ -597,6 +599,10 @@ impl Transcript {
 
     pub fn take_pending(&mut self) -> Vec<Row> {
         std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn pending(&self) -> &[Row] {
+        &self.pending
     }
 
     pub(crate) fn pending_len(&self) -> usize {

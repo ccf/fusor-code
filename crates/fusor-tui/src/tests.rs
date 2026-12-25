@@ -264,16 +264,26 @@ pub(crate) fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
     chat_sized(launch, 80, 30)
 }
 
-pub(crate) fn chat_sized(launch: TuiLaunch, cols: u16, rows: u16) -> Chat<TestBackend> {
-    match Chat::start(
-        launch,
-        TestBackend::new(cols, rows),
-        false,
-        watch::channel(None).1,
-    ) {
-        Ok(c) => c,
-        Err((code, msg)) => panic!("start failed ({code}): {msg}"),
+impl<B: Backend + Clone> Chat<B> {
+    pub(crate) async fn run_loop(self, events: impl Stream<Item = Timed> + Unpin) -> Ended {
+        self.run_with_history(events, &mut StartHistory::default())
+            .await
     }
+
+    pub(crate) fn for_test(launch: TuiLaunch, backend: B) -> Self {
+        Self::start(
+            launch,
+            backend,
+            false,
+            watch::channel(None).1,
+            &mut StartHistory::default(),
+        )
+        .unwrap_or_else(|(code, msg)| panic!("start failed ({code}): {msg}"))
+    }
+}
+
+pub(crate) fn chat_sized(launch: TuiLaunch, cols: u16, rows: u16) -> Chat<TestBackend> {
+    Chat::for_test(launch, TestBackend::new(cols, rows))
 }
 
 pub(crate) fn text(s: &str) -> ContentBlock {
@@ -623,13 +633,7 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
     let (with_panel, _) = delegating(&fx, provider.clone(), provider, None).await;
     let live = LIVE_HEIGHT;
     for launch in [plain, with_panel] {
-        let mut chat = Chat::start(
-            launch,
-            TestBackend::new(80, live + 1),
-            false,
-            watch::channel(None).1,
-        )
-        .unwrap();
+        let mut chat = Chat::for_test(launch, TestBackend::new(80, live + 1));
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live + 1);
         let mut sizes = vec![(live + 2, live), (live + 1, live + 1), (live, live)];
@@ -886,13 +890,7 @@ async fn an_empty_task_list_leaves_room_for_the_whole_banner() {
         let provider = Arc::new(FakeProvider::new(vec![]));
         let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
         launch.banner = Some(mode);
-        let mut chat = Chat::start(
-            launch,
-            TestBackend::new(100, rows),
-            false,
-            watch::channel(None).1,
-        )
-        .unwrap();
+        let mut chat = Chat::for_test(launch, TestBackend::new(100, rows));
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live, "{rows} rows");
         assert_eq!(

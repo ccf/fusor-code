@@ -1784,6 +1784,35 @@ async fn status_gives_the_critic_route_source_payer_and_depth() {
 }
 
 #[tokio::test]
+async fn status_explains_where_scouts_read_and_sidekicks_edit() {
+    use crate::panel::tests::{delegating_with, fixture};
+
+    for (width, private) in [(60, true), (100, false)] {
+        let fx = fixture();
+        let fake = Arc::new(FakeProvider::default());
+        let (launch, _) = delegating_with(&fx, fake.clone(), fake, None, None, |deps| {
+            if !private {
+                deps.user = None;
+                deps.harness = None;
+            }
+        })
+        .await;
+        let mut c = crate::tests::chat_sized(launch, width, 30);
+        let report = c.report("/status");
+        assert!(
+            report.contains("Delegation On Scouts read this folder as it is."),
+            "{report}"
+        );
+        assert_eq!(
+            report.contains("Edits use a private copy."),
+            private,
+            "{report}"
+        );
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn status_says_why_delegation_is_off() {
     for reason in [
         "not a git repository",

@@ -249,6 +249,8 @@ pub struct FirstRun {
     pub after_clear: bool,
     /// Launch diagnostics independent of the recurring block.
     pub role_notes: String,
+    /// Role, context and history warnings kept beside the input.
+    pub session_warnings: String,
     pub trust: String,
     pub notes: Vec<String>,
     /// Indices of notices about this specific session.
@@ -646,6 +648,7 @@ pub async fn run(
     updates: watch::Receiver<Option<String>>,
     input: &mut Input,
     pending: &mut PendingWork,
+    starts: &mut StartHistory,
 ) -> ChatEnd {
     let text = launch.text;
     let store = launch.deps.store.clone();
@@ -670,7 +673,7 @@ pub async fn run(
     if launch.fresh_screen {
         clear_screen(&mut backend);
     }
-    let mut chat = match Chat::start(launch, backend, true, updates) {
+    let mut chat = match Chat::start(launch, backend, true, updates, starts) {
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
@@ -681,7 +684,10 @@ pub async fn run(
     pending.show(chat.id, &mut chat.app);
     let mut events = input.events();
     let ended = chat
-        .run_loop(futures::stream::poll_fn(move |cx| events.poll_timed(cx)))
+        .run_with_history(
+            futures::stream::poll_fn(move |cx| events.poll_timed(cx)),
+            starts,
+        )
         .await;
     leave(false);
     #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -949,6 +955,7 @@ impl<B: Backend + Clone> Chat<B> {
         backend: B,
         sync: bool,
         updates: watch::Receiver<Option<String>>,
+        starts: &mut StartHistory,
     ) -> Result<Self, (u8, String)> {
         let TuiLaunch {
             mut deps,
@@ -979,7 +986,7 @@ impl<B: Backend + Clone> Chat<B> {
             version,
             banner,
             fresh_screen: _,
-            first_run,
+            mut first_run,
             switch_extension,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
@@ -1045,12 +1052,9 @@ impl<B: Backend + Clone> Chat<B> {
         });
         let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
         let size = backend.size().map_err(cannot_draw)?;
-        let launch_notes = |app: &mut App| {
-            app.show_start(&first_run, banner.as_ref(), cache_note.as_deref(), size);
-        };
         let mut last_sidekick = None;
         let recoverable = resume.as_ref().and_then(|r| r.recoverable.clone());
-        if let (Some(r), Some(created)) = (resume, &deps.session) {
+        let resume_notes = if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
             let mut log = deps
                 .store
@@ -1088,7 +1092,30 @@ impl<B: Backend + Clone> Chat<B> {
                 .filter(|row| resume::needs_reminder(row, &tail))
                 .collect();
             app.transcript.block(tail);
-            launch_notes(&mut app);
+            let cwd = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner);
+            Some((r, id, reminders, cwd))
+        } else {
+            None
+        };
+        let made = if resumed {
+            Session::resume(deps, cfg)
+        } else {
+            Session::new(deps, cfg)
+        };
+        let mut session = made.map_err(|e| {
+            let code = match e {
+                SessionError::Price(_) | SessionError::DestinationMismatch { .. } => 2,
+                SessionError::Store(_) => 1,
+            };
+            (code, e.to_string())
+        })?;
+        let extensions = session.extensions();
+        if resumed && let (Some(start), Some(ext)) = (&mut first_run.start, &extensions) {
+            start.set_extensions(&ext.view());
+        }
+        let startup_warnings = first_run.begin(starts, first_run.after_clear);
+        app.show_start(&first_run, banner.as_ref(), cache_note.as_deref());
+        if let Some((r, id, reminders, cwd)) = resume_notes {
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
                 app.start_note(&line);
             }
@@ -1103,7 +1130,7 @@ impl<B: Backend + Clone> Chat<B> {
                     app.start_note(&note);
                 }
             } else {
-                for line in landings::held_notes(&deps.store, &id) {
+                for line in landings::held_notes(&store, &id) {
                     app.start_note(&line);
                 }
             }
@@ -1111,25 +1138,11 @@ impl<B: Backend + Clone> Chat<B> {
                 "resumed session {} · the lead has its full history",
                 id.tag()
             ));
-            if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
+            if let Some(note) = cwd {
                 app.start_note(&note);
             }
-        } else {
-            launch_notes(&mut app);
         }
         let banner = banner.filter(|_| !first_run.after_clear);
-        let made = if resumed {
-            Session::resume(deps, cfg)
-        } else {
-            Session::new(deps, cfg)
-        };
-        let mut session = made.map_err(|e| {
-            let code = match e {
-                SessionError::Price(_) | SessionError::DestinationMismatch { .. } => 2,
-                SessionError::Store(_) => 1,
-            };
-            (code, e.to_string())
-        })?;
         for notice in session.reviews().interruption_notices() {
             app.start_note(&notice);
         }
@@ -1182,7 +1195,8 @@ impl<B: Backend + Clone> Chat<B> {
             compact_at,
             auto_compact,
             trust: first_run.trust,
-            extensions: session.extensions(),
+            startup_warnings,
+            extensions,
             switch_extension,
         });
         let c = cancel.clone();
@@ -1194,8 +1208,8 @@ impl<B: Backend + Clone> Chat<B> {
             Some(session.run(first, c).await)
         });
         app.set_rows(size.height);
-        if !resumed && let Some(start) = &first_run.start {
-            let lines = row_lines(&start.rows(app.palette()), size.width, &app);
+        if !resumed && first_run.start.is_some() {
+            let lines = row_lines(app.transcript.pending(), size.width, &app);
             app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         }
         let height = live_height(size.height, &app);
@@ -1793,10 +1807,11 @@ impl<B: Backend + Clone> Chat<B> {
 
     /// Reads keys from `events` and the session's live events, drawing at most 60 frames a
     /// second, until the session ends.
-    async fn run_loop<S>(mut self, mut events: S) -> Ended
+    async fn run_with_history<S>(mut self, mut events: S, starts: &mut StartHistory) -> Ended
     where
         S: Stream<Item = Timed> + Unpin,
     {
+        let opened = self.app.live_start();
         let mut tick = tokio::time::interval(Duration::from_millis(1000 / 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // How often a prompt is checked for an asker that stopped waiting.
@@ -1886,7 +1901,11 @@ impl<B: Backend + Clone> Chat<B> {
         // the tty for the shell or the next chat or picker.
         drop(events);
         let panicked = joined.is_err();
-        self.finish(joined.ok().flatten(), panicked, report).await
+        let end = self.finish(joined.ok().flatten(), panicked, report).await;
+        if end.cleared && self.app.live_start() != opened {
+            starts.forget_block();
+        }
+        end
     }
 
     /// Starts the supervisor's end of the run, as `-p` ends one. A quit ends it as the
@@ -1957,7 +1976,7 @@ impl<B: Backend + Clone> Chat<B> {
     /// Shows what is left of the session's events, then clears the live region, leaving the
     /// transcript in the scrollback.
     async fn finish(
-        mut self,
+        &mut self,
         outcome: Option<TurnOutcome>,
         panicked: bool,
         mut report: Option<RunReport>,

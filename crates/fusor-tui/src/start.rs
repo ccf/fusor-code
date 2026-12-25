@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use fusor_agent::extensions::{State, View};
 use fusor_protocol::{Access, ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_secrets::Scanner;
@@ -26,6 +27,16 @@ pub struct Start {
     private_edits: bool,
     counts: (usize, usize),
     extension_warning: bool,
+}
+
+fn extension_details(view: &View) -> ((usize, usize), bool) {
+    let counts = crate::extensions::enabled(view);
+    let check = counts == (0, 0)
+        && view
+            .entries
+            .iter()
+            .any(|e| matches!(e.state, State::Skipped(_)));
+    (counts, check)
 }
 
 impl Start {
@@ -141,6 +152,12 @@ impl Start {
         self
     }
 
+    pub(super) fn set_extensions(&mut self, view: &View) {
+        let (counts, check) = extension_details(view);
+        self.counts = counts;
+        self.extension_warning = check || (counts == (0, 0) && self.extension_warning);
+    }
+
     pub(super) fn rows(&self, palette: Palette) -> Vec<Row> {
         let mut rows = self.role_rows(palette);
         let plural = |n| if n == 1 { "" } else { "s" };
@@ -168,8 +185,7 @@ impl Start {
     }
 }
 
-/// The last block and all informational notices shown in this process.
-/// Neither the terminal's wrapping nor the live model picker is a new launch.
+/// The last block, while it still describes the chat, and the notices shown in this run.
 #[derive(Default)]
 pub struct StartHistory {
     last: Option<Start>,
@@ -177,6 +193,10 @@ pub struct StartHistory {
 }
 
 impl StartHistory {
+    pub(super) fn forget_block(&mut self) {
+        self.last = None;
+    }
+
     fn keep(&mut self, text: &str, after_clear: bool) -> bool {
         self.notices.insert(text.to_owned()) || !after_clear
     }
@@ -191,6 +211,8 @@ impl StartHistory {
     }
 }
 
+const WARNING_ROWS: usize = 3;
+
 impl FirstRun {
     /// Reports about the session being opened remain relevant on every launch.
     pub fn session_note(&mut self, text: String) {
@@ -200,7 +222,8 @@ impl FirstRun {
 
     /// Resuming always shows the choices of that session. On clear, compare
     /// only the block with the last one, but remember notices across the run.
-    pub fn begin(&mut self, history: &mut StartHistory, after_clear: bool) {
+    /// Return long lists in full for /status, even on a quiet clear.
+    pub fn begin(&mut self, history: &mut StartHistory, after_clear: bool) -> Option<String> {
         self.after_clear = after_clear;
         if after_clear && self.start == history.last {
             self.start = None;
@@ -215,12 +238,38 @@ impl FirstRun {
                 (session.contains(&i) || history.keep(&line, after_clear)).then_some(line)
             })
             .collect();
-        self.role_notes = history.notices(&self.role_notes, after_clear);
+        let all = std::mem::take(&mut self.role_notes);
+        self.role_notes = history.notices(&all, after_clear);
+        self.session_warnings = history.notices(&self.session_warnings, after_clear);
+        all.lines().nth(WARNING_ROWS).is_some().then_some(all)
     }
 }
 
 impl App {
-    fn start_note_rows(&self, note: &str, kind: Kind) -> Vec<Row> {
+    /// Only what can change during a chat. A pending switch or a change
+    /// undone before /clear leaves the opening accurate.
+    pub(super) fn live_start(&self) -> impl PartialEq + use<> {
+        self.ctl.as_ref().map(|ctl| {
+            let sidekick = ctl.sidekick().map(|m| {
+                let access = ctl.access_for(&m);
+                let accepting = ctl.sup.as_ref().is_some_and(|s| s.accepting_tasks());
+                (m, access, accepting)
+            });
+            let critic = ctl.active_critic().map(|r| (r.model, r.access));
+            let extensions = ctl
+                .extensions
+                .as_ref()
+                .map(|ext| extension_details(&ext.view()));
+            (
+                (ctl.model.clone(), ctl.lead_access()),
+                sidekick,
+                critic,
+                extensions,
+            )
+        })
+    }
+
+    pub(super) fn start_note_rows(&self, note: &str, kind: Kind) -> Vec<Row> {
         let note = crate::delegation::redacted(note, self.scanner.as_deref());
         note.lines()
             .map(|text| {
@@ -244,49 +293,38 @@ impl App {
         first: &FirstRun,
         banner: Option<&crate::banner::Opening>,
         cache: Option<&str>,
-        size: ratatui::layout::Size,
     ) {
         if first.after_clear {
             self.transcript.after_scrollback();
             self.transcript.block([Row::new(Kind::NewChat, "New chat")]);
         }
-        let mut notices = Vec::new();
-        for (note, kind) in first
-            .notes
-            .iter()
-            .map(|note| (note.as_str(), Kind::Start(2)))
-            .chain([(first.role_notes.as_str(), Kind::StartDiagnostic)])
-            .chain(cache.map(|note| (note, Kind::Start(2))))
-        {
-            if note.is_empty() {
-                continue;
+        // Keep one order at every size, including replays after a resize.
+        let mut problems = self.start_note_rows(&first.role_notes, Kind::StartDiagnostic);
+        if problems.len() > WARNING_ROWS {
+            let more = problems.len() - (WARNING_ROWS - 1);
+            problems.truncate(WARNING_ROWS - 1);
+            for row in &mut problems {
+                row.kind = Kind::StartPreview;
             }
-            if !notices.is_empty() {
-                notices.push(Row::new(Kind::Blank, ""));
+            problems.push(Row::new(
+                Kind::StartDiagnostic,
+                format!("… {more} more. See /status for all startup warnings."),
+            ));
+        }
+        self.transcript.block(problems);
+        if let Some(start) = &first.start {
+            if first.after_clear
+                && let Some(opening) = banner
+            {
+                self.transcript.block([opening.heading()]);
             }
-            notices.extend(self.start_note_rows(note, kind));
+            self.transcript.block(start.rows(self.palette()));
         }
-        let Some(start) = &first.start else {
-            self.transcript.block(notices);
-            return;
-        };
-        let rows = start.rows(self.palette());
-        // A long project diagnostic must not push the actual roles or
-        // destination off screen. Preserve every line in scrollback.
-        let height = |rows| crate::render::row_lines(rows, size.width, self).len();
-        let room = usize::from(size.height.saturating_sub(crate::render::LIVE_HEIGHT));
-        if !notices.is_empty()
-            && (notices.len() >= room || height(&notices) + 1 + height(&rows) > room)
-        {
-            self.transcript.block(std::mem::take(&mut notices));
+        for note in first.notes.iter().map(String::as_str).chain(cache) {
+            self.start_note(note);
         }
-        if first.after_clear
-            && let Some(opening) = banner
-        {
-            self.transcript.block([opening.heading()]);
-        }
-        self.transcript.block(rows);
-        self.transcript.block(notices);
+        self.transcript
+            .block(self.start_note_rows(&first.session_warnings, Kind::StartDiagnostic));
     }
 }
 
@@ -321,7 +359,9 @@ pub(super) fn lines(
                 .unwrap_or_else(|| Line::styled(row.text.clone(), palette.muted()));
             (indent, check(line))
         }
-        Kind::StartDiagnostic => (0, check(Line::styled(row.text.clone(), palette.muted()))),
+        Kind::StartDiagnostic | Kind::StartPreview => {
+            (0, check(Line::styled(row.text.clone(), palette.muted())))
+        }
         Kind::StartTitle { version, plain } => {
             let path = crate::delegation::redacted(&row.text, scanner);
             // Where even the name and version would wrap, keep the path
@@ -384,8 +424,11 @@ pub(super) fn lines(
     let mut out = Vec::new();
     // A value can itself start with a role name or the routing sentence.
     // Distinguish it from live settings even when colour is off.
-    let mark = row.kind == Kind::StartDiagnostic && width >= 4;
+    let mark = matches!(row.kind, Kind::StartDiagnostic | Kind::StartPreview) && width >= 4;
     let room = width - 2 * u16::from(mark);
+    if row.kind == Kind::StartPreview {
+        line = check(crate::models::fit(line, usize::from(room)));
+    }
     for mut line in words::wrap_indented(&line, room, indent) {
         if mark {
             line.spans.insert(0, Span::styled("│ ", palette.muted()));

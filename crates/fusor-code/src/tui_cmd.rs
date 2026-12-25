@@ -383,7 +383,7 @@ async fn chat(
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
     let personal = policy.fusor_dir.clone();
     let after_clear = !pre.first_chat && resume.is_none();
-    launch.first_run.begin(&mut pre.starts, after_clear);
+    launch.first_run.after_clear = after_clear;
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -435,7 +435,7 @@ async fn chat(
             crate::defaults::switch_extension(&personal, name, on)
         }),
     };
-    let mut end = fusor_tui::run(tui, updates, input, pending).await;
+    let mut end = fusor_tui::run(tui, updates, input, pending, &mut pre.starts).await;
     *key_before = end.key_chosen;
     // The chat's own handler keeps the signals through everything below, as it did before
     // the pre-chat listener existed: one signal here only cancels. `run` takes the listener

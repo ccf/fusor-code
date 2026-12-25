@@ -169,8 +169,13 @@ pub(super) fn status(app: &mut App) {
     } else {
         out.fact("Sidekick", "None", source.unwrap_or_default());
     }
-    if ctl.sup.as_ref().is_some_and(|sup| sup.accepting_tasks()) {
-        out.row("Delegation", "On");
+    if let Some(sup) = ctl.sup.as_ref().filter(|sup| sup.accepting_tasks()) {
+        let note = if sup.private_unavailable() {
+            "Scouts read this folder as it is."
+        } else {
+            "Scouts read this folder as it is. Edits use a private copy."
+        };
+        out.fact("Delegation", "On", note);
     } else if let Some(sup) = &ctl.sup {
         let reason = if sup.run_report().stopped {
             "the supervisor stopped"
@@ -228,6 +233,11 @@ pub(super) fn status(app: &mut App) {
         out.route(&model, "tasks in progress");
     }
 
+    if let Some(warnings) = &ctl.startup_warnings {
+        out.group("Startup warnings");
+        out.rows
+            .extend(app.start_note_rows(warnings, Kind::StartDiagnostic));
+    }
     out.group("For a bug report");
     out.note("Session", ctl.lock.id().to_string());
     out.note("Profile", ctl.profile());

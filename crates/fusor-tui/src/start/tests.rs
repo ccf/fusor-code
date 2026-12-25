@@ -547,3 +547,202 @@ async fn a_rejected_setting_cannot_draw_another_role_or_route_without_colour() {
     }
     c.quit().await;
 }
+
+#[tokio::test]
+async fn clear_announces_a_critic_that_returns_or_leaves_with_its_destination() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use futures::StreamExt;
+    use ratatui::backend::TestBackend;
+
+    for (active, command) in [(true, "/model critic none"), (false, "/model critic fable")] {
+        let e = env();
+        let mut history = StartHistory::default();
+        let critic = model(OpenAi, "gpt-6.3-astra");
+        let open = |history: &mut StartHistory, clear| {
+            let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+            if active {
+                crate::tests::with_critic(
+                    &e,
+                    &mut l,
+                    Arc::new(FakeProvider::default().with_id(OpenAi)),
+                );
+            }
+            l.first_run.start = Some(Start::new(
+                [
+                    Some((&l.cfg.model, Access::Metered)),
+                    None,
+                    active.then_some((&critic, Access::Metered)),
+                ],
+                [String::new(), "--no-delegate".into(), String::new()],
+                |_| None,
+                false,
+                (0, 0),
+                &Scanner::empty(),
+            ));
+            l.first_run.after_clear = clear;
+            crate::Chat::start(
+                l,
+                TestBackend::new(100, 24),
+                false,
+                tokio::sync::watch::channel(None).1,
+                history,
+            )
+            .unwrap()
+        };
+        let mut c = open(&mut history, false);
+        c.draw().unwrap();
+        let id = c.id;
+        let keys = format!("{command}\n/clear\n");
+        let events = futures::stream::iter(keys.chars().map(|ch| {
+            let key = if ch == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(ch)
+            };
+            (
+                std::time::Instant::now(),
+                Ok(Event::Key(KeyEvent::new(key, KeyModifiers::NONE))),
+            )
+        }))
+        .chain(futures::stream::pending());
+        let end = tokio::time::timeout(
+            crate::tests::WAIT_LIMIT,
+            c.run_with_history(events, &mut history),
+        )
+        .await
+        .unwrap();
+        assert!(end.cleared);
+        assert!(
+            e.store
+                .read_log(&id)
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r.event, fusor_protocol::LogEvent::CriticChanged { .. }))
+        );
+        let mut c = open(&mut history, true);
+        c.draw().unwrap();
+        let rows = c.committed().join("\n");
+        let expected = if active {
+            "Your code goes to Anthropic and OpenAI."
+        } else {
+            "Your code goes to Anthropic."
+        };
+        assert!(rows.contains(expected), "{rows}");
+        assert!(rows.contains(if active {
+            "GPT-6.3 Astra"
+        } else {
+            "Critic    None"
+        }));
+        c.quit().await;
+        let mut c = open(&mut history, true);
+        c.draw().unwrap();
+        assert!(!c.committed().join("\n").contains("Your code goes to"));
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn project_problems_stay_above_the_roles_and_session_notice_after_resize() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("CUT", "truncation-canary…");
+    scanner.learn("FULL", "secret?note");
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), Some(scanner));
+    l.first_run.start = Some(Start::new(
+        [Some((&l.cfg.model, Access::Metered)), None, None],
+        Default::default(),
+        |_| None,
+        false,
+        (0, 0),
+        &Scanner::empty(),
+    ));
+    l.first_run.session_note(
+        "permission mode acceptEdits comes from .claude/settings.json in this folder.".into(),
+    );
+    let path = "界".repeat(60);
+    l.first_run.role_notes = (1..=10)
+        .map(|i| {
+            format!(
+                "ignoring malformed permission rule {i} truncation-canary {path} secret\u{202e}note"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut c = chat_sized(l, 100, 24);
+    c.draw().unwrap();
+    for width in [100, 60] {
+        if width == 60 {
+            c.term.backend_mut().resize(width, 14);
+            c.draw().unwrap();
+            c.replay_at = Some(std::time::Instant::now());
+            c.draw().unwrap();
+        }
+        let visible = crate::tests::rows(c.term.backend().buffer()).join("\n");
+        for text in [
+            "Lead      Opus 5.5",
+            "Your code goes to Anthropic.",
+            "permission mode acceptEdits",
+            ".claude/settings.json",
+        ] {
+            assert!(visible.contains(text), "{visible}");
+        }
+        let rows = row_lines(&c.recent, width, &c.app)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (earlier, later) = rows.split_once("  Lead ").unwrap();
+        assert_eq!(earlier.matches("│ ignoring").count(), 2, "{rows}");
+        assert_eq!(earlier.matches("│ ").count(), 3, "{rows}");
+        assert_eq!(earlier.matches("[redacted: CUT]").count(), 2, "{rows}");
+        assert!(
+            earlier.contains("8 more") && earlier.contains("/status"),
+            "{rows}"
+        );
+        assert!(!later.contains("│ ignoring"), "{rows}");
+    }
+    let status = c.report("/status");
+    assert_eq!(status.matches("[redacted: FULL]").count(), 10, "{status}");
+    assert!(!status.contains("secret") && !status.contains('\u{202e}'));
+    assert!(
+        status.contains("ignoring malformed permission rule 10"),
+        "{status}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_critic_stopped_for_the_run_is_no_longer_a_code_recipient() {
+    use crate::tests::{end, limit, with_critic};
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+
+    let e = env();
+    std::fs::remove_dir(e.root.join(".git")).unwrap();
+    let mut l = launch(&e, Arc::new(FakeProvider::new(vec![end("done")])), None);
+    l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let critic = FakeProvider::new(vec![limit()]).with_id(OpenAi).on_plan();
+    with_critic(&e, &mut l, Arc::new(critic));
+    let mut c = chat_sized(l, 100, 24);
+    let opened = c.app.live_start();
+    c.send("go");
+    c.idle().await;
+    let switch = &c.app.ctl.as_ref().unwrap().critic_switch;
+    assert_eq!(switch.stopped(), Some("plan limit reached"));
+    assert!(c.app.live_start() != opened);
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_sidekick_no_longer_matches_the_opening() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (l, sup) = delegating(&fx, fake.clone(), fake, None).await;
+    let c = chat_sized(l, 100, 24);
+    let opened = c.app.live_start();
+    sup.stop_for_tests("journal failed");
+    assert!(!sup.accepting_tasks() && sup.sidekick().is_some());
+    assert!(c.app.live_start() != opened);
+    c.quit().await;
+}

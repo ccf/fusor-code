@@ -32,16 +32,28 @@ impl Notices {
 
     /// The launch already carries this line into the chat.
     pub(super) fn echo(&mut self, line: &str) {
+        self.say(line, false);
+    }
+
+    pub(super) fn say(&mut self, line: &str, before_restart: bool) {
         let Some(scanner) = &self.scanner else {
             eprintln!("fusor: {line}");
             return;
         };
         let line = super::safe_line(line, scanner);
         let shown = scanner.redact(&format!("fusor: {line}")).text;
-        if self.defer {
+        if self.defer && !before_restart {
             self.pending.push(shown);
         } else {
             eprintln!("{shown}");
+        }
+    }
+
+    /// Warnings about the active session stay out of the list of file problems.
+    pub(super) fn session(&mut self, notes: &mut Vec<String>, line: String) {
+        self.echo(&line);
+        if let Some(scanner) = &self.scanner {
+            notes.push(super::safe_line(&line, scanner));
         }
     }
 
@@ -61,7 +73,8 @@ impl Notices {
             chat.role_notes.push_str(&super::safe_line(line, scanner));
         }
         // The run only needs to remember words that can actually be shown.
-        for note in chat.notes.iter_mut().chain([&mut chat.role_notes]) {
+        let warnings = [&mut chat.role_notes, &mut chat.session_warnings];
+        for note in chat.notes.iter_mut().chain(warnings) {
             *note = scanner.redact(note).text;
         }
     }

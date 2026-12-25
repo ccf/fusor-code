@@ -747,7 +747,11 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         let row = &block[0];
         if matches!(
             row.kind,
-            Kind::Start(_) | Kind::StartDiagnostic | Kind::StartTitle { .. } | Kind::NewChat
+            Kind::Start(_)
+                | Kind::StartDiagnostic
+                | Kind::StartPreview
+                | Kind::StartTitle { .. }
+                | Kind::NewChat
         ) {
             out.extend(crate::start::lines(row, width, c, app.scanner.as_deref()));
             continue;
@@ -1062,8 +1066,7 @@ mod tests {
             size: Size::new(80, 30),
             once: Cell::new(None),
         };
-        let mut c =
-            crate::Chat::start(l, backend, false, tokio::sync::watch::channel(None).1).unwrap();
+        let mut c = crate::Chat::for_test(l, backend);
         c.app.plan_prompt = confirming(0, false).plan_prompt;
         c.draw().unwrap();
         assert!(c.app.plan_prompt.confirm_drawn);

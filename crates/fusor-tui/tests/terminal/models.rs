@@ -153,6 +153,27 @@ fn with_repository_critic(lead: Vec<Value>, path: &str, extra: &[&str]) -> Rig {
 }
 
 #[test]
+fn clear_announces_the_return_of_a_repository_critic_once() {
+    let mut rig = with_repository_critic(vec![], "/draft", &[]);
+    rig.send("/model critic none\r");
+    rig.see("Critic    None  session");
+    rig.check_status(&["Critic None session"]);
+    for changed in [true, false] {
+        rig.clear_chat();
+        let history = rig.screen_with_history();
+        let (_, chat) = history.rsplit_once("── New chat ").unwrap();
+        let text = chat.split_whitespace().collect::<Vec<_>>().join(" ");
+        for line in [
+            "Critic GPT-6.3 Astra OpenAI API key .fusor/settings.json",
+            "Your code goes to Anthropic and OpenAI.",
+        ] {
+            assert_eq!(text.matches(line).count(), usize::from(changed), "{chat}");
+        }
+    }
+    rig.quit();
+}
+
+#[test]
 fn a_trusted_repository_critic_reviews_a_draft_by_default() {
     let mut rig = with_repository_critic(
         vec![reply("private first draft"), reply("Corrected answer.")],
