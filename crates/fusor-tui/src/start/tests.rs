@@ -642,6 +642,160 @@ async fn clear_announces_a_critic_that_returns_or_leaves_with_its_destination() 
 }
 
 #[tokio::test]
+async fn a_clear_keeps_the_returning_critic_and_route_in_view_across_resizes() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.first_run.after_clear = true;
+    l.first_run.start = Some(Start::new(
+        [
+            Some((&l.cfg.model, Access::Metered)),
+            None,
+            Some((&model(OpenAi, "gpt-6.3-astra"), Access::Plan)),
+        ],
+        [String::new(), "--no-delegate".into(), String::new()],
+        |_| None,
+        false,
+        (0, 0),
+        &Scanner::empty(),
+    ));
+    l.first_run.session_note(
+        "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. \
+         Set a limit at https://chatgpt.com/settings/usage.\n\
+         Your dollar budget does not count ChatGPT plan turns."
+            .into(),
+    );
+    l.first_run.session_note(
+        "permission mode acceptEdits comes from .claude/settings.json in this folder.".into(),
+    );
+    let mut c = chat_sized(l, 60, 14);
+    for (width, height) in [(60, 14), (100, 24), (60, 14), (60, 24), (60, 14)] {
+        c.term.backend_mut().resize(width, height);
+        c.draw().unwrap();
+        if let Some(at) = &mut c.replay_at {
+            *at = std::time::Instant::now();
+            c.draw().unwrap();
+        }
+        let visible = crate::tests::rows(c.term.backend().buffer()).join("\n");
+        for text in [
+            "Lead      Opus 5.5",
+            "Sidekick  None",
+            "Critic    GPT-6.3 Astra  OpenAI ChatGPT plan",
+            "Your code goes to Anthropic and OpenAI.",
+        ] {
+            assert!(visible.contains(text), "{width}×{height}: {visible}");
+        }
+        let all = c.committed().join("\n");
+        let (_, opening) = all.rsplit_once("New chat").unwrap();
+        let (before, after) = opening.split_once("  Lead ").unwrap();
+        let notices = if height == 14 { before } else { after };
+        assert!(notices.contains("Fusor uses your plan"), "{opening}");
+        assert!(notices.contains("Your dollar budget"), "{opening}");
+        assert!(notices.contains("permission mode acceptEdits"), "{opening}");
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn only_overflow_moves_notices_above_the_roles() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let mut start = pair();
+    for role in &mut start.roles[..2] {
+        role.detail.push_str("  .fusor/settings.local.json");
+    }
+    l.first_run.start = Some(start);
+    l.cache_note = Some("Cache notice".into());
+    l.first_run.session_warnings = "Session warning".into();
+    // Eight wrapped rows of roles and destinations, a count and two spaced notices.
+    let mut c = chat_sized(l, 60, 19);
+    c.draw().unwrap();
+    let opening = c.committed();
+    assert_eq!(opening.len(), 13, "{opening:?}");
+    assert!(opening[0].contains("Lead"));
+    assert!(opening[8].contains("/extensions"));
+    assert_eq!(
+        opening[9..],
+        ["", "  Cache notice", "", "│ Session warning"]
+    );
+    for height in [18, 16, 14] {
+        c.term.backend_mut().resize(60, height);
+        c.draw().unwrap();
+        if let Some(at) = &mut c.replay_at {
+            *at = std::time::Instant::now();
+            c.draw().unwrap();
+        }
+        let visible = crate::tests::rows(c.term.backend().buffer());
+        let input = usize::from(height - crate::render::START_FOOTER);
+        assert_eq!(visible[input - 8..input], opening[..8], "{visible:?}");
+        let rows = c.committed();
+        assert!(rows.ends_with(&opening[..8]), "{rows:?}");
+        let notes = &rows[rows.len() - 14..rows.len() - 8];
+        assert_eq!(notes[..5], opening[8..]);
+        assert!(notes[5].is_empty());
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_height_change_does_not_repeat_an_opening_already_ending_in_the_route() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let mut start = pair();
+    start.counts = (0, 0);
+    l.first_run.start = Some(start);
+    l.first_run.role_notes = "One problem\nAnother problem".into();
+    let mut c = chat_sized(l, 60, 14);
+    c.draw().unwrap();
+    c.term.backend_mut().resize(60, 16);
+    c.draw().unwrap();
+    assert!(c.replay_at.is_none());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn status_lists_only_current_file_problems_even_after_quiet_clears() {
+    let e = env();
+    let mut history = StartHistory::default();
+    let rules =
+        ["one", "two", "three", "four"].map(|name| format!("ignoring permission rule Read({name}"));
+    for (clear, current) in [
+        (false, &rules[..0]),
+        (true, &rules[..]),
+        (true, &rules[2..]),
+        (false, &rules[..1]),
+        (true, &rules[4..]),
+    ] {
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.first_run.after_clear = clear;
+        l.first_run.role_notes = current.join("\n");
+        let mut c = crate::Chat::start(
+            l,
+            ratatui::backend::TestBackend::new(100, 24),
+            false,
+            tokio::sync::watch::channel(None).1,
+            &mut history,
+        )
+        .unwrap();
+        c.draw().unwrap();
+        let opening = c.committed().join("\n");
+        if current.len() == 4 {
+            assert!(opening.contains("2 more"), "{opening}");
+            assert!(!opening.contains(&rules[2]), "{opening}");
+        } else if current.len() == 2 {
+            assert!(!opening.contains("ignoring permission rule"), "{opening}");
+        } else if current.len() == 1 {
+            assert!(opening.contains(&rules[0]), "{opening}");
+        }
+        let status = c.report("/status");
+        assert_eq!(status.contains("Startup warnings"), !current.is_empty());
+        for rule in &rules {
+            assert_eq!(status.contains(rule), current.contains(rule), "{status}");
+        }
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn project_problems_stay_above_the_roles_and_session_notice_after_resize() {
     let e = env();
     let scanner = Arc::new(Scanner::empty());

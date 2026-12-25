@@ -30,9 +30,9 @@ width, wrap between words and give up padding before losing information.
   diagnostics a quiet vertical line on every wrapped row so a rejected
   value cannot pass for a role or a destination. Put file problems before
   the roles at every size. For more than three, show two one-row previews
-  and the number left. Keep the full list in `/status` so it can be read
-  even when trust lasts only for this run. Keep session notices with the
-  roles and destination near the input, including after a resize.
+  and the number left. Keep all current file problems in `/status`, even
+  on a quiet clear. When the opening overflows, put counts and notices
+  above the roles and destination, including after a resize.
 - Preserve launch questions, trust, plan and key notices, folder overrides,
   unavailable roles, missing history, cache warnings and resume reminders.
   Keep them separate from the comparison of the recurring start details.
@@ -95,3 +95,9 @@ commands added or removed while a chat is closed. Check the delegation
 sentence in the live scout terminal case. Run both affected suites offline,
 compile terminal cases, and check formatting and both lint configurations.
 Leave the terminal runs for a real terminal.
+
+## Deferred
+
+- Interactive startup requires a terminal on stdin and stdout but writes
+  advance disclosures to stderr. With stderr redirected, paid sidekick work
+  can resume before the chat shows the roles, destinations and costs.

@@ -132,7 +132,7 @@ impl Start {
                 line.push_span(" ".repeat(width - words::width(name) + 2));
                 line.push_span(Span::styled(role.detail.clone(), quiet));
             }
-            rows.push(Row::styled(Kind::Start(12), line));
+            rows.push(Row::styled(Kind::StartRole, line));
         }
         rows.push(Row::new(Kind::Blank, ""));
         let mut route = Line::raw(format!("  {}", self.destinations));
@@ -142,7 +142,7 @@ impl Start {
                 quiet,
             ));
         }
-        rows.push(Row::styled(Kind::Start(2), route));
+        rows.push(Row::styled(Kind::StartRoute, route));
         rows
     }
 
@@ -175,7 +175,7 @@ impl Start {
             ),
         };
         rows.push(Row::styled(
-            Kind::Start(2),
+            Kind::StartNote,
             Line::from(vec![
                 Span::styled(format!("  {label} "), palette.muted()),
                 Span::styled("/extensions", palette.act),
@@ -222,7 +222,7 @@ impl FirstRun {
 
     /// Resuming always shows the choices of that session. On clear, compare
     /// only the block with the last one, but remember notices across the run.
-    /// Return long lists in full for /status, even on a quiet clear.
+    /// Return all current file problems for /status, even on a quiet clear.
     pub fn begin(&mut self, history: &mut StartHistory, after_clear: bool) -> Option<String> {
         self.after_clear = after_clear;
         if after_clear && self.start == history.last {
@@ -241,11 +241,35 @@ impl FirstRun {
         let all = std::mem::take(&mut self.role_notes);
         self.role_notes = history.notices(&all, after_clear);
         self.session_warnings = history.notices(&self.session_warnings, after_clear);
-        all.lines().nth(WARNING_ROWS).is_some().then_some(all)
+        (!all.is_empty()).then_some(all)
     }
 }
 
 impl App {
+    pub(super) fn roles_to_move(&self, rows: &[Row], height: u16) -> Option<(usize, usize)> {
+        if self.start_rows <= height.saturating_sub(crate::render::START_FOOTER) {
+            return None;
+        }
+        let lead = rows.iter().position(|r| r.kind == Kind::StartRole)?;
+        let route = rows.iter().position(|r| r.kind == Kind::StartRoute)?;
+        (route + 1 < rows.len()).then_some((lead, route))
+    }
+
+    /// Keep the transcript in its original order so a larger window can restore it.
+    pub(super) fn scrollback_lines(&self, rows: &[Row], width: u16) -> Vec<Line<'static>> {
+        let draw = |rows: &[Row]| crate::row_lines(rows, width, self);
+        if let Some((lead, route)) = self.roles_to_move(rows, self.rows) {
+            let mut lines = draw(&rows[..lead]);
+            let notes = &rows[route + 1..];
+            let gap = usize::from(notes[0].kind == Kind::Blank);
+            lines.extend(draw(&notes[gap..]));
+            lines.push(Line::default());
+            lines.extend(draw(&rows[lead..=route]));
+            return lines;
+        }
+        draw(rows)
+    }
+
     /// Only what can change during a chat. A pending switch or a change
     /// undone before /clear leaves the opening accurate.
     pub(super) fn live_start(&self) -> impl PartialEq + use<> {
@@ -285,7 +309,7 @@ impl App {
 
     pub(super) fn start_note(&mut self, note: &str) {
         self.transcript
-            .block(self.start_note_rows(note, Kind::Start(2)));
+            .block(self.start_note_rows(note, Kind::StartNote));
     }
 
     pub(super) fn show_start(
@@ -298,7 +322,6 @@ impl App {
             self.transcript.after_scrollback();
             self.transcript.block([Row::new(Kind::NewChat, "New chat")]);
         }
-        // Keep one order at every size, including replays after a resize.
         let mut problems = self.start_note_rows(&first.role_notes, Kind::StartDiagnostic);
         if problems.len() > WARNING_ROWS {
             let more = problems.len() - (WARNING_ROWS - 1);
@@ -352,7 +375,8 @@ pub(super) fn lines(
         None => words::drawn_line(line),
     };
     let (mut indent, mut line) = match row.kind {
-        Kind::Start(indent) => {
+        Kind::StartRole | Kind::StartRoute | Kind::StartNote => {
+            let indent = if row.kind == Kind::StartRole { 12 } else { 2 };
             let line = row
                 .line
                 .clone()

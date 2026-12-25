@@ -42,8 +42,8 @@ Entries are written for people who use Fusor or script against it.
   begin. Use `/status` to see where each model was set and how delegation
   works. Scouts read this folder as it is. Delegated edits use a private copy.
 - Long lists of startup warnings appear above the models, with a count and
-  the full list in `/status`. Session notices stay near the prompt when you
-  resize the terminal.
+  a preview. `/status` lists all current file problems, even after `/clear`.
+  When space runs short, notices move up to keep code recipients in view.
 - Startup counts only skills and commands that are on. If none are on, the
   row disappears unless something needs attention in `/extensions`. With
   `--continue` or `/resume`, the counts reflect the reopened session.

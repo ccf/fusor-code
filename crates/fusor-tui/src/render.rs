@@ -747,7 +747,9 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         let row = &block[0];
         if matches!(
             row.kind,
-            Kind::Start(_)
+            Kind::StartRole
+                | Kind::StartRoute
+                | Kind::StartNote
                 | Kind::StartDiagnostic
                 | Kind::StartPreview
                 | Kind::StartTitle { .. }

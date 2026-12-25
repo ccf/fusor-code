@@ -34,8 +34,9 @@ pub enum Kind {
     /// Diff rows and preview notices have their own gutter.
     Output,
     Note,
-    /// Startup text, with the preferred hanging indent in cells.
-    Start(usize),
+    StartRole,
+    StartRoute,
+    StartNote,
     /// A diagnostic can quote a rejected project value. Mark every line.
     StartDiagnostic,
     /// One row of a longer list available in /status.

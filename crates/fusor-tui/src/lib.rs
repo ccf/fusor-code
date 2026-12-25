@@ -917,7 +917,7 @@ struct Chat<B: Backend> {
     moved: Option<u16>,
     /// The terminal's cursor as the last draw left it, in rows below the area's top.
     cursor_row: u16,
-    /// A width change needs one replay once the window has stopped moving.
+    /// Replay after a width change or a change in the opening order.
     replay_at: Option<Instant>,
     /// Journal notices waiting for earlier live events, when the session delegates.
     journal: Option<JournalCursor>,
@@ -1638,12 +1638,17 @@ impl<B: Backend + Clone> Chat<B> {
                 self.term.resize(size.into()).map_err(io)?;
             }
             self.last_size = size;
-            if self.app.start_rows > 0 && old.width != size.width && !self.recent.is_empty() {
-                let lines = row_lines(&self.recent, size.width, &self.app);
+            if self.app.start_rows > 0 && old.width != size.width {
+                let opening = match self.recent.as_slice() {
+                    [] => self.app.transcript.pending(),
+                    rows => rows,
+                };
+                let lines = row_lines(opening, size.width, &self.app);
                 self.app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             }
             let narrowest = self.moved.take().unwrap_or(size.width);
-            // Changing only the height can postpone a replay, but never starts one.
+            let order = |height| self.app.roles_to_move(&self.recent, height);
+            let reorder = order(old.height) != order(size.height);
             // Back at the old width, only rows that did not fit in between are replayed: some
             // terminals cut them.
             let cut = || {
@@ -1651,7 +1656,7 @@ impl<B: Backend + Clone> Chat<B> {
                     .iter()
                     .any(|line| words::line_width(line) > usize::from(narrowest))
             };
-            if (!self.recent.is_empty() && (old.width != size.width || cut()))
+            if (!self.recent.is_empty() && (old.width != size.width || reorder || cut()))
                 || self.replay_at.is_some()
             {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
@@ -1752,7 +1757,7 @@ impl<B: Backend + Clone> Chat<B> {
         if pending.is_empty() {
             return Vec::new();
         }
-        let lines = row_lines(&pending, width, &self.app);
+        let lines = self.app.scrollback_lines(&pending, width);
         self.recent.extend(pending);
         resume::retain_tail(&mut self.recent);
         lines
