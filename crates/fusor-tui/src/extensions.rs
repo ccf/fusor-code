@@ -32,6 +32,8 @@ pub(crate) struct Screen {
     at: Option<String>,
     /// What the last key did, until the next one.
     said: Option<String>,
+    /// The last key was a refresh. The title says so, over the same details.
+    refreshed: bool,
 }
 
 fn group(e: &Entry) -> (u8, &'static str) {
@@ -206,7 +208,7 @@ pub(crate) fn counts(view: &View, number: impl Fn(usize) -> String) -> String {
 }
 
 /// Show the kind down to a one-cell name. Below that, spend its space
-/// on the state and the name. Long names leave room for a description.
+/// on the state and the name. A description gets what the names leave.
 struct Columns {
     state: usize,
     name: usize,
@@ -225,13 +227,12 @@ impl Columns {
             .unwrap_or(0)
             .max(3)
             .min(room.saturating_sub(1));
-        let description = if width >= 40 { width / 4 } else { 0 };
         let name = entries
             .iter()
             .map(|e| words::width(&e.name) + usize::from(e.scope.is_some()))
             .max()
             .unwrap_or(0)
-            .min(room.saturating_sub(state + description));
+            .min(room.saturating_sub(state));
         Self { state, name, kind }
     }
 
@@ -390,14 +391,18 @@ impl Screen {
         let spare = capacity.saturating_sub(rows.len());
         let mut heading = Line::from(Span::raw("Skills and commands").bold());
         let mut count = counts(view, |n| n.to_string());
+        let mut short = String::new();
+        if self.refreshed {
+            count = format!("Read again: {count}");
+            short = "Read again".into();
+        }
         if rows.len() > capacity {
             let position = format!("{} of {}", index + 1, entries.len());
-            let both = format!("{position} · {count}");
-            count = if heading.width() + words::width(&both) < width {
-                both
-            } else {
-                position
-            };
+            count = format!("{position} · {count}");
+            short = position;
+        }
+        if heading.width() + words::width(&count) >= width {
+            count = short;
         }
         counted(&mut heading, count, width);
         let mut lines = vec![Line::default(), heading];
@@ -447,6 +452,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
     let entries = sorted(&view);
     let i = screen.index(&entries);
     screen.said = None;
+    screen.refreshed = key.code == KeyCode::Char('r');
     let to = match key.code {
         KeyCode::Up => i.saturating_sub(1),
         KeyCode::Down => (i + 1).min(entries.len().saturating_sub(1)),
@@ -457,8 +463,6 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('r') => {
             shared.refresh();
-            let on = counts(&shared.view(), |n| n.to_string());
-            screen.said = Some(format!("Read again: {on}."));
         }
         KeyCode::Char(' ') => {
             let Some((e, on)) = entries.get(i).and_then(|e| Some((e, switch(e)?))) else {

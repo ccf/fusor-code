@@ -2490,3 +2490,90 @@ fn slash_menu_keeps_its_mark_on_keys_that_do_not_change_the_draft() {
     key(&mut a, KeyCode::Backspace);
     assert!(!draw_menu(&mut a, 60, 14).join("\n").contains("/stats"));
 }
+
+#[test]
+fn a_draft_that_comes_back_is_drawn_before_a_key_sends_it() {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    for refused in [false, true] {
+        let (mut a, mut rx) = app(Status::default());
+        a.busy = true;
+        if !refused {
+            type_into(&mut a, "follow up");
+            key(&mut a, KeyCode::Enter);
+        }
+        type_into(&mut a, "/");
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Up);
+        assert!(draw_menu(&mut a, 60, 14).join("\n").contains("❯ /model"));
+        if refused {
+            a.busy = false;
+            a.on_live(LiveEvent::Refused {
+                texts: vec!["follow up".into()],
+                reason: "closed".into(),
+                waiting: true,
+                more: false,
+            });
+        } else {
+            a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
+        }
+        let queued = std::time::Instant::now();
+        for k in [enter, ctrl('x'), ctrl('s')] {
+            a.on_key(k);
+            assert_eq!(a.editor.text(), "follow up\n/", "{k:?}");
+        }
+        // A picker covers the draft, so its frames do not show it.
+        a.extensions = Some(Default::default());
+        a.frame_drawn();
+        a.close_overlay();
+        a.on_key(enter);
+        assert_eq!(a.editor.text(), "follow up\n/");
+        let screen = draw_menu(&mut a, 60, 14).join("\n");
+        assert!(screen.contains("› follow up"), "{screen}");
+        a.on_key_at(enter, queued);
+        assert!(rx.try_recv().is_err());
+        a.on_key(enter);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UserInput::Message("follow up\n/".into())
+        );
+        assert!(a.editor.is_empty());
+    }
+}
+
+#[test]
+fn the_working_row_names_what_the_keys_do_while_the_menu_is_open() {
+    let (mut a, _rx) = app(Status::default());
+    a.busy = true;
+    type_into(&mut a, "/");
+    for (width, expected) in [
+        (100, "Working · Esc closes · Ctrl+C stops"),
+        (60, "Working · Esc closes · Ctrl+C stops"),
+        (30, "Esc closes · Ctrl+C stops"),
+        (24, "Working · Esc closes"),
+        (14, "Esc closes"),
+    ] {
+        let row = &a.status_rows(width)[0];
+        let state = row.split_once(' ').unwrap().1;
+        assert!(state.starts_with(expected), "{width}: {row}");
+        assert!(!row.contains("queues"), "{width}: {row}");
+    }
+    key(&mut a, KeyCode::Down);
+    assert!(a.status_rows(60)[0].contains("Esc closes · Ctrl+C stops"));
+    key(&mut a, KeyCode::Esc);
+    assert!(!a.interrupting);
+    assert!(a.status_rows(60)[0].contains("Working · Esc stops · Enter queues"));
+    key(&mut a, KeyCode::Char('m'));
+    assert!(a.status_rows(60)[0].contains("Esc closes · Ctrl+C stops"));
+    a.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(a.interrupting);
+    // Nothing matches, so there is no menu to close.
+    a.interrupting = false;
+    type_into(&mut a, "zz");
+    assert!(a.status_rows(60)[0].contains("Esc stops"));
+    // Idle, the keys are the menu's own, as in the approved picture.
+    a.busy = false;
+    a.editor.take();
+    type_into(&mut a, "/");
+    assert!(a.status_rows(60)[0].starts_with("Ready"));
+}

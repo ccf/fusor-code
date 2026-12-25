@@ -1952,3 +1952,139 @@ async fn slash_menu_scrolls_to_a_personal_command_and_submits_the_marked_name_on
     assert!(!messages.contains("Do number 0."));
     c.quit().await;
 }
+
+#[tokio::test]
+async fn a_moved_mark_holds_for_the_definition_that_was_on_the_screen() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/commands/review.md",
+        "---\ndescription: The project's review.\n---\nFrom the project.",
+    );
+    put(&e.base, "project/.claude/commands/audit.md", "Audit it.");
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    c.type_str("/");
+    press(&mut c, KeyCode::Down);
+    assert!(row(&c.live_region(), "❯").contains("The project's review."));
+    let shared = c.app.ctl.as_ref().unwrap().extensions.clone().unwrap();
+    put(
+        &e.base,
+        "home/.claude/skills/review/SKILL.md",
+        "---\ndescription: Another review.\n---\nFrom home.",
+    );
+    shared.refresh();
+    let queued = std::time::Instant::now();
+    c.on_event(enter.clone());
+    assert_eq!(c.app.editor.text(), "/");
+    c.draw().unwrap();
+    assert!(row(&c.live_region(), "❯").contains("Another review."));
+    // Read before that draw, though handled after it.
+    c.on_event_at(enter.clone(), queued);
+    assert_eq!(c.app.editor.text(), "/");
+    // A change to another name takes nothing away from the mark.
+    put(&e.base, "project/.claude/commands/audit2.md", "Audit more.");
+    shared.refresh();
+    c.on_event(enter);
+    assert!(c.app.editor.is_empty());
+    c.idle().await;
+    let messages = format!("{:?}", fake.requests()[0].messages);
+    assert!(messages.contains("From home."), "{messages}");
+    c.quit().await;
+}
+
+#[test]
+fn names_keep_their_room_before_descriptions_at_every_width() {
+    let entry = |name: &str, reach| Entry {
+        kind: Kind::Command,
+        name: name.into(),
+        description: "Check the build and say what is missing.".into(),
+        tools: String::new(),
+        source: format!("{name}.md"),
+        scope: Some(Scope::User),
+        state: State::On,
+        reach: Some(reach),
+    };
+    let long = "review:every-link-in-the-docs";
+    let view = View {
+        entries: vec![
+            entry("ship", Reach::Listed),
+            entry("check", Reach::LeadOnly),
+            entry(long, Reach::Listed),
+        ],
+        ..Default::default()
+    };
+    let short = View {
+        entries: view.entries[..2].to_vec(),
+        ..Default::default()
+    };
+    let shown = |view: &View, width| {
+        let rows = Screen::default().lines(view, (width, 14), Style::new(), Path::new(""), None);
+        let rows: Vec<_> = rows.iter().map(Line::to_string).collect();
+        assert!(rows.iter().all(|r| words::width(r) <= usize::from(width)));
+        rows.join("\n")
+    };
+    // The state, the kind and the spaces between take 28 cells.
+    for width in 34..=120 {
+        let rows = shown(&short, width);
+        assert!(
+            rows.contains("/ship ") && rows.contains("/check "),
+            "{width}: {rows}"
+        );
+        let rows = shown(&view, width);
+        let whole = rows.contains(&format!("/{long}  command"));
+        assert_eq!(whole, width >= 58, "{width}: {rows}");
+    }
+    assert!(shown(&short, 60).contains("/check  command  Check the build"));
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_details_of_the_marked_entry() {
+    let e = env();
+    put(
+        &e.base,
+        "home/.claude/commands/standup.md",
+        "Summarise yesterday.",
+    );
+    put(&e.base, "project/.claude/commands/check.md", "Check it.");
+    for (cols, rows) in [(100, 30), (60, 30), (60, 14), (34, 14)] {
+        let fake = Arc::new(FakeProvider::default());
+        let mut c = chat_sized(with_skills(&e, fake), cols, rows);
+        c.send("/extensions");
+        // The list can grow, so compare what follows it.
+        let details = |c: &mut Chat<TestBackend>| {
+            let screen = c.live_region();
+            screen[screen.rfind("Summarise yesterday.\n").unwrap()..].to_owned()
+        };
+        let before = details(&mut c);
+        press(&mut c, KeyCode::Char('r'));
+        assert_eq!(details(&mut c), before);
+        let title = row(&c.live_region(), "Skills and commands");
+        if cols >= 60 {
+            assert!(
+                title.ends_with("Read again: 0 skills and 2 commands on"),
+                "{title}"
+            );
+        } else {
+            assert!(title.ends_with("Read again"), "{title}");
+        }
+        press(&mut c, KeyCode::Down);
+        assert!(!c.live_region().contains("Read again"));
+        press(&mut c, KeyCode::Up);
+        put(
+            &e.base,
+            "home/.claude/commands/standup.md",
+            "Summarise today.",
+        );
+        press(&mut c, KeyCode::Char('r'));
+        assert!(c.live_region().contains("\nSummarise today."));
+        put(
+            &e.base,
+            "home/.claude/commands/standup.md",
+            "Summarise yesterday.",
+        );
+        press(&mut c, KeyCode::Esc);
+        c.quit().await;
+    }
+}

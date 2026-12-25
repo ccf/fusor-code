@@ -1,13 +1,13 @@
 //! The editor's slash menu. Navigation follows the displayed order even
 //! when several commands share a row. Selection follows the name on resize.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::KeyCode;
-use fusor_agent::extensions::View;
+use fusor_agent::extensions::{Entry, View};
 use ratatui::text::{Line, Span};
 
 use crate::app::App;
@@ -50,9 +50,10 @@ pub(crate) struct Slash {
     // Only an arrow key changes the meaning of Enter or Tab.
     moved: Option<String>,
     packed: Cell<bool>,
-    painted: Cell<bool>,
+    // What the marked name stood for, once the frame being drawn shows it whole.
+    painted: RefCell<Option<Vec<Entry>>>,
     // Set after the synchronized frame reaches the terminal, never by a key.
-    visible: Option<Instant>,
+    visible: Option<(Instant, Vec<Entry>)>,
 }
 
 impl Slash {
@@ -64,15 +65,16 @@ impl Slash {
     }
 
     pub fn disarm(&mut self) {
-        self.painted.set(false);
+        self.painted.take();
         self.visible = None;
     }
 
     pub fn drawn(&mut self) {
-        if self.painted.take() {
-            self.visible.get_or_insert_with(Instant::now);
-        } else {
-            self.disarm();
+        let Some(shown) = self.painted.take() else {
+            return self.disarm();
+        };
+        if self.visible.as_ref().is_none_or(|(_, old)| *old != shown) {
+            self.visible = Some((Instant::now(), shown));
         }
     }
 
@@ -109,6 +111,11 @@ impl App {
             .collect()
     }
 
+    /// Whether Esc closes the menu. A moved mark can outlast the last match.
+    pub(crate) fn menu_open(&self) -> bool {
+        Menu::new(self).len() > 0 || self.slash.moved.is_some()
+    }
+
     /// Called only when the editor owns the keys. Leave ordinary Enter
     /// and Tab (including ambiguous prefix completion) to the editor.
     pub(crate) fn slash_key(&mut self, code: KeyCode, read: Instant) -> bool {
@@ -123,7 +130,11 @@ impl App {
             };
             // Don't fall back to the typed prefix on a stale, clipped or
             // covered selection. It may itself name a different command.
-            if self.slash.visible.is_none_or(|at| read < at) || menu.find(name).is_none() {
+            // Another definition can also have taken the name since the draw.
+            let shown = self.slash.visible.as_ref();
+            if shown.is_none_or(|(at, was)| read < *at || *was != menu.definitions(name))
+                || menu.find(name).is_none()
+            {
                 return true;
             }
             if code == Tab {
@@ -134,7 +145,7 @@ impl App {
             self.slash = Slash::default();
             return code == Tab;
         }
-        if code == Esc && (menu.len() > 0 || self.slash.moved.is_some()) {
+        if code == Esc && self.menu_open() {
             self.slash.dismiss();
             return true;
         }
@@ -222,6 +233,15 @@ impl Menu {
             .iter()
             .position(|v| v.0 == name)
             .map(|i| i + self.yours.len())
+    }
+
+    /// Every file that defines `name`, with the one in use. None for a built-in.
+    fn definitions(&self, name: &str) -> Vec<Entry> {
+        let entries = self.view.iter().flat_map(|v| &v.entries);
+        entries
+            .filter(|e| name.strip_prefix('/') == Some(e.name.as_str()))
+            .cloned()
+            .collect()
     }
 
     fn cursor(&self, app: &App) -> usize {
@@ -444,7 +464,7 @@ impl Menu {
                 .and_then(|s| s.split_whitespace().next())
                 == Some(name.as_str())
         {
-            app.slash.painted.set(true);
+            app.slash.painted.replace(Some(self.definitions(&name)));
         }
         line
     }

@@ -3317,3 +3317,66 @@ async fn a_resume_keeps_the_roles_and_the_destination_next_to_the_input() {
         c.quit().await;
     }
 }
+
+#[test]
+fn a_refusal_never_traps_the_marked_session() {
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let now = Timestamp::now();
+    for (one, width, height) in [
+        (true, 80, 14),
+        (false, 80, 14),
+        (false, 60, 14),
+        (false, 80, 7),
+        (false, 40, 9),
+    ] {
+        let mut picker = refused(10);
+        if one {
+            for (i, choice) in picker.choices.iter_mut().enumerate() {
+                if i != 1 {
+                    choice.notice = None;
+                }
+            }
+        }
+        let check = |picker: &mut Picker, i: usize| {
+            let lines = picker.frame(width, height, now);
+            assert!(lines.len() <= usize::from(height), "{lines:?}");
+            let at = lines
+                .iter()
+                .position(|l| l.starts_with(&format!("❯ prompt {i} ")));
+            let at = at.unwrap_or_else(|| panic!("{i} at {width}x{height}: {lines:?}"));
+            if let Some(notice) = picker.choices[i].notice.clone() {
+                let wrapped = picker.refusal(&notice, width, "  ");
+                assert_eq!(lines[at + 1..][..wrapped.len()], wrapped);
+                // Enter moves the whole refusal to the heading, and the arrows go on.
+                assert_eq!(picker.on_key(enter), Picked::Open);
+                let lines = picker.frame(width, height, now);
+                let heading = picker.refusal(&notice, width, "");
+                assert_eq!(lines[..heading.len()], heading);
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.starts_with(&format!("❯ prompt {i} ")))
+                );
+            }
+        };
+        for i in 0..10 {
+            check(&mut picker, i);
+            picker.on_key(down);
+        }
+        for i in (0..10).rev() {
+            check(&mut picker, i);
+            picker.on_key(up);
+        }
+    }
+    // Even where nothing can be shown, the arrows move, and Enter waits for the row.
+    let mut picker = refused(3);
+    picker.choices[2].notice = None;
+    picker.frame(30, 3, now);
+    picker.on_key(down);
+    picker.on_key(down);
+    assert_eq!(picker.on_key(enter), Picked::Open);
+    picker.frame(30, 14, now);
+    assert_eq!(picker.on_key(enter), Picked::Chosen(picker.choices[2].id));
+}

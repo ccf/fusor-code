@@ -849,7 +849,7 @@ pub struct Picker {
     scanner: Scanner,
     selected: usize,
     notice: Option<String>,
-    /// Whether the last frame showed every line. While it did not, no row is chosen.
+    /// Whether the last frame showed the marked row whole. If not, Enter chooses none.
     whole: bool,
 }
 
@@ -913,10 +913,10 @@ impl Picker {
         u16::try_from(rows + separate + count + extra + 5).unwrap_or(u16::MAX)
     }
 
-    /// What to draw in a region of this size: [`Picker::lines`] when every one of them
-    /// fits, and otherwise only the words that ask for a larger window. A refusal cut
-    /// off by the window's edge would leave a row that cannot be resumed looking as if
-    /// it could, so until the whole picker is on screen no key but a cancel is taken.
+    /// What to draw in a region of this size: as many of the [`Picker::lines`] as fit
+    /// around the marked row, and otherwise only the words that ask for a larger window.
+    /// A refusal cut off by the window's edge would leave a row that cannot be resumed
+    /// looking as if it could, so until the whole row is on screen Enter chooses nothing.
     pub fn frame(&mut self, width: u16, height: u16, now: Timestamp) -> Vec<String> {
         self.styled_frame(width, height, now, Palette::default())
             .iter()
@@ -931,13 +931,16 @@ impl Picker {
         now: Timestamp,
         colours: Palette,
     ) -> Vec<Line<'static>> {
-        let lines = self.layout(width, usize::from(height), now, colours);
+        // Show fewer of the other sessions until the marked one fits with its refusal.
         // Never present a partial price or a metered amount without its label.
-        self.whole = lines.len() <= usize::from(height)
-            && self
-                .visible()
-                .all(|(_, choice)| choice.cost().len() <= usize::from(width));
-        if self.whole {
+        let fits = (1..=Self::ROWS).rev().find_map(|most| {
+            let mut costs = self.visible(most).map(|(_, choice)| choice.cost());
+            let lines = self.layout(width, usize::from(height), most, now, colours);
+            (lines.len() <= usize::from(height) && costs.all(|c| c.len() <= usize::from(width)))
+                .then_some(lines)
+        });
+        self.whole = fits.is_some();
+        if let Some(lines) = fits {
             lines
         } else {
             crate::render::wrap(ENLARGE, width)
@@ -953,9 +956,7 @@ impl Picker {
         if key.kind == KeyEventKind::Release {
             return Picked::Open;
         }
-        let cancels = matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL));
-        if !self.whole && !cancels {
+        if !self.whole && key.code == KeyCode::Enter {
             return Picked::Open;
         }
         self.notice = None;
@@ -985,7 +986,7 @@ impl Picker {
 
     /// The same rows as the terminal, without colour or a height limit.
     pub fn lines(&self, width: u16, now: Timestamp) -> Vec<String> {
-        self.layout(width, usize::MAX, now, Palette::default())
+        self.layout(width, usize::MAX, Self::ROWS, now, Palette::default())
             .iter()
             .map(Line::to_string)
             .collect()
@@ -996,9 +997,9 @@ impl Picker {
         crate::render::wrap(&format!("{indent}{safe}"), width)
     }
 
-    fn visible(&self) -> impl Iterator<Item = (usize, &Choice)> {
-        let first = (self.selected + 1).saturating_sub(Self::ROWS);
-        self.choices.iter().enumerate().skip(first).take(Self::ROWS)
+    fn visible(&self, most: usize) -> impl Iterator<Item = (usize, &Choice)> {
+        let first = (self.selected + 1).saturating_sub(most);
+        self.choices.iter().enumerate().skip(first).take(most)
     }
 
     fn prompt(&self, choice: &Choice, room: usize, selected: bool, c: Palette) -> Line<'static> {
@@ -1013,7 +1014,14 @@ impl Picker {
         }
     }
 
-    fn layout(&self, width: u16, height: usize, now: Timestamp, c: Palette) -> Vec<Line<'static>> {
+    fn layout(
+        &self,
+        width: u16,
+        height: usize,
+        most: usize,
+        now: Timestamp,
+        c: Palette,
+    ) -> Vec<Line<'static>> {
         let cells = usize::from(width);
         let mut out = Vec::new();
         if let Some(notice) = &self.notice {
@@ -1029,7 +1037,7 @@ impl Picker {
         }
         let heading = out.len();
         let rows: Vec<_> = self
-            .visible()
+            .visible(most)
             .map(|(i, choice)| (i, choice, ago(choice.last, now), choice.cost()))
             .collect();
         // Both columns are ASCII. Drop age before cost. Never split a metered amount

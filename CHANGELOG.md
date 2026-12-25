@@ -39,13 +39,19 @@ Entries are written for people who use Fusor or script against it.
 - Type `/` to see your skills and commands first, followed by Fusor's.
   The menu underlines what you've typed. Move with ↑ and ↓, then press
   <kbd>Tab</kbd> to fill in the name or <kbd>Enter</kbd> to run it.
-  <kbd>Esc</kbd> closes the menu and keeps your draft. Without moving,
-  completion and Enter work as before.
+  <kbd>Esc</kbd> closes the menu and keeps your draft. While the lead works,
+  the status row says so, and that <kbd>Ctrl</kbd>+<kbd>C</kbd> stops the lead.
+  Without moving, completion and Enter work as before.
+- A message that comes back to the prompt, because you interrupted the lead
+  or it was refused, is shown before <kbd>Enter</kbd> can send it again.
 - `/extensions` shows each entry's state and description beside its name.
-  The marked entry's details and file appear below the list.
+  The marked entry's details and file appear below the list and stay there
+  when you press `r`. In a narrow window names keep their room before
+  descriptions.
 - `/resume` lists sessions by their first prompt, with time and cost lined
-  up on the right. The slash menu and `/resume` leave a blank row above
-  the list when space allows.
+  up on the right. A session that cannot be resumed says why in full when
+  you mark it, and a short window lists fewer others. The slash menu and
+  `/resume` leave a blank row above the list when space allows.
 - In `/model` and on first run, the Uses row shows the account followed
   by the exact model. Picked names are bold. The open column, selected
   effort and keys are blue. In a narrow window, press <kbd>Tab</kbd> to

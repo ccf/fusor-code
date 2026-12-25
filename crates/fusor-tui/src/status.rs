@@ -162,6 +162,15 @@ impl App {
                 };
                 return Line::from(Span::styled(state, c.need.add_modifier(Modifier::BOLD)));
             }
+            (None, false, true) if self.menu_open() => &[
+                (
+                    "Working",
+                    &[("", SEP), ("Esc", " closes · "), ("Ctrl+C", " stops")],
+                ),
+                ("", &[("Esc", " closes · "), ("Ctrl+C", " stops")]),
+                ("Working", &[("", SEP), ("Esc", " closes")]),
+                ("", &[("Esc", " closes")]),
+            ],
             (None, false, true) => &[
                 (
                     "Working",

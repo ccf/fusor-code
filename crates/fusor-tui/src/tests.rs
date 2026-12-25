@@ -2431,6 +2431,8 @@ async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
     assert!(a.interrupting);
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
     assert!(!a.busy);
+    // The draft that came back is on the screen before the next Enter.
+    a.frame_drawn();
     assert_eq!(a.editor.take(), "more");
     // The resume was the one turn: the next end of turn with nothing queued is idle.
     type_into(&mut a, "next");

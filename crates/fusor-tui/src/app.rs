@@ -159,6 +159,8 @@ pub struct App {
     after_answer: AfterAnswer,
     /// A folder question hides the draft from every edit, including paste.
     after_folder: AfterAnswer,
+    /// A draft that came back by itself is on the screen before a key sends it.
+    after_return: AfterAnswer,
     /// When the person last pressed a key.
     last_key: Option<Instant>,
     /// Set when a prompt appears while the person types: until they pause for [`PAUSE`]
@@ -248,6 +250,7 @@ impl App {
             callers_changed_in_comment: false,
             after_answer: AfterAnswer::None,
             after_folder: AfterAnswer::None,
+            after_return: AfterAnswer::None,
             last_key: None,
             guard: None,
             keys_back: None,
@@ -523,6 +526,9 @@ impl App {
         } else {
             key.code
         };
+        if slash_key == KeyCode::Enter && self.after_return.blocks(read) {
+            return;
+        }
         if !hidden && self.slash_key(slash_key, read) {
             return;
         }
@@ -845,6 +851,10 @@ impl App {
         } else {
             self.after_folder.drawn();
         }
+        // A card or a list covers the draft.
+        if !self.showing_card() && self.overlay_rows().is_none() {
+            self.after_return.drawn();
+        }
         self.approvals.drawn();
         if matches!(self.prompt, PromptInput::Lasting { .. }) && !self.approvals.scope_clipped.get()
         {
@@ -1100,6 +1110,14 @@ impl App {
         self.editor.paste(&text);
     }
 
+    /// Puts messages that were not sent back into the editor, before any draft.
+    fn give_back(&mut self, texts: &[String]) {
+        self.files.close();
+        self.slash = Default::default();
+        self.editor.prepend_messages(texts);
+        self.after_return = AfterAnswer::WaitingForFrame;
+    }
+
     /// Keep the status line and `/status` on the same model and window.
     fn show_model(&mut self, model: ModelRef) {
         if let Some(ctl) = &mut self.ctl {
@@ -1262,9 +1280,7 @@ impl App {
                 // (Ruling T7).
                 let back = self.steer.take_back();
                 if !back.is_empty() {
-                    self.files.close();
-                    self.slash = Default::default();
-                    self.editor.prepend_messages(&back);
+                    self.give_back(&back);
                 }
                 if let Some(text) = self.send_after.take() {
                     self.send(text);
@@ -1290,9 +1306,7 @@ impl App {
                 waiting,
                 more,
             } => {
-                self.files.close();
-                self.slash = Default::default();
-                self.editor.prepend_messages(&texts);
+                self.give_back(&texts);
                 let why = format!("not sent: {reason}");
                 if self.plan_prompt.lead_paused().is_some() {
                     // The plan stop takes the notice back.
