@@ -205,8 +205,8 @@ Entries are written for people who use Fusor or script against it.
 - If a file changes after you approve a merge, Fusor shows the new diff
   for that file and asks again. If another task edited a script you
   agreed to make executable, the preview explains that only permissions
-  will change. It shows what changed since your yes, or the current
-  text if the earlier version is unreadable. Fusor keeps the text
+  will change. It shows how the text differs from the version you
+  approved, or the current text if that version is unreadable. Fusor keeps the text
   hidden if a task flagged the file for a secret, even after a restart.
   When you resume an unfinished merge, because Fusor stopped during that
   second question or you approved it in an older version, Fusor asks once
