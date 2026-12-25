@@ -268,6 +268,31 @@ fn a_file_card_keeps_only_the_summary_and_diff_above() {
 }
 
 #[test]
+fn the_typed_skill_stays_above_its_question_once_at_100_and_60_columns() {
+    for cols in [100, 60] {
+        let home = Rig::home(false, vec![reply("changes listed")]);
+        let project = home.path().join("project");
+        let dir = project.join(".claude/skills/changelog");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "List the changes.\n!`cat $0`").unwrap();
+        fs::write(project.join("v1.4.0"), "release notes").unwrap();
+        let mut rig = Rig::spawn_in(open_size(cols, 30), false, home, &[]);
+        rig.send("/changelog v1.4.0\r");
+        rig.see(WAITING);
+        let line = "› /changelog v1.4.0";
+        let screen = rig.screen();
+        assert!(screen.contains(line), "{screen}");
+        rig.assert_command(line, "▌ The changelog skill wants to run a command");
+        rig.send("y");
+        rig.see("changes listed");
+        rig.see(READY);
+        let history = rig.screen_with_history();
+        assert_eq!(history.matches(line).count(), 1, "{history}");
+        rig.quit();
+    }
+}
+
+#[test]
 fn the_project_skill_card_names_its_source_and_warns_other_values_may_still_ask() {
     let home = Rig::home(false, vec![reply("first list"), reply("second list")]);
     let project = home.path().join("project");

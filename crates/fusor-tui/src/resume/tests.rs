@@ -136,6 +136,26 @@ async fn replay_does_not_promise_hidden_output() {
 }
 
 #[tokio::test]
+async fn a_command_hides_secrets_matched_before_or_after_flattening() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("RAW", "silver\nbirch");
+    scanner.learn("JOINED", "orchard moonlight");
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), Some(scanner)));
+    for separator in ['\n', '\t'] {
+        c.app
+            .on_paste(&format!("/stats silver\nbirch orchard{separator}moonlight"));
+        c.app
+            .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        c.draw().unwrap();
+    }
+    let rows = c.committed();
+    let commands: Vec<_> = rows.iter().filter(|r| r.starts_with('›')).collect();
+    assert_eq!(commands, ["› /stats [redacted: RAW] [redacted: JOINED]"; 2]);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn a_report_command_is_redacted_only_for_display_and_left_out_of_replay() {
     let e = env();
     let scanner = Arc::new(Scanner::empty());

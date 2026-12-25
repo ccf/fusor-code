@@ -44,6 +44,9 @@ pub struct SessionCost {
     pub total: Charge,
     /// Keep the logged provider:model keys distinct until display.
     pub rows: BTreeMap<(CostRole, String), ModelCost>,
+    /// Without the lead log, even a currently selected model with no
+    /// surviving receipts may have incurred charges.
+    pub lead_log_missing: bool,
     pub issue: Option<String>,
     pub stale: bool,
 }
@@ -123,8 +126,12 @@ impl SessionCost {
         // without any requests still has its own payer.
         for (&role, (model, access)) in &current {
             let row = self.rows.entry((role, model.clone())).or_default();
+            let in_lead_log = matches!(role, CostRole::Lead | CostRole::Critic);
             match access {
                 Access::Plan => row.plan = true,
+                Access::Metered if in_lead_log && self.lead_log_missing => {
+                    row.metered.get_or_insert(Charge::Unknown(None));
+                }
                 Access::Metered => {
                     row.metered.get_or_insert(Charge::Known(Decimal::ZERO));
                 }

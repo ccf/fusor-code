@@ -232,6 +232,7 @@ pub(crate) fn test_cost(amount: Decimal, plan: bool) -> SessionCost {
     SessionCost {
         total,
         rows,
+        lead_log_missing: false,
         stale: false,
         issue: None,
     }
@@ -543,6 +544,46 @@ async fn the_approval_drain_stops_at_the_events_already_queued() {
     assert_eq!(c.app.transcript.take_pending()[0].text, "● first");
     assert_eq!(c.live.try_recv(), Ok(delta("later")));
     c.quit().await;
+}
+
+#[tokio::test]
+async fn a_command_or_report_during_a_pending_resize_appears_once() {
+    for (command, result) in [
+        ("/status", "  Models"),
+        (
+            "/permissions",
+            "  mode: default · /permissions default, acceptEdits or plan",
+        ),
+        ("/cost", "  $0.01 so far in this session"),
+    ] {
+        let e = env();
+        let mut c = chat_sized(launch(&e, Arc::new(FakeProvider::default()), None), 100, 30);
+        c.app.transcript.user("earlier");
+        c.draw().unwrap();
+        // The /cost reply can arrive on its own after the resize.
+        if command == "/cost" {
+            c.send(command);
+        }
+        c.term.backend_mut().resize(60, 30);
+        c.draw().unwrap();
+        let before = c.committed().len();
+        *c.replay_at.as_mut().unwrap() = Instant::now() + WAIT_LIMIT;
+        if command == "/cost" {
+            c.app.finish_costs().await;
+            c.draw().unwrap();
+        } else {
+            c.send(command);
+        }
+        if let Some(at) = &mut c.replay_at {
+            *at = Instant::now();
+        }
+        c.draw().unwrap();
+        let rows = &c.committed()[before..];
+        for row in ["› earlier", &format!("› {command}"), result] {
+            assert_eq!(rows.iter().filter(|r| *r == row).count(), 1, "{rows:?}");
+        }
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

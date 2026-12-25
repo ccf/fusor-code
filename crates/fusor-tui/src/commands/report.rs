@@ -177,7 +177,7 @@ pub(super) fn status(app: &mut App) {
         } else if let Some(reason) = crate::sidekick::delegation_block(sup) {
             reason
         } else if sidekick.is_none() {
-            "you chose no sidekick. /model sidekick NAME turns it on"
+            "you chose no sidekick. /model sidekick NAME chooses one"
         } else {
             "the sidekick is unavailable"
         };

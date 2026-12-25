@@ -36,21 +36,27 @@ permission, a request, an account, a charge or a stored record.
   report in scrollback even when the window is short.
 - When a slash command writes a report or note in chat, show the submitted
   line above it, as in `› /status` and `› /cost` in pictures 08a and 08b.
-  Use the sent message style and one blank row between blocks. Redact before
-  putting the arguments on one line. Shorten with an ellipsis at the current
-  width. Show /cost as soon as it is requested and append the result when it
-  arrives, even if other rows have appeared in between.
-- Leave out this row for screens, questions (including a held landing offered
-  by /land), notices outside the chat and commands that end the session.
-  Show /land when it only lists results. Keep the single message already
-  shown for a skill or project command. The row belongs only to the live
-  chat. Leave the lead's input, session records, replay and Up recall alone.
+  Use the sent message style and one blank row between blocks. Redact both
+  the original line and the flattened display text. Shorten with an ellipsis
+  at the current width. Show /cost as soon as it is requested and append the
+  result when it arrives, even if other rows have appeared in between.
+  Bring a pending resize replay forward for commands and reports, as for
+  approval cards.
+- Leave out this live row for built-ins that open a screen, ask a question
+  (including a held landing offered by /land), set a notice outside chat or
+  end the session. Show /land when it only lists results.
+- For a typed skill or project command, show its single redacted line above
+  its first question, as in `› /changelog v1.4.0`. Keep it there on approval,
+  refusal, failure or interruption. Without a question, keep the usual order
+  of sent messages. Resume shows the recorded message once in its original
+  place. Leave the lead's input, session records and Up recall alone.
 - Models gives effort, payer and the setting shown at launch. Carry the resolved
   source through resume, changes and undo. Omit missing sources. Include a
   pending lead, the reason for disabled delegation and critic depth or the
   reason it stopped. When the person chooses no sidekick, explain that choice
-  even after an earlier plan stop. Name a failed policy reload even with no
-  sidekick.
+  even after an earlier plan stop. Say how to choose a sidekick without
+  promising that delegation will resume. Name a failed policy reload even
+  with no sidekick.
   This session holds context, cost, mode, trust, counts of
   enabled skills and commands, unavailable features, active scouts and plan
   decisions. In Auto mode say who answers requests.
@@ -69,7 +75,9 @@ permission, a request, an account, a charge or a stored record.
   payer even when a previous payer used the same model. Mark the dollar
   total as metered when the plan was used. Keep known portions of incomplete
   sums beside the word Unknown. Mark a model's charge Unknown only when a
-  receipt or price is missing. An unused metered model shows zero.
+  receipt or price is missing. An unused metered model shows zero. A missing
+  lead log leaves metered lead and critic amounts unknown. When scouts share
+  a model, keep the row partial if any scout's receipt is missing.
 - Take the choices and receipt cutoff when the person asks. Read /cost off
   the UI thread, through that time in every log and the journal. Deliver
   each result once to the requesting chat. Keep readable charges on their
@@ -78,12 +86,19 @@ permission, a request, an account, a charge or a stored record.
   claim alone needs no session yet.
 - Compare each step's logs with its latest cumulative spend checkpoint.
   Mark disagreements and show incomplete totals as `Unknown ($X known)`,
-  including a known zero. Count every readable charge. Add only the excess
+  including a known zero. Count every charge the readers return. Add only the excess
   established by the checkpoints, on one `Unattributed` row with no model
   or payer. Count possible overlaps once, even if a later attempt leaves
   the known amount conservative. Leave budget checks and charges alone.
   End with the price date, the interrupted-answer caveat and the pointer
   to /stats. Leave the headless presentation intact.
+
+## Deferred
+
+The existing readers can reject a whole log or journal after one malformed
+record. A missing zero-dollar retry can go unnoticed when another attempt
+survives, and a broken compaction link can hide a charge. Recovery in these
+cases is separate work (findings 3, 5 and 6).
 
 ## Files
 
@@ -96,7 +111,8 @@ permission, a request, an account, a charge or a stored record.
   session summary, with role detail in stats.rs where needed.
 - In fusor-store, list logs whose metadata is missing separately. For /cost
   only, use the logged session start to match a child to its parent and task.
-- In fusor-agent, carry the display flag for unknown charges on the meter.
+- In fusor-agent, carry the display flag for unknown charges on the meter
+  and identify the typed skill being checked on the live UI channel.
   In fusor-supervisor, expose the existing policy reload state for /status.
 - Update the two pinned rows in docs/assets/fusor-startup.svg and describe the
   visible changes under Unreleased in CHANGELOG.md.
@@ -109,12 +125,15 @@ styles at 100 and 60 columns, 14 rows, tiny widths, light and dark backgrounds,
 states, unknown and high context, changes, resume, trust, extension counts,
 off reasons, critic depth, task destinations and long paths. Check costs across
 roles, model changes, sub-cent amounts, partial prices, plan use, scouts and
-read failures. Delay a report across a switch. Lose one of two scouts on a
-step, damage a child log, and check cumulative checkpoints across steps.
+read failures. Delay a report across a switch. Lose the lead log. In a
+separate test lose one of two scout logs on the same model and step.
+Damage a child log and check cumulative checkpoints across steps.
 Check the gateway with credentials and IPv6. Preserve existing behavioural
 checks and the startup picture comparison. Check command spacing and style,
-redaction before flattening, recall, replay and a report during a streaming
-answer. Check the /cost row before releasing a delayed read and the result
-after another command. Update the terminal expectations
-and compile those tests without running them. Check formatting, both offline
-lint configurations and the offline suites of every changed crate.
+redaction before and after flattening, recall, a pending resize replay and a
+report during a streaming answer. Check a typed skill before its first
+question, after it ends and on resume. Check the /cost row before releasing
+a delayed read and the result after another command. Check the skill
+question at 100 and 60 columns in the terminal tests. Compile those tests
+without running them. Check formatting, both offline lint configurations
+and the offline suites of every changed crate.

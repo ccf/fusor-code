@@ -29,9 +29,7 @@ fn put(base: &Path, path: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 
-/// A chat over the files under `home` and `project`, with no rule for `Skill`.
-fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
-    let mut l = launch(e, provider, None);
+fn catalog(e: &Env) -> SkillCatalog {
     let home = e.base.join("home");
     let vars = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
     let files = StdFs::new(&vars);
@@ -39,13 +37,19 @@ fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
     paths.managed_dir = Some(e.base.join("managed"));
     let trust = TrustState::Trusted;
     let (settings, _) = load_settings(&paths, &files, trust, None);
-    let catalog = SkillCatalog::new(&paths, &files, trust, &settings, Arc::new(|_| true));
+    SkillCatalog::new(&paths, &files, trust, &settings, Arc::new(|_| true))
+}
+
+/// A chat over the files under `home` and `project`, with no rule for `Skill`.
+fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
+    let mut l = launch(e, provider, None);
+    let home = e.base.join("home");
     let now = l.deps.clock.utc_now();
     let meta = l
         .cfg
         .meta(&e.root, &e.root, false, now, AgentRole::Lead, None);
     let session = CreatedSession::lead(&e.store, meta).unwrap();
-    l.deps.session = Some(session.with_skills(catalog));
+    l.deps.session = Some(session.with_skills(catalog(e)));
     l.switch_extension = Arc::new(move |name, on| {
         if name == "fails" {
             return Err("the disk is full".into());
@@ -540,6 +544,26 @@ async fn the_description_the_tools_and_the_file_all_show_for_a_long_list() {
 }
 
 #[tokio::test]
+async fn a_queued_command_without_a_question_keeps_its_place() {
+    let e = env();
+    put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
+    let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+    let mut c = chat_sized(with_skills(&e, held.clone()), 100, 30);
+    c.send("start");
+    held.wait_for(0).await;
+    c.send("first");
+    c.send("/ship");
+    held.release();
+    c.pump_until(|c| has(&c.committed(), "› first")).await;
+    held.release();
+    c.idle().await;
+    let rows = c.committed();
+    let prompts: Vec<_> = rows.iter().filter(|r| r.starts_with('›')).collect();
+    assert_eq!(prompts, ["› start", "› first", "› /ship"]);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn a_command_typed_during_a_turn_waits_for_the_lead() {
     let e = env();
     put(&e.base, "home/.claude/commands/ship.md", "Ship $ARGUMENTS.");
@@ -611,6 +635,100 @@ async fn invoke(c: &mut Chat<TestBackend>, message: &str, asks: bool) -> String 
         .await;
     assert_eq!(!c.app.approvals.is_empty(), asks, "{}", c.screen());
     card_text(c)
+}
+
+#[tokio::test]
+async fn a_typed_skill_precedes_its_questions_once_and_replays_at_the_recorded_message() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/skills/changelog/SKILL.md",
+        "List changes.\n!`cat notes`",
+    );
+    put(&e.root, "notes", "release notes");
+    let fake = Arc::new(FakeProvider::new(vec![end("listed")]));
+    let mut l = with_skills(&e, fake.clone());
+    let origin = RuleOrigin {
+        scope: Scope::FusorUser,
+        base_dir: e.base.join("home"),
+    };
+    l.deps.policy.ask.push(parse_rule("Skill", origin).unwrap());
+    let mut c = chat_sized(l, 100, 30);
+    let line = "› /changelog v1.4.0";
+    let first = invoke(&mut c, "/changelog v1.4.0", true).await;
+    assert!(first.contains("you typed /changelog"), "{first}");
+    assert_eq!(c.committed(), [line]);
+    press(&mut c, KeyCode::Char('y'));
+    c.pump_until(|c| !c.app.approvals.is_empty()).await;
+    assert!(card_text(&mut c).contains("The changelog skill wants to run a command"));
+    assert_eq!(c.committed().join("\n").matches(line).count(), 1);
+    assert!(fake.requests().is_empty());
+    press(&mut c, KeyCode::Char('y'));
+    c.idle().await;
+    assert_eq!(c.committed().join("\n").matches(line).count(), 1);
+    assert_eq!(fake.requests().len(), 1);
+    let id = c.quit().await.id;
+
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let session = CreatedSession::reopen(&e.store, &id).unwrap();
+    l.deps.session = Some(session.with_skills(catalog(&e)));
+    l.resume = Some(Default::default());
+    let mut c = chat_sized(l, 100, 30);
+    c.draw().unwrap();
+    let replay = c.committed().join("\n");
+    assert_eq!(replay.matches(line).count(), 1, "{replay}");
+    let (before, after) = replay.split_once(line).unwrap();
+    assert!(
+        before.contains("Bash(cat notes)") && after.contains("listed"),
+        "{replay}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_typed_command_stays_redacted_once_when_refused_failed_or_interrupted() {
+    for (key, why) in [('n', "denied"), ('y', "failed"), ('c', "interrupted")] {
+        let e = env();
+        put(
+            &e.base,
+            "project/.claude/commands/review.md",
+            "!`cat missing`",
+        );
+        let fake = Arc::new(FakeProvider::new(vec![end("ready")]));
+        let mut l = with_skills(&e, fake.clone());
+        let scanner = Arc::new(fusor_secrets::Scanner::empty());
+        scanner.learn("PRIVATE", "orchard moonlight");
+        l.deps.scanner = Some(scanner);
+        let mut c = chat_sized(l, 60, 30);
+        c.send("start");
+        c.idle().await;
+        let typed = "/review orchard\nmoonlight";
+        c.app.on_paste(typed);
+        press(&mut c, KeyCode::Enter);
+        c.pump_until(|c| !c.app.approvals.is_empty()).await;
+        assert!(card_text(&mut c).contains("The review command wants to run a command"));
+        let line = "› /review [redacted: PRIVATE]";
+        assert_eq!(c.committed().last().unwrap(), line);
+        if key == 'c' {
+            c.app
+                .on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        } else {
+            press(&mut c, KeyCode::Char(key));
+        }
+        c.idle().await;
+        assert!(
+            c.app.notice.as_ref().unwrap().contains(why),
+            "{}",
+            c.screen()
+        );
+        assert_eq!(c.app.editor.text(), typed);
+        let shown = c.committed().join("\n");
+        assert_eq!(shown.matches("› /review").count(), 1, "{shown}");
+        assert!(!shown.contains("orchard") && !shown.contains("moonlight"));
+        assert_eq!(fake.requests().len(), 1);
+        c.app.editor.take();
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

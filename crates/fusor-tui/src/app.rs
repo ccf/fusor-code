@@ -86,6 +86,9 @@ pub struct App {
     chord: bool,
     /// The first message was sent: it is the session's prompt.
     started: bool,
+    /// The lead checks typed skills one at a time, but can send several together.
+    checking_skill: Option<String>,
+    shown_skills: Vec<String>,
     /// Ctrl+C was pressed on an empty, idle editor: a second one quits.
     quit_armed: bool,
     /// The messages sent in this repo, for Up and Down.
@@ -198,6 +201,8 @@ impl App {
             send_after: None,
             chord: false,
             started: false,
+            checking_skill: None,
+            shown_skills: Vec::new(),
             quit_armed: false,
             history,
             quitting: false,
@@ -561,8 +566,7 @@ impl App {
             self.notice = Some("the session has ended".into());
             return false;
         }
-        // One that names a skill or command can still be refused. The session says when it
-        // is sent.
+        // A typed skill appears at its first question or when sent.
         if !std::mem::replace(&mut self.started, true) && typed_command(&text).is_none() {
             self.transcript.user(&text);
         }
@@ -664,6 +668,13 @@ impl App {
     /// prompt appears and the person has not typed for a while; one that appears while they
     /// type waits for them to pause.
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
+        if req.asker == fusor_agent::Asker::Lead
+            && (req.tool == "Skill" || req.details.skill.is_some())
+            && let Some(text) = self.checking_skill.take()
+        {
+            self.transcript.block([self.command_row(&text)]);
+            self.shown_skills.push(text);
+        }
         match self.approvals.push(req, waiter) {
             QueueChange::Front => self.prompt_shown(Instant::now()),
             QueueChange::Callers => self.callers_changed(),
@@ -1025,6 +1036,7 @@ impl App {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
+            LiveEvent::CheckingSkill(text) => self.checking_skill = Some(text),
             LiveEvent::SkillActive { name, tools } => {
                 let text = format!("{name}, without asking: {tools}");
                 self.transcript.under(text);
@@ -1068,7 +1080,9 @@ impl App {
             // as it waited.
             LiveEvent::HumanSent(texts) => {
                 for t in &texts {
-                    self.transcript.user(t);
+                    if !self.take_skill_prompt(t) {
+                        self.transcript.user(t);
+                    }
                 }
                 self.steer.resumed();
                 self.busy = true;
@@ -1121,6 +1135,9 @@ impl App {
                 waiting,
                 more,
             } => {
+                for t in &texts {
+                    self.take_skill_prompt(t);
+                }
                 self.files.close();
                 self.editor.prepend_messages(&texts);
                 let why = format!("not sent: {reason}");
@@ -1313,7 +1330,19 @@ impl App {
         self.sendable(text)
     }
 
-    /// Scan exactly what was typed before flattening pasted arguments for display.
+    /// Retire one invocation, even when the same line was queued twice.
+    fn take_skill_prompt(&mut self, text: &str) -> bool {
+        if let Some(i) = self.shown_skills.iter().position(|s| s == text) {
+            self.shown_skills.remove(i);
+            return true;
+        }
+        if self.checking_skill.as_deref() == Some(text) {
+            self.checking_skill = None;
+        }
+        false
+    }
+
+    /// Flattening can both break a match and create one. Scan both forms.
     pub(crate) fn command_row(&self, line: &str) -> Row {
         let scanner = self
             .scanner
@@ -1321,6 +1350,7 @@ impl App {
             .cloned()
             .unwrap_or_else(Scanner::empty);
         let text = scanner.redact(line).text.replace(['\n', '\r', '\t'], " ");
+        let text = scanner.redact(&crate::shown_safely(&text)).text;
         Row::new(Kind::Command, format!("› {}", crate::shown_safely(&text)))
     }
 

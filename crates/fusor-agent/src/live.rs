@@ -61,6 +61,9 @@ pub enum LiveEvent {
         content: String,
         is_error: bool,
     },
+    /// The typed line being checked, in case its approval needs a prompt.
+    /// Only an accepted message reaches history.
+    CheckingSkill(String),
     /// A skill or command that lists tools is in use from now until the request ends.
     SkillActive {
         name: String,

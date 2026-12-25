@@ -389,6 +389,53 @@ async fn different_routes_are_named_even_across_roles_and_before_first_use() {
 }
 
 #[tokio::test]
+async fn a_missing_lead_log_cannot_establish_a_zero_charge() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.critic = crate::CriticChoice::Active(crate::CriticRole {
+        model: ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6.3-astra".into(),
+        },
+        source: "session".into(),
+        access: Access::Metered,
+        depth: Default::default(),
+    });
+    l.stand_in = Some(ModelRef {
+        provider: ProviderId::Anthropic,
+        model: "claude-haiku-5-5".into(),
+    });
+    l.text.cost = |_, _, _, _| {
+        let mut report = test_cost(Decimal::ZERO, false);
+        report.rows.clear();
+        report.total = Charge::Unknown(Some(Decimal::ZERO));
+        report.lead_log_missing = true;
+        Ok(report)
+    };
+    let mut c = chat(l);
+    let screen = c.cost_report().await;
+    assert!(screen.contains("Unknown ($0.00 known)"), "{screen}");
+    assert!(
+        screen.contains(
+            "Lead Opus 5.5 Unknown Sidekick Haiku 5.5 $0.00 Critic GPT-6.3 Astra Unknown"
+        ),
+        "{screen}"
+    );
+    let ctl = c.app.ctl.as_mut().unwrap();
+    ctl.providers.openai_label = crate::OpenAiLabel::Plan;
+    ctl.model = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let screen = c.cost_report().await;
+    assert!(
+        screen.contains("Lead GPT-6 Luna ChatGPT plan Sidekick"),
+        "{screen}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn an_unknown_critic_does_not_taint_an_unused_sidekick() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);

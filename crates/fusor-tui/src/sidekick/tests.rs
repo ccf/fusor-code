@@ -1090,7 +1090,7 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
     assert_eq!(sup.sidekick(), None);
     let status = c.report("/status");
     assert!(
-        said(&mut c).contains(NONE_SAID) && status.contains("Delegation Off you chose no sidekick"),
+        said(&mut c).contains(NONE_SAID) && status.contains(NONE_STATUS),
         "{status}"
     );
     c.send("/model sidekick haiku");
@@ -1112,6 +1112,7 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
 
 const NONE_SAID: &str = "sidekick: None. The lead does the work itself, and new tasks are refused \
                          until you pick a sidekick.";
+const NONE_STATUS: &str = "Delegation Off you chose no sidekick. /model sidekick NAME chooses one";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_of_sidekick_does_not_fix_a_failed_policy_reload() {
@@ -1191,10 +1192,7 @@ async fn none_works_alone_until_a_sidekick_is_picked() {
     let status = c.report("/status");
     assert!(status.contains("Profile alone"), "{status}");
     assert!(status.contains("Sidekick None session"), "{status}");
-    assert!(
-        status.contains("Delegation Off you chose no sidekick. /model sidekick NAME turns it on"),
-        "{status}"
-    );
+    assert!(status.contains(NONE_STATUS), "{status}");
     assert!(!status.to_lowercase().contains("haiku"), "{status}");
     let cost = c.cost_report().await;
     assert!(cost.contains("Sidekick None Critic None"), "{cost}");

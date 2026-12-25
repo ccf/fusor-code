@@ -975,6 +975,9 @@ impl Session {
             }
             *reason = tag_escaped(&self.scanner.redact(reason).text);
         }
+        if !policy.unattended {
+            self.show(LiveEvent::CheckingSkill(text.to_owned()));
+        }
         match decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {

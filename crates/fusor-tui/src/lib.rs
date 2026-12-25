@@ -1560,6 +1560,8 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
+        use transcript::Kind;
+
         let full_height = self.term.get_frame().area().height == self.last_size.height;
         // This includes a resumed session's replay, already waiting on the first draw.
         if let Some(banner) = &mut self.banner {
@@ -1576,12 +1578,12 @@ impl<B: Backend + Clone> Chat<B> {
             }
         }
         let pending = self.app.transcript.take_pending();
-        // A new full card cannot wait for a resize replay. Bring that
-        // replay forward so it cannot print the same question a second time.
-        let card = pending
+        // Bring a pending resize replay forward so a new question, command
+        // or report cannot be printed again at the same width.
+        let immediate = pending
             .iter()
-            .any(|row| row.kind == transcript::Kind::Prompt);
-        let start = if self.replay_due() || (card && self.replay_at.is_some()) {
+            .any(|row| matches!(row.kind, Kind::Prompt | Kind::Command | Kind::Report));
+        let start = if self.replay_due() || (immediate && self.replay_at.is_some()) {
             self.replay_at = None;
             0
         } else {
