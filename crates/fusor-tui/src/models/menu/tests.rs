@@ -11,6 +11,18 @@ use ratatui::backend::TestBackend;
 use crate::tests::{Env, TestRoles, chat_sized, end, env, go_to, launch, pick};
 use crate::{Chat, TuiLaunch};
 
+#[test]
+fn omitted_save_details_mark_the_word_end() {
+    let menu = super::Menu::save(vec![crate::SaveOffer {
+        label: "Project",
+        file: "test".into(),
+        lines: Err("one two three four five".into()),
+        save: Box::new(|| unreachable!()),
+    }]);
+    let rows = menu.lines((20, 5), ratatui::style::Style::new());
+    assert_eq!(rows[3].to_string(), "one two three four…");
+}
+
 const NO_KEY: (&str, &str, &str) = (
     "gpt-6.2-sol",
     "no key",

@@ -18,8 +18,12 @@ Entries are written for people who use Fusor or script against it.
   `` !`git log --oneline -5` `` or as a block that opens with ```` ```! ````. Each
   runs before anything is sent, as an ordinary `Bash` call with your permission
   rules. One from a project also needs your approval once and after each change to
-  its file, unless the file's own `allowed-tools` covers it. If a command is refused
-  or fails, nothing is sent. Set `extensions.skillShell` to `false` to turn this off.
+  its file, unless the file's own `allowed-tools` covers it. The question shows
+  the file, says how long approval lasts and warns that other values of
+  placeholders such as `$0` may need permission. Even the same command can
+  ask again after a task or takeover ends. Fusor checks each command before
+  it runs. If a command is refused or fails, nothing is sent. Set
+  `extensions.skillShell` to `false` to turn this off.
 - The lead can name skills and commands in a task's brief. The sidekick or scout
   sees a short list of those and of the skills whose `paths` match the brief's files,
   and loads one when it needs it, with the same permission rules and questions.
@@ -32,6 +36,27 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- When Fusor asks permission, a card shows who is asking, why and what each
+  answer covers. For an edit, the file name and line counts head the diff
+  when a preview is available. A request to delete a symlink shows the
+  link and where it points, without a diff of the target. A lasting
+  approval (`a`) can stop some questions even when others remain. The card
+  names the commands when it can, including `git subtree push` when
+  `-P src` comes before `push`. If the action is unclear, it says `git subtree`.
+  It warns when rules leave out wrappers, redirects or prefix assignments.
+  For a sidekick, choose the task or the whole session when both can
+  benefit. If a session approval stops the lead's question
+  but the sidekick will still ask, the card says so. The hint shows
+  <kbd>Enter</kbd> only when the whole selection is visible.
+- **`n` now says no at once**, like <kbd>Esc</kbd>. To give a reason, press
+  <kbd>Tab</kbd> first, type it and press <kbd>Enter</kbd>. If a question
+  interrupts your typing, you can finish your sentence. Letters, Backspace
+  and pastes keep editing your draft until you pause. When you answer or
+  a question is withdrawn, queued keys and pastes from that card cannot
+  edit or send your draft or act on a menu or dialog behind it. Each
+  restarts the next question's one-second pause. You can keep typing your
+  reason as soon as it reappears after a resize. Only plain keys or keys
+  with Shift can answer, so Alt+A cannot grant permission.
 - `allowed-tools` in a skill now lets the tools it lists run without a question while
   the skill is in use, as in Claude Code. It used to limit the skill to those tools.
   Patterns such as `Bash(git *)` work, where Fusor used to skip the file. Tools it
@@ -47,15 +72,19 @@ Entries are written for people who use Fusor or script against it.
   with a slash still do.
 - The session store moves to schema 10 when this version opens it. Fusor 0.8.0 and
   older refuse it from then on.
-- Chat text breaks between words instead of inside them, and the next row starts
-  under the first word. A wrapped line of a diff continues under its code.
+- Chat text breaks between words, and the next row starts under the first word.
+  Shortened text ends a word with `…` when the first word fits. Diffs put the
+  line number beside the `+` or `-`, and a wrapped line continues under its code.
 - Each colour in the chat has one meaning. Orange means Fusor needs you, and nothing
   else is orange. Blue marks where you can act: keys, the prompt, the marked choice,
   and commands and links. Labels such as `Lead:` are dim. The working spark, modes, headings
   and the answer's dot no longer use those colours.
-- Code in answers and diffs uses your terminal's own text colour for ordinary code, and
-  colours that are readable on a light background when the terminal sets `COLORFGBG`
-  to say it has one. Without true colour, code has no colours. Code in a sentence keeps
+- Fusor asks your terminal for its background colour once at startup and waits
+  up to a fifth of a second. With an answer and true colour, dim text is grey
+  and diffs shade additions green and removals red. Without an answer, Fusor
+  still uses `COLORFGBG` to choose colours for a light background.
+- Ordinary code in answers and diffs uses your terminal's own text colour.
+  Without true colour, code has no syntax colours. Code in a sentence keeps
   its backticks.
 - An unknown slash command in chat now suggests the nearest name.
 - `deny` and `ask` rules such as `Skill(skill:deploy)` and `Skill(deploy:*)` now

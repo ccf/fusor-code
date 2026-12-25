@@ -4,12 +4,17 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use fusor_agent::extensions::{Entry, Kind, Reach, Scope, State, View};
+use ratatui::buffer::CellWidth;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::palette::Palette;
+
 use crate::app::App;
-use crate::models::{MAX_WIDTH, PICKER_CAP, counted, fit, right, shorten, words};
+use crate::models::{
+    MAX_WIDTH, PICKER_CAP, counted, fit, limit_rows, right, shorten, shorten_name, words,
+};
 
 /// What a chat does to turn a name on or off for this person, in their settings file.
 pub type SwitchExtension = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
@@ -98,23 +103,30 @@ fn cut(text: &str, width: usize, most: usize) -> Vec<String> {
     if text.is_empty() || most == 0 {
         return Vec::new();
     }
-    let mut rows = words(text, width);
-    if rows.len() > most {
-        rows.truncate(most);
-        let last = rows.pop().unwrap_or_default();
-        rows.push(shorten(&format!("{last} …"), width));
-    }
-    rows
+    limit_rows(words(text, width), most, width)
 }
 
 /// A path in one row. Its end tells more than its start.
 fn tail(path: &str, width: usize) -> String {
-    if path.width() <= width {
+    let mut cells = crate::words::width(path);
+    if cells <= width {
         return path.to_owned();
     }
-    let mut starts = path.char_indices().map(|(at, _)| &path[at..]);
-    let end = starts.find(|end| end.width() < width);
-    format!("…{}", end.unwrap_or_default())
+    if width == 0 {
+        return String::new();
+    }
+    // Leave a cell for the leading mark. Measure as the final fit does
+    // so it never has to cut the other end off an already shortened path.
+    let span = Span::raw(path);
+    let mut end = String::from("…");
+    for g in span.styled_graphemes(Style::new()) {
+        if cells >= width {
+            cells -= usize::from(g.symbol.cell_width());
+        } else if end != "…" || g.symbol != "…" {
+            end.push_str(g.symbol);
+        }
+    }
+    end
 }
 
 /// Off or on, for an entry that a switch by name changes.
@@ -184,7 +196,7 @@ impl Screen {
             .min(width.saturating_sub(kind + LABEL + 6));
         for (i, e) in entries.iter().enumerate() {
             if i == 0 || group(entries[i - 1]) != group(e) {
-                rows.push(Line::from(group(e).1).dim());
+                rows.push(Line::from(group(e).1).style(Palette::DIM));
             }
             let mark = if i == index {
                 cursor_row = rows.len();
@@ -194,18 +206,20 @@ impl Screen {
             };
             // Something with no usable name is shown as the file it is.
             let slash = if e.scope.is_some() { "/" } else { "" };
-            let name = shorten(&format!("{slash}{}", e.name), name_width);
+            let name = shorten_name(&format!("{slash}{}", e.name), name_width);
             let pad = name_width.saturating_sub(name.width());
             let mut line = Line::from(vec![
                 mark,
                 Span::raw(format!(" {name}{}  ", " ".repeat(pad))),
-                Span::raw(e.kind.name()).dim(),
+                Span::raw(e.kind.name()).style(Palette::DIM),
             ]);
-            right(&mut line, Span::raw(label(e)), width);
+            // Fit the status separately so a long label cannot hide the type.
+            let status = shorten(label(e), width.saturating_sub(line.width()));
+            right(&mut line, Span::raw(status), width);
             rows.push(if e.state == State::On {
                 line
             } else {
-                line.dim()
+                line.style(Palette::DIM)
             });
         }
         let capacity = height.saturating_sub(FRAME + about.len()).max(1);
@@ -244,7 +258,7 @@ impl Screen {
         .into_iter()
         .find(|text| text.width() <= width)
         .unwrap_or_else(|| "esc".to_owned());
-        lines.push(Line::from(footer).dim());
+        lines.push(Line::from(footer).style(Palette::DIM));
         lines.into_iter().map(|line| fit(line, width)).collect()
     }
 }

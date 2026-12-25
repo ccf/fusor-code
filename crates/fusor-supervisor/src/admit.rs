@@ -166,14 +166,12 @@ impl Supervisor {
                 )));
             }
             let input = json!({ "command": c });
-            let decision = evaluate(
-                &policy,
-                &ToolCall {
-                    tool: "Bash",
-                    input: &input,
-                    cwd: &cwd,
-                },
-            );
+            let call = ToolCall {
+                tool: "Bash",
+                input: &input,
+                cwd: &cwd,
+            };
+            let decision = evaluate(&policy, &call);
             let (reason, class) = match decision {
                 Decision::Allow => continue,
                 Decision::Deny { reason } => {
@@ -201,17 +199,17 @@ impl Supervisor {
             }
             // The lead waits on this answer, so its takeover clocks stop meanwhile.
             let pending = self.lead_ask_pending();
-            let answered = self
-                .approver
-                .ask(ApprovalRequest {
-                    tool: "Bash".into(),
-                    input,
-                    cwd: cwd.clone(),
-                    reason: format!("acceptance command for a delegated task: {reason}"),
-                    asker: Asker::Lead,
-                    class,
-                })
-                .await;
+            let req = ApprovalRequest {
+                details: fusor_agent::ApprovalDetails::acceptance(&policy, &call, &reason),
+                tool: "Bash".into(),
+                input,
+                cwd: cwd.clone(),
+                reason: format!("acceptance command for a delegated task: {reason}"),
+                asker: Asker::Lead,
+                class,
+            }
+            .with_redacted_details(&self.scanner);
+            let answered = self.approver.ask(req).await;
             drop(pending);
             let _ = self.journal_approval(c, &answered);
             match answered.answer {

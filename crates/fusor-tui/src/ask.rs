@@ -11,13 +11,13 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::Size;
-use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::Input;
 use crate::approvals::PAUSE;
+use crate::palette::Palette;
 use crate::tty::Screen;
 
 /// A character that draws nothing, or only moves or reorders what is drawn: Unicode's
@@ -65,6 +65,26 @@ fn mark(ch: char) -> bool {
 /// that draw nothing. Paths are never shortened.
 pub fn shown_safely(text: &str) -> String {
     text.chars().map(safe_char).collect()
+}
+
+/// In a diff an emoji presentation selector can turn a one-cell symbol
+/// into a two-cell glyph. Keep it only when it has that visible effect.
+pub(super) fn shown_code(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => shown.push_str("    "),
+            '\u{fe0f}'
+                if shown.chars().next_back().is_some_and(|base| {
+                    base.width() == Some(1) && format!("{base}{ch}").width() == 2
+                }) =>
+            {
+                shown.push(ch)
+            }
+            _ => shown.push(safe_char(ch)),
+        }
+    }
+    shown
 }
 
 /// How many characters of a rule are shown before Fusor's own marker.
@@ -268,7 +288,7 @@ impl Question {
                 for line in text.iter().flat_map(|text| wrap(text, head, width)) {
                     let line = Line::from(line);
                     lines.push(if row.not_offered.is_some() {
-                        line.dim()
+                        line.style(Palette::DIM)
                     } else {
                         line
                     });
@@ -281,7 +301,7 @@ impl Question {
             lines.extend(
                 wrap(&footer, "", width)
                     .into_iter()
-                    .map(|s| Line::from(s).dim()),
+                    .map(|s| Line::from(s).style(Palette::DIM)),
             );
         } else {
             lines.extend(wrap(&self.footer, "", width).into_iter().map(Line::from));
@@ -559,7 +579,7 @@ impl Drop for Leave {
 
 // Events::drop bounds its wait for the reader. Wait as long here, and never race a
 // previous reader that is still in a read.
-fn lock_reader(reading: &Mutex<()>, wait: Duration) -> io::Result<MutexGuard<'_, ()>> {
+pub(super) fn lock_reader<T>(reading: &Mutex<T>, wait: Duration) -> io::Result<MutexGuard<'_, T>> {
     let start = Instant::now();
     loop {
         match reading.try_lock() {
@@ -575,7 +595,7 @@ fn lock_reader(reading: &Mutex<()>, wait: Duration) -> io::Result<MutexGuard<'_,
 // The cursor query that places an inline viewport can itself consume waiting bytes.
 // Drain before the query, with no buffered read-ahead into a later cooked prompt.
 fn drain(input: &Input) -> io::Result<()> {
-    let _guard = lock_reader(&input.reading, crate::READER_WAIT)?;
+    let _guard = lock_reader(&input.cursor.reading, crate::READER_WAIT)?;
     let stdin = io::stdin();
     let mut fd = std::fs::File::from(stdin.as_fd().try_clone_to_owned()?);
     while fusor_tools::poll_input(&stdin, Duration::ZERO)? {
@@ -625,7 +645,10 @@ fn draw<Q: Ask>(
         let drawn = term.draw(|frame| {
             let area = frame.area();
             let fits = asking.fits(area.width, area.height);
-            frame.render_widget(Paragraph::new(asking.lines(fits)), area);
+            frame.render_widget(
+                Paragraph::new(Palette::terminal().resolve(asking.lines(fits))),
+                area,
+            );
         })?;
         let size = drawn.area.as_size();
         // A rebuild or draw's automatic resize may have left the question

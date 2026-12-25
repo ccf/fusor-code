@@ -17,7 +17,7 @@ use ratatui::style::Color;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::approvals::{
-    ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, scope_for, subject, typing,
+    ApprovalQueue, PAUSE, QueueChange, quiet_long_enough, scope_for, subject, typing,
 };
 use crate::banner;
 use crate::chat_inbox::{Steering, UserInput};
@@ -25,7 +25,7 @@ use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::models;
-use crate::palette::Palette;
+use crate::palette::{Background, Palette};
 use crate::plan_prompt;
 use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
@@ -37,13 +37,19 @@ pub enum PromptInput {
     /// Nothing chosen yet.
     #[default]
     Choosing,
-    /// No is chosen: Enter sends it, Tab adds a comment.
-    No,
     /// No, with a comment being typed.
     Comment(Editor),
     /// A task's "don't ask again" is chosen: Enter sends it, Tab switches its scope between
     /// the task and every task of the session (`session`, Ruling T10).
     Lasting { session: bool },
+}
+
+/// An Enter typed behind the last card cannot submit the hidden draft,
+/// even if its delivery waits until after the next draw.
+enum AfterAnswer {
+    None,
+    WaitingForFrame,
+    Drawn(Instant),
 }
 
 /// The chat's state.
@@ -64,6 +70,7 @@ pub struct App {
     pub true_colour: bool,
     pub colour_enabled: bool,
     pub light_background: bool,
+    pub background: Background,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
     steer: Arc<Steering>,
@@ -120,6 +127,11 @@ pub struct App {
     pub approvals: ApprovalQueue,
     /// How the person is answering the prompt on screen.
     pub prompt: PromptInput,
+    /// A scope can be confirmed only after its whole label reached the terminal.
+    scope_from: Option<Instant>,
+    /// Esc must show the changed answer choices before they take keys.
+    callers_changed_in_comment: bool,
+    after_answer: AfterAnswer,
     /// When the person last pressed a key.
     last_key: Option<Instant>,
     /// Set when a prompt appears while the person types: until they pause for [`PAUSE`]
@@ -162,7 +174,8 @@ impl App {
             banner::light_background(),
         );
         let spark = banner::spark(Duration::ZERO);
-        let colours = Palette::new(enabled, true_colour, light, spark.1);
+        let background = crate::background::current();
+        let colours = Palette::new(enabled, true_colour, light, background, spark.1);
         Self {
             transcript: Transcript::new(colours),
             tools: ToolRows::new(colours),
@@ -175,6 +188,7 @@ impl App {
             true_colour,
             colour_enabled: enabled,
             light_background: light,
+            background,
             steer,
             interrupt,
             interrupting: false,
@@ -201,6 +215,9 @@ impl App {
             ending: false,
             approvals: ApprovalQueue::default(),
             prompt: PromptInput::default(),
+            scope_from: None,
+            callers_changed_in_comment: false,
+            after_answer: AfterAnswer::None,
             last_key: None,
             guard: None,
             keys_back: None,
@@ -339,7 +356,12 @@ impl App {
         ));
     }
 
+    #[cfg(test)]
     pub fn on_key(&mut self, key: KeyEvent) {
+        self.on_key_at(key, Instant::now());
+    }
+
+    pub(crate) fn on_key_at(&mut self, key: KeyEvent, read: Instant) {
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -348,6 +370,8 @@ impl App {
         let quiet = !self.answers_wait(now);
         self.last_key = Some(now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let withdrawn =
+            !(ctrl && key.code == KeyCode::Char('c')) && self.withdrawn_input(read, now);
         // Any other key ends the wait: the same key after it is meant.
         if let Some((at, code, c)) = self.closed_by.take()
             && (code, c) == (key.code, ctrl)
@@ -357,6 +381,11 @@ impl App {
             self.plan_prompt.leave_front();
             return;
         }
+        let chord = std::mem::take(&mut self.chord);
+        let armed = std::mem::take(&mut self.quit_armed);
+        if withdrawn || (key.code == KeyCode::Enter && self.approval_enter_blocked(read)) {
+            return;
+        }
         if ctrl
             || self.quit_dialog.is_some()
             || self.approvals.current().is_some()
@@ -364,8 +393,6 @@ impl App {
         {
             self.plan_prompt.leave_front();
         }
-        let chord = std::mem::take(&mut self.chord);
-        let armed = std::mem::take(&mut self.quit_armed);
         // After Park, a second Ctrl+C cancels the tasks instead, and stops the lead's turn so
         // the session ends now (Ruling T13).
         if ctrl && key.code == KeyCode::Char('c') && crate::quit::cancel_instead(self) {
@@ -385,7 +412,11 @@ impl App {
             self.interrupt();
             return;
         }
-        if self.guarded(now) && self.approvals.current().is_some() {
+        if self.guarded(read) && self.approvals.current().is_some() {
+            // Keys read while switching scopes never belong to the hidden draft.
+            if matches!(self.prompt, PromptInput::Lasting { .. }) {
+                return;
+            }
             // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
             if self.overlay_open() {
@@ -400,7 +431,7 @@ impl App {
             return;
         }
         if self.approvals.current().is_some() {
-            self.prompt_key(key, ctrl);
+            self.prompt_key(key, ctrl, read);
             return;
         }
         if self.overlay_open() {
@@ -628,28 +659,50 @@ impl App {
     /// prompt appears and the person has not typed for a while; one that appears while they
     /// type waits for them to pause.
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
-        if self.approvals.push(req, waiter) {
-            self.prompt_shown(Instant::now());
+        match self.approvals.push(req, waiter) {
+            QueueChange::Front => self.prompt_shown(Instant::now()),
+            QueueChange::Callers => self.callers_changed(),
+            _ => {}
         }
     }
 
-    /// Withdraws the prompts nobody waits on any more. Returns whether anything changed on
-    /// screen. Another prompt in place of the one on screen starts afresh.
+    /// A key may now answer different callers or grant a different scope.
+    /// The refusal field still owns exactly the same editing keys.
+    fn callers_changed(&mut self) {
+        match self.prompt {
+            PromptInput::Comment(_) => self.callers_changed_in_comment = true,
+            PromptInput::Choosing if self.approvals.unread() => {}
+            _ => self.show_changed_choices(),
+        }
+    }
+
+    fn show_changed_choices(&mut self) {
+        self.approvals.hidden();
+        self.prompt = PromptInput::Choosing;
+        self.guard = Some(Instant::now());
+    }
+
+    /// Withdraws the prompts nobody waits on any more. Another prompt in
+    /// place of the one on screen starts afresh.
     pub fn withdraw(&mut self) -> bool {
-        let w = self.approvals.prune();
-        if w.on_screen {
-            self.prompt = PromptInput::Choosing;
-            self.guard = None;
-            // A key on its way to the prompt must not answer a warning under it.
-            self.keys_back = Some(Instant::now());
-            if self.approvals.current().is_some() {
+        match self.approvals.prune() {
+            QueueChange::None => return false,
+            QueueChange::Behind => {}
+            QueueChange::Callers => self.callers_changed(),
+            QueueChange::Front => {
+                self.prompt = PromptInput::Choosing;
+                self.guard = None;
+                // A key on its way to the prompt must not answer a warning under it.
                 let now = Instant::now();
-                self.prompt_shown(now);
-                // Nor the prompt that takes its place, however long ago the last key was.
-                self.guard = Some(now);
+                self.keys_back = Some(now);
+                if self.approvals.current().is_some() {
+                    self.prompt_shown(now);
+                    // Nor the prompt that takes its place, however long ago the last key was.
+                    self.guard = Some(now);
+                }
             }
         }
-        w.any
+        true
     }
 
     /// Lets the prompt on screen take its answer keys once the person has paused for
@@ -657,6 +710,7 @@ impl App {
     pub fn lift_guard(&mut self, now: Instant) -> bool {
         match self.guard {
             Some(t) if now.saturating_duration_since(t) >= PAUSE => {
+                self.approvals.delay_until(t + PAUSE);
                 self.guard = None;
                 true
             }
@@ -666,8 +720,18 @@ impl App {
 
     /// Whether the oldest prompt takes no answer yet: it is still to be drawn, or waits for
     /// the person to pause.
-    fn guarded(&self, now: Instant) -> bool {
-        self.approvals.unread() || self.pausing(now)
+    fn guarded(&self, read: Instant) -> bool {
+        self.approvals.too_early(read) || self.pausing(read)
+    }
+
+    // A late key or paste restarts the next question's pause, but must
+    // leave a restored reason field or scope ready for its own input.
+    fn withdrawn_input(&mut self, read: Instant, now: Instant) -> bool {
+        let withdrawn = self.approvals.withdrawn_key(read);
+        if withdrawn && !self.approvals.is_empty() && self.prompt == PromptInput::Choosing {
+            self.guard = Some(now);
+        }
+        withdrawn
     }
 
     pub(crate) fn pausing(&self, now: Instant) -> bool {
@@ -675,9 +739,26 @@ impl App {
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE)
     }
 
+    pub(crate) fn approval_enter_blocked(&self, read: Instant) -> bool {
+        match self.after_answer {
+            AfterAnswer::None => false,
+            AfterAnswer::WaitingForFrame => true,
+            AfterAnswer::Drawn(at) => read < at,
+        }
+    }
+
     /// The frame just drawn reached the terminal: the question it shows can be answered.
     pub fn frame_drawn(&mut self) {
+        if matches!(self.after_answer, AfterAnswer::WaitingForFrame) {
+            self.after_answer = AfterAnswer::Drawn(Instant::now());
+        }
         self.approvals.drawn();
+        if matches!(self.prompt, PromptInput::Lasting { .. }) && !self.approvals.scope_clipped.get()
+        {
+            self.scope_from.get_or_insert_with(Instant::now);
+        } else {
+            self.scope_from = None;
+        }
         let prompt = !self.approvals.is_empty();
         if let Some(dialog) = &mut self.quit_dialog {
             dialog.drawn = !prompt;
@@ -688,6 +769,7 @@ impl App {
     /// The window changed size or could not be drawn in: the questions that cost money or
     /// send code somewhere new are answered only after they are drawn again.
     pub fn disarm(&mut self) {
+        self.scope_from = None;
         self.plan_prompt.confirm_drawn = false;
         if let Some(warning) = &mut self.warning {
             warning.drawn = false;
@@ -714,37 +796,12 @@ impl App {
         }
     }
 
-    /// Writes the prompt on screen in full above the live region, once, for a prompt too tall
-    /// for it or one that changes a file, whose diff goes under it.
-    pub fn announce_prompt(&mut self) {
-        let Some(req) = self.approvals.current().cloned() else {
-            return;
-        };
-        if !self.approvals.announce() {
-            return;
-        }
-        let card = vec![
-            format!(
-                "{} asks to run {}:",
-                crate::approvals::asker_label(&req.asker),
-                req.tool
-            ),
-            subject(&req),
-            format!("why: {}", req.reason),
-            format!("in: {}", req.cwd.display()),
-        ];
-        // The lead's own request already closed its run in tool_started.
-        let colours = self.palette();
-        self.transcript
-            .prompt_card(&card, crate::diff::for_request(&req, &colours));
-    }
-
-    /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
-    /// only), `n` picks No, which Enter sends and Tab adds a comment to, and Esc denies.
-    fn prompt_key(&mut self, key: KeyEvent, ctrl: bool) {
+    /// The first No is final. Tab starts a refusal with an optional reason.
+    fn prompt_key(&mut self, key: KeyEvent, ctrl: bool, read: Instant) {
+        let plain = KeyModifiers::SHIFT.contains(key.modifiers);
         if let PromptInput::Comment(editor) = &mut self.prompt {
             match key.code {
-                KeyCode::Enter => {
+                KeyCode::Enter if plain => {
                     let comment = editor.text().trim().to_owned();
                     if let Some(scanner) = &self.scanner
                         && let Err(e) = check_input(scanner, &comment)
@@ -755,7 +812,8 @@ impl App {
                     let comment = (!comment.is_empty()).then_some(comment);
                     self.answer(Answer::No { comment });
                 }
-                KeyCode::Esc => self.prompt = PromptInput::No,
+                KeyCode::Esc if self.callers_changed_in_comment => self.show_changed_choices(),
+                KeyCode::Esc => self.prompt = PromptInput::Choosing,
                 KeyCode::Char('u') if ctrl => editor.clear_to_start(),
                 KeyCode::Char(c) if !ctrl => editor.insert(c),
                 KeyCode::Backspace => editor.backspace(),
@@ -768,38 +826,45 @@ impl App {
             }
             return;
         }
+        if !plain {
+            return;
+        }
         if let PromptInput::Lasting { session } = self.prompt {
+            let switch = !self.approvals.session_only();
+            let confirm = self.scope_from.is_some_and(|from| read >= from);
             match key.code {
-                KeyCode::Enter | KeyCode::Char('a' | 'A') if !ctrl => self.grant(session),
-                KeyCode::Tab => self.prompt = PromptInput::Lasting { session: !session },
+                KeyCode::Enter if confirm => self.grant(session),
+                KeyCode::Char('a' | 'A') if confirm && switch => self.grant(session),
+                KeyCode::Tab if switch => {
+                    self.prompt = PromptInput::Lasting { session: !session };
+                    self.scope_from = None;
+                    self.approvals.hidden();
+                }
                 KeyCode::Esc => self.prompt = PromptInput::Choosing,
                 _ => {}
             }
             return;
         }
-        if ctrl {
-            return;
-        }
         match key.code {
             KeyCode::Char('y' | 'Y') => self.answer(Answer::Yes),
             KeyCode::Char('a' | 'A') => match self.approvals.current() {
-                Some(req) if lasting_choice(req).is_some() => {
-                    // A task's choice of scope is the person's to make; the lead's is the
-                    // session.
+                Some(req) if self.approvals.offers_grant() => {
                     if req.asker == fusor_agent::Asker::Lead {
                         self.grant(false);
                     } else {
-                        self.prompt = PromptInput::Lasting { session: false };
+                        self.scope_from = None;
+                        self.prompt = PromptInput::Lasting {
+                            session: req.details.session_only,
+                        };
                     }
                 }
                 _ => {}
             },
-            KeyCode::Char('n' | 'N') => self.prompt = PromptInput::No,
-            KeyCode::Tab => self.prompt = PromptInput::Comment(Editor::default()),
-            KeyCode::Enter if self.prompt == PromptInput::No => {
-                self.answer(Answer::No { comment: None });
+            KeyCode::Tab => {
+                self.callers_changed_in_comment = false;
+                self.prompt = PromptInput::Comment(Editor::default());
             }
-            KeyCode::Esc => self.answer(Answer::No { comment: None }),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => self.answer(Answer::No { comment: None }),
             _ => {}
         }
     }
@@ -816,15 +881,32 @@ impl App {
                 (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
-            self.transcript.aside_note(&format!(
-                "allowed, and not asked again{whom} · {} {}",
+            use fusor_agent::ApprovalCoverage::{LeadOnly, Partial, Stripped, Unnamed};
+            let note = match crate::approvals::coverage(&req) {
+                LeadOnly { .. } => format!(
+                    "allowed · the lead won't be asked again in the project root this session · {} will still ask",
+                    crate::approvals::asker_task(&req.asker)
+                ),
+                Partial { covered, still_ask } => {
+                    let mut note = format!(
+                        "allowed, and not asked again{whom} for {}",
+                        covered.join(", ")
+                    );
+                    if !still_ask.is_empty() {
+                        note.push_str(&format!(" · still asks for {}", still_ask.join(", ")));
+                    }
+                    note
+                }
+                Unnamed | Stripped => format!("allowed{whom} · some commands may still ask"),
+                _ => format!("allowed, and not asked again{whom}"),
+            };
+            self.transcript.aside_note(&crate::shown_safely(&format!(
+                "{note} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
-            ));
+            )));
         }
-        if self.approvals.current().is_some() {
-            self.prompt_shown(Instant::now());
-        }
+        self.answered_prompt();
     }
 
     /// Answers the prompt on screen, and notes the answer under it in the transcript.
@@ -838,30 +920,48 @@ impl App {
             Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
         if let Some(req) = self.approvals.answer(answer) {
-            self.transcript.aside_note(&format!(
+            self.transcript.aside_note(&crate::shown_safely(&format!(
                 "{note} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
-            ));
+            )));
         }
-        // The next prompt starts afresh: a held or repeated key answers nothing unread.
-        if self.approvals.current().is_some() {
+        self.answered_prompt();
+    }
+
+    fn answered_prompt(&mut self) {
+        if self.approvals.is_empty() {
+            self.after_answer = AfterAnswer::WaitingForFrame;
+        } else {
             self.prompt_shown(Instant::now());
         }
     }
 
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
     /// Into a prompt's comment it goes on one line.
+    #[cfg(test)]
     pub fn on_paste(&mut self, text: &str) {
-        self.plan_prompt.leave_front();
-        self.landings.clear_focus();
+        self.on_paste_at(text, Instant::now());
+    }
+
+    pub(crate) fn on_paste_at(&mut self, text: &str, read: Instant) {
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
         let now = Instant::now();
         self.last_key = Some(now);
-        if self.guarded(now) {
-            self.guard = Some(now);
+        // Input arrives in read order, so an open reason still belongs to the
+        // question the paste was read on, even across a blank frame.
+        let commenting = matches!(self.prompt, PromptInput::Comment(_));
+        if !commenting {
+            if self.withdrawn_input(read, now) {
+                return;
+            }
+            if self.guarded(read) {
+                self.guard = Some(now);
+            }
         }
-        if self.overlay_open() && !matches!(self.prompt, PromptInput::Comment(_)) {
+        self.plan_prompt.leave_front();
+        self.landings.clear_focus();
+        if self.overlay_open() && !commenting {
             return;
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1306,7 +1406,7 @@ impl App {
     /// Whether y and Esc answer a task on the current prompt.
     pub(crate) fn task_approval_keys(&self) -> bool {
         self.approvals.task_waiting()
-            && matches!(self.prompt, PromptInput::Choosing | PromptInput::No)
+            && matches!(self.prompt, PromptInput::Choosing)
             && !self.pausing(Instant::now())
     }
 
@@ -1318,16 +1418,21 @@ impl App {
                     &[("", "(keys active in a moment)"), ("", "Wait")]
                 }
                 PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],
-                PromptInput::No => &[
-                    ("No:", " Enter sends it · Tab adds a comment"),
-                    ("No:", " Enter sends · Tab comment"),
-                    ("", "Enter no · Tab comment"),
-                    ("", "Enter no"),
-                    ("No:", ""),
-                ],
                 PromptInput::Comment(_) => &[
                     ("", "Type why, Enter sends · Esc goes back"),
                     ("", "Enter sends · Esc back"),
+                    ("", "Esc back"),
+                ],
+                PromptInput::Lasting { .. } if self.approvals.scope_clipped.get() => {
+                    if self.approvals.session_only() {
+                        &[("", "Esc back")]
+                    } else {
+                        &[("", "Tab scope · Esc back"), ("", "Esc back")]
+                    }
+                }
+                PromptInput::Lasting { .. } if self.approvals.session_only() => &[
+                    ("", "Enter allows for this session · Esc goes back"),
+                    ("", "Enter yes · Esc back"),
                     ("", "Esc back"),
                 ],
                 PromptInput::Lasting { .. } => &[

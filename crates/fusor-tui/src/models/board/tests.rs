@@ -13,6 +13,14 @@ use crate::models::{PICKER_CAP, PICKER_FLOOR};
 use crate::tests::{Env, TestRoles, chat_sized, end, env, go_to, launch, pick, rows};
 use crate::{Chat, TuiLaunch};
 
+#[test]
+fn omitted_detail_rows_mark_the_last_word_end_once() {
+    let rows = vec!["one two".into(), "three".into()];
+    assert_eq!(super::limit_rows(rows, 1, 7), ["one…"]);
+    let rows = vec!["one…".into(), "three".into()];
+    assert_eq!(super::limit_rows(rows, 1, 9), ["one…"]);
+}
+
 const NO_KEY: (&str, &str, &str) = (
     "gpt-6.2-sol",
     "no key",
@@ -94,6 +102,17 @@ fn confirm(c: &mut Chat<TestBackend>) {
     c.app.pause();
     press(c, KeyCode::Enter);
     assert!(c.app.warning.is_none(), "{}", shown(c));
+}
+
+#[tokio::test]
+async fn one_cell_for_the_name_marks_a_model_too_narrow_to_show() {
+    let e = env();
+    let mut c = sized(&e, 80, 30);
+    c.send("/model");
+    let lines = drawn(&c, 4, 14);
+    assert!(lines.iter().any(|row| row == "❯✓ …"), "{lines:?}");
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
 }
 
 #[tokio::test]
@@ -679,6 +698,7 @@ async fn an_approval_takes_the_keys_and_the_draft_returns() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     c.app.on_request(
         fusor_agent::ApprovalRequest {
+            details: Default::default(),
             tool: "Bash".into(),
             input: serde_json::json!({"command": "ls"}),
             cwd: "/repo".into(),
@@ -691,7 +711,9 @@ async fn an_approval_takes_the_keys_and_the_draft_returns() {
     c.app.pause();
     c.draw().unwrap();
     let asked = shown(&mut c);
-    assert!(asked.contains("Allow Bash?") && !asked.contains("Choose models"));
+    assert!(
+        asked.contains("▌ The lead wants to run a command") && !asked.contains("Choose models")
+    );
     press(&mut c, KeyCode::Char('y'));
     assert_eq!(rx.try_recv().unwrap().answer, fusor_agent::Answer::Yes);
     assert_eq!(shown(&mut c), before);

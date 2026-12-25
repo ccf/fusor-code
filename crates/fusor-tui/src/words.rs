@@ -2,7 +2,47 @@
 
 use std::ops::Range;
 
+use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
+
+/// The cells Ratatui draws, one grapheme at a time. A whole string can
+/// measure differently, for example when neighbouring letters join.
+pub fn width(text: &str) -> usize {
+    Span::raw(text)
+        .styled_graphemes(Style::new())
+        .map(|g| usize::from(g.symbol.cell_width()))
+        .sum()
+}
+
+/// A line is drawn as the separate graphemes of its styled spans.
+pub fn line_width(line: &Line<'_>) -> usize {
+    line.spans.iter().map(|s| width(&s.content)).sum()
+}
+
+/// Break a pre-sanitized line at word boundaries, preserving whole
+/// graphemes, their styles and even an empty row.
+pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+    let glyphs: Vec<_> = line.styled_graphemes(Style::new()).collect();
+    let ranges = break_rows(&glyphs, usize::from(width), 0, |g| {
+        (g.symbol == " ", usize::from(g.symbol.cell_width()))
+    });
+    if ranges.is_empty() {
+        return vec![Line::default()];
+    }
+    ranges
+        .into_iter()
+        .map(|range| {
+            let mut row = Line::default();
+            for run in glyphs[range].chunk_by(|a, b| a.style == b.style) {
+                let text: String = run.iter().map(|g| g.symbol).collect();
+                row.push_span(Span::styled(text, run[0].style));
+            }
+            row
+        })
+        .collect()
+}
 
 /// `text` as it is drawn: a tab is four spaces and other control characters are dropped.
 pub fn drawn(text: &str) -> impl Iterator<Item = char> {
@@ -49,6 +89,17 @@ pub fn hang(lead: usize, width: usize) -> usize {
 /// breaks. Rows after the first have [`hang`] fewer columns. The first row never ends
 /// inside its `lead`, which would leave a mark alone on it.
 pub fn rows(text: &[char], width: usize, lead: usize) -> Vec<Range<usize>> {
+    break_rows(text, width, lead, |c| (*c == ' ', c.width().unwrap_or(0)))
+}
+
+/// The same break points for plain text and for the card's styled
+/// graphemes. Each item supplies whether it is a space and its width.
+fn break_rows<T>(
+    text: &[T],
+    width: usize,
+    lead: usize,
+    measure: impl Fn(&T) -> (bool, usize),
+) -> Vec<Range<usize>> {
     let width = width.max(1);
     let mut out = Vec::new();
     let mut start = 0;
@@ -64,36 +115,41 @@ pub fn rows(text: &[char], width: usize, lead: usize) -> Vec<Range<usize>> {
         // which are written without spaces.
         let mut next = None;
         let mut over = text.len();
+        let mut cut = None;
+        let mut previous = None;
         for (i, c) in text.iter().enumerate().skip(start) {
-            let w = c.width().unwrap_or(0);
-            let before = (i > start).then(|| text[i - 1]);
+            let (space, w) = measure(c);
             if used > least
-                && *c != ' '
-                && before.is_some_and(|b| b == ' ' || (w == 2 && b.width() == Some(2)))
+                && !space
+                && previous.is_some_and(|(gap, cols)| gap || (w == 2 && cols == 2))
             {
                 next = Some(i);
             }
             // Spaces may run past the edge: none is drawn where the row breaks.
-            if used + w > room && *c != ' ' && i > start {
-                over = i;
-                break;
+            if used + w > room && i > start {
+                cut.get_or_insert(i);
+                if !space {
+                    over = i;
+                    break;
+                }
             }
             used += w;
+            previous = Some((space, w));
         }
         if over == text.len() {
             // Spaces past the edge at the end are not drawn either.
-            while used > room && text[over - 1] == ' ' && over > start + 1 {
+            while used > room && over > start + 1 && measure(&text[over - 1]).0 {
                 over -= 1;
                 used -= 1;
             }
             out.push(start..over);
             break;
         }
-        let next = next.unwrap_or_else(|| cut(text, start, room));
+        let next = next.or(cut).unwrap_or(over);
         let spaces = text[start..next]
             .iter()
             .rev()
-            .take_while(|c| **c == ' ')
+            .take_while(|c| measure(c).0)
             .count();
         // A row of nothing but spaces keeps them.
         let end = if start + spaces == next {
@@ -105,18 +161,6 @@ pub fn rows(text: &[char], width: usize, lead: usize) -> Vec<Range<usize>> {
         start = next;
     }
     out
-}
-
-/// Where a word too long for the row that starts at `start` is cut.
-fn cut(text: &[char], start: usize, room: usize) -> usize {
-    let mut used = 0;
-    for (i, c) in text.iter().enumerate().skip(start) {
-        used += c.width().unwrap_or(0);
-        if used > room && i > start {
-            return i;
-        }
-    }
-    text.len()
 }
 
 fn columns(text: &[char]) -> usize {

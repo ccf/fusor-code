@@ -135,6 +135,55 @@ async fn allow_rules_and_bypass_never_enable_writes_or_lead_controls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_card_scrubs_a_value_only_in_the_live_scout_prefix() {
+    use fusor_config::{RuleOrigin, Scope};
+    use std::sync::Arc;
+
+    let repo = Repo::new();
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("DEMO_TOKEN", &format!("t1 in {}", repo.user.display()));
+    let mut policy = repo.policy(true, &[]);
+    let origin = RuleOrigin {
+        scope: Scope::Flag,
+        base_dir: repo.user.clone(),
+    };
+    policy
+        .ask
+        .push(fusor_policy::parse_rule("Report", origin).unwrap());
+    let reviewer = Scripted::yes();
+    let h = H::try_new(
+        repo,
+        Opts {
+            scanner: Some(scanner),
+            reviewer: Some(reviewer.clone()),
+            reload_policy: Some(Arc::new(move || Ok(policy.clone()))),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    h.router
+        .sidekick("t1", vec![call("report", "Report", report())]);
+    let step = h.add_step("Check the minutes").await;
+    let out = h.start(&step, &question()).await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Delivered, 15).await;
+
+    let asks = reviewer.asked();
+    assert_eq!(asks.len(), 1);
+    let req = &asks[0];
+    let reason = "Report matches the ask rule Report";
+    assert_eq!(
+        req.reason,
+        format!("Live scout t1 in {}. {reason}", h.repo.user.display())
+    );
+    assert_eq!(
+        req.details.explanation(&req.reason),
+        format!("Live scout [redacted: DEMO_TOKEN]. {reason}")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn calls_follow_new_rules_mode_and_brief_without_acquiring_worker_limits() {
     use fusor_config::{RuleOrigin, Scope};
     use fusor_policy::parse_rule;
@@ -162,10 +211,13 @@ async fn calls_follow_new_rules_mode_and_brief_without_acquiring_worker_limits()
         }
         Ok(p)
     });
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("DEMO_TOKEN", "ask rule Report");
     let h = H::try_new(
         repo,
         Opts {
             reload_policy: Some(reload),
+            scanner: Some(scanner.clone()),
             ..Opts::default()
         },
     )
@@ -211,6 +263,12 @@ async fn calls_follow_new_rules_mode_and_brief_without_acquiring_worker_limits()
     assert_eq!(asks[0].tool, "Report");
     assert!(asks[0].reason.contains("Live scout"));
     assert_eq!(asks[0].cwd, h.repo.user);
+    let req = &asks[0];
+    assert!(req.reason.contains("ask rule Report"), "{}", req.reason);
+    assert_eq!(
+        req.details.explanation(&req.reason),
+        scanner.redact(&req.reason).text
+    );
     let p = h.sup.task_policy_for_tests(TaskId(1)).unwrap();
     assert!(p.worker.is_none());
     assert_eq!(p.project_root, h.repo.user);

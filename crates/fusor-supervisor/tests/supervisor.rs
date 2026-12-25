@@ -4157,3 +4157,73 @@ async fn gpt_sidekick_resumed_after_a_rate_limit_still_gets_apply_patch() {
         "{names:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acceptance_approval_details_offer_no_grant_for_a_grantable_command() {
+    let h = H::new(Opts {
+        allow: vec![],
+        ..Opts::default()
+    })
+    .await;
+    let mut b = done_brief();
+    b.acceptance[0].command = "make check".into();
+    h.router.sidekick("t1", writes_done("ok"));
+    let step = h.add_step("approval").await;
+    let out = h.start(&step, &b).await;
+    assert!(!out.is_error, "{}", out.content);
+    let asked = h.approver.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].details.acceptance);
+    assert_eq!(
+        asked[0].details.coverage,
+        fusor_agent::ApprovalCoverage::None
+    );
+    assert_eq!(
+        asked[0].reason,
+        "acceptance command for a delegated task: `make check` is not read-only and no allow rule matches it"
+    );
+    h.cancel.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acceptance_question_redacts_the_rule_but_keeps_the_original_reason() {
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("DEMO_TOKEN", "touch one");
+    let h = H::new(Opts {
+        allow: vec![],
+        scanner: Some(scanner),
+        ..Opts::default()
+    })
+    .await;
+    let origin = fusor_config::RuleOrigin {
+        scope: fusor_config::Scope::User,
+        base_dir: h.repo.user.clone(),
+    };
+    let mut policy = h.policy.clone();
+    policy
+        .ask
+        .push(fusor_policy::parse_rule("Bash(touch one)", origin).unwrap());
+    h.overlay.set_base(Some(policy));
+    let mut b = done_brief();
+    b.acceptance[0].command = "touch 'one'".into();
+    h.router.sidekick("t1", writes_done("ok"));
+    let step = h.add_step("approval").await;
+    let out = h.start(&step, &b).await;
+    assert!(!out.is_error, "{}", out.content);
+    let asked = h.approver.asked();
+    h.cancel.cancel();
+    assert_eq!(asked.len(), 1);
+    let req = &asked[0];
+    assert_eq!(
+        req.reason,
+        "acceptance command for a delegated task: `touch one` matches the ask rule Bash(touch one)"
+    );
+    assert_eq!(req.input["command"], "touch 'one'");
+    assert!(req.details.acceptance);
+    assert!(!format!("{:?}", req.details).contains("touch one"));
+    assert!(
+        req.details
+            .explanation(&req.reason)
+            .contains("[redacted: DEMO_TOKEN]")
+    );
+}

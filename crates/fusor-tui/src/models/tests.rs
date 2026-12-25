@@ -28,6 +28,42 @@ use crate::{Chat, TuiLaunch};
 
 const TITLE: &str = "Choose models · List rates in USD per million tokens, input/output";
 
+#[test]
+fn plain_and_styled_text_stop_at_the_same_word_end() {
+    use ratatui::text::Line;
+
+    for (text, width, expected) in [
+        ("choose one model", 9, "choose…"),
+        ("choose one model", 11, "choose one…"),
+        ("choose    one", 9, "choose…"),
+        ("  choose one", 7, "  choo…"),
+        ("choose… again", 9, "choose…"),
+        ("choose one", 10, "choose one"),
+        ("longword", 1, "…"),
+        ("longword", 0, ""),
+        ("e\u{301}👩‍💻abc", 4, "e\u{301}👩‍💻…"),
+        ("e\u{301}👩‍💻abc", 3, "e\u{301}…"),
+        ("لالا", 3, "لا…"),
+    ] {
+        assert_eq!(super::shorten(text, width), expected, "{text:?} at {width}");
+        let line = super::fit(Line::from(text), width);
+        assert_eq!(line.to_string(), expected, "{text:?} at {width}");
+    }
+}
+
+#[test]
+fn a_word_end_can_cross_styles_or_fall_in_an_earlier_span() {
+    use ratatui::style::Stylize;
+    use ratatui::text::Line;
+
+    let line = Line::from(vec!["one t".bold(), "wo".blue(), " three".red()]).italic();
+    assert_eq!(
+        super::fit(line.clone(), 10),
+        Line::from(vec!["one t".bold(), "wo…".blue()]).italic()
+    );
+    assert_eq!(super::fit(line, 6), Line::from("one…".bold()).italic());
+}
+
 fn model(provider: ProviderId, id: &str) -> ModelRef {
     ModelRef {
         provider,
@@ -85,6 +121,7 @@ fn ask(app: &mut App) -> oneshot::Receiver<Answered> {
     let (tx, rx) = oneshot::channel();
     app.on_request(
         ApprovalRequest {
+            details: Default::default(),
             tool: "Bash".into(),
             input: serde_json::json!({"command": "one\ntwo\nthree\nfour\nfive"}),
             cwd: "/repo".into(),
@@ -235,6 +272,33 @@ async fn another_key_after_the_picker_closes_ends_the_wait_for_a_repeat() {
 }
 
 #[tokio::test]
+async fn a_key_before_draw_or_on_a_withdrawn_card_ends_the_ctrl_c_repeat_wait() {
+    for withdrawn in [false, true] {
+        let e = env();
+        let mut c = working(&e).await;
+        c.send("/model");
+        c.on_event(ctrl('c'));
+        assert!(c.app.picker.is_none() && !c.app.interrupting);
+        let mut answer = ask(&mut c.app);
+        if withdrawn {
+            c.draw().unwrap();
+            answer.close();
+            assert!(c.app.withdraw());
+        }
+        c.type_str("x");
+        assert_eq!(c.app.editor.text(), if withdrawn { "" } else { "x" });
+        c.on_event(ctrl('c'));
+        assert!(c.app.interrupting);
+        drop(answer);
+        c.app.withdraw();
+        c.draw().unwrap();
+        c.on_event(ctrl('u'));
+        c.idle().await;
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn the_picker_closes_when_the_run_ends() {
     let e = env();
     let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
@@ -277,7 +341,7 @@ async fn an_approval_prompt_takes_the_keys_and_the_picker_returns_as_it_was() {
     c.app.pause();
     c.draw().unwrap();
     let live = c.live_region();
-    assert!(live.contains("Allow Bash?") && !live.contains("Choose models"));
+    assert!(live.contains("▌ The lead wants to run a command") && !live.contains("Choose models"));
     c.type_str("y");
     assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
     c.draw().unwrap();
@@ -325,8 +389,36 @@ async fn a_paste_under_the_picker_is_dropped() {
     c.on_event(Event::Paste("a\ncomment".into()));
     assert!(matches!(&c.app.prompt, PromptInput::Comment(ed) if ed.text() == "a comment"));
     c.on_event(key(KeyCode::Enter));
+    c.draw().unwrap();
     c.on_event(key(KeyCode::Esc));
     assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_drawn_comment_over_the_picker_accepts_a_paste_and_esc_returns_to_the_question() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.send("/model");
+    let mut answer = ask(&mut c.app);
+    c.draw().unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    c.on_event(Event::Paste("a\ncomment".into()));
+    assert!(matches!(&c.app.prompt, PromptInput::Comment(ed) if ed.text() == "a comment"));
+    c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
+    assert_eq!(c.app.prompt, PromptInput::Choosing);
+    assert!(answer.try_recv().is_err());
+    c.on_event(key(KeyCode::Esc));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        Answer::No { comment: None }
+    );
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Esc));
+    assert!(c.app.picker.is_none() && c.app.editor.is_empty());
     c.quit().await;
 }
 
@@ -2094,7 +2186,7 @@ async fn the_warning_owns_its_keys() {
     c.app.pause();
     c.draw().unwrap();
     let live = c.live_region();
-    assert!(live.contains("Allow Bash?") && !live.contains(WARNING[0]));
+    assert!(live.contains("▌ The lead wants to run a command") && !live.contains(WARNING[0]));
     press(&mut c, KeyCode::Char('y'));
     assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
     assert_eq!(rendered(&c.app, 80, 10), before);
@@ -2316,9 +2408,10 @@ async fn an_answer_to_a_prompt_over_the_warning_does_not_answer_the_warning() {
     let mut rx = ask(&mut c.app);
     c.draw().unwrap();
     c.type_str("n");
-    press(&mut c, KeyCode::Enter);
     assert_eq!(rx.try_recv().unwrap().answer, Answer::No { comment: None });
-    // The second of a doubled Enter, and a `c` typed on.
+    // Two Enters typed on after refusing, and a `c`.
+    press(&mut c, KeyCode::Enter);
+    unanswered(&c);
     press(&mut c, KeyCode::Enter);
     unanswered(&c);
     c.type_str("c");
@@ -2327,6 +2420,40 @@ async fn an_answer_to_a_prompt_over_the_warning_does_not_answer_the_warning() {
     press(&mut c, KeyCode::Enter);
     assert!(c.app.warning.is_none() && sonnet_waits(&c));
     c.quit().await;
+}
+
+#[tokio::test]
+async fn escape_read_on_a_withdrawn_card_cannot_close_the_menu_or_warning() {
+    let e = env();
+    for warning in [false, true] {
+        let mut c = if warning {
+            let mut c = long_chat(&e).await;
+            c.send(CHANGE);
+            assert!(c.app.warning.is_some());
+            c
+        } else {
+            let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
+            launch.roles = Arc::new(crate::tests::TestRoles {
+                saves: vec!["~/.fusor/settings.json", ".fusor/settings.json"],
+                ..Default::default()
+            });
+            let mut c = chat(launch);
+            c.send("/model save");
+            assert!(c.app.menu.is_some());
+            c
+        };
+        let gone = ask(&mut c.app);
+        c.draw().unwrap();
+        let read = std::time::Instant::now();
+        drop(gone);
+        assert!(c.app.withdraw());
+        c.draw().unwrap();
+        c.on_event_at(key(KeyCode::Esc), read);
+        assert!(c.app.overlay_rows().is_some());
+        c.on_event_at(ctrl('c'), read);
+        assert!(c.app.overlay_rows().is_none());
+        c.quit().await;
+    }
 }
 
 #[tokio::test]
@@ -2345,10 +2472,12 @@ async fn a_prompt_withdrawn_over_the_warning_hands_it_no_key() {
     c.type_str("c");
     unanswered(&c);
 
-    // Withdrawn under a finger resting on Enter, with No chosen a while ago.
+    // Withdrawn under a finger resting on Enter, with the refusal field open.
     c.app.pause();
     let rx = ask(&mut c.app);
-    c.type_str("n");
+    c.draw().unwrap();
+    press(&mut c, KeyCode::Tab);
+    assert!(matches!(c.app.prompt, PromptInput::Comment(_)));
     c.app.pause();
     drop(rx);
     assert!(c.app.withdraw());

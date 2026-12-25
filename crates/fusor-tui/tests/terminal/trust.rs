@@ -216,6 +216,16 @@ fn a_burst_of_keys_answers_nothing() {
 }
 
 #[test]
+fn escape_in_the_same_burst_cancels_enter_at_the_trust_question() {
+    let mut rig = question("0", "100");
+    // The terminal answered the cursor query but not OSC 11. Holding
+    // Escape for a possible reply would let Enter accept the folder.
+    assert_eq!(rig.output.matches(BACKGROUND_QUERY).count(), 1);
+    rig.send("\r\x1b");
+    still_on_first_row(rig);
+}
+
+#[test]
 fn a_paste_answers_nothing() {
     let mut rig = question("0", "50");
     rig.send("\x1b[200~1\r\x1b[201~");
@@ -454,12 +464,13 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
         ],
         FOOTER,
     );
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     rig.send("\r");
     rig.see(READY);
     rig.send("write it\r");
     rig.see("Waiting for your answer");
-    rig.see("Allow Write?");
-    rig.see("is a protected path");
+    rig.see("The lead wants to create .claude/settings.local.json");
+    rig.see("▌ Why     It changes a protected path.");
     rig.send("y");
     rig.see("wrote the file");
     let local = project.join(".claude/settings.local.json");
@@ -467,19 +478,18 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
     // In the same session the rule is not in force.
     rig.send("make it\r");
     rig.see("Waiting for your answer");
-    rig.see("Allow Bash?");
+    rig.see("The lead wants to run a command");
     rig.see("touch made.txt");
-    rig.see("[n] no");
+    rig.see("▌ n    No");
     rig.send("n");
-    rig.see("No: Enter sends it");
-    rig.send("\r");
     rig.see("finished the tool");
     assert!(!project.join("made.txt").exists());
     // And a new session in this process does not take it either.
     rig.send("/clear\r");
     rig.wait_for_exit(2);
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
-    assert_eq!(rig.output.matches("Yes,").count(), 2);
+    // The trust question came up once. The approvals also have answers with "Yes,".
+    assert_eq!(rig.output.matches("(remembered)").count(), 1);
     assert!(!project.join("made.txt").exists());
 }
 
@@ -1109,13 +1119,11 @@ fn check_no(flag: bool) {
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
     rig.send("make it\r");
     rig.see("Waiting for your answer");
-    rig.see("Allow Bash?");
+    rig.see("The lead wants to run a command");
     rig.see("touch made.txt");
-    rig.see("[n] no");
+    rig.see("▌ n    No");
     assert!(!project.join("made.txt").exists());
     rig.send("n");
-    rig.see("No: Enter sends it");
-    rig.send("\r");
     rig.see("finished the tool");
     rig.quit();
     assert!(!project.join("made.txt").exists());

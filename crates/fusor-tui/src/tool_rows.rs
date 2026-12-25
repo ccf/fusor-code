@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
-use unicode_width::UnicodeWidthStr;
 
 use crate::diff;
+use crate::models;
 use crate::palette::Palette;
 use crate::transcript::{Kind, Row, quiet, tool_argument};
+use crate::words;
 
 /// The output lines a finished call shows before "… n more lines".
 pub const PREVIEW: usize = 5;
@@ -32,7 +33,7 @@ struct Running {
 
 impl Running {
     /// Keep the argument in its own span so a resize can shorten just that part.
-    fn header(&self, mark: char, style: Style, suffix: &str) -> Line<'static> {
+    fn header(&self, mark: char, style: Style, suffix: &str, dim: Style) -> Line<'static> {
         Line::from(vec![
             Span::styled(mark.to_string(), style),
             Span::raw(" "),
@@ -41,7 +42,7 @@ impl Running {
                 Style::new().add_modifier(Modifier::BOLD),
             ),
             Span::raw(self.argument.clone()),
-            Span::styled(suffix.to_owned(), Style::new().add_modifier(Modifier::DIM)),
+            Span::styled(suffix.to_owned(), dim),
         ])
     }
 }
@@ -58,46 +59,39 @@ fn header_text(text: &str) -> String {
 pub fn fit(line: &Line<'static>, width: u16) -> Line<'static> {
     let width = usize::from(width);
     let mut line = line.clone();
-    if line.width() <= width {
+    let cells = |span: &Span<'_>| words::width(&span.content);
+    if line.spans.iter().map(cells).sum::<usize>() <= width {
         return line;
     }
+    if width <= 3 {
+        return models::fit(line, width);
+    }
     let [_, _, name, argument, suffix] = line.spans.as_mut_slice() else {
-        return line;
+        return models::fit(line, width);
     };
-    let mut room = width.saturating_sub(2);
+    let mut room = width - 2;
     // At very narrow widths even a one-character name and the time may not fit.
     if suffix.width() >= room {
         suffix.content = "".into();
     }
     room = room.saturating_sub(suffix.width());
-    if let Some(arg) = argument.content.strip_prefix('(') {
-        if room >= 4 {
-            let inside = room.saturating_sub(name.width() + 3);
-            argument.content = format!("({}…)", prefix(arg, inside)).into();
+    if let Some(arg) = argument
+        .content
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let inside = room.saturating_sub(cells(name) + 2);
+        if inside > 0 {
+            argument.content = format!("({})", models::shorten(arg, inside)).into();
         } else {
+            // No space for even (…). Mark the omission only on the name.
             argument.content = "".into();
+            name.content = models::marked(&name.content, room).into();
         }
-        room -= argument.width();
-    }
-    if name.width() > room {
-        name.content = format!("{}…", prefix(&name.content, room.saturating_sub(1))).into();
+    } else if cells(name) > room {
+        name.content = models::shorten(&name.content, room).into();
     }
     line
-}
-
-/// The longest prefix that fits, keeping wide characters and emoji intact.
-fn prefix(text: &str, mut room: usize) -> String {
-    let span = Span::raw(text);
-    let mut out = String::new();
-    for grapheme in span.styled_graphemes(Style::new()) {
-        let width = grapheme.symbol.width();
-        if width > room {
-            break;
-        }
-        out.push_str(grapheme.symbol);
-        room -= width;
-    }
-    out
 }
 
 /// The rows the last call that hid output did not show, for Ctrl+O.
@@ -191,7 +185,12 @@ impl ToolRows {
         } else {
             ('✓', Color::Green, Kind::ToolOk)
         };
-        let header = call.header(mark, Style::new().fg(colour), &format!(" · {took}"));
+        let header = call.header(
+            mark,
+            Style::new().fg(colour),
+            &format!(" · {took}"),
+            self.colours.muted(),
+        );
         let mut rows = vec![Row::styled(kind, header)];
         // Only a live approval card already showed the change.
         let showed_diff = logged_duration.is_none() && call.asked && diff::has_diff(&call.name);
@@ -266,7 +265,7 @@ impl ToolRows {
     pub fn running(&self, spark: char, style: Style) -> impl Iterator<Item = Line<'static>> + '_ {
         self.running.iter().map(move |c| {
             let took = elapsed(c.started.elapsed());
-            c.header(spark, style, &format!(" · {took}"))
+            c.header(spark, style, &format!(" · {took}"), self.colours.muted())
         })
     }
 
@@ -281,7 +280,12 @@ impl ToolRows {
             .map(|c| {
                 Row::styled(
                     Kind::ToolErr,
-                    c.header('·', Style::new().fg(Color::Red), " (did not finish)"),
+                    c.header(
+                        '·',
+                        Style::new().fg(Color::Red),
+                        " (did not finish)",
+                        self.colours.muted(),
+                    ),
                 )
             })
             .collect()
@@ -407,6 +411,54 @@ mod tests {
     }
 
     #[test]
+    fn tool_names_and_arguments_stop_at_a_word_end_and_keep_the_time() {
+        for (name, arg, width, expected) in [
+            ("Bash", "cargo test --all", 24, "✓ Bash(cargo…) · 1.2s"),
+            ("Bash", "cargo test --all", 26, "✓ Bash(cargo test…) · 1.2s"),
+            ("Bash", "cargo… test --all", 24, "✓ Bash(cargo…) · 1.2s"),
+            ("Long Tool Name", "", 17, "✓ Long… · 1.2s"),
+        ] {
+            let rows = finished(name, json!({"command":arg}), false, "");
+            let header = rows[0].line.as_ref().unwrap();
+            let line = fit(header, width);
+            assert_eq!(line.to_string(), expected);
+            assert_eq!(line.spans[2].style, header.spans[2].style);
+            assert_eq!(line.spans[4], header.spans[4]);
+            for width in 0..=width {
+                assert!(fit(header, width).width() <= usize::from(width), "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_cell_for_the_name_keeps_the_time() {
+        let rows = finished("Bash", json!({"command":"cargo test"}), false, "");
+        let header = rows[0].line.as_ref().unwrap();
+        assert_eq!(fit(header, 10).to_string(), "✓ … · 1.2s");
+    }
+
+    #[test]
+    fn one_cell_for_the_name_keeps_the_unfinished_suffix() {
+        let mut tools = ToolRows::default();
+        bash(&mut tools, "call");
+        let rows = tools.finish();
+        let header = rows[0].line.as_ref().unwrap();
+        assert_eq!(fit(header, 20).to_string(), "· … (did not finish)");
+    }
+
+    #[test]
+    fn a_tool_header_too_narrow_for_parentheses_marks_the_cut_only_once() {
+        let rows = finished("Bash", json!({"command":"cargo test --all"}), false, "");
+        let header = rows[0].line.as_ref().unwrap();
+        for width in 1..=19 {
+            let text = fit(header, width).to_string();
+            assert_eq!(text.matches('…').count(), 1, "{width}: {text}");
+            // At ten columns the mark fills the name field by itself.
+            assert_eq!(text.contains(" …"), width == 10, "{width}: {text}");
+        }
+    }
+
+    #[test]
     fn a_long_argument_is_shortened_inside_the_parentheses() {
         let input = json!({"command":"日本語の長いコマンド"});
         let rows = finished("Bash", input, true, "");
@@ -446,11 +498,11 @@ mod tests {
     fn a_diff_takes_the_same_indent_and_keeps_its_colours() {
         let input = json!({"file_path":"x.txt", "old_string":"old", "new_string":"new"});
         let rows = finished("Edit", input, false, "");
-        assert_eq!(texts(&rows)[1..], ["  └ 1 -old", "    1 +new"]);
+        assert_eq!(texts(&rows)[1..], ["  1 -old", "  1 +new"]);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 3));
         draw_lines(&rendered(&rows, 80), &mut buf);
-        assert_eq!(buf[(6, 1)].fg, Color::Red);
-        assert_eq!(buf[(6, 2)].fg, Color::Green);
+        assert_eq!(buf[(4, 1)].fg, Color::Red);
+        assert_eq!(buf[(4, 2)].fg, Color::Green);
     }
 
     #[test]
@@ -469,15 +521,15 @@ mod tests {
         assert_eq!(
             texts(&rows)[1..],
             [
-                "  └ 1 +one",
-                "    2 +two",
-                "    3 +three",
-                "    4 +four",
-                "    5 +five",
+                "  1 +one",
+                "  2 +two",
+                "  3 +three",
+                "  4 +four",
+                "  5 +five",
                 "    … 1 more line (Ctrl+O)",
             ]
         );
-        assert_eq!(tools.toggle().last().unwrap().text, "    6 +six");
+        assert_eq!(tools.toggle().last().unwrap().text, "  6 +six");
     }
 
     #[test]
@@ -530,7 +582,7 @@ mod tests {
         let rows = finished("apply_patch", input, false, "");
         assert_eq!(
             texts(&rows)[1..],
-            ["  └ -old", "    +new", "", "     context", "    +"]
+            ["  -old", "  +new", "", "   context", "  +"]
         );
     }
 

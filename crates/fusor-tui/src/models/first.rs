@@ -11,7 +11,6 @@ use std::time::Instant;
 use super::*;
 use crate::Unusable;
 use crate::ask::{Answer, Ask, Asking, Step, read};
-use crate::palette::Palette;
 use crate::{Input, shown_safely};
 
 /// A role as the screen opens.
@@ -104,7 +103,6 @@ pub enum FirstAnswer {
 pub struct FirstScreen<'a> {
     models: FirstModels<'a>,
     board: Board,
-    style: Style,
 }
 
 /// The answers of [`FirstScreen::on_key`], as rows of a question.
@@ -131,7 +129,6 @@ impl<'a> FirstScreen<'a> {
         };
         Self {
             board: Board::hosted(host, role),
-            style: Style::new(),
             models,
         }
     }
@@ -459,9 +456,11 @@ impl Ask for FirstScreen<'_> {
         let width = drawn_width(width);
         let facts = self.wrapped(&columns, width);
         let size = (width, usize::from(height));
-        let mut lines = self.board.lines(&columns, &scale, facts, size, self.style);
+        let mut lines = self
+            .board
+            .lines(&columns, &scale, facts, size, Palette::terminal().act);
         if waiting && let Some(keys) = lines.last_mut() {
-            *keys = Line::from("keys active in a moment").dim();
+            *keys = Line::from("keys active in a moment").style(Palette::DIM);
         }
         lines
     }
@@ -531,14 +530,7 @@ impl Ask for FirstScreen<'_> {
 
 /// Show the screen on this process's terminal until it is answered. It leaves nothing behind.
 pub async fn first_models(models: FirstModels<'_>, input: &mut Input) -> io::Result<FirstAnswer> {
-    let mut screen = FirstScreen::new(models);
-    screen.style = Palette::new(
-        banner::colour_enabled(),
-        banner::true_colour(),
-        banner::light_background(),
-        ratatui::style::Color::Reset,
-    )
-    .act;
+    let screen = FirstScreen::new(models);
     let mut asking = Asking::over(screen, Instant::now());
     let answer = read(&mut asking, input).await?;
     Ok(asking.into_inner().answer(answer))

@@ -524,6 +524,191 @@ async fn the_overlay_reaches_both_modes_on_the_next_call() {
     assert!(!root.join("no").exists());
 }
 
+struct Cards(Answer, Mutex<Vec<ApprovalRequest>>);
+
+impl Cards {
+    fn capture(s: &mut Session, answer: Answer) -> Arc<Self> {
+        s.policy.unattended = false;
+        let cards = Arc::new(Self(answer, Mutex::default()));
+        s.approver = cards.clone();
+        cards
+    }
+}
+
+#[async_trait::async_trait]
+impl Approver for Cards {
+    async fn ask(&self, req: ApprovalRequest) -> Answered {
+        guard(&self.1).push(req);
+        Answered {
+            answer: self.0.clone(),
+            source: AnswerSource::User,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_grant_can_help_only_the_role_and_still_reach_the_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let s = &mut task(root, "permissionMode: default", &[]).session;
+    s.policy.mode = BypassPermissions;
+    let cards = Cards::capture(
+        s,
+        Answer::YesRule {
+            scope: GrantScope::Session,
+        },
+    );
+    let input = json!({"command":"touch first && touch second"});
+    for _ in 0..2 {
+        assert!(!run(s, "Bash", input.clone()).await.is_error);
+    }
+    let asks = guard(&cards.1);
+    assert_eq!(asks.len(), 1);
+    let req = &asks[0];
+    assert_eq!(
+        req.reason,
+        "`touch first` is not read-only and no allow rule matches it"
+    );
+    assert_eq!(req.details.cause, crate::ApprovalCause::Uncovered);
+    assert_eq!(s.overlay.grants().len(), 2);
+    assert_eq!(req.details.coverage, crate::ApprovalCoverage::Unnamed);
+}
+
+#[tokio::test]
+async fn an_outside_write_that_still_asks_in_the_role_has_no_lasting_yes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let s = &mut task(root, "permissionMode: default", &[]).session;
+    s.policy.mode = BypassPermissions;
+    let cards = Cards::capture(s, Answer::No { comment: None });
+    let line = "cp src ../outside";
+    let input = json!({"command":line});
+    let call = ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: root,
+    };
+    assert_eq!(evaluate(&s.policy, &call), Decision::Allow);
+    let trial = PolicyOverlay::new();
+    trial.add_exact(line, GrantScope::Session).unwrap();
+    assert!(matches!(
+        s.decide(&trial.apply(&s.policy, None), "Bash", call),
+        Decision::Ask { .. }
+    ));
+    assert!(run(s, "Bash", input).await.is_error);
+    let asks = guard(&cards.1);
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].details.coverage, crate::ApprovalCoverage::None);
+}
+
+#[tokio::test]
+async fn a_role_that_still_asks_about_a_protected_write_never_gets_a_false_promise() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let s = &mut task(root, "permissionMode: default", &[]).session;
+    s.policy.mode = BypassPermissions;
+    let cards = Cards::capture(s, Answer::No { comment: None });
+    let protected = "cp src .git/config";
+    for line in [protected.to_owned(), format!("{protected} && touch marker")] {
+        assert!(run(s, "Bash", json!({"command":line})).await.is_error);
+    }
+    let asks = guard(&cards.1);
+    assert_eq!(asks.len(), 2);
+    for req in asks.iter() {
+        assert!(req.reason.contains("protected path"), "{}", req.reason);
+        assert_eq!(req.details.explanation(&req.reason), req.reason);
+    }
+    assert_eq!(asks[0].details.coverage, crate::ApprovalCoverage::None);
+    assert_eq!(asks[1].details.coverage, crate::ApprovalCoverage::Unnamed);
+    assert!(s.overlay.grants().is_empty());
+}
+
+#[tokio::test]
+async fn a_widened_grant_names_parts_only_when_the_session_and_role_agree() {
+    use crate::ApprovalCoverage;
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    for mode in ["bypassPermissions", "auto"] {
+        let s = &mut task(root, &format!("permissionMode: {mode}"), &[]).session;
+        s.policy.ask.push(rule(root, "Bash(touch guarded)"));
+        let cards = Cards::capture(
+            s,
+            Answer::YesRule {
+                scope: GrantScope::Session,
+            },
+        );
+        let input = json!({"command":"touch guarded && mkdir -p marker"});
+        assert!(!run(s, "Bash", input).await.is_error);
+        // A session grant reaches the lead without the role's mode.
+        let lead = s.overlay.apply(&s.policy, None);
+        let repeat = |text: &str| {
+            evaluate(
+                &lead,
+                &ToolCall {
+                    tool: "Bash",
+                    input: &json!({"command":text}),
+                    cwd: root,
+                },
+            )
+        };
+        assert_eq!(repeat("mkdir -p marker"), Decision::Allow);
+        assert!(matches!(repeat("touch guarded"), Decision::Ask { .. }));
+        let asks = guard(&cards.1);
+        assert_eq!(asks.len(), 1);
+        let expected = if mode == "auto" {
+            ApprovalCoverage::Partial {
+                covered: vec!["mkdir".into()],
+                still_ask: vec!["touch".into()],
+            }
+        } else {
+            ApprovalCoverage::Unnamed
+        };
+        assert_eq!(asks[0].details.coverage, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_quoted_separator_keeps_a_partial_role_grant_only_if_a_question_stops() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let s = &mut task(root, "permissionMode: default", &[]).session;
+    s.policy.mode = BypassPermissions;
+    let cards = Cards::capture(s, Answer::No { comment: None });
+    for separator in [" && ", "; "] {
+        for tail in ["cp src ../outside", "touch marker"] {
+            let line = ["grep -E 'a|b' README.md", "git push origin main", tail].join(separator);
+            assert!(run(s, "Bash", json!({"command":line})).await.is_error);
+        }
+    }
+    let asks = guard(&cards.1);
+    assert_eq!(asks.len(), 4);
+    for [outside, useful] in asks.as_chunks::<2>().0 {
+        assert_eq!(outside.details.coverage, crate::ApprovalCoverage::None);
+        assert_eq!(useful.details.coverage, crate::ApprovalCoverage::Unnamed);
+    }
+}
+
+#[tokio::test]
+async fn a_skills_bash_card_checks_the_role_mode_too() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    skill(
+        &temp.path().join("home"),
+        "build",
+        "!`touch one && touch two`",
+    );
+    let s = &mut task(root, "permissionMode: default", &["build"]).session;
+    s.policy.mode = BypassPermissions;
+    let cards = Cards::capture(s, Answer::No { comment: None });
+    assert!(invoke(s, "1", json!({"name":"build"})).await.is_error);
+    let asks = guard(&cards.1);
+    assert_eq!(asks.len(), 1);
+    let req = &asks[0];
+    assert_eq!(req.tool, "Bash");
+    assert!(req.details.skill.is_some());
+    assert_eq!(req.details.coverage, crate::ApprovalCoverage::Unnamed);
+}
+
 #[derive(Default)]
 struct Yes(Mutex<Vec<ApprovalRequest>>);
 
@@ -535,6 +720,26 @@ impl Approver for Yes {
             answer: Answer::Yes,
             source: AnswerSource::User,
         }
+    }
+}
+
+#[tokio::test]
+async fn a_tasks_project_approval_is_cautious_even_without_a_role_mode() {
+    for header in ["", "permissionMode: default"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &repo(&temp);
+        skill(root, "notes", "Run:\n!`pwd`");
+        let s = &mut task(root, header, &["notes"]).session;
+        s.policy.unattended = false;
+        let yes = Arc::new(Yes::default());
+        s.approver = yes.clone();
+        let out = invoke(s, "1", json!({"name":"notes"})).await;
+        assert!(!out.is_error, "{out:?}");
+        let asks = guard(&yes.0);
+        assert_eq!(asks.len(), 1);
+        let skill = asks[0].details.skill.as_ref().unwrap();
+        assert!(skill.project);
+        assert!(!skill.lasts, "{header}");
     }
 }
 
@@ -911,4 +1116,34 @@ async fn the_turn_limit_ends_the_session() {
         assert!(root.join("done").exists());
         fs::remove_file(root.join("done")).unwrap();
     }
+}
+
+#[tokio::test]
+async fn the_card_keeps_the_full_scrubbed_offer_for_the_role() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    // Five commands would be shortened in the notice after a yes.
+    grant(
+        root,
+        "Bash(make build), Bash(make lint), Bash(make test), \
+        Bash(touch ${CLAUDE_PROJECT_DIR}/private), Bash(make clean), Edit(result), Read(hidden)",
+    );
+    let s = &mut task(root, "tools: Skill Bash Write", &["grant"]).session;
+    // Only the expanded rule holds a secret. Unsafe headers never reach the question.
+    s.scanner
+        .learn("PRIVATE", &root.join("private").to_string_lossy());
+    s.policy.unattended = false;
+    s.policy.allow.clear();
+    let yes = Arc::new(Yes::default());
+    s.approver = yes.clone();
+    let out = invoke(s, "1", json!({"name":"grant"})).await;
+    assert!(!out.is_error, "{out:?}");
+    let asks = guard(&yes.0);
+    assert_eq!(asks.len(), 1);
+    let req = &asks[0];
+    let why = req.details.explanation(&req.reason);
+    assert_eq!(why, req.reason);
+    let offer = "Yes also allows, without asking: make build, make lint, make test, \
+                 touch [redacted: PRIVATE], make clean, write result";
+    assert!(why.ends_with(offer), "{why}");
 }

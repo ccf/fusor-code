@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -334,7 +335,7 @@ impl Chat<TestBackend> {
             let step = tokio::time::timeout_at(deadline, async {
                 tokio::select! {
                     ev = self.live.recv() => ev.map(Step::Live),
-                    Some(r) = recv(&mut self.requests) => Some(Step::Ask(r)),
+                    Some((req, tx)) = recv(&mut self.requests) => Some(Step::Ask(Box::new(req), tx)),
                     _ = self.app.files.receive(&mut self.app.editor) => Some(Step::Again),
                     // A withdrawn ask is noticed on the next pass.
                     _ = tokio::time::sleep(Duration::from_millis(10)) => Some(Step::Again),
@@ -343,7 +344,7 @@ impl Chat<TestBackend> {
             .await;
             match step {
                 Ok(Some(Step::Live(ev))) => self.on_live(ev),
-                Ok(Some(Step::Ask((req, tx)))) => self.on_request(req, tx),
+                Ok(Some(Step::Ask(req, tx))) => self.on_request(*req, tx),
                 Ok(Some(Step::Again)) => {}
                 Ok(None) => panic!("the session ended first:\n{}", self.screen()),
                 Err(_) => panic!("timed out:\n{}", self.screen()),
@@ -392,6 +393,9 @@ impl Chat<TestBackend> {
     /// Quits, parking what is live when the quit dialog asks (Ruling T13), and runs the chat
     /// to its end.
     pub(crate) async fn quit(mut self) -> Ended {
+        if self.app.approval_enter_blocked(Instant::now()) {
+            self.draw().unwrap();
+        }
         self.send("/quit");
         if self.app.quit_dialog.is_some() {
             self.on_event(Event::Key(KeyEvent::new(
@@ -405,7 +409,7 @@ impl Chat<TestBackend> {
 
 enum Step {
     Live(LiveEvent),
-    Ask((ApprovalRequest, oneshot::Sender<Answered>)),
+    Ask(Box<ApprovalRequest>, oneshot::Sender<Answered>),
     Again,
 }
 
@@ -1476,6 +1480,7 @@ async fn file_popup_takes_tab_after_approval_and_before_a_held_landing() {
     let (tx, _rx) = oneshot::channel();
     c.app.on_request(
         ApprovalRequest {
+            details: Default::default(),
             tool: "Bash".into(),
             input: json!({"command":"cargo doc"}),
             cwd: e.root.clone(),
@@ -1491,6 +1496,7 @@ async fn file_popup_takes_tab_after_approval_and_before_a_held_landing() {
     assert!(matches!(c.app.prompt, app::PromptInput::Comment(_)));
     c.on_event(key(KeyCode::Enter));
     assert_eq!(c.app.editor.text(), "@");
+    c.draw().unwrap();
     c.on_event(key(KeyCode::Tab));
     assert_eq!(c.app.editor.text(), "@demo.rs");
     c.on_event(key(KeyCode::Tab));
@@ -2404,7 +2410,7 @@ async fn esc_during_a_rate_limit_wait_ends_the_wait_and_the_chat_goes_on() {
     c.quit().await;
 }
 
-fn tool(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
+pub(crate) fn tool(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
     ContentBlock::ToolUse {
         id: id.into(),
         name: name.into(),
@@ -2468,7 +2474,7 @@ async fn write_diff_uses_the_file_before_the_call() {
         .unwrap_or_else(|| panic!("{rows:#?}"));
     assert_eq!(
         rows[at + 1..at + 4],
-        ["  └ 1  keep", "    2 -old", "    2 +new"],
+        ["  1  keep", "  2 -old", "  2 +new"],
         "{rows:#?}"
     );
 }
@@ -2478,8 +2484,7 @@ async fn write_diff_uses_the_file_before_the_call() {
 #[tokio::test]
 async fn edit_prompt_shows_the_diff() {
     let e = env();
-    // Both the path and the reason wrap to at least three rows, so the prompt
-    // overflows even with a short temporary directory.
+    // The path wraps to at least three rows. A tall screen can show the whole card.
     let dir = format!("src/{}", "nested".repeat(26));
     let file = format!("{dir}/lib.rs");
     fs::create_dir_all(e.root.join(&dir)).unwrap();
@@ -2501,21 +2506,25 @@ async fn edit_prompt_shows_the_diff() {
     c.app.pause();
     c.draw().unwrap();
     let above = c.committed();
-    assert!(has(&above, "asks to run Edit"), "{}", c.screen());
+    assert!(!has(&above, "asks to run Edit") && !has(&above, "wants to change"));
+    assert!(has(&above, "+1 -1"), "{}", c.screen());
     let at = above
         .iter()
-        .position(|l| l == "  └ 1  fn a() {}")
+        .position(|l| l == "  1  fn a() {}")
         .unwrap_or_else(|| panic!("{}", c.screen()));
     assert_eq!(
         above[at..at + 3],
-        ["  └ 1  fn a() {}", "    2 -fn b() {}", "    2 +fn c() {}"],
+        ["  1  fn a() {}", "  2 -fn b() {}", "  2 +fn c() {}"],
         "{}",
         c.screen()
     );
-    // The diff is above the prompt, which the live region points to.
+    // The live card points to the change, without repeating it.
     let live = c.live_region();
     assert!(
-        live.contains("Allow Edit?") && live.contains("shown in full above"),
+        live.contains("The lead wants to change")
+            && live.contains("The change is above.")
+            && live.contains("Yes, make this change")
+            && !live.contains("▌ a "),
         "{}",
         c.screen()
     );
@@ -2729,7 +2738,7 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
     };
     let events = input.events();
     std::thread::scope(|scope| {
-        let _stuck = events.reading.lock().unwrap();
+        let _stuck = events.cursor.reading.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         scope.spawn(move || {
             let start = Instant::now();
@@ -2747,6 +2756,7 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
     });
 }
 
+mod cards;
 mod cursor;
 
 #[tokio::test]
@@ -2770,7 +2780,7 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
             matches!(first.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('a'))
         );
     }
-    assert!(input.paused.load(Ordering::Acquire));
+    assert_eq!(input.cursor.active.load(Ordering::Acquire), 0);
     // A key the reader had already read lands after the next chat has started.
     let mut second = input.events();
     tx.send(key(1, 'd')).await.unwrap();

@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::sup::*;
-use fusor_agent::{Answer, Answered, ApprovalRequest, Approver, Asker};
+use fusor_agent::{Answer, Answered, ApprovalCoverage, ApprovalRequest, Approver, Asker};
 use fusor_config::{RuleOrigin, Scope};
-use fusor_policy::{PermissionMode, Policy, parse_rule};
+use fusor_policy::{GrantScope, PermissionMode, Policy, parse_rule};
 use fusor_protocol::journal::{AnswerSource, JournalEntry};
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_provider::retry::FakeClock;
@@ -1954,4 +1954,171 @@ async fn a_running_task_keeps_its_mode_across_a_reload() {
     assert_eq!(h.sup.mode(), PermissionMode::AcceptEdits);
     let task = h.sup.task_policy_for_tests(TaskId(1)).unwrap();
     assert_eq!(task.mode, PermissionMode::Default);
+}
+
+/// Refuse each question after the scripted answers.
+async fn grant_script(answers: impl IntoIterator<Item = Answer>) -> H {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Exercise Bash and the grant without starting the host toolchain.
+    let repo = Repo::new();
+    let cargo = repo.home.join("cargo");
+    std::fs::write(&cargo, "#!/bin/sh\necho checked \"$@\"\n").unwrap();
+    std::fs::set_permissions(cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", repo.home.display(), std::env::var("PATH").unwrap());
+    let approver = Scripted::answering(Answer::No { comment: None });
+    approver
+        .script
+        .lock()
+        .unwrap()
+        .extend(answers.into_iter().map(|answer| Answered {
+            answer,
+            source: AnswerSource::User,
+        }));
+    H::try_new(
+        repo,
+        Opts {
+            parent_env: [("PATH".into(), path)].into(),
+            approver: Some(approver),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_lead_can_benefit_from_a_grant_outside_the_task() {
+    use fusor_policy::{ToolCall, evaluate};
+    use fusor_protocol::Decision;
+
+    let h = grant_script([Answer::YesRule {
+        scope: GrantScope::Session,
+    }])
+    .await;
+    let line = format!(
+        "cargo test --manifest-path {}/demo/Cargo.toml",
+        h.repo.home.display()
+    );
+    let call = ToolCall {
+        tool: "Bash",
+        input: &json!({"command":line}),
+        cwd: &h.repo.user,
+    };
+    assert!(matches!(evaluate(&h.policy, &call), Decision::Ask { .. }));
+    h.router.sidekick(
+        "t1",
+        vec![
+            bash("first", &line),
+            bash("again", &line),
+            blocked("r", "done"),
+        ],
+    );
+    run_edit(&h).await;
+    let asked = h.approver.asked();
+    assert_eq!(asked.len(), 2);
+    assert!(request(&h, "t1", 1).contains(&line.replace("cargo", "checked")));
+    assert_eq!(asked[0].reason, asked[1].reason);
+    assert_eq!(
+        evaluate(&h.overlay.apply(&h.policy, None), &call),
+        Decision::Allow
+    );
+    assert_eq!(h.overlay.grants().len(), 1);
+    assert_eq!(asked[1].details.coverage, ApprovalCoverage::None);
+    assert!(asked[0].details.session_only);
+    assert_eq!(
+        asked[0].details.coverage,
+        ApprovalCoverage::LeadOnly { stripped: false }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_grant_can_leave_only_the_leads_question_to_stop() {
+    let h = grant_script([
+        Answer::No { comment: None },
+        Answer::YesRule {
+            scope: GrantScope::Task(TaskId(1)),
+        },
+    ])
+    .await;
+    let line = "make --version && cargo test --manifest-path /tmp/demo/Cargo.toml";
+    h.router.sidekick(
+        "t1",
+        vec![
+            bash("both", line),
+            bash("grant", "make --version"),
+            bash("session", line),
+            bash("stripped", &format!("timeout 10 {line}")),
+            blocked("r", "done"),
+        ],
+    );
+    run_edit(&h).await;
+    let asked = h.approver.asked();
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[0].details.coverage, ApprovalCoverage::Unnamed);
+    assert!(!asked[0].details.session_only);
+    for (req, stripped) in asked[2..].iter().zip([false, true]) {
+        assert!(req.details.session_only);
+        assert_eq!(
+            req.details.coverage,
+            ApprovalCoverage::LeadOnly { stripped }
+        );
+    }
+    assert!(h.overlay.grants().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_task_cannot_speak_for_a_lead_who_now_bypasses_questions() {
+    let h = grant_script([]).await;
+    let sup = h.sup.clone();
+    h.router.before("t1", 1, move || {
+        sup.set_mode(PermissionMode::BypassPermissions);
+    });
+    h.router.sidekick(
+        "t1",
+        vec![
+            bash("outside", "cargo test --manifest-path /tmp/demo/Cargo.toml"),
+            bash("partial", "make lint && git push"),
+            bash("wrapper", "timeout 10 make lint"),
+            blocked("r", "done"),
+        ],
+    );
+    run_edit(&h).await;
+    let asked = h.approver.asked();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0].details.coverage, ApprovalCoverage::None);
+    assert_eq!(asked[1].details.coverage, ApprovalCoverage::Unnamed);
+    assert_eq!(asked[2].details.coverage, ApprovalCoverage::Stripped);
+    assert!(h.overlay.grants().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sidekick_card_predicts_the_scope_of_the_repeated_command() {
+    use fusor_policy::GrantScope;
+    for (scope, expected) in [(GrantScope::Task(TaskId(1)), 2), (GrantScope::Session, 1)] {
+        let approver = Scripted::answering(Answer::YesRule { scope });
+        let h = H::new(Opts {
+            approver: Some(approver.clone()),
+            ..Opts::default()
+        })
+        .await;
+        let mut first = echoes("a");
+        first.insert(
+            1,
+            call("again", "Bash", json!({"command": "make --version"})),
+        );
+        h.router.sidekick("t1", first);
+        h.router.sidekick("t2", echoes("b"));
+        run_edit(&h).await;
+        let asked = approver.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].details.private_copy);
+        assert_eq!(asked[0].details.name, "make");
+        assert_eq!(
+            asked[0].details.coverage,
+            fusor_agent::ApprovalCoverage::All
+        );
+        run_edit(&h).await;
+        assert_eq!(approver.asked().len(), expected);
+    }
 }

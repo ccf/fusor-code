@@ -96,6 +96,11 @@ pub(crate) struct SidekickApprover {
 
 #[async_trait]
 impl Approver for SidekickApprover {
+    fn lead_policy(&self) -> Option<Policy> {
+        let sup = self.sup.upgrade()?;
+        Some(sup.lead_overlay.apply(&lock(&sup.base_policy), None))
+    }
+
     async fn ask(&self, req: ApprovalRequest) -> Answered {
         match self.sup.upgrade() {
             Some(sup) => sup.sidekick_ask(self.id, req).await,
@@ -184,6 +189,8 @@ impl Supervisor {
             };
             if t.scout() {
                 req.reason = format!("Live scout {id} in {}. {}", req.cwd.display(), req.reason);
+                // The prefix can contain the only known value in the card's reason.
+                req.details.policy_reason = Some(self.scanner.redact(&req.reason).text);
             }
             t.asks_pending += 1;
             let (step, to_user) = (t.step, t.user_channel);

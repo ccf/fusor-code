@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{ContextReading, EffortSwitch, FakeProvider, SpendMeter};
 use fusor_policy::PermissionMode;
 use fusor_protocol::{Effort, ProviderId};
@@ -55,9 +56,13 @@ fn a_whole_state_takes_priority_over_the_spark_and_the_missing_row_marker() {
 #[test]
 fn approval_hints_keep_the_actions_with_the_keys() {
     let (mut a, _rx) = app(&env());
-    let (tx, _answer) = tokio::sync::oneshot::channel();
+    let (tx, mut answer) = tokio::sync::oneshot::channel();
     a.on_request(
         fusor_agent::ApprovalRequest {
+            details: fusor_agent::ApprovalDetails {
+                coverage: fusor_agent::ApprovalCoverage::All,
+                ..Default::default()
+            },
             tool: "Bash".into(),
             input: serde_json::json!({"command": "cargo test"}),
             cwd: "/repo".into(),
@@ -77,9 +82,9 @@ fn approval_hints_keep_the_actions_with_the_keys() {
             "Don't ask again: Enter sends · Tab changes the scope · Esc goes back",
         ),
         (
-            PromptInput::No,
-            "No: Enter sends · Tab comment",
-            "No: Enter sends it · Tab adds a comment",
+            PromptInput::Choosing,
+            "Waiting for your answer",
+            "Waiting for your answer",
         ),
         (
             PromptInput::Comment(Default::default()),
@@ -95,6 +100,13 @@ fn approval_hints_keep_the_actions_with_the_keys() {
     }
     a.prompt = PromptInput::Choosing;
     assert_eq!(a.status_rows(7)[0], "Waiting");
+    a.frame_drawn();
+    a.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(
+        answer.try_recv().unwrap().answer,
+        fusor_agent::Answer::No { comment: None }
+    );
+    assert!(a.status_line().starts_with("Ready"));
 }
 
 #[test]
@@ -528,6 +540,7 @@ async fn status_colours_distinguish_labels_values_and_attention() {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     app.on_request(
         fusor_agent::ApprovalRequest {
+            details: Default::default(),
             tool: "Bash".into(),
             input: serde_json::json!({"command": "pwd"}),
             cwd: "/repo".into(),
@@ -538,8 +551,11 @@ async fn status_colours_distinguish_labels_values_and_attention() {
         tx,
     );
     check(app, &[("Waiting for your answer", deep)]);
-    app.prompt = crate::app::PromptInput::No;
-    check(app, &[("Tab adds a comment", sky)]);
+    // Tab opens the refusal field directly from the question.
+    check(app, &[("Tab", sky)]);
+    app.prompt = PromptInput::Comment(Default::default());
+    check(app, &[("Type why, Enter sends", sky)]);
+    app.prompt = PromptInput::Choosing;
     app.approvals.clear();
     app.true_colour = false;
     check(

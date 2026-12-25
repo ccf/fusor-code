@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
-use fusor_policy::{LEAD_TOOLS, PermissionMode, Policy, PolicyOverlay, ToolCall, evaluate};
+use fusor_policy::{
+    GrantScope, LEAD_TOOLS, PermissionMode, Policy, PolicyOverlay, ToolCall, evaluate,
+};
 use fusor_protocol::critic::{Call, Depth, LandingMark, Ran};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
@@ -44,7 +46,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::TaskRole;
-use crate::approval::{Answer, Answered, ApprovalRequest, Approver, Asker};
+use crate::approval::{Answer, Answered, ApprovalDetails, ApprovalRequest, Approver, Asker};
 use crate::changes::{self, Tracker};
 use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::critic::task_of;
@@ -2750,6 +2752,51 @@ impl Session {
         (policy, allowed)
     }
 
+    /// The card describes everything a session grant covers. Only offer
+    /// the narrower scope if it can still help inside this task.
+    fn approval_details(
+        &self,
+        policy: &Policy,
+        allowed: &Policy,
+        call: &ToolCall<'_>,
+        reason: &str,
+    ) -> ApprovalDetails {
+        use crate::ApprovalCoverage::{self as Coverage, LeadOnly, Partial, Stripped, Unnamed};
+
+        let role = self.task_role.as_ref().and_then(|r| r.mode);
+        let describe = |p: &Policy, scope, lead| {
+            let grants = Some((self.overlay.as_ref(), scope));
+            ApprovalDetails::describe(allowed, Some(p), role, call, reason, grants, lead)
+        };
+        let Some(task) = self.task.filter(|_| call.tool == "Bash") else {
+            return describe(policy, GrantScope::Session, None);
+        };
+        let session = self.overlay.apply(&self.policy, None);
+        let lead = self.approver.lead_policy();
+        let mut details = describe(&session, GrantScope::Session, lead.as_ref());
+        // Even with identical allow lists, a rule held for the session
+        // can be new in the task. Both choices share the same wording.
+        if details.coverage != Coverage::None {
+            let task = describe(policy, GrantScope::Task(task), None).coverage;
+            if task == Coverage::None {
+                details.session_only = true;
+                return details;
+            }
+            details.coverage = match (&details.coverage, &task) {
+                (Stripped | LeadOnly { stripped: true }, _) | (_, Stripped) => Stripped,
+                // If every question stops, the names include stripped rules.
+                (Partial { still_ask, .. }, Unnamed) | (Unnamed, Partial { still_ask, .. })
+                    if still_ask.is_empty() =>
+                {
+                    Stripped
+                }
+                (LeadOnly { .. }, _) | (_, Unnamed) => Unnamed,
+                _ => details.coverage,
+            };
+        }
+        details
+    }
+
     /// A skill's file read still uses Skill as its name in the role's list.
     fn decide(&self, policy: &Policy, name: &str, call: ToolCall<'_>) -> Decision {
         let tool = self.tools.get(name);
@@ -2879,8 +2926,22 @@ impl Session {
                 ))));
             }
             Decision::Ask { reason, class } => {
+                let call = ToolCall {
+                    tool: name,
+                    input,
+                    cwd: &cwd,
+                };
+                // Preserve the complete scout reason and supervisor label.
+                let details = if self.ctx.is_scout() {
+                    ApprovalDetails {
+                        home: allowed.home.clone(),
+                        ..Default::default()
+                    }
+                } else {
+                    self.approval_details(&policy, &allowed, &call, reason)
+                };
                 let Some(answered) = self
-                    .ask_person(name, input, &cwd, reason.clone(), *class, cancel)
+                    .ask_person(call, reason.clone(), *class, details, cancel)
                     .await
                 else {
                     return Ok(None);
@@ -2916,21 +2977,27 @@ impl Session {
     /// if `cancel` fired first.
     async fn ask_person(
         &self,
-        name: &str,
-        input: &Value,
-        cwd: &Path,
+        call: ToolCall<'_>,
         reason: String,
         class: AskClass,
+        details: ApprovalDetails,
         cancel: &CancellationToken,
     ) -> Option<Answered> {
+        let ToolCall {
+            tool: name,
+            input,
+            cwd,
+        } = call;
         let req = ApprovalRequest {
+            details,
             tool: name.to_owned(),
             input: input.clone(),
             cwd: cwd.to_owned(),
             reason,
             asker: self.asker(),
             class,
-        };
+        }
+        .with_redacted_details(&self.scanner);
         let approver = self.approver.clone();
         let answered = tokio::select! {
             biased;
@@ -3476,7 +3543,7 @@ fn apply_search_approval(
 }
 
 /// Keep the first reason among equally strict decisions.
-fn strictest(decisions: impl Iterator<Item = Decision>) -> Decision {
+pub(crate) fn strictest(decisions: impl Iterator<Item = Decision>) -> Decision {
     let (mut person, mut reviewable) = (None, None);
     for d in decisions {
         let first = match d {
@@ -3870,6 +3937,63 @@ mod tests {
             compact_background: true,
         };
         (deps, cfg)
+    }
+
+    fn wrapped_grant_details(scope: GrantScope, ask_timeout: bool, line: &str) -> ApprovalDetails {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (mut deps, mut cfg) = fixture(&root);
+        deps.policy.unattended = false;
+        deps.task = Some(TaskId(1));
+        cfg.role = AgentRole::Sidekick;
+        deps.overlay.add_exact("make lint", scope).unwrap();
+        if ask_timeout {
+            deps.policy.ask.push(skills::rule(&root, "Bash(timeout *)"));
+        }
+        let session = Session::new(deps, cfg).unwrap();
+        let (policy, allowed) = session.call_policies();
+        let call = ToolCall {
+            tool: "Bash",
+            input: &serde_json::json!({"command":line}),
+            cwd: &root,
+        };
+        let Decision::Ask { reason, .. } = evaluate(&allowed, &call) else {
+            panic!("touch marker should ask")
+        };
+        let details = session.approval_details(&policy, &allowed, &call, &reason);
+        assert_eq!(session.overlay.grants().len(), 1);
+        details
+    }
+
+    #[test]
+    fn an_existing_wrapped_grant_leaves_both_scopes_for_the_next_command() {
+        use crate::ApprovalCoverage;
+        let line = "timeout 10 make lint && touch marker";
+        let details = wrapped_grant_details(GrantScope::Task(TaskId(1)), false, line);
+        assert_eq!(
+            details.coverage,
+            ApprovalCoverage::Partial {
+                covered: vec!["make lint".into(), "touch".into()],
+                still_ask: vec![],
+            }
+        );
+        assert!(!details.session_only);
+    }
+
+    #[test]
+    fn the_task_scope_warns_when_only_the_session_holds_the_stripped_rule() {
+        let line = "timeout 10 make lint && touch marker";
+        let details = wrapped_grant_details(GrantScope::Session, true, line);
+        assert!(!details.session_only);
+        assert_eq!(details.coverage, crate::ApprovalCoverage::Stripped);
+    }
+
+    #[test]
+    fn an_unnamed_task_choice_keeps_the_session_wrapper_warning() {
+        let line = "echo 'a|b' && timeout 10 make lint && touch marker";
+        let details = wrapped_grant_details(GrantScope::Task(TaskId(1)), false, line);
+        assert!(!details.session_only);
+        assert_eq!(details.coverage, crate::ApprovalCoverage::Stripped);
     }
 
     #[tokio::test]

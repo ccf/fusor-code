@@ -1051,6 +1051,7 @@ impl Supervisor {
             return false;
         }
         let req = ApprovalRequest {
+            details: Default::default(),
             tool: "Merge".into(),
             input: serde_json::json!({
                 "task": id.to_string(),
@@ -1065,7 +1066,8 @@ impl Supervisor {
             asker: Asker::Runtime { task: id },
             // The merge-time approval of executable config is a person's (Ruling S3).
             class: AskClass::Person,
-        };
+        }
+        .with_redacted_details(&self.scanner);
         let answered = tokio::select! {
             a = self.approver.ask(req) => a,
             _ = e.token.cancelled() => return false,

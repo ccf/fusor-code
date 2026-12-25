@@ -4,76 +4,133 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use fusor_agent::{Answer, Answered, ApprovalRequest, Asker};
+use fusor_agent::{Answer, Answered, ApprovalCoverage, ApprovalRequest, Asker};
 use fusor_policy::GrantScope;
 use fusor_protocol::journal::AnswerSource;
 use tokio::sync::oneshot;
 
-/// One prompt: a request and every asker waiting on its answer, each with who it is.
-struct Pending {
+mod display;
+
+struct Waiter {
     req: ApprovalRequest,
-    waiters: Vec<(Asker, oneshot::Sender<Answered>)>,
-    /// Whether the prompt was written above the live region in full, because it did not fit.
-    announced: bool,
-    /// Whether a frame with the prompt reached the terminal.
-    drawn: bool,
+    tx: oneshot::Sender<Answered>,
 }
 
-/// What [`ApprovalQueue::prune`] withdrew.
+/// One prompt: a request and every asker waiting on its answer, each with who it is.
+struct Pending {
+    waiters: Vec<Waiter>,
+    folder: String,
+    command: Vec<ratatui::text::Line<'static>>,
+    preview: Option<crate::diff::Preview>,
+    /// The notice included in the last complete copy above the live
+    /// region. Empty for no notice, absent until the first copy.
+    announced: Option<String>,
+    /// Earliest read time for an answer, once these choices reached
+    /// the terminal and any typing pause elapsed.
+    accept_from: Option<Instant>,
+    /// First frame of the choices still on screen.
+    shown: Option<Instant>,
+}
+
+impl Pending {
+    /// Empty groups are removed by prune. The first live request supplies
+    /// the title, policy explanation and default scope.
+    fn request(&self) -> &ApprovalRequest {
+        &self.waiters[0].req
+    }
+}
+
+/// What changed on the queue. A question with a different set of
+/// callers keeps its text and any refusal the person is typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Withdrawn {
-    /// Whether any asker was dropped.
-    pub any: bool,
-    /// Whether the prompt on screen was withdrawn, so another (or none) is on screen now.
-    pub on_screen: bool,
+pub enum QueueChange {
+    Front,
+    Callers,
+    Behind,
+    None,
 }
 
 /// The pending approval requests, oldest first. A request equal to a pending one (same tool,
-/// input, working directory and reason) joins it, and one answer goes to every asker that waits on
+/// input, working directory, reason and details) joins it. One answer goes to every asker waiting on
 /// it. A request nobody waits on any more is withdrawn.
 #[derive(Default)]
 pub struct ApprovalQueue {
     items: VecDeque<Pending>,
+    /// Time on screen of withdrawn or answered cards and choices, until the reader catches up.
+    withdrawn: VecDeque<(Instant, Option<Instant>)>,
+    /// The last rendering cut off part of the selected scope.
+    pub scope_clipped: std::cell::Cell<bool>,
     /// Prompts answered since the queue was last empty, for "2 of 5".
     answered: usize,
 }
 
 impl ApprovalQueue {
-    /// Queues `req`, whose answer goes back through `waiter`. Returns whether it is a new
-    /// prompt on screen, which happens only when the queue was empty.
-    pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> bool {
-        if let Some(p) = self.items.iter_mut().find(|p| same(&p.req, &req)) {
-            p.waiters.push((req.asker, waiter));
-            return false;
+    /// Queues `req`, whose answer goes back through `waiter`.
+    pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> QueueChange {
+        if let Some((i, p)) = self
+            .items
+            .iter_mut()
+            .enumerate()
+            .find(|(_, p)| same(p.request(), &req))
+        {
+            p.waiters.push(Waiter { req, tx: waiter });
+            p.announced = None;
+            return if i == 0 {
+                QueueChange::Callers
+            } else {
+                QueueChange::Behind
+            };
         }
-        let asker = req.asker.clone();
         self.items.push_back(Pending {
-            req,
-            waiters: vec![(asker, waiter)],
-            announced: false,
-            drawn: false,
+            folder: display::folder(&req),
+            command: display::command(&req),
+            preview: None,
+            waiters: vec![Waiter { req, tx: waiter }],
+            announced: None,
+            accept_from: None,
+            shown: None,
         });
-        self.items.len() == 1
+        if self.items.len() == 1 {
+            QueueChange::Front
+        } else {
+            QueueChange::Behind
+        }
     }
 
     /// Drops every asker that stopped waiting, and every prompt left with none.
-    pub fn prune(&mut self) -> Withdrawn {
-        let before = self.waiting();
-        for p in &mut self.items {
-            p.waiters.retain(|(_, w)| !w.is_closed());
+    pub fn prune(&mut self) -> QueueChange {
+        let mut change = QueueChange::None;
+        for (index, p) in self.items.iter_mut().enumerate() {
+            let count = p.waiters.len();
+            p.waiters.retain(|w| !w.tx.is_closed());
+            if p.waiters.len() == count {
+                continue;
+            }
+            if change == QueueChange::None {
+                change = if index != 0 {
+                    QueueChange::Behind
+                } else if p.waiters.is_empty() {
+                    QueueChange::Front
+                } else {
+                    QueueChange::Callers
+                };
+            }
+            p.announced = None;
+            if let Some(first) = p.waiters.first() {
+                p.folder = display::folder(&first.req);
+            }
         }
-        let on_screen = self.items.front().is_some_and(|p| p.waiters.is_empty());
+        if change == QueueChange::Front {
+            self.hidden();
+        }
         self.items.retain(|p| !p.waiters.is_empty());
         self.settle();
-        Withdrawn {
-            any: before != self.waiting(),
-            on_screen,
-        }
+        change
     }
 
     /// The prompt on screen: the oldest.
     pub fn current(&self) -> Option<&ApprovalRequest> {
-        self.items.front().map(|p| &p.req)
+        self.items.front().map(Pending::request)
     }
 
     /// A task can join a prompt first raised by the lead, or leave it again.
@@ -81,7 +138,7 @@ impl ApprovalQueue {
         self.items.front().is_some_and(|p| {
             p.waiters
                 .iter()
-                .any(|(asker, tx)| *asker != Asker::Lead && !tx.is_closed())
+                .any(|w| w.req.asker != Asker::Lead && !w.tx.is_closed())
         })
     }
 
@@ -100,40 +157,95 @@ impl ApprovalQueue {
     /// the prompt off the queue: askers joined on one command may need different scopes.
     /// Returns the request answered.
     pub fn answer_each(&mut self, answer: impl Fn(&Asker) -> Answer) -> Option<ApprovalRequest> {
+        self.hidden();
         let p = self.items.pop_front()?;
-        for (asker, w) in p.waiters {
-            let _ = w.send(Answered {
-                answer: answer(&asker),
+        let mut first = None;
+        for w in p.waiters {
+            let _ = w.tx.send(Answered {
+                answer: answer(&w.req.asker),
                 source: AnswerSource::User,
             });
+            first.get_or_insert(w.req);
         }
         self.answered += 1;
         self.settle();
-        Some(p.req)
+        first
     }
 
-    /// Marks the prompt on screen as written in full above the live region. Returns whether
-    /// it had not been yet.
-    pub fn announce(&mut self) -> bool {
-        match self.items.front_mut() {
-            Some(p) if !p.announced => {
-                p.announced = true;
-                true
-            }
-            _ => false,
+    /// Only callers with identical details can share an answer.
+    pub fn offers_grant(&self) -> bool {
+        self.current().and_then(lasting_choice).is_some()
+    }
+
+    /// The task already has the grant, so only the session can benefit.
+    pub fn session_only(&self) -> bool {
+        self.current().is_some_and(|r| r.details.session_only)
+    }
+
+    /// Include each new notice in full even if an earlier copy of the
+    /// question has already gone into scrollback.
+    pub fn announce(&mut self, notice: Option<&str>) -> bool {
+        let Some(p) = self.items.front_mut() else {
+            return false;
+        };
+        if let Some(previous) = &p.announced
+            && notice.is_none_or(|text| text == previous)
+        {
+            return false;
         }
+        p.announced = Some(notice.unwrap_or_default().to_owned());
+        true
     }
 
     /// The frame just drawn showed the prompt on screen.
     pub fn drawn(&mut self) {
+        let now = Instant::now();
+        if let Some((_, replaced)) = self.withdrawn.back_mut() {
+            replaced.get_or_insert(now);
+        }
         if let Some(p) = self.items.front_mut() {
-            p.drawn = true;
+            p.shown.get_or_insert(now);
+            p.accept_from.get_or_insert(now);
+        }
+    }
+
+    /// Keys arrive in read order, possibly after another card has come and gone.
+    pub fn withdrawn_key(&mut self, read: Instant) -> bool {
+        while self
+            .withdrawn
+            .pop_front_if(|(_, replaced)| replaced.is_some_and(|at| read >= at))
+            .is_some()
+        {}
+        self.withdrawn
+            .front()
+            .is_some_and(|(shown, _)| read >= *shown)
+    }
+
+    pub fn hidden(&mut self) {
+        if let Some(p) = self.items.front_mut() {
+            p.accept_from = None;
+            if let Some(shown) = p.shown.take() {
+                self.withdrawn.push_back((shown, None));
+            }
         }
     }
 
     /// Whether the oldest prompt is still to be drawn: nobody has read what it asks.
     pub fn unread(&self) -> bool {
-        self.items.front().is_some_and(|p| !p.drawn)
+        self.items.front().is_some_and(|p| p.accept_from.is_none())
+    }
+
+    /// A key already read during the pause may still be in the channel.
+    pub fn delay_until(&mut self, at: Instant) {
+        if let Some(from) = self.items.front_mut().and_then(|p| p.accept_from.as_mut()) {
+            *from = (*from).max(at);
+        }
+    }
+
+    pub fn too_early(&self, read: Instant) -> bool {
+        self.items
+            .front()
+            .is_some_and(|p| p.accept_from.is_none_or(|from| read < from))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -141,6 +253,7 @@ impl ApprovalQueue {
     }
 
     /// The askers waiting, joined ones included.
+    #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.items.iter().map(|p| p.waiters.len()).sum()
     }
@@ -179,14 +292,38 @@ pub fn quiet_long_enough(last_key: Option<Instant>, now: Instant) -> bool {
 fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
     // A live scout can be asking about exactly the same path or command as
     // the lead. Keep the scout's reason and identity visible in its own ask.
-    a.tool == b.tool && a.input == b.input && a.cwd == b.cwd && a.reason == b.reason
+    a.tool == b.tool
+        && a.input == b.input
+        && a.cwd == b.cwd
+        && a.reason == b.reason
+        && a.details == b.details
+}
+
+/// Redaction can make distinct names identical. Use the same fallback
+/// on the card and in the transcript, leaving the request untouched.
+pub fn coverage(req: &ApprovalRequest) -> &ApprovalCoverage {
+    use ApprovalCoverage::{Partial, Stripped, Unnamed};
+    let mut names = std::collections::HashSet::new();
+    if let Partial { covered, still_ask } = &req.details.coverage
+        && covered.iter().chain(still_ask).any(|s| !names.insert(s))
+    {
+        return if still_ask.is_empty() {
+            &Stripped
+        } else {
+            &Unnamed
+        };
+    }
+    &req.details.coverage
 }
 
 /// The scope "Yes, don't ask again" grants for `req`, or `None` where it is not offered: it is
 /// offered only for a `Bash` command, which the prompt shows in full (Ruling T10). The lead's
-/// grant lasts the session; a task's lasts that task, unless the person widens it.
+/// grant lasts the session. A task defaults to its own scope when that can help.
 pub fn lasting_choice(req: &ApprovalRequest) -> Option<GrantScope> {
-    (req.tool == "Bash").then(|| scope_for(&req.asker, false))
+    let details = &req.details;
+    let useful = details.coverage != ApprovalCoverage::None;
+    (req.tool == "Bash" && useful && !details.acceptance)
+        .then(|| scope_for(&req.asker, details.session_only))
 }
 
 /// The scope a lasting grant has for `asker`: the session for the lead, and for a task its

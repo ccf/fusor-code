@@ -6,6 +6,7 @@
 use super::*;
 use crate::skill_template::{self, Command, Piece};
 use crate::tag_escaped;
+use crate::{ApprovalCause, SkillCommand};
 use fusor_config::skills::Skill;
 use fusor_config::{ContentKind, TrustStore};
 use fusor_policy::{
@@ -100,6 +101,17 @@ fn lists(rules: &[Rule], command: &str) -> bool {
     })
 }
 
+/// Check only this expansion against the current settings. Exact grants
+/// (including those inherited from the lead) expire with the session.
+fn would_last(mut policy: Policy, call: ToolCall<'_>) -> bool {
+    policy.allow.retain(|r| {
+        !(r.tool == "Bash"
+            && r.origin.scope == fusor_config::Scope::Flag
+            && r.origin.base_dir == Path::new("/"))
+    });
+    evaluate(&policy, &call) == Decision::Allow
+}
+
 /// The command as a refusal names it.
 fn shown(command: &str) -> String {
     let mut line = command.lines().next().unwrap_or_default().trim_end();
@@ -126,7 +138,7 @@ impl Session {
         let expansion = Expansion { pieces, body };
         for piece in &expansion.pieces {
             if let Piece::Command(command) = piece {
-                let check = self.check_command(skill, &expansion.body, command)?;
+                let check = self.check_command(skill, &expansion.body, command, None)?;
                 if let Decision::Deny { reason } = check.decision {
                     return Err(reason);
                 }
@@ -137,13 +149,19 @@ impl Session {
 
     /// The ordinary decision for a `Bash` call in the current folder, under the tool lists
     /// of this skill too, joined with the approval that a project's command needs.
-    fn check_command(&self, skill: &Skill, body: &str, command: &Command) -> Result<Check, String> {
+    fn check_command(
+        &self,
+        skill: &Skill,
+        body: &str,
+        command: &Command,
+        details: Option<&mut ApprovalDetails>,
+    ) -> Result<Check, String> {
         let name = shown(&command.run);
         let skills = self.skills.as_ref().ok_or("skills unavailable")?;
         if skills.text_only() {
             return Err(format!("{name} did not run, a query runs no commands"));
         }
-        let (_, mut policy) = self.call_policies();
+        let (current, mut policy) = self.call_policies();
         if let Some(setting) = skills.shared.catalog().shell_off(&*skills.shared.fs()) {
             return Err(format!("{name} did not run, {setting} turns this off"));
         }
@@ -237,6 +255,39 @@ impl Session {
         if let Some(why) = policy_reason {
             reason.push_str(&format!(". {why}"));
         }
+        // Only the final check, just before asking, needs the presentation.
+        // The earlier check in expansion merely rules out commands that cannot run.
+        if let Some(details) = details {
+            *details = if let Some(why) = policy_reason {
+                let mut facts = self.approval_details(&current, &policy, &call, why);
+                facts.policy_reason = Some(why.to_owned());
+                facts
+            } else {
+                ApprovalDetails {
+                    cause: ApprovalCause::Project,
+                    multiple: split_commands(&command.run).is_ok_and(|v| v.len() > 1),
+                    home: policy.home.clone(),
+                    private_copy: policy.worker.is_some() && cwd == policy.project_root,
+                    ..Default::default()
+                }
+            };
+            details.skill = Some(SkillCommand {
+                name: skill.name.clone(),
+                kind,
+                file: source.to_string(),
+                written: command.written.clone(),
+                placeholders: command.placeholders.clone(),
+                project: approve.is_some(),
+                // A task can still have an older mode. A takeover's write
+                // roots are temporary. Neither speaks for the lead later.
+                lasts: approve.is_some()
+                    && policy_reason.is_none()
+                    && self.cfg.role == AgentRole::Lead
+                    && self.task.is_none()
+                    && current.extra_write_roots.is_empty()
+                    && would_last(current, call),
+            });
+        }
         let class = match decision {
             Decision::Ask { class, .. } if approve.is_none() => class,
             // Only a person can approve what a project supplies.
@@ -321,10 +372,12 @@ impl Session {
         }) {
             return Ok(Err("it was turned off meanwhile".to_owned().into()));
         }
-        let Check { decision, approve } = match self.check_command(skill, body, command) {
-            Ok(check) => check,
-            Err(why) => return Ok(Err(why.into())),
-        };
+        let mut details = ApprovalDetails::default();
+        let Check { decision, approve } =
+            match self.check_command(skill, body, command, Some(&mut details)) {
+                Ok(check) => check,
+                Err(why) => return Ok(Err(why.into())),
+            };
         if let Decision::Deny { reason } = decision {
             return Ok(Err(reason.into()));
         }
@@ -335,7 +388,12 @@ impl Session {
         self.log_call(id, "Bash", &input, decision.clone())?;
         let mut out = None;
         if let Decision::Ask { reason, class } = &decision {
-            let asked = self.ask_person("Bash", &input, &cwd, reason.clone(), *class, cancel);
+            let call = ToolCall {
+                tool: "Bash",
+                input: &input,
+                cwd: &cwd,
+            };
+            let asked = self.ask_person(call, reason.clone(), *class, details, cancel);
             match asked.await {
                 None => out = Some(None),
                 Some(answered) => {

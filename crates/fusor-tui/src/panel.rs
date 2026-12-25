@@ -46,6 +46,13 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn title(&self, id: TaskId) -> Option<&str> {
+        self.rows
+            .iter()
+            .find(|r| r.task.id == id)
+            .map(|r| r.task.title.as_str())
+    }
+
     /// Takes the supervisor's rows as they are now. Returns whether a task has just ended or
     /// been parked, for the bell.
     pub fn update(&mut self, rows: Vec<TaskRow>, now: SystemTime) -> bool {
@@ -353,7 +360,7 @@ fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
     let width = usize::from(width);
     let t = &r.task;
     let style = if t.state.is_terminal() {
-        c.plain.add_modifier(Modifier::DIM)
+        c.muted()
     } else if t.state.awaits_lead()
         || matches!(t.state, TaskState::Parked | TaskState::Waiting)
         || t.paused.is_some()
@@ -377,9 +384,11 @@ fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
         return models::fit(Line::from(right).style(style), width);
     }
     let left = width - right_width;
+    // When the task id itself is cut, the mark already covers the title.
+    let title_room = left.saturating_sub(prefix.width() + 2);
     let mut row = models::fit(Line::styled(prefix, style), left);
-    if left > row.width() + 2 {
-        row.push_span(models::shorten(&title, left - row.width() - 2));
+    if title_room > 0 {
+        row.push_span(models::shorten(&title, title_room));
     }
     row.push_span(" ".repeat(left - row.width()));
     row.spans.extend(right);

@@ -6527,6 +6527,7 @@ pub(crate) mod tests {
         let ask = tokio::spawn(async move {
             approver
                 .ask(ApprovalRequest {
+                    details: Default::default(),
                     tool: "Bash".into(),
                     input: serde_json::json!({"command": "cargo test"}),
                     cwd: std::path::PathBuf::from("/"),
@@ -7318,6 +7319,7 @@ pub(crate) mod tests {
         let ask = tokio::spawn(async move {
             approver
                 .ask(ApprovalRequest {
+                    details: Default::default(),
                     tool: "Bash".into(),
                     input: serde_json::json!({"command": "cargo test"}),
                     cwd: std::path::PathBuf::from("/"),
