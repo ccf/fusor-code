@@ -19,6 +19,7 @@ mod editor;
 mod effort;
 mod extensions;
 mod highlight;
+mod keys;
 mod landings;
 mod markdown;
 mod models;

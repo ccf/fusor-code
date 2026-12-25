@@ -12,6 +12,9 @@ impl ToolRows {
             let mut header = call.header('×', dim) + Span::styled(" · ", dim);
             header.push_span("blocked");
             (header, reason(call, &content))
+        } else if crate::resume::interrupted(&content) {
+            let header = call.header('×', dim) + Span::styled(" · ", dim);
+            (header + Span::raw("stopped"), content)
         } else {
             let red = diff::colours(diff::Change::Removed, self.colours.background).0;
             let mut header = call.header('✗', red) + Span::styled(" · ", dim);

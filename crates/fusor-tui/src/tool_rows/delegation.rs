@@ -127,6 +127,9 @@ impl Request<'_> {
 
     pub(super) fn result(&self, failed: bool, content: &str, replay: bool) -> Vec<Notice> {
         let input = self.input;
+        if failed && crate::resume::interrupted(content) {
+            return vec![Notice::new('×', self.id, format!("{} stopped", self.label))];
+        }
         if failed {
             let mut text = format!("{} failed", self.label);
             // A person's words can themselves look like diagnostic metadata.

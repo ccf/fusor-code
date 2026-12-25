@@ -208,6 +208,16 @@ enum NextPrompt {
     Unknown,
 }
 
+/// The results recorded for a call that was stopped, or never ran because of it.
+pub(crate) fn interrupted(result: &str) -> bool {
+    matches!(
+        result,
+        "interrupted by the user; the call was stopped"
+            | "interrupted by the user before this call ran"
+            | "interrupted: the session stopped before this call finished"
+    )
+}
+
 /// The transcript of a session's log, as the chat showed it, cut to its last
 /// [`TAIL_LINES`] rows, with a note above them saying how many were left out.
 ///
@@ -287,14 +297,7 @@ pub(crate) fn replay(
                     else {
                         continue;
                     };
-                    if *is_error
-                        && matches!(
-                            content.as_str(),
-                            "interrupted by the user; the call was stopped"
-                                | "interrupted by the user before this call ran"
-                                | "interrupted: the session stopped before this call finished"
-                        )
-                    {
+                    if *is_error && interrupted(content) {
                         started = None;
                         next = NextPrompt::Fresh;
                         break;
@@ -358,7 +361,7 @@ pub(crate) fn replay(
                 } else {
                     NextPrompt::Unknown
                 };
-                t.delta(&scanner.redact(text).text);
+                t.delta(text);
                 if !more && !checking && handoffs.settled(&records[index + 1..]) {
                     t.completed(started.take().map(|start| (start, record.ts)));
                 } else {
@@ -371,7 +374,7 @@ pub(crate) fn replay(
             LogEvent::ModelTurn { message, stop, .. } => {
                 for b in &message.content {
                     if let ContentBlock::Text { text, .. } = b {
-                        t.delta(&scanner.redact(text).text);
+                        t.delta(text);
                         t.block_done();
                     }
                 }

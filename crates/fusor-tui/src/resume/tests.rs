@@ -2930,3 +2930,80 @@ async fn closing_row_replay_never_counts_an_unknown_wait_at_a_plan_stop() {
         assert_eq!(rows.last().unwrap().text, "● done");
     }
 }
+
+/// A resumed chat shows the answer and a stopped call as the live chat did.
+#[tokio::test]
+async fn replay_shows_what_follows_a_quoted_key_header_and_a_stopped_call() {
+    let e = env();
+    let header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+    let answer = format!("It checks `{header}`\nand then parses the rest.\nThat is all.");
+    let mut done = logged_turn(&e, &quarter_dollar_session(&e).await);
+    let LogEvent::ModelTurn { message, .. } = &mut done else {
+        unreachable!()
+    };
+    message.content = vec![text(&answer)];
+    let log = records(vec![
+        LogEvent::ToolCall {
+            id: "a".into(),
+            name: "Bash".into(),
+            input: json!({"command":"sleep 9"}),
+            decision: Decision::Allow,
+        },
+        LogEvent::ToolResult {
+            id: "a".into(),
+            content: "interrupted by the user; the call was stopped".into(),
+            is_error: true,
+            duration_ms: 1,
+            pointer: None,
+            pointer_source: None,
+            skill_activation: None,
+        },
+        done,
+    ]);
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+    let shown: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(
+        shown,
+        [
+            "× Bash sleep 9 · stopped",
+            "    interrupted by the user; the call was stopped",
+            "",
+            "● It checks `[redacted: private_key]",
+            "  and then parses the rest.",
+            "  That is all."
+        ]
+    );
+}
+
+/// Replay takes the live path, so a key hides the same rows.
+#[tokio::test]
+async fn replay_hides_a_broken_key_as_the_live_chat_does() {
+    let e = env();
+    let mut done = logged_turn(&e, &quarter_dollar_session(&e).await);
+    for key in crate::keys::tests::broken() {
+        for footer in ["", &format!("-----END {}-----\n", "PRIVATE KEY")] {
+            let answer = format!("The key:\n{key}{footer}Keep it out of the repository.");
+            let LogEvent::ModelTurn { message, .. } = &mut done else {
+                unreachable!()
+            };
+            message.content = vec![text(&answer)];
+            let log = records(vec![done.clone()]);
+            let rows = transcript_tail(&log, &e.root, &Scanner::empty(), &Palette::default());
+            let shown: Vec<_> = rows.into_iter().map(|r| r.text).collect();
+            let mut live = Transcript::default();
+            for piece in answer.as_bytes().chunks(7) {
+                live.delta(std::str::from_utf8(piece).unwrap());
+            }
+            live.block_done();
+            let live: Vec<_> = live.take_pending().into_iter().map(|r| r.text).collect();
+            assert_eq!(shown, live);
+            let shown = shown.join("\n");
+            assert!(!shown.contains("Qk3x"), "{shown}");
+            assert!(footer.is_empty() || !shown.contains("c2hv"), "{shown}");
+            assert!(
+                shown.ends_with("  Keep it out of the repository."),
+                "{shown}"
+            );
+        }
+    }
+}

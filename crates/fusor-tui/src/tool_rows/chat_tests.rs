@@ -419,3 +419,91 @@ fn replay_shows_only_the_content_a_write_record_can_establish() {
         assert_eq!(text(&rows), expected);
     }
 }
+
+#[test]
+fn a_call_the_person_stopped_is_not_a_failure() {
+    let colours = Palette::default();
+    for reason in [
+        "interrupted by the user; the call was stopped",
+        "interrupted by the user before this call ran",
+        "interrupted: the session stopped before this call finished",
+    ] {
+        for logged in [None, Some(Duration::ZERO)] {
+            let mut tools = ToolRows::new(colours, None);
+            call(&mut tools, "sleep 9");
+            let rows = tools.result_took("t", true, reason, logged);
+            assert_eq!(rows[0].text, "× Bash sleep 9 · stopped");
+            let mark = &rows[0].line.as_ref().unwrap().spans[0];
+            assert_eq!(mark.style, colours.muted());
+
+            let input = json!({"task":"t3", "path":"a.rs"});
+            tools.call("t", "ReadDiff", input, (None, false), false, Path::new("."));
+            let rows = tools.result_took("t", true, reason, logged);
+            assert_eq!(text(&rows), ["× t3  Requesting a diff stopped"]);
+        }
+    }
+    let mut tools = ToolRows::new(colours, None);
+    call(&mut tools, "x");
+    let rows = tools.result("t", true, "interrupted by the user; the call was stopped!");
+    assert_eq!(rows[0].text, "✗ Bash x · failed");
+}
+
+#[test]
+fn output_cut_at_the_cap_ends_with_a_plain_sentence() {
+    let blob = format!("fusor://blob/{}", "a".repeat(64));
+    let head: Vec<String> = (1..=8).map(|n| format!("line {n}")).collect();
+    let sentence = "    The output was cut here. In full it was 48.2 KB.";
+    for marker in [
+        format!("[output truncated: 48230 bytes; full output at {blob}; use ReadStored]"),
+        format!(
+            "[output truncated: 48230 bytes; the first 900 bytes at {blob}, 47330 bytes past the storage limit dropped; use ReadStored]"
+        ),
+        "[output truncated: 48230 bytes; storing the full output failed: disk full]".into(),
+    ] {
+        let mut tools = ToolRows::default();
+        call(&mut tools, "x");
+        let rows = tools.result("t", false, &format!("one\ntwo\n{marker}"));
+        assert_eq!(text(&rows)[1..], ["    one", "    two", sentence]);
+
+        for (logged, hint) in [
+            (None, "(Ctrl+O)"),
+            (Some(Duration::ZERO), "in the session log"),
+        ] {
+            call(&mut tools, "x");
+            let content = format!("{}\n{marker}", head.join("\n"));
+            let rows = tools.result_took("t", false, &content, logged);
+            assert_eq!(
+                text(&rows)[1..],
+                [
+                    "    line 1",
+                    "    line 2",
+                    &format!("    … 4 more lines before the cut {hint}"),
+                    "    line 7",
+                    "    line 8",
+                    sentence
+                ]
+            );
+        }
+
+        // The same words elsewhere, or not quite the same words, are output.
+        for content in [
+            format!("{marker}\nafter"),
+            format!("one\n{marker} "),
+            format!("one\n x{marker}"),
+        ] {
+            call(&mut tools, "x");
+            let rows = tools.result("t", false, &content);
+            assert!(rows.iter().any(|r| r.text.contains("[output truncated")));
+        }
+    }
+    for near in [
+        "[output truncated: many bytes; storing the full output failed: x]",
+        "[output truncated: 9 bytes; full output at fusor://blob/ab; use ReadStored]",
+        "[output truncated: invented]",
+    ] {
+        let mut tools = ToolRows::default();
+        call(&mut tools, "x");
+        let rows = tools.result("t", false, &format!("one\n{near}"));
+        assert_eq!(text(&rows)[2], format!("    {near}"));
+    }
+}

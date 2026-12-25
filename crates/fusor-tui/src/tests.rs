@@ -2978,7 +2978,7 @@ fn interrupt_resets_the_markdown_and_the_running_row() {
     a.on_live(delta("let next\n"));
     let rows = rows_and_code(&mut a);
     assert!(
-        rows.iter().any(|(t, _)| t == "✗ Bash sleep 9 · failed"),
+        rows.iter().any(|(t, _)| t == "× Bash sleep 9 · stopped"),
         "{rows:?}"
     );
     assert_eq!(

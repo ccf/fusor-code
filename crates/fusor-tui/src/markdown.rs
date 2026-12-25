@@ -71,7 +71,7 @@ impl Markdown {
         if !self.held.is_empty() {
             let keep = if self.table {
                 // A line that starts another block ends the table, pipe or not.
-                src.contains('|') && kind(src) == Block::Paragraph && opening(src).is_none()
+                src.contains('|') && kind(src) == Block::Paragraph && self.opening(src).is_none()
             } else {
                 is_delimiter_row(src, cells(&self.held[0]).len())
             };
@@ -89,15 +89,17 @@ impl Markdown {
                 self.list.push(column + marker.len() + gap.max(1));
             }
         }
+        let closes = self.closes(src);
         if let Some(f) = &mut self.fence {
-            if closes(f, src) {
+            if closes {
                 self.fence = None;
             } else {
                 out.push(code_line(Some(&mut f.hl), src, &self.colours));
             }
         } else if literal {
             out.push(code_line(None, src, &self.colours));
-        } else if let Some((ch, len, lang)) = opening(src) {
+        } else if let Some((ch, len, lang)) = self.opening(src) {
+            out.extend(self.marker_line(src));
             self.fence = Some(Fence {
                 ch,
                 len,
@@ -136,6 +138,60 @@ impl Markdown {
         column >= base.copied().unwrap_or(0) + 4
     }
 
+    /// `src` without its indent, unless that makes it code.
+    fn in_item<'a>(&self, src: &'a str) -> Option<&'a str> {
+        (!self.indented_code(indentation(src))).then(|| src.trim_start_matches([' ', '\t']))
+    }
+
+    /// Where `src` can hold a fence: the text beside its list marker, or its own.
+    fn fence_text<'a>(&self, src: &'a str) -> Option<&'a str> {
+        match kind(src) {
+            Block::Item { text, .. } => Some(text),
+            _ => self.in_item(src),
+        }
+    }
+
+    /// The list marker beside an opening fence, which keeps its row.
+    fn marker_line(&self, src: &str) -> Option<AnswerLine> {
+        let Block::Item { text, .. } = kind(src) else {
+            return None;
+        };
+        let marker = &src[..src.len() - text.len()];
+        Some(AnswerLine::prose(block_line(marker, &self.colours)))
+    }
+
+    /// The fence `src` opens: three or more backticks or tildes, then the language. Like
+    /// its closing line, it may be up to three spaces beyond the enclosing list item's text.
+    fn opening<'a>(&self, src: &'a str) -> Option<(char, usize, &'a str)> {
+        let t = self.fence_text(src)?;
+        let ch = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let len = t.chars().take_while(|c| *c == ch).count();
+        let info = t[len..].trim();
+        if len < 3 || (ch == '`' && info.contains('`')) {
+            return None;
+        }
+        let lang = info.split_whitespace().next().unwrap_or("");
+        Some((ch, len, lang))
+    }
+
+    fn closes(&self, src: &str) -> bool {
+        self.fence.as_ref().is_some_and(|f| {
+            self.in_item(src).is_some_and(|t| {
+                let t = t.trim_end_matches([' ', '\t']);
+                t.chars().count() >= f.len && t.chars().all(|c| c == f.ch)
+            })
+        })
+    }
+
+    /// Wait for a heading's first word, a definite opening fence, or literal text.
+    fn pending_marker(&self, src: &str) -> bool {
+        indented(src).is_some_and(|t| {
+            let t = t.trim_end_matches([' ', '\t']);
+            t.len() <= 6 && t.chars().all(|c| c == '#')
+        }) || matches!(self.fence_text(src), Some("`" | "``" | "~" | "~~"))
+            || self.opening(src).is_some()
+    }
+
     /// What the live region shows: the held lines, then the unfinished `tail` as it would
     /// render now. Nothing changes; the rows commit when their lines are complete.
     pub fn preview(&self, tail: &str) -> Vec<AnswerLine> {
@@ -147,12 +203,15 @@ impl Markdown {
         // A split delimiter must never put up a row that disappears when the
         // next chunk arrives. Literal lookalikes appear once disambiguated.
         if let Some(f) = &self.fence {
-            if !closes(f, tail) && !indented(tail).is_some_and(|t| t.chars().all(|c| c == f.ch)) {
+            let mark = self.in_item(tail);
+            if !self.closes(tail) && !mark.is_some_and(|t| t.chars().all(|c| c == f.ch)) {
                 out.push(code_line(Some(&mut f.hl.clone()), tail, &self.colours));
             }
         } else if !tail.trim().is_empty() && self.indented_code(indentation(tail)) {
             out.push(code_line(None, tail, &self.colours));
-        } else if !pending_marker(tail) {
+        } else if self.pending_marker(tail) {
+            out.extend(self.marker_line(tail));
+        } else {
             let line = if self.table && kind(tail) == Block::Paragraph && tail.contains('|') {
                 Line::raw(tail.to_owned())
             } else {
@@ -209,16 +268,6 @@ fn code_line(hl: Option<&mut Highlighter>, src: &str, colours: &Palette) -> Answ
     AnswerLine { line, code: true }
 }
 
-/// Wait for a heading's first word, a definite opening fence, or literal text.
-fn pending_marker(src: &str) -> bool {
-    indented(src).is_some_and(|t| {
-        let trimmed = t.trim_end_matches([' ', '\t']);
-        (trimmed.len() <= 6 && trimmed.chars().all(|c| c == '#'))
-            || matches!(t, "`" | "``" | "~" | "~~")
-            || opening(src).is_some()
-    })
-}
-
 /// In a tinted sentence, preview an incomplete code span as code. This keeps
 /// the same width when its closing backticks arrive. A completed source line
 /// always goes through the unmodified parser, preserving unmatched backticks.
@@ -243,27 +292,6 @@ fn preview_code(src: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// The fence `src` opens: up to three spaces, then three or more backticks or tildes, then
-/// the language.
-fn opening(src: &str) -> Option<(char, usize, &str)> {
-    let t = indented(src)?;
-    let ch = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
-    let len = t.chars().take_while(|c| *c == ch).count();
-    let info = t[len..].trim();
-    if len < 3 || (ch == '`' && info.contains('`')) {
-        return None;
-    }
-    let lang = info.split_whitespace().next().unwrap_or("");
-    Some((ch, len, lang))
-}
-
-fn closes(f: &Fence, src: &str) -> bool {
-    indented(src).is_some_and(|t| {
-        let t = t.trim_end_matches([' ', '\t']);
-        t.chars().count() >= f.len && t.chars().all(|c| c == f.ch)
-    })
 }
 
 /// `src` without its indent, if that is at most three spaces.
@@ -1054,5 +1082,59 @@ mod tests {
         assert_eq!(text, ["abc", "def"]);
         assert_eq!(rows[1].spans[0].style.fg, Some(Color::Cyan));
         assert_eq!(wrap_line(&Line::default(), 3, 0).len(), 1);
+    }
+
+    #[test]
+    fn a_fence_in_a_list_item_is_measured_from_the_item() {
+        for (list, indent) in [
+            ("1. item", 4),
+            ("- a\n  - b", 4),
+            ("- a\n  - b\n    - c", 6),
+        ] {
+            let mut md = Markdown::default();
+            feed(&mut md, list);
+            let pad = " ".repeat(indent);
+            for partial in ["`", "``", "```", "```python"] {
+                assert!(md.preview(&format!("{pad}{partial}")).is_empty(), "{list}");
+            }
+            let open = md.line(&format!("{pad}```python"));
+            assert!(open.is_empty(), "{list}: {open:?}");
+            let code = md.line(&format!("{pad}def __init__(self):"));
+            assert_eq!(plain(&code[0]), format!("{pad}def __init__(self):"));
+            assert!(code[0].code);
+            // Four spaces beyond the item's text, the marks belong to the code.
+            assert_eq!(md.line(&format!("{pad}    ```")).len(), 1);
+            assert!(md.preview(&format!("{pad}``")).is_empty());
+            assert!(md.line(&format!("{pad}```")).is_empty());
+            let after = md.line(&format!("{pad}then *this*"));
+            assert_eq!(plain(&after[0]), format!("{pad}then this"));
+        }
+    }
+
+    #[test]
+    fn a_fence_beside_a_list_marker_opens_and_closes() {
+        for (item, marker) in [("  - ", "  •"), ("10. ", "10."), ("- ", "•")] {
+            let mut md = Markdown::default();
+            feed(&mut md, "- Setup:");
+            for partial in ["", "`", "``", "```", "```ba"] {
+                let rows = md.preview(&format!("{item}{partial}"));
+                assert_eq!(rows.len(), 1);
+                assert_eq!(plain(&rows[0]).trim_end(), marker, "{partial}");
+            }
+            let open = md.line(&format!("{item}```bash"));
+            assert_eq!(open.len(), 1);
+            assert_eq!(plain(&open[0]).trim_end(), marker);
+            let pad = " ".repeat(item.len());
+            let code = md.line(&format!("{pad}npm i"));
+            assert!(code[0].code);
+            assert_eq!(md.line(&format!("{pad}    ```")).len(), 1);
+            assert!(md.line(&format!("{pad}```")).is_empty(), "{item}");
+            assert!(md.line("")[0].line.spans.is_empty());
+            assert_eq!(plain(&md.line("## Next")[0]), "Next");
+        }
+        // A code span in an item is not a fence.
+        let mut md = Markdown::default();
+        assert_eq!(plain(&md.line("- ```a``` b")[0]), "• ```a``` b");
+        assert_eq!(plain(&md.line("## Next")[0]), "Next");
     }
 }

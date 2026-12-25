@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::delegation::NoticeKind;
+use crate::keys;
 use crate::markdown::{AnswerLine, Markdown, trim_end};
 use crate::palette::{Code, Palette};
 use crate::tool_rows::ToolRows;
@@ -240,7 +241,7 @@ impl Answer {
             text.push('\n');
             self.held.push(row);
             let shown = if end && i + 1 == count {
-                scanner.redact(&text).text
+                keys::redact(scanner, &text)
             } else if let Some(safe) = through_newline(scanner, &text) {
                 safe
             } else {
@@ -317,16 +318,19 @@ impl Transcript {
             self.close_plan();
             self.close_run();
         }
+        let from = self.tail.len();
         self.tail.push_str(text);
         if !text.contains('\n') {
             return;
         }
         // A known value (or a private key) can cross a newline. Only commit
         // complete lines whose redaction cannot change with the next piece.
+        // Newlines from earlier pieces were already found to be undecided.
         let scanner = self.scanner();
         let mut consumed = 0;
         let mut lines = Vec::new();
-        for (end, _) in self.tail.match_indices('\n') {
+        for (end, _) in text.match_indices('\n') {
+            let end = from + end;
             let source = &self.tail[consumed..=end];
             let Some(safe) = through_newline(&scanner, source) else {
                 continue;
@@ -379,7 +383,7 @@ impl Transcript {
     pub fn block_done(&mut self) {
         let mut rows = Vec::new();
         if !self.tail.is_empty() {
-            let tail = self.scanner().redact(&self.tail).text;
+            let tail = keys::redact(&self.scanner(), &self.tail);
             self.tail.clear();
             for line in tail.lines() {
                 rows.extend(self.md.line(line));
@@ -807,5 +811,107 @@ mod tests {
             "⋅ Bash cargo test"
         );
         assert_eq!(tool_label("Task", &json!({}), cwd), "⋅ Task");
+    }
+
+    /// Everything the chat drew: what it committed and the live region.
+    fn drawn(t: &mut Transcript) -> Vec<String> {
+        let live: Vec<_> = t.live_rows().into_iter().map(|r| r.text).collect();
+        [texts(t), live].concat()
+    }
+
+    #[test]
+    fn what_follows_a_quoted_key_header_shows_when_the_block_ends() {
+        let header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+        let mut t = Transcript::default();
+        t.delta(&format!(
+            "It checks this:\n\n```rust\nif pem.starts_with(\"{header}\") {{\n"
+        ));
+        assert_eq!(texts(&mut t), ["● It checks this:"]);
+        t.delta("    return parse(pem);\n}\n```\n");
+        for n in 0..50 {
+            t.delta(&format!("Line {n} of the answer.\n"));
+            assert!(drawn(&mut t).is_empty());
+        }
+        // The paragraph break after a header at the end of a line stays.
+        t.delta(&format!("It starts with {header}\n\nThe rest is base64."));
+        assert!(drawn(&mut t).is_empty());
+        t.block_done();
+        let mut expected = vec![
+            "".to_owned(),
+            "  if pem.starts_with(\"[redacted: private_key]".into(),
+            "      return parse(pem);".into(),
+            "  }".into(),
+        ];
+        expected.extend((0..50).map(|n| format!("  Line {n} of the answer.")));
+        expected.extend([
+            "  It starts with [redacted: private_key]".into(),
+            "".into(),
+            "  The rest is base64.".into(),
+        ]);
+        assert_eq!(texts(&mut t), expected);
+    }
+
+    #[test]
+    fn a_key_broken_by_other_lines_stays_hidden() {
+        for key in crate::keys::tests::broken() {
+            for footer in ["", &format!("-----END {}-----\n", "PRIVATE KEY")] {
+                let source = format!("{key}{footer}");
+                for size in [1, 7, 90] {
+                    let mut t = Transcript::default();
+                    let mut shown = Vec::new();
+                    for piece in source.as_bytes().chunks(size) {
+                        t.delta(std::str::from_utf8(piece).unwrap());
+                        shown.extend(drawn(&mut t));
+                    }
+                    t.delta("Keep it out of the repository.\n");
+                    if footer.is_empty() {
+                        assert!(drawn(&mut t).is_empty(), "{source}");
+                    }
+                    t.block_done();
+                    shown.extend(drawn(&mut t));
+                    let shown = shown.join("\n");
+                    assert!(!shown.contains("Qk3x"), "{size}: {shown}");
+                    assert!(footer.is_empty() || !shown.contains("c2hv"), "{shown}");
+                    assert!(shown.contains("[redacted: private_key]"), "{shown}");
+                    assert!(shown.contains("Keep it out of the repository."), "{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_arriving_in_pieces_stays_hidden() {
+        for (style, wrap) in crate::keys::tests::STYLES {
+            for closed in [true, false] {
+                let mut lines = crate::keys::tests::key();
+                if closed {
+                    lines.push(format!("-----END {}-----", "PRIVATE KEY"));
+                }
+                let source: String = lines.iter().map(|l| wrap(l) + "\n").collect();
+                for size in [1, 7, 90] {
+                    let mut t = Transcript::default();
+                    let mut shown = Vec::new();
+                    for piece in source.as_bytes().chunks(size) {
+                        t.delta(std::str::from_utf8(piece).unwrap());
+                        shown.extend(drawn(&mut t));
+                    }
+                    t.delta("Keep it out of the repository.\n");
+                    if !closed {
+                        assert!(drawn(&mut t).is_empty(), "{style} {size}");
+                    }
+                    t.block_done();
+                    shown.extend(drawn(&mut t));
+                    let shown = shown.join("\n");
+                    for secret in ["Qk3x", "c2hv", "ENCRYPTED", "00FF"] {
+                        assert!(!shown.contains(secret), "{style} {size}: {shown}");
+                    }
+                    assert!(shown.contains("[redacted: private_key]"), "{style}");
+                    assert!(
+                        shown.contains("Keep it out of the repository."),
+                        "{style} {size}: {shown}"
+                    );
+                }
+            }
+        }
     }
 }

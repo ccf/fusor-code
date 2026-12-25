@@ -45,12 +45,14 @@ pub struct DiffLine {
     pub text: String,
     ending: &'static str,
     marks: String,
+    /// Some of the text is hidden behind a marker.
+    masked: bool,
 }
 
 /// Scan a whole source, including context outside the preview. A hit that
 /// spans several lines gets a marker on each, preserving the line numbers.
 fn masks(source: &str, scanner: Option<&Scanner>) -> impl Fn(&str) -> Option<String> {
-    let hits = scanner.map_or_else(Vec::new, |s| s.scan(source));
+    let hits = scanner.map_or_else(Vec::new, |s| crate::keys::scan(s, source));
     move |line| {
         if hits.is_empty() {
             return None;
@@ -114,6 +116,7 @@ fn unified_lines(
                 text: String::new(),
                 ending: "",
                 marks: String::new(),
+                masked: false,
             });
         }
         for op in group {
@@ -130,7 +133,9 @@ fn unified_lines(
                 };
                 let old_mask = c.old_index().and_then(|n| mask_old(old[n]));
                 let new_mask = c.new_index().and_then(|n| mask_new(new[n]));
-                let text = combine_masks(old_mask, new_mask).unwrap_or_else(|| text.to_owned());
+                let mask = combine_masks(old_mask, new_mask);
+                let masked = mask.is_some();
+                let text = mask.unwrap_or_else(|| text.to_owned());
                 out.push(DiffLine {
                     change: match c.tag() {
                         ChangeTag::Equal => Change::Context,
@@ -142,6 +147,7 @@ fn unified_lines(
                     text,
                     ending,
                     marks: String::new(),
+                    masked,
                 });
             }
         }
@@ -308,6 +314,7 @@ pub fn compact(lines: Vec<DiffLine>) -> Vec<DiffLine> {
                 text: String::new(),
                 ending: "",
                 marks: String::new(),
+                masked: false,
             });
             gap = false;
         }
@@ -337,6 +344,8 @@ pub fn counts(header: &mut Line<'static>, lines: &[DiffLine], c: &Palette) {
 pub struct Preview {
     pub verb: &'static str,
     pub available: bool,
+    /// Every changed line is masked, so the rows do not show the change.
+    pub masked: bool,
     pub rows: Vec<Row>,
 }
 
@@ -371,6 +380,7 @@ pub fn for_approval(
             return Preview {
                 verb: "delete the symlink",
                 available: true,
+                masked: false,
                 rows: vec![Row::styled(Kind::Prompt, header)],
             };
         }
@@ -384,6 +394,7 @@ pub fn for_approval(
         return Preview {
             verb,
             available: false,
+            masked: false,
             rows: vec![Row::styled(
                 Kind::Prompt,
                 Line::styled(crate::shown_safely(&row.text), c.muted()),
@@ -395,12 +406,21 @@ pub fn for_approval(
         return Preview {
             verb,
             available: false,
+            masked: false,
             rows: vec![],
         };
     };
     for line in &mut lines {
-        line.text = crate::delegation::redacted(&crate::ask::shown_code(&line.text), scanner);
+        let text = crate::ask::shown_code(&line.text);
+        line.text = crate::delegation::redacted(&text, scanner);
+        line.masked |= line.text != text;
     }
+    let mut changed = lines
+        .iter()
+        .filter(|l| matches!(l.change, Change::Added | Change::Removed))
+        .filter(|l| !l.text.trim().is_empty())
+        .peekable();
+    let masked = changed.peek().is_some() && changed.all(|l| l.masked);
     // An unreadable or oversized deletion has no original text. The empty
     // diff then tells us nothing about how many lines will be removed.
     counts(&mut header, &lines, c);
@@ -415,6 +435,7 @@ pub fn for_approval(
     Preview {
         verb,
         available: !lines.is_empty(),
+        masked,
         rows: shown,
     }
 }
@@ -454,6 +475,7 @@ pub fn for_merge<'a>(
     Preview {
         verb: "merge",
         available: merge.is_some(),
+        masked: false,
         rows,
     }
 }
@@ -598,6 +620,7 @@ fn v4a(diff: &str, scanner: Option<&Scanner>) -> Vec<DiffLine> {
             text: text.to_owned(),
             ending,
             marks: String::new(),
+            masked: false,
         };
         if l.starts_with("@@") {
             if !out.is_empty() {
@@ -619,7 +642,10 @@ fn v4a(diff: &str, scanner: Option<&Scanner>) -> Vec<DiffLine> {
         let signed = mask(l).map(|s| s.strip_prefix([' ', '+', '-']).unwrap_or(&s).to_owned());
         let masked = combine_masks(signed, side_mask);
         let body = l.strip_prefix([' ', '+', '-']).unwrap_or(l);
-        out.push(line(change, masked.as_deref().unwrap_or(body)));
+        out.push(DiffLine {
+            masked: masked.is_some(),
+            ..line(change, masked.as_deref().unwrap_or(body))
+        });
     }
     // Blank context has no line number here. Keep it only between visible rows.
     while out
@@ -1421,5 +1447,148 @@ mod tests {
             texts(&for_request(&req, &crate::palette::Palette::default()).rows),
             ["  └ big.txt: existing file too large to preview; it will be replaced"]
         );
+    }
+
+    #[test]
+    fn an_edit_below_an_unclosed_key_header_is_shown() {
+        let scanner = Scanner::empty();
+        let header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+        let before = format!(
+            "if pem.startsWith(\"{header}\") {{\n    return parse(pem);\n}}\n{}let a = 1;\n",
+            "let filler = 0;\n".repeat(20)
+        );
+        let patch = format!(
+            "@@\n if pem.startsWith(\"{header}\") {{\n   ok(pem);\n-let a = 1;\n+let a = 2;\n"
+        );
+        for (name, input) in [
+            (
+                "Edit",
+                json!({"file_path":"x", "old_string":"let a = 1;", "new_string":"let a = 2;"}),
+            ),
+            (
+                "apply_patch",
+                json!({"type":"update_file", "path":"x", "diff":patch}),
+            ),
+        ] {
+            let (_, lines) = for_call(name, &input, Some(&before), Some(&scanner)).unwrap();
+            let changed: Vec<_> = lines
+                .iter()
+                .filter(|l| matches!(l.change, Change::Added | Change::Removed))
+                .map(|l| l.text.as_str())
+                .collect();
+            assert_eq!(changed, ["let a = 1;", "let a = 2;"], "{name}");
+        }
+        // A token after the header is still found.
+        let token = format!("ghp_{}", "a".repeat(36));
+        let after = format!("say(\"{header}\");\nlet a = 1;\nlet t = \"{token}\";\nlet b = 2;\n");
+        let input = json!({"file_path":"x", "content":after});
+        let (_, lines) = for_call("Write", &input, None, Some(&scanner)).unwrap();
+        let text: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            text,
+            [
+                "say(\"[redacted: private_key]",
+                "let a = 1;",
+                "let t = \"[redacted: github_token]\";",
+                "let b = 2;"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_with_no_footer_is_hidden_to_its_last_line() {
+        let scanner = Scanner::empty();
+        for (style, wrap) in crate::keys::tests::STYLES {
+            let key: String = crate::keys::tests::key()
+                .iter()
+                .map(|l| wrap(l) + "\n")
+                .collect();
+            for end in ["", "let next = 1;\n"] {
+                let input = json!({"file_path":"x", "content":format!("{key}{end}")});
+                let (_, lines) = for_call("Write", &input, None, Some(&scanner)).unwrap();
+                let (first, rest) = lines.split_first().unwrap();
+                assert!(first.text.contains("[redacted: private_key]"), "{style}");
+                let (body, next) = rest.split_at(crate::keys::tests::key().len() - 1);
+                for line in body {
+                    assert_eq!(line.text, "[redacted: private_key]", "{style}");
+                }
+                assert_eq!(next.len(), end.lines().count(), "{style}");
+                assert!(next.iter().all(|l| l.text == "let next = 1;"), "{style}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_key_in_a_diff_shows_only_the_lines_around_it() {
+        let scanner = Scanner::empty();
+        let show = |content: String| {
+            let input = json!({"file_path":"x", "content":content});
+            let (_, lines) = for_call("Write", &input, None, Some(&scanner)).unwrap();
+            lines.into_iter().map(|l| l.text).collect::<Vec<_>>()
+        };
+        let marker = "[redacted: private_key]";
+        for key in crate::keys::tests::broken() {
+            let shown = show(format!("{key}let next = 1;\n"));
+            assert_eq!(shown.last().unwrap(), "let next = 1;");
+            assert!(!shown.concat().contains("Qk3x"), "{shown:?}");
+            let shown = show(format!("{key}-----END {}-----\n", "PRIVATE KEY"));
+            assert!(shown[1..].iter().all(|l| l == marker), "{shown:?}");
+        }
+        assert_eq!(
+            show(crate::keys::tests::broken()[2].clone()),
+            [
+                &format!("sb.append(\"{marker}"),
+                "sb.append(\"\\n\");",
+                &format!("sb.append(\"{marker}\\n\");"),
+                &format!("sb.append(\"{marker}\\n\");"),
+            ]
+        );
+        // Long names, hashes and words after a header are not key material.
+        let header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+        for line in [
+            "0123456789abcdef0123456789abcdef01234567 is a commit",
+            "aVeryLongFunctionNameWithNoDigitsInItAnywhere()",
+            "Qk3xQk3xQk3xQk3xQk3xQk3xQk3xQk3 is 31 long",
+        ] {
+            let shown = show(format!(
+                "if s == \"{header}\" {{\n  return go(pem);\n{line}\n"
+            ));
+            assert_eq!(shown[1..], ["  return go(pem);", line]);
+        }
+        // A known value that starts in a key and runs past it is hidden whole.
+        let known = [("NOTE", "Qk3x\nlet hidden = 1")];
+        let scanner = Scanner::new(fusor_secrets::KnownSecrets::from_env(
+            &Default::default(),
+            &known,
+        ));
+        let content = format!("{header}\nQk3x\nlet hidden = 1; let next = 2;\n");
+        let input = json!({"file_path":"x", "content":content});
+        let (_, lines) = for_call("Write", &input, None, Some(&scanner)).unwrap();
+        assert_eq!(lines[2].text, format!("{marker}; let next = 2;"));
+    }
+
+    #[test]
+    fn a_question_whose_whole_change_is_masked_does_not_point_above() {
+        let env = crate::tests::env();
+        let key = crate::keys::tests::key().join("\n") + "\n";
+        for (content, note) in [
+            (
+                key.clone(),
+                "The change holds a secret and cannot be shown in full.",
+            ),
+            (format!("{key}let next = 1;\n"), "The change is above."),
+            ("[redacted: private_key]\n".into(), "The change is above."),
+        ] {
+            let (mut app, _rx) = crate::tests::app(&env);
+            app.scanner = Some(Scanner::empty().into());
+            let (tx, _answer) = tokio::sync::oneshot::channel();
+            let input = json!({"file_path":"config", "content":content});
+            app.on_request(request("Write", input, &env.root), tx);
+            app.announce_prompt(60, false);
+            let card = app.card().unwrap();
+            let why = card.facts[0].1.to_string();
+            assert!(why.ends_with(note), "{why}");
+            assert_eq!(card.answers[0].text, "Yes, create this file");
+        }
     }
 }

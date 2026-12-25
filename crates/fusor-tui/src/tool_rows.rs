@@ -187,8 +187,19 @@ impl ToolRows {
     }
 
     pub fn output_rows(&self, content: &str) -> Vec<Row> {
+        let (mut rows, cut) = self.output(content);
+        rows.extend(cut);
+        rows
+    }
+
+    /// The output, and the sentence that follows it if it was cut.
+    fn output(&self, content: &str) -> (Vec<Row>, Option<Row>) {
         let content = redacted(content, self.scanner.as_ref());
-        output_rows(&content, self.scanner.as_ref(), false)
+        let (content, cut) = match cut(&content) {
+            Some((kept, bytes)) => (kept, Some(cut_row(bytes))),
+            None => (content.as_str(), None),
+        };
+        (output_rows(content, self.scanner.as_ref(), false), cut)
     }
 
     /// A tool name, argument and suffix can form a new match when joined.
@@ -359,7 +370,7 @@ impl ToolRows {
                 let count = source.count();
                 if count > 0 {
                     let hidden = rows.split_off(last + 1);
-                    rows.push(self.omitted(&call, hidden, count, logged));
+                    rows.push(self.omitted(&call, hidden, count, "", logged));
                 }
             }
             rows
@@ -369,12 +380,14 @@ impl ToolRows {
         {
             vec![]
         } else {
-            let mut rows = self.output_rows(content);
+            let (mut rows, cut) = self.output(content);
             if !self.expanded && rows.len() > END_LINES * 2 + 1 {
                 let hidden: Vec<_> = rows.drain(END_LINES..rows.len() - END_LINES).collect();
                 let count = hidden.len();
-                rows.insert(END_LINES, self.omitted(&call, hidden, count, logged));
+                let place = if cut.is_some() { " before the cut" } else { "" };
+                rows.insert(END_LINES, self.omitted(&call, hidden, count, place, logged));
             }
+            rows.extend(cut);
             rows
         };
         header.push_span(Span::styled(took, self.colours.muted()));
@@ -384,7 +397,14 @@ impl ToolRows {
 
     /// Only a live call can leave a new promise for Ctrl+O. A short result
     /// leaves an earlier call's hidden lines available.
-    fn omitted(&mut self, call: &Running, hidden: Vec<Row>, count: usize, logged: bool) -> Row {
+    fn omitted(
+        &mut self,
+        call: &Running,
+        hidden: Vec<Row>,
+        count: usize,
+        place: &str,
+        logged: bool,
+    ) -> Row {
         // The count shares the output's bar, or the diff's plain margin.
         let kind = if diff::has_diff(&call.name) {
             Kind::Output
@@ -401,7 +421,7 @@ impl ToolRows {
             });
             "(Ctrl+O)"
         };
-        Row::new(kind, format!("    … {count} more {unit} {hint}"))
+        Row::new(kind, format!("    … {count} more {unit}{place} {hint}"))
     }
 
     /// Ctrl+O: switches between collapsed and full output. Expanding also shows, once, what
@@ -470,6 +490,45 @@ impl ToolRows {
             })
             .collect()
     }
+}
+
+/// The part of a successful output that was kept and the size of the whole, if
+/// it ends with one of the marker lines that the tools write when they cut it.
+fn cut(content: &str) -> Option<(&str, u64)> {
+    let (kept, marker) = content.rsplit_once('\n')?;
+    let marker = marker
+        .strip_prefix("[output truncated: ")?
+        .strip_suffix(']')?;
+    let (bytes, rest) = marker.split_once(" bytes; ")?;
+    let number = |s: &str| s.parse::<u64>().ok();
+    let blob = |s: &str| {
+        s.strip_prefix("fusor://blob/")
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let stored = |s: &str| {
+        if let Some(at) = s.strip_prefix("full output at ") {
+            return Some(blob(at));
+        }
+        let (first, s) = s.strip_prefix("the first ")?.split_once(" bytes at ")?;
+        let (at, dropped) = s.split_once(", ")?;
+        let dropped = dropped.strip_suffix(" bytes past the storage limit dropped")?;
+        Some(blob(at) && number(first).is_some() && number(dropped).is_some())
+    };
+    let known = rest.starts_with("storing the full output failed: ")
+        || rest.strip_suffix("; use ReadStored").and_then(stored) == Some(true);
+    number(bytes).filter(|_| known).map(|bytes| (kept, bytes))
+}
+
+fn cut_row(bytes: u64) -> Row {
+    let size = match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    };
+    Row::new(
+        Kind::ToolDetail(0),
+        format!("    The output was cut here. In full it was {size}."),
+    )
 }
 
 /// Trim blank lines before counting the preview, keeping indentation and internal blanks.
