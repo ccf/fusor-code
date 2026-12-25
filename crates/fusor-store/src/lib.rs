@@ -426,10 +426,12 @@ impl SessionStore {
             };
             match read_meta(&entry.path()) {
                 Ok(Some(meta)) => list.sessions.push((id, meta)),
+                Ok(None) if self.log_path(&id).is_file() => list.orphan_logs.push(id),
                 Ok(None) => {}
                 Err(e) => list.unreadable.push((name, e)),
             }
         }
+        list.orphan_logs.sort();
         list.sessions.sort_by_key(|(id, _)| *id);
         list.unreadable.sort();
         Ok(list)
@@ -572,10 +574,13 @@ pub struct SessionList {
     pub sessions: Vec<(SessionId, SessionMeta)>,
     /// Entries whose meta could not be read, as (directory name, error message).
     pub unreadable: Vec<(String, String)>,
+    /// A log exists but meta.json is gone. Keep these separate from both
+    /// lists above so recovery and budget checks still see the same sessions.
+    pub orphan_logs: Vec<SessionId>,
 }
 
 impl SessionList {
-    fn unreadable_ids(&self) -> Vec<SessionId> {
+    pub fn unreadable_ids(&self) -> Vec<SessionId> {
         self.unreadable
             .iter()
             .filter_map(|(name, _)| SessionId::from_dir_name(name))

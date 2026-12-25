@@ -404,7 +404,7 @@ async fn chat(
             budget_note: output::budget_note,
             exit_code: output::exit_code,
             stats: stats_text,
-            cost: cost_text,
+            cost: stats::session_cost_at,
             destinations: headless::destinations,
             reconcile_notes: headless::reconcile_notes,
         },
@@ -524,19 +524,10 @@ fn stats_text(store: &SessionStore, id: &SessionId, prices: &PriceTable) -> Stri
     }
 }
 
-/// `/cost`: the session's cost per `provider:model`, as `-p`'s cost line has it.
-fn cost_text(store: &SessionStore, id: &SessionId, prices: &PriceTable) -> String {
-    match Summary::from_session(store, id, prices) {
-        Ok(s) => {
-            let line = output::cost_line(&s, prices);
-            line.strip_prefix("fusor: ").unwrap_or(&line).to_owned()
-        }
-        Err(e) => format!("cannot read session {id}: {e}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use fusor_tui::{Charge, CostRole};
+    use rust_decimal::Decimal;
     use std::path::PathBuf;
 
     use fusor_protocol::{
@@ -813,11 +804,11 @@ mod tests {
     #[test]
     fn cost_and_stats_text_name_each_provider_model() {
         let (_dir, store, id, prices) = chat_with_one_turn();
-        let cost = cost_text(&store, &id, &prices);
-        assert!(cost.starts_with("cost $0.25"), "{cost}");
-        assert!(
-            cost.contains("lead anthropic:claude-opus-5-5 $0.25"),
-            "{cost}"
+        let cost = stats::session_cost(&store, &id, &prices).unwrap();
+        assert_eq!(cost.total, Charge::Known(Decimal::new(25, 2)));
+        assert_eq!(
+            cost.rows[&(CostRole::Lead, "anthropic:claude-opus-5-5".into())].metered,
+            Some(cost.total)
         );
         let stats = stats_text(&store, &id, &prices);
         assert!(stats.contains(&format!("Session {id}")), "{stats}");
@@ -829,22 +820,28 @@ mod tests {
         let (_dir, store, id, prices) = chat_with_one_turn();
         let lock = store.lock_session(&id).unwrap().unwrap();
         stats::tests::unfinished_critic(&store, &lock, fusor_protocol::Access::Metered);
-        assert!(cost_text(&store, &id, &prices).starts_with("cost $0.29"));
+        assert_eq!(
+            stats::session_cost(&store, &id, &prices).unwrap().total,
+            Charge::Known(Decimal::new(29, 2))
+        );
         assert!(stats_text(&store, &id, &prices).contains("critic openai:gpt-6.3-astra $0.04"));
         // Simulate a crash: the lock disappears without any final record.
         drop(lock);
-        let cost = cost_text(&store, &id, &prices);
-        assert!(cost.starts_with("cost unknown"), "{cost}");
-        assert!(
-            cost.contains("lead anthropic:claude-opus-5-5 $0.25"),
-            "{cost}"
+        let cost = stats::session_cost(&store, &id, &prices).unwrap();
+        assert_eq!(cost.total, Charge::Unknown(Some(Decimal::new(29, 2))));
+        assert_eq!(
+            cost.rows[&(CostRole::Lead, "anthropic:claude-opus-5-5".into())].metered,
+            Some(Charge::Known(Decimal::new(25, 2)))
         );
-        for text in [cost, stats_text(&store, &id, &prices)] {
-            assert!(
-                text.contains("critic openai:gpt-6.3-astra unknown ($0.04 known)"),
-                "{text}"
-            );
-        }
+        assert_eq!(
+            cost.rows[&(CostRole::Critic, "openai:gpt-6.3-astra".into())].metered,
+            Some(Charge::Unknown(Some(Decimal::new(4, 2))))
+        );
+        let text = stats_text(&store, &id, &prices);
+        assert!(
+            text.contains("critic openai:gpt-6.3-astra unknown ($0.04 known)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -893,13 +890,21 @@ mod tests {
             name.clone_from(&model.model);
         }
         store.append(&lock, &turn).unwrap();
-        let cost = cost_text(&store, &id, &prices);
-        assert!(cost.starts_with("cost $0.54"), "{cost}");
-        assert!(cost.contains("lead openai:gpt-6.3-astra $0.25"), "{cost}");
+        let cost = stats::session_cost(&store, &id, &prices).unwrap();
+        assert_eq!(cost.total, Charge::Known(Decimal::new(54, 2)));
+        assert_eq!(
+            cost.rows[&(CostRole::Lead, model.to_string())].metered,
+            Some(Charge::Known(Decimal::new(25, 2)))
+        );
+        assert_eq!(
+            cost.rows[&(CostRole::Critic, model.to_string())].metered,
+            Some(Charge::Known(Decimal::new(4, 2)))
+        );
         let stats = stats_text(&store, &id, &prices);
-        for text in [cost, stats] {
-            assert!(text.contains("critic openai:gpt-6.3-astra $0.04"), "{text}");
-        }
+        assert!(
+            stats.contains("critic openai:gpt-6.3-astra $0.04"),
+            "{stats}"
+        );
         let s = Summary::from_session(&store, &id, &prices).unwrap();
         assert_eq!(s.known_usd.to_string(), "0.54");
         assert_eq!(s.lead_models[&model.to_string()].usage.input, 100);

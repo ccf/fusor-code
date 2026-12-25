@@ -136,6 +136,104 @@ async fn replay_does_not_promise_hidden_output() {
 }
 
 #[tokio::test]
+async fn a_command_hides_secrets_matched_before_or_after_flattening() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("RAW", "silver\nbirch");
+    scanner.learn("JOINED", "orchard moonlight");
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), Some(scanner)));
+    for separator in ['\n', '\t'] {
+        c.app
+            .on_paste(&format!("/stats silver\nbirch orchard{separator}moonlight"));
+        c.app
+            .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        c.draw().unwrap();
+    }
+    let rows = c.committed();
+    let commands: Vec<_> = rows.iter().filter(|r| r.starts_with('›')).collect();
+    assert_eq!(commands, ["› /stats [redacted: RAW] [redacted: JOINED]"; 2]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_report_command_is_redacted_only_for_display_and_left_out_of_replay() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("PRIVATE", "orchard  moonlight");
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut c = chat(launch(&e, fake.clone(), Some(scanner)));
+    let typed = "/stats  orchard  moonlight\nmore\ttext\u{202e}";
+    let log = e.store.read_log(&c.id).unwrap();
+    c.app.on_paste(typed);
+    c.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    c.draw().unwrap();
+    let stats = format!("  stats for {}", c.id);
+    assert_eq!(
+        c.committed(),
+        [
+            "› /stats  [redacted: PRIVATE] more text?",
+            "",
+            &stats,
+            "  model  input  output"
+        ]
+    );
+    assert_eq!(e.store.read_log(&c.id).unwrap(), log);
+    assert!(e.store.read_journal(&c.id).unwrap().is_empty());
+    c.app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(c.app.editor.text(), typed);
+    c.app.editor.take();
+    c.send("hello");
+    c.idle().await;
+    assert_eq!(fake.requests().len(), 1);
+    assert!(!format!("{:?}", fake.requests()[0].messages).contains("/stats"));
+    let id = c.quit().await.id;
+    let mut c = chat(resumed(&e, &id, Arc::new(FakeProvider::default()), None));
+    c.draw().unwrap();
+    let replay = c.committed();
+    assert!(has(&replay, "› hello"));
+    assert!(!has(&replay, "/stats") && !has(&replay, &stats));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn picker_and_replay_redact_display_spacing_only() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("JOINED", "silver birch");
+    scanner.learn("TRIMMED", "bright sky");
+    scanner.learn("EXPANDED", "orchard    moonlight");
+    scanner.learn("COLLAPSED", "orchard moonlight");
+    let typed = "find silver\nbirch bright   sky orchard\tmoonlight";
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let l = launch(&e, fake, Some(scanner.clone()));
+    let prices = l.deps.prices.clone();
+    let mut c = chat(l);
+    c.app.on_paste(typed);
+    c.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    c.idle().await;
+    let live = c.committed();
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    assert_eq!(first_prompt(&log), Some(typed));
+    let replay = transcript_tail(&log, &e.root, &scanner, &Palette::default());
+    let list = choices(&e.store, &e.root, &scanner, &prices, None, true);
+    assert_eq!(
+        (
+            list[0].prompt.as_str(),
+            live[1].as_str(),
+            replay[1].text.as_str()
+        ),
+        (
+            "find [redacted: JOINED] [redacted: TRIMMED] [redacted: COLLAPSED]",
+            "  birch bright   sky [redacted: EXPANDED]",
+            "  birch bright   sky [redacted: EXPANDED]",
+        )
+    );
+}
+
+#[tokio::test]
 async fn replay_and_picker_redact_a_now_known_secret() {
     let e = env();
     // The old launch didn't know the value. Normalizing spaces before scanning
@@ -610,7 +708,7 @@ async fn resume_interrupted_query(private: bool) {
     } else {
         assert!(lines.contains("Scout · t1 · result withdrawn"), "{lines}");
         assert!(lines.contains("dropped"), "{lines}");
-        assert!(!c.app.status_line().contains("Scouts: 1"));
+        assert!(!c.app.status_line().contains("1 scout"));
         assert!(fake.requests().is_empty());
     }
     c.quit().await;
@@ -1286,17 +1384,22 @@ async fn the_picker_shows_unknown_for_costs_that_overflow() {
 async fn a_resumed_key_sessions_spend_text_has_no_metered() {
     let e = env();
     let id = quarter_dollar_session(&e).await;
-    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    l.text.cost = |_, _, _, _| Ok(crate::tests::test_cost(Decimal::new(25, 2), false));
     l.deps.meter.charge(Decimal::ONE);
     let mut c = chat(l);
     assert_eq!(c.app.status.spend(), "$1.00");
     assert!(!c.app.status_line().contains("metered"));
-    for command in ["/cost", "/status"] {
+    for (command, expected) in [
+        ("/cost", "$0.25 so far in this session"),
+        ("/status", "Cost           $1.00"),
+    ] {
         c.app.transcript.take_pending();
         crate::commands::run(&mut c.app, command);
+        c.app.finish_costs().await;
         let rows = c.app.transcript.take_pending();
         let rows: Vec<&str> = rows.iter().map(|r| r.text.trim()).collect();
-        assert!(rows.contains(&"spend so far: $1.00"), "{rows:?}");
+        assert!(rows.contains(&expected), "{rows:?}");
         assert!(rows.iter().all(|r| !r.contains("metered")), "{rows:?}");
     }
     c.quit().await;

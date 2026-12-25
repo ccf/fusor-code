@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
@@ -15,12 +16,16 @@ use crate::tool_rows::{ToolRows, output_rows};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     User,
+    /// A local command, drawn like a sent message but kept on one line.
+    Command,
     Assistant,
     ToolOk,
     ToolErr,
     /// A tool call's output or diff, under its row.
     Output,
     Note,
+    /// A command result with a separate label column in its first span.
+    Report,
     /// A note that breaks between words, under the row it belongs to.
     Under,
     /// An approval prompt written out in full.
@@ -54,6 +59,28 @@ impl Row {
 
     pub fn note(text: impl std::fmt::Display) -> Self {
         Self::new(Kind::Note, format!("  {text}"))
+    }
+
+    /// Keep the label separate so a resize before scrollback can move the value
+    /// below it. An empty label starts a continuation or an unlabelled line.
+    pub(crate) fn report(
+        label: &str,
+        column: usize,
+        value: impl Into<Line<'static>>,
+        dim: Style,
+    ) -> Self {
+        let mut value = value.into();
+        for span in &mut value.spans {
+            if span.content.contains(char::is_control) {
+                span.content = crate::words::drawn(&span.content)
+                    .collect::<String>()
+                    .into();
+            }
+        }
+        let mut prefix = format!("  {label}");
+        prefix.push_str(&" ".repeat(column.saturating_sub(crate::words::width(&prefix))));
+        value.spans.insert(0, Span::styled(prefix, dim));
+        Self::styled(Kind::Report, value)
     }
 
     pub fn styled(kind: Kind, line: impl Into<Line<'static>>) -> Self {
@@ -368,12 +395,12 @@ impl Transcript {
 
     /// Keep a question that did not fit together, including blank bar rows.
     /// A sidekick's question must not close an unfinished answer or quiet run.
-    pub fn prompt_card(&mut self, lines: Vec<Line<'static>>) {
-        self.block(
-            lines
-                .into_iter()
-                .map(|line| Row::styled(Kind::Prompt, line)),
-        );
+    pub fn prompt_card(&mut self, typed: Option<Row>, lines: Vec<Line<'static>>) {
+        // Keep the redacted invocation at its original length for a resize.
+        let card = lines
+            .into_iter()
+            .map(|line| Row::styled(Kind::Prompt, line));
+        self.block(typed.into_iter().chain(card));
     }
 
     /// The banner can finish before a message arrives or after replay was queued.
@@ -386,6 +413,18 @@ impl Transcript {
 
     pub fn take_pending(&mut self) -> Vec<Row> {
         std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Keep the result's leading separator before the command. Unlike a user
+    /// message this must leave a streaming answer or quiet run open.
+    pub(crate) fn prefix_command(&mut self, start: usize, command: Row) {
+        let at = start + usize::from(self.pending[start].kind == Kind::Blank);
+        self.pending
+            .splice(at..at, [command, Row::new(Kind::Blank, "")]);
     }
 
     #[cfg(test)]

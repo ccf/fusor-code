@@ -283,6 +283,13 @@ fn copy(process: &Process) -> Process {
 }
 
 impl ModelRoles for ChatRoles {
+    fn gateway(&self, provider: ProviderId) -> Option<String> {
+        use url::Position::{AfterPort, BeforeHost};
+
+        let url = self.settings.base_url(provider.as_str())?;
+        Some(self.safe(&url[BeforeHost..AfterPort]))
+    }
+
     fn fixed(&self) -> Option<String> {
         self.fixed.as_deref().map(|s| self.safe(s))
     }

@@ -68,6 +68,7 @@ use crate::app::App;
 pub use crate::ask::{shown_rule, shown_rule_noting, shown_safely};
 pub use crate::banner::{Banner, true_colour};
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
+pub use crate::commands::cost::{Charge, CostRole, ModelCost, SessionCost};
 use crate::editor::{History, history_path};
 pub use crate::models::{
     Choice as ModelChoice, FirstAnswer, FirstCritic, FirstModels, FirstPicks, FirstRole,
@@ -164,6 +165,11 @@ pub struct SaveOffer {
 /// Choosing and saving models by launch's rules. `key` says that OpenAI requests moved
 /// to the person's API key during this chat.
 pub trait ModelRoles: Send + Sync {
+    /// Host and optional port of the provider's configured base URL.
+    fn gateway(&self, _provider: ProviderId) -> Option<String> {
+        None
+    }
+
     /// The managed policy that sets the critic, which a chat cannot change.
     fn fixed(&self) -> Option<String>;
     /// The critic asked for at launch, as [`InUse::critic`] has it.
@@ -205,8 +211,13 @@ pub struct TuiText {
     pub exit_code: fn(&TurnOutcome, Option<&RunReport>) -> u8,
     /// `/stats`: the session's usage and cost per model, as `fusor stats` prints it.
     pub stats: fn(&SessionStore, &SessionId, &PriceTable) -> String,
-    /// `/cost`: the session's cost per `provider:model`, as `-p`'s cost line has it.
-    pub cost: fn(&SessionStore, &SessionId, &PriceTable) -> String,
+    /// `/cost`: the same session records as `/stats`, split by role and model.
+    pub cost: fn(
+        &SessionStore,
+        &SessionId,
+        &PriceTable,
+        fusor_protocol::Timestamp,
+    ) -> Result<SessionCost, String>,
     /// Where code goes for each active role, grouped by provider as in `-p`.
     pub destinations: fn(&ModelRef, Option<&ModelRef>, OpenAiLabel, Option<&CriticRole>) -> String,
     /// What reconcile did, one line per session (Ruling T16).
@@ -232,6 +243,9 @@ pub struct LeadProviders {
 pub struct FirstRun {
     pub trust: String,
     pub notes: Vec<String>,
+    /// The resolved, redacted setting labels from the opening block.
+    pub lead_source: Option<String>,
+    pub sidekick_source: Option<String>,
     /// Notices from a policy rebuild after the chat opens.
     pub told: Option<mpsc::UnboundedReceiver<String>>,
     /// The effort picked on the model screen, which `/model save` keeps as one set in chat.
@@ -1098,6 +1112,9 @@ impl<B: Backend + Clone> Chat<B> {
             );
         }
         app.ctl = Some(commands::Controls {
+            first_lead: Some(model.clone()),
+            first_lead_source: first_run.lead_source,
+            sidekick_source: first_run.sidekick_source,
             model,
             model_aliases,
             plan_provider,
@@ -1543,6 +1560,8 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
+        use transcript::Kind;
+
         let full_height = self.term.get_frame().area().height == self.last_size.height;
         // This includes a resumed session's replay, already waiting on the first draw.
         if let Some(banner) = &mut self.banner {
@@ -1559,12 +1578,15 @@ impl<B: Backend + Clone> Chat<B> {
             }
         }
         let pending = self.app.transcript.take_pending();
-        // A new full card cannot wait for a resize replay. Bring that
-        // replay forward so it cannot print the same question a second time.
-        let card = pending
-            .iter()
-            .any(|row| row.kind == transcript::Kind::Prompt);
-        let start = if self.replay_due() || (card && self.replay_at.is_some()) {
+        // A sent skill with no question is a user row. Include it and
+        // the rest of its batch in the replay at this width, just once.
+        let immediate = pending.iter().any(|row| {
+            matches!(
+                row.kind,
+                Kind::User | Kind::Prompt | Kind::Command | Kind::Report
+            )
+        });
+        let start = if self.replay_due() || (immediate && self.replay_at.is_some()) {
             self.replay_at = None;
             0
         } else {
@@ -1649,7 +1671,12 @@ impl<B: Backend + Clone> Chat<B> {
                     }
                 }
                 _ = self.app.files.receive(&mut self.app.editor) => dirty = true,
-                _ = withdrawn.tick(), if !self.app.approvals.is_empty() || self.app.warning.is_some() => {
+                Some(result) = self.app.costs.join_next() => {
+                    commands::cost::finish(&mut self.app, result);
+                    dirty = true;
+                }
+                _ = withdrawn.tick(), if !self.app.approvals.is_empty()
+                    || self.app.warning.is_some() || self.app.plan_prompt.in_front() => {
                     dirty |= self.app.withdraw();
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                     dirty |= self.app.settle(std::time::Instant::now());
@@ -1803,6 +1830,7 @@ impl<B: Backend + Clone> Chat<B> {
                 }),
             };
         }
+        self.app.finish_costs().await;
         self.app.transcript.unfinished(&mut self.app.tools);
         let quit = self.app.quitting
             && !self.cancel.is_cancelled()

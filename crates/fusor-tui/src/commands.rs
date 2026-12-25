@@ -10,7 +10,6 @@ use fusor_agent::critic::{CriticRefused, CriticSwitch};
 use fusor_agent::extensions::{Extensions, Typable, View, typed_command};
 use fusor_agent::{AccessSwitch, EffortSwitch, ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
-use fusor_protocol::critic::Depth;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{Access, Effort, LogEvent, ModelRef, ProviderId};
 use fusor_provider::models::{parse_model_ref, same_model};
@@ -25,7 +24,6 @@ use crate::models::{
 };
 use crate::resume::LastSidekick;
 use crate::sidekick::{Made, SidekickTo, keep_sidekick, use_no_sidekick, use_sidekick};
-use crate::status::SANDBOX;
 use crate::{
     CriticChoice, CriticPick, CriticRole, FixedRoles, InUse, ModelRoles, OpenAiLabel, TuiText,
 };
@@ -36,6 +34,10 @@ pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 pub struct Controls {
     /// The lead's model in use.
     pub model: ModelRef,
+    /// An automatic undo can return to the original setting across several trials.
+    pub(crate) first_lead: Option<ModelRef>,
+    pub(crate) first_lead_source: Option<String>,
+    pub(crate) sidekick_source: Option<String>,
     pub model_aliases: BTreeMap<String, String>,
     /// Launch caches one client per provider. Keep its access across switches and undos.
     pub plan_provider: Option<ProviderId>,
@@ -88,6 +90,23 @@ pub struct Controls {
 }
 
 impl Controls {
+    pub(crate) fn lead_source(&self) -> Option<&str> {
+        if self.first_lead.as_ref() == Some(&self.model) {
+            self.first_lead_source.as_deref()
+        } else {
+            Some("session")
+        }
+    }
+
+    /// The live client can already be on the plan before its first request.
+    pub(crate) fn lead_access(&self) -> Access {
+        if self.plan_provider == Some(self.model.provider) {
+            Access::Plan
+        } else {
+            self.access_for(&self.model)
+        }
+    }
+
     /// The confirmed session key overrides the launch choice, just as in `client`.
     pub(crate) fn openai_label(&self) -> OpenAiLabel {
         if self.openai_key.is_some() {
@@ -319,20 +338,23 @@ pub fn run(app: &mut App, line: &str) {
     if name != "/permissions" || arg.is_empty() {
         app.notice = None;
     }
+    // A typed change can write a note, ask a question or just set a notice.
+    // Only put the command above output it actually wrote to the chat.
+    let start = app.transcript.pending_len();
     match name {
-        "/quit" | "/exit" => crate::quit::request(app, crate::quit::After::Quit),
+        "/quit" | "/exit" => return crate::quit::request(app, crate::quit::After::Quit),
         "/help" => help(app),
         "/model" => model(app, arg),
         "/effort" => effort(app, arg),
         "/permissions" => permissions(app, arg),
-        "/cost" => cost(app),
+        "/cost" => return cost::show(app, line),
         "/stats" => stats(app),
-        "/status" => status(app),
+        "/status" => report::status(app),
         "/sidekick" if has_plan_hooks(app) => crate::plan_prompt::bring_back(app),
         "/land" => land(app),
         "/extensions" => extensions(app),
-        "/clear" => clear(app),
-        "/resume" => resume(app),
+        "/clear" => return clear(app),
+        "/resume" => return resume(app),
         "/compact" => app.transcript.aside_note(
             "/compact is not available in this build: the conversation compacts by itself \
              when its context nears the model's window",
@@ -344,6 +366,10 @@ pub fn run(app: &mut App, line: &str) {
         _ => {
             app.notice = Some(unknown(app, name));
         }
+    }
+    let landing_question = name == "/land" && app.landings.offers_actions();
+    if app.transcript.pending_len() > start && !app.has_overlay() && !landing_question {
+        app.transcript.prefix_command(start, app.command_row(line));
     }
 }
 
@@ -370,8 +396,8 @@ fn help(app: &mut App) {
         }
     }
     lines.push(
-        "keys: Enter sends · Ctrl+J new line · Esc interrupts · Shift+Tab switches the mode · \
-         Ctrl+O shows tool output"
+        "keys: Enter sends · Ctrl+J new line · Esc interrupts · Ctrl+C interrupts · \
+         Shift+Tab switches the mode · Ctrl+O shows tool output"
             .into(),
     );
     notes(app, &lines);
@@ -1215,23 +1241,7 @@ fn set_mode(app: &mut App, mode: PermissionMode) {
     app.transcript.aside_note(&format!("mode: {}", mode.name()));
 }
 
-fn cost(app: &mut App) {
-    let Some(ctl) = &app.ctl else {
-        return no_session(app);
-    };
-    let mut lines = vec![
-        format!("spend so far: {}", app.status.spend()),
-        format!("profile: {}", ctl.profile()),
-    ];
-    lines.extend(ctl.sup.as_deref().map(sidekick_line));
-    lines.extend([
-        (ctl.text.cost)(&ctl.store, ctl.lock.id(), ctl.switch.prices()),
-        "an answer you interrupt is not counted: the provider reports a request's cost only \
-         when its answer finishes"
-            .into(),
-    ]);
-    notes(app, &lines);
-}
+pub(crate) mod cost;
 
 fn stats(app: &mut App) {
     let Some(ctl) = &app.ctl else {
@@ -1256,17 +1266,6 @@ impl CriticRole {
         let destination = crate::sent_to(&Destination::of(&self.model));
         let payer = payer(self.access);
         format!("Critic    {name}  {}  {destination} {payer}", self.source)
-    }
-
-    fn status(&self) -> String {
-        let name = crate::model_name(&self.model);
-        let destination = crate::sent_to(&Destination::of(&self.model));
-        let payer = payer(self.access);
-        let depth = match self.depth {
-            Depth::Context => "context",
-            Depth::Diff => "diff",
-        };
-        format!("Critic: {name} · {destination} {payer} · {depth}")
     }
 }
 
@@ -1365,79 +1364,7 @@ impl Controls {
     }
 }
 
-/// The sidekick the next attempt runs on, for `/status` and `/cost`.
-fn sidekick_line(sup: &Supervisor) -> String {
-    let Some(model) = sup.sidekick() else {
-        return "sidekick: None".to_owned();
-    };
-    format!(
-        "sidekick: {model} · effort {}",
-        sup.sidekick_effort().as_str()
-    )
-}
-
-fn status(app: &mut App) {
-    let Some(ctl) = &app.ctl else {
-        return no_session(app);
-    };
-    let s = &app.status;
-    let window = s
-        .window
-        .map_or_else(String::new, |w| format!(" of {w} tokens"));
-    let mut lines = vec![
-        format!("session: {}", ctl.lock.id()),
-        format!(
-            "model: {} · effort {}",
-            ctl.model,
-            ctl.effort.get().as_str()
-        ),
-    ];
-    let waiting = ctl.waiting();
-    if let Some(next) = &waiting {
-        lines.push(format!("next: {next}, from the {}", ctl.change_time(next)));
-    }
-    if let Some(sup) = &ctl.sup {
-        lines.push(sidekick_line(sup));
-    }
-    lines.extend([
-        format!("profile: {}", ctl.profile()),
-        format!("{}{window}", s.context_use()),
-        format!("spend so far: {}", s.spend()),
-        format!("mode: {}", s.mode.name()),
-        format!("trust: {}", ctl.trust),
-    ]);
-    if s.mode == PermissionMode::Auto {
-        lines.push("auto reviewer: not available, asks come to you".into());
-    }
-    lines.push(match (s.delegating, &ctl.delegation_off) {
-        (true, _) => "delegation: on".into(),
-        _ if ctl.dropped_sidekick() => {
-            "delegation: off (you chose no sidekick; /model sidekick NAME turns it on)".into()
-        }
-        (false, Some(reason)) => format!("delegation: off ({reason})"),
-        (false, None) => "delegation: off".into(),
-    });
-    if app.panel.scouts > 0 {
-        lines.push(format!("active scouts: {}", app.panel.scouts));
-    }
-    lines.push(match (ctl.critic_role(), ctl.critic_switch.stopped()) {
-        (None, _) => "Critic: Off".into(),
-        (Some(_), Some(why)) => format!("Critic: Off ({why})"),
-        (Some(role), None) => role.status(),
-    });
-    lines.push(SANDBOX.into());
-    lines.push(format!("code goes to: {}", ctl.destinations(&ctl.model)));
-    if let Some(next) = waiting.filter(|m| Destination::of(m) != Destination::of(&ctl.model)) {
-        lines.push(format!("code will go to: {}", ctl.destinations(&next)));
-    }
-    let left = ctl.left_behind();
-    if !left.is_empty() {
-        let left = left.join(", ");
-        lines.push(format!("tasks in progress still send code to: {left}"));
-    }
-    lines.extend(crate::plan_prompt::status_lines(app));
-    notes(app, &lines);
-}
+mod report;
 
 /// `/land`: every landing with its state and the reasons it is held; rows put off with `l`
 /// come back.

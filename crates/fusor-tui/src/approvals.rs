@@ -14,6 +14,7 @@ mod display;
 struct Waiter {
     req: ApprovalRequest,
     tx: oneshot::Sender<Answered>,
+    typed: Option<String>,
 }
 
 /// One prompt: a request and every asker waiting on its answer, each with who it is.
@@ -66,14 +67,16 @@ pub struct ApprovalQueue {
 
 impl ApprovalQueue {
     /// Queues `req`, whose answer goes back through `waiter`.
-    pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> QueueChange {
+    pub fn push(&mut self, mut req: ApprovalRequest, tx: oneshot::Sender<Answered>) -> QueueChange {
+        // The typed line belongs to this asker. It cannot affect grouping or the answer.
+        let typed = req.details.typed.take();
         if let Some((i, p)) = self
             .items
             .iter_mut()
             .enumerate()
             .find(|(_, p)| same(p.request(), &req))
         {
-            p.waiters.push(Waiter { req, tx: waiter });
+            p.waiters.push(Waiter { req, tx, typed });
             p.announced = None;
             return if i == 0 {
                 QueueChange::Callers
@@ -85,7 +88,7 @@ impl ApprovalQueue {
             folder: display::folder(&req),
             command: display::command(&req),
             preview: None,
-            waiters: vec![Waiter { req, tx: waiter }],
+            waiters: vec![Waiter { req, tx, typed }],
             announced: None,
             accept_from: None,
             shown: None,
@@ -95,6 +98,16 @@ impl ApprovalQueue {
         } else {
             QueueChange::Behind
         }
+    }
+
+    /// The lead can join a question that a sidekick asked first.
+    pub fn typed(&self) -> Option<&str> {
+        self.items
+            .front()?
+            .waiters
+            .iter()
+            .filter(|w| !w.tx.is_closed())
+            .find_map(|w| w.typed.as_deref())
     }
 
     /// Drops every asker that stopped waiting, and every prompt left with none.

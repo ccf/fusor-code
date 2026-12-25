@@ -3,7 +3,7 @@
 use fusor_protocol::journal::PlanCause;
 use fusor_protocol::{Access, AgentRole, Effort, LogEvent, ModelRef};
 use fusor_provider::Destination;
-use fusor_supervisor::{Changed, SidekickChange, TaskCount, TaskCounts};
+use fusor_supervisor::{Changed, SidekickChange, Supervisor, TaskCount, TaskCounts};
 
 use crate::app::App;
 use crate::commands::{Controls, fixed_by};
@@ -293,24 +293,26 @@ impl Controls {
         })))
     }
 
-    /// Destinations besides the sidekick's that its tasks still send code to: each attempt
-    /// ends on the model it began with. A paused one sends nothing.
-    pub(crate) fn left_behind(&self) -> Vec<String> {
+    /// Other models still receiving code from attempts that started before a switch.
+    /// A paused attempt sends nothing.
+    pub(crate) fn left_behind(&self) -> Vec<ModelRef> {
         let Some(sup) = &self.sup else {
             return Vec::new();
         };
         let now = sup.sidekick_model();
         let tasks = sup.task_counts(&now);
-        let models = tasks.in_progress.models.iter();
-        let mut names = Vec::new();
-        for model in models.chain(&tasks.waiting.stays.models) {
-            let destination = Destination::of(model);
-            let name = sent_to(&destination);
-            if destination != Destination::of(&now) && !names.contains(&name) {
-                names.push(name);
+        let mut models = Vec::new();
+        for model in tasks
+            .in_progress
+            .models
+            .into_iter()
+            .chain(tasks.waiting.stays.models)
+        {
+            if model != now && !models.contains(&model) {
+                models.push(model);
             }
         }
-        names
+        models
     }
 }
 
@@ -369,7 +371,22 @@ pub(crate) fn keep_sidekick(app: &mut App) -> Result<Option<String>, String> {
         .append(&ctl.lock, &record)
         .map_err(|e| format!("writing the choice to the session log failed: {e}"))?;
     ctl.last_sidekick = chosen(ctl.sidekick());
+    ctl.sidekick_source = Some("session".into());
     Ok(Some(note))
+}
+
+const POLICY_BLOCKED: &str = "policy reload failed. Check your settings files";
+
+/// A failed reload blocks any choice. A plan stop cannot be the reason under None.
+pub(crate) fn delegation_block(sup: &Supervisor) -> Option<&'static str> {
+    if sup.policy_blocked() {
+        return Some(POLICY_BLOCKED);
+    }
+    sup.sidekick()?;
+    Some(match sup.plan_stops().closed.first()? {
+        PlanCause::SignInEnded => "ChatGPT sign-in ended",
+        PlanCause::PlanLimit => "ChatGPT plan limit reached",
+    })
 }
 
 /// Leaves the chat without a sidekick, where no task is unfinished.
@@ -380,12 +397,19 @@ pub(crate) fn use_no_sidekick(app: &mut App) -> Result<Made, String> {
     sup.choose_no_sidekick()
         .map_err(|no| ctl.unfinished_tasks().unwrap_or_else(|| no.to_string()))?;
     ctl.last_sidekick = chosen(None);
+    ctl.sidekick_source = Some("session".into());
     app.plan_prompt.sidekick_moved(false);
     app.status.delegating = sup.accepting_tasks();
-    app.transcript.aside_note(
-        "sidekick: None. The lead does the work itself, and new tasks are refused until you \
-         pick a sidekick.",
-    );
+    if let Some(reason) = delegation_block(&sup) {
+        app.transcript.aside_note(&format!(
+            "sidekick: None. The lead does the work itself. Delegation off · {reason}."
+        ));
+    } else {
+        app.transcript.aside_note(
+            "sidekick: None. The lead does the work itself, and new tasks are refused until you \
+             pick a sidekick.",
+        );
+    }
     app.close_overlay();
     Ok(Made::Changed)
 }
@@ -417,6 +441,7 @@ pub(crate) fn use_sidekick(
     };
     let Changed { tasks, stopped } = sup.change_sidekick(change).map_err(|no| no.to_string())?;
     ctl.last_sidekick = chosen(Some(pick.model.clone()));
+    ctl.sidekick_source = Some("session".into());
     app.plan_prompt.sidekick_moved(pick.access == Access::Plan);
     app.status.delegating = sup.accepting_tasks();
     if let Some(why) = stopped {
@@ -429,8 +454,10 @@ pub(crate) fn use_sidekick(
     }
     let mut note = match pick.from {
         Some(_) => format!("sidekick: {} from the next attempt.", pick.model),
-        None if pick.refused => format!("sidekick: {}.", pick.model),
-        None => format!("sidekick: {}. The lead can delegate again.", pick.model),
+        None if app.status.delegating => {
+            format!("sidekick: {}. The lead can delegate again.", pick.model)
+        }
+        None => format!("sidekick: {}.", pick.model),
     };
     if pick.crosses() {
         note.push_str(&format!(
@@ -448,7 +475,9 @@ pub(crate) fn use_sidekick(
     if let Some(tasks) = tasks_text(&tasks, &pick.model) {
         note.push_str(&format!(" Tasks: {tasks}."));
     }
-    if pick.refused {
+    if sup.policy_blocked() {
+        note.push_str(&format!(" Delegation off · {POLICY_BLOCKED}."));
+    } else if pick.refused {
         note.push_str(match sup.plan_stops().closed.first() {
             Some(PlanCause::SignInEnded) => {
                 " New tasks are refused until you sign in to ChatGPT again."

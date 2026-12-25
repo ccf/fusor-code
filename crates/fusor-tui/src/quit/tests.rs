@@ -209,7 +209,7 @@ fn ctrl_c_while_parking_switches_to_cancel() {
     assert_eq!(a.status_rows(28)[0], "Parking Ctrl+C cancels tasks");
     assert!(
         a.status_line()
-            .contains("a merge in progress finishes first… (Ctrl+C cancels the tasks)")
+            .contains("a merge in progress finishes first… · Ctrl+C cancels the tasks")
     );
     ctrl(&mut a, 'c');
     assert_eq!(a.end_choice, Some(RunEnd::Interrupted));
@@ -224,8 +224,24 @@ fn the_quit_keys_change_as_soon_as_park_is_chosen() {
     a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
     command(&mut a, "/quit");
     assert_eq!(a.status_rows(30)[0], "Quit? p park w wait c cancel");
+    a.colour_enabled = true;
+    let palette = a.palette();
+    let active = palette.act.add_modifier(ratatui::style::Modifier::BOLD);
+    let keys = |a: &App, width| {
+        a.status_lines(width)[0]
+            .spans
+            .iter()
+            .filter(|s| s.style == active)
+            .map(|s| s.content.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&a, 30), ["w"]);
     a.frame_drawn();
+    for width in [22, 30, 60] {
+        assert_eq!(keys(&a, width), ["p", "w", "c"]);
+    }
     press(&mut a, KeyCode::Enter);
+    assert_eq!(keys(&a, 54), ["Ctrl+C"]);
     assert!(a.status_rows(54)[0].contains("Ctrl+C cancels tasks"));
 }
 

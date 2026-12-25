@@ -144,11 +144,11 @@ async fn the_model_command_opens_the_picker_and_esc_closes_it() {
     let live = c.live_region();
     assert_eq!(live.lines().next(), Some(TITLE));
     assert!(live.contains("❯✓ Opus 5.5"));
-    assert!(!live.contains("────────") && !live.contains("Ready · "));
+    assert!(!live.contains("────────") && !live.contains("Ready  "));
     c.on_event(key(KeyCode::Esc));
     c.draw().unwrap();
     let live = c.live_region();
-    assert!(live.contains("Ready · "));
+    assert!(live.contains("Ready  "));
     assert_eq!(live.lines().filter(|l| l.contains('─')).count(), 2);
     assert_eq!(c.committed(), before);
     assert!(!c.app.interrupting && !c.app.quitting);
@@ -243,7 +243,7 @@ async fn ctrl_c_under_the_picker_only_closes_it_whether_the_lead_is_idle_or_work
     c.on_event(ctrl('c'));
     c.draw().unwrap();
     assert!(c.app.picker.is_none());
-    assert!(c.live_region().contains("Ready · "));
+    assert!(c.live_region().contains("Ready  "));
     assert!(!c.app.quitting && !c.app.interrupting);
     assert_eq!(c.app.notice, None);
     // The second of a habitual pair does not arm the quit.
@@ -531,7 +531,7 @@ async fn a_short_terminal_that_grows_gets_the_usual_height_back() {
     area(&mut c, 10);
     let live = c.live_region();
     assert_eq!(live.matches(&"─".repeat(80)).count(), 2);
-    assert!(live.contains("Ready · "));
+    assert!(live.contains("Ready  "));
     c.quit().await;
 
     let mut c = start(30);
@@ -588,7 +588,7 @@ async fn a_resize_under_an_open_picker_re_creates_its_rows_and_closes_it_under_1
     assert_eq!(c.live_region().matches("Choose models").count(), 1);
     resize(&mut c, 9);
     assert!(c.app.picker.is_none());
-    assert!(c.live_region().contains("Ready · "));
+    assert!(c.live_region().contains("Ready  "));
     c.draw().unwrap();
     assert_eq!(
         c.committed()
@@ -783,7 +783,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     };
     c.draw().unwrap();
     let usual = screen(&c);
-    assert!(has(&usual, "Ready · "));
+    assert!(has(&usual, "Ready  "));
 
     // Opening: nothing is cleared, and no picker is left open over an area never made.
     silent.store(true, Ordering::Relaxed);
@@ -804,7 +804,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
             .contains("the picker closed")
     );
     c.draw().unwrap();
-    assert!(has(&screen(&c), "Ready · "));
+    assert!(has(&screen(&c), "Ready  "));
 
     // Closing: the picker's rows stay on screen until the usual area exists.
     silent.store(false, Ordering::Relaxed);
@@ -821,7 +821,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     c.draw().unwrap();
     assert_eq!(c.height, 10);
     let after = screen(&c);
-    assert!(has(&after, "Ready · ") && !has(&after, "Choose models"));
+    assert!(has(&after, "Ready  ") && !has(&after, "Choose models"));
 
     send(&mut c, "/quit");
     run_to_end(c).await;
@@ -1412,7 +1412,7 @@ async fn astra_can_lead_from_the_list_or_a_typed_id() {
         c.send("go");
         c.idle().await;
         assert_eq!(new.requests()[0].model, "gpt-6.3-astra");
-        assert!(c.app.status_line().contains("Lead: GPT-6.3 Astra"));
+        assert!(c.app.status_line().contains("GPT-6.3 Astra · "));
         c.quit().await;
     }
 }
@@ -1444,7 +1444,11 @@ async fn a_key_change_keeps_the_warning_and_estimate() {
         ]
     );
     confirm(&mut c);
-    assert!(c.app.status_line().contains("GPT-6 Luna next turn"));
+    assert!(
+        c.app
+            .status_line()
+            .contains("Next lead GPT-6 Luna next turn")
+    );
     c.send("second");
     c.idle().await;
     assert!(e.store.read_log(&c.id).unwrap().iter().any(|r| matches!(
@@ -1554,6 +1558,10 @@ async fn the_destinations_line_names_the_access() {
         let mut c = answered(l).await;
         c.send("/model critic astra");
         confirm(&mut c);
+        assert!(has(
+            &c.committed(),
+            "anthropic:claude-opus-5-5 via Plan, critic via Plan"
+        ));
         if paid {
             c.app.on_plan_stops(fusor_supervisor::PlanStops {
                 seq: 1,
@@ -1573,25 +1581,46 @@ async fn the_destinations_line_names_the_access() {
         assert_eq!(warning.contains("cost unknown"), !paid);
         assert_eq!(warning.contains('$'), paid);
         confirm(&mut c);
-        let label = if paid { "Key" } else { "Plan" };
-        let access = if paid { "Metered" } else { "Plan" };
         let payer = if paid { "API key" } else { "ChatGPT plan" };
-        c.send("/status");
-        assert!(has(
-            &c.committed(),
-            &format!("Critic: GPT-6.3 Astra · OpenAI {payer} · context")
-        ));
-        assert!(has(
-            &c.committed(),
-            &format!("code will go to: openai:{LUNA} via {label}, critic via {access}")
-        ));
+        let critic = format!(
+            "Critic GPT-6.3 Astra high effort · context review OpenAI {payer}, set in this session"
+        );
+        let status = c.report("/status");
+        assert!(status.contains(&critic), "{status}");
+        assert!(
+            status.contains(&format!(
+                "Next lead openai:{LUNA} from the next turn · medium effort OpenAI {payer}, set in this session"
+            )),
+            "{status}"
+        );
+        assert!(
+            status.contains("Anthropic the lead claude-opus-5-5"),
+            "{status}"
+        );
+        assert!(
+            status.contains("OpenAI the critic gpt-6.3-astra"),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!("OpenAI the lead from the next turn {LUNA}")),
+            "{status}"
+        );
         c.send("next");
         c.idle().await;
-        c.send("/status");
-        assert!(has(
-            &c.committed(),
-            &format!("code goes to: openai:{LUNA} via {label}, critic via {access}")
-        ));
+        let status = c.report("/status");
+        assert!(status.contains(&critic), "{status}");
+        assert!(
+            status.contains(&format!(
+                "Lead GPT-6 Luna medium effort OpenAI {payer}, set in this session"
+            )),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!(
+                "OpenAI the lead {LUNA} OpenAI the critic gpt-6.3-astra"
+            )),
+            "{status}"
+        );
         assert!(e.store.read_log(&c.id).unwrap().iter().any(|r| matches!(
             &r.event, LogEvent::ModelSwitch { confirmed: true, estimate_usd, .. }
             if *estimate_usd == paid.then_some(Decimal::new(750525, 8))
@@ -1755,7 +1784,8 @@ async fn enter_on_another_providers_row_asks_and_then_waits_for_the_next_turn() 
     assert!(
         c.app
             .status_line()
-            .contains("Opus 5.5 (GPT-6.3 Astra next turn)")
+            .contains("Next lead GPT-6.3 Astra next turn")
+            && c.app.status_rows(100)[0].contains("Opus 5.5 · ")
     );
     c.send("second");
     c.idle().await;
@@ -2139,7 +2169,7 @@ async fn esc_on_a_typed_warning_closes_it_and_changes_nothing() {
     c.send(CHANGE);
     assert!(c.app.warning.is_some());
     press(&mut c, KeyCode::Esc);
-    assert!(c.live_region().contains("Ready · "));
+    assert!(c.live_region().contains("Ready  "));
     assert_eq!(c.committed(), before);
     assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
     c.quit().await;

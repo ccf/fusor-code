@@ -7,7 +7,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::App;
 use crate::card::Layout;
@@ -33,10 +33,10 @@ fn approval_hint(app: &App, width: u16) -> Option<Line<'static>> {
         sep.clone(),
         key("Esc to deny"),
     ]);
-    if hint.width() > usize::from(width) {
+    if words::line_width(&hint) > usize::from(width) {
         hint = Line::from(vec![key("y allow"), sep, key("Esc deny")]);
     }
-    (hint.width() <= usize::from(width)).then_some(hint)
+    (words::line_width(&hint) <= usize::from(width)).then_some(hint)
 }
 
 fn input_border(app: &App, area: Rect) -> u16 {
@@ -62,7 +62,7 @@ fn render_status(
     if rows.len() > limit {
         rows.truncate(limit);
         let last = &mut rows[limit - 1];
-        if last.width() < usize::from(area.width)
+        if words::line_width(last) < usize::from(area.width)
             && !last.spans.last().is_some_and(|s| s.content.ends_with('…'))
         {
             last.push_span("…");
@@ -91,7 +91,7 @@ fn render_status(
         rows.extend(tasks);
         if let Some(notice) = &app.update_notice
             && rows.len() + reserved + controls + chat + 1 < height
-            && notice.width() + 2 <= usize::from(area.width)
+            && words::width(notice) + 2 <= usize::from(area.width)
         {
             rows.push(Line::styled(format!("  {notice}"), c.muted()));
         }
@@ -153,8 +153,7 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     }
     // Sent while the lead works, and not yet taken by it.
     for q in app.queued() {
-        let queued = Row::note(format!("queued: {}", q.replace('\n', " ↵ ")));
-        block(row_lines(&[queued], width, app));
+        block(row_lines(&[app.queued_row(&q)], width, app));
     }
     block(notice_lines(app, width));
     if !lines.is_empty() && app.transcript.live_starts_block() {
@@ -397,10 +396,9 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     }
     let top = render_bottom(frame, content, lines) - border;
     if border > 0 {
-        let mut block = Block::new().borders(Borders::TOP | Borders::BOTTOM);
-        if app.colour_enabled {
-            block = block.border_style(c.muted());
-        }
+        let block = Block::new()
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(c.input_rule());
         frame.render_widget(
             block,
             Rect {
@@ -513,9 +511,15 @@ pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
     let card = app.card()?;
     let below = footer(app, area, &card);
     let room = usize::from(area.height.saturating_sub(below));
-    let full = card.layout(app, area.width, usize::MAX).lines.len();
+    let full = card.full_height(app, area.width);
     let height = if full <= room {
-        full + usize::from(app.panel.height() > 0 && full < room)
+        let height = full + usize::from(app.panel.height() > 0 && full < room);
+        // Only add the invocation if the entire uncompressed card still fits.
+        if height + 2 <= room && app.approvals.typed().is_some() {
+            height + 2
+        } else {
+            height
+        }
     } else {
         let budget = room
             .saturating_sub(4)
@@ -574,6 +578,37 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
         }
         let indent = if row.kind == Kind::Output { 4 } else { 2 };
         if let Some(line) = &row.line {
+            if row.kind == Kind::Report {
+                let prefix = &line.spans[0];
+                let column = words::width(&prefix.content);
+                // Give up indentation before splitting a dollar figure, even
+                // for a price with many decimal places on a narrow screen.
+                let amount = row
+                    .text
+                    .split_whitespace()
+                    .filter(|word| word.contains('$'))
+                    .map(words::width)
+                    .max()
+                    .unwrap_or(0);
+                let room = usize::from(width).saturating_sub(amount);
+                if column <= usize::from(width) / 2 && column <= room {
+                    out.extend(words::wrap_indented(line, width, column));
+                } else {
+                    // Stack the label and value when the label would occupy
+                    // most of the window. Never clip a route, reason or price.
+                    let indent = words::hang(2, usize::from(width)).min(room);
+                    let pad = " ".repeat(indent);
+                    let label = prefix.content.trim();
+                    if !label.is_empty() {
+                        let label = Line::styled(format!("{pad}{label}"), prefix.style);
+                        out.extend(words::wrap_indented(&label, width, indent));
+                    }
+                    let mut value = line.clone();
+                    value.spans[0] = Span::raw(pad);
+                    out.extend(words::wrap_indented(&value, width, indent));
+                }
+                continue;
+            }
             if row.kind == Kind::Prompt {
                 if words::line_width(line) <= usize::from(width) {
                     out.push(line.clone());
@@ -596,14 +631,28 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
             continue;
         }
         let line = match row.kind {
-            Kind::User => {
-                let (mark, colour, body) = ("›", c.act, Style::new().add_modifier(Modifier::BOLD));
+            Kind::User | Kind::Command | Kind::Prompt => {
+                let mark = "›";
+                let body = Style::new().add_modifier(Modifier::BOLD);
+                let colour = if row.kind == Kind::Prompt {
+                    c.act.add_modifier(Modifier::BOLD)
+                } else {
+                    c.act
+                };
                 if let Some(text) = row.text.strip_prefix(mark) {
-                    Line::from(vec![
-                        Span::styled(mark, colour),
-                        Span::raw(" "),
-                        Span::styled(text.strip_prefix(' ').unwrap_or(text), body),
-                    ])
+                    let text = text.strip_prefix(' ').unwrap_or(text);
+                    let mark = Span::styled(mark, colour);
+                    if row.kind != Kind::User && width <= 2 {
+                        out.push(Line::from(mark));
+                        continue;
+                    }
+                    let prefix = Line::from(vec![mark, Span::raw(" ")]);
+                    if row.kind != Kind::User {
+                        let shown = crate::models::shorten(text, usize::from(width - 2));
+                        out.push(prefix + Span::styled(shown, body));
+                        continue;
+                    }
+                    prefix + Span::styled(text, body)
                 } else {
                     Line::styled(row.text.as_str(), body)
                 }
@@ -688,6 +737,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
     use std::sync::Arc;
+    use unicode_width::UnicodeWidthStr;
 
     const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
 
@@ -1002,6 +1052,36 @@ mod tests {
     }
 
     #[test]
+    fn the_input_rules_use_quieter_greys_only_on_known_true_colour_backgrounds() {
+        use crate::palette::Background::{Dark, Light, Unknown};
+
+        let (mut a, _rx) = app(&env());
+        let plain = Modifier::empty();
+        for (bg, enabled, rgb, fg, modifier) in [
+            (Dark, true, true, Color::Rgb(75, 83, 93), plain),
+            (Light, true, true, Color::Rgb(175, 184, 193), plain),
+            (Unknown, true, true, Color::Reset, Modifier::DIM),
+            (Dark, true, false, Color::Reset, Modifier::DIM),
+            (Light, false, true, Color::Reset, plain),
+        ] {
+            a.background = bg;
+            a.set_colours(enabled, rgb, true);
+            let term = draw(&a, LIVE_HEIGHT);
+            let buf = term.backend().buffer();
+            let editor = term.backend().cursor_position().y;
+            for y in [editor - 1, editor + 1] {
+                for x in 0..buf.area.width {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.symbol(), "─");
+                    assert_eq!(cell.fg, fg);
+                    assert_eq!(cell.bg, Color::Reset);
+                    assert_eq!(cell.modifier, modifier);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_rules_are_dim_and_carry_no_colour() {
         let (mut a, _rx) = app(&env());
         a.true_colour = false;
@@ -1032,7 +1112,7 @@ mod tests {
             assert!(
                 screen[screen.len() - 2..]
                     .iter()
-                    .any(|r| r.starts_with("Ready · "))
+                    .any(|r| r.starts_with("Ready  "))
             );
             let cursor = term.backend().cursor_position();
             assert_eq!(screen[usize::from(cursor.y)], "  three");
@@ -1060,7 +1140,7 @@ mod tests {
         a.editor.set("/sta");
         let screen = rows(draw(&a, 2).backend().buffer());
         assert_eq!(screen[0], "/stats · /status");
-        assert!(screen[1].starts_with("Ready · "));
+        assert!(screen[1].starts_with("Ready  "));
 
         a.editor.set("draft");
         a.on_landings(vec![LandingInfo {
@@ -1170,7 +1250,10 @@ mod tests {
             let mut term = ratatui::Terminal::new(TestBackend::new(width, 17)).unwrap();
             term.draw(|f| render(&a, f)).unwrap();
             let screen = rows(term.backend().buffer());
-            let mode = screen.iter().position(|l| l.starts_with("Mode: ")).unwrap();
+            let mode = screen
+                .iter()
+                .position(|l| l.starts_with("Default mode"))
+                .unwrap();
             let hint = if width >= 41 {
                 "Task approvals · y to allow · Esc to deny"
             } else {

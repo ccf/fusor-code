@@ -36,6 +36,41 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Slash commands that write a report or note in chat now appear above it,
+  like `› /status`. Arguments appear on one line with secrets redacted.
+  For `/cost`, the command appears right away and the report follows when
+  ready. A command entered during a resize and its report each appear
+  once. These rows stay out of the model's input and resumed chats.
+- When a skill or project command asks permission, the line you typed
+  appears above each question while you answer. In a short window the
+  question takes priority. If you decline or interrupt, or if the command
+  fails, your draft returns to the input. Messages enter chat only when
+  sent, in the same order you see on resume, even after a critic review.
+  Fusor checks for secrets before and after formatting text in chat, the
+  queue and the resume list.
+- The two status rows keep the current action and its keys on the left and
+  the session cost on the right. The second row names the mode and sidekick.
+  It shows pending lead changes when space allows. Keys dim while temporarily
+  ignored. The footer and `/status` mark partial spend, including after resume.
+  The lines around the input use a quieter grey when Fusor knows the
+  terminal background and can use true colour.
+- `/status` groups model settings, session details and code destinations,
+  with the session ID and profile last. It names models still receiving code
+  from running tasks and the host and port of a configured API gateway.
+  It explains why delegation is off. If you chose no sidekick, it shows
+  how to choose one. A plan limit can still prevent delegation. It also
+  shows enabled skill and command counts, Sandbox and Auto reviewer.
+- `/cost` shows one session total and the amounts for each role and model,
+  including earlier models and scouts. It distinguishes providers, keeps
+  fractions of a cent and shows the current payer alongside earlier plan
+  or API key use. Models and charges reflect when you asked. If records
+  are missing or disagree, it explains why the total is incomplete and
+  shows the known amount. A missing lead log leaves metered lead and critic
+  charges unknown. If one scout's receipt is missing, the model's subtotal
+  shows how much the other scouts spent. A scout that started after you
+  asked leaves that subtotal unchanged. Spend known only from task
+  checkpoints appears under `Unattributed`. You can keep typing or
+  interrupt the lead while the report loads.
 - When Fusor asks permission, a card shows who is asking, why and what each
   answer covers. For an edit, the file name and line counts head the diff
   when a preview is available. A request to delete a symlink shows the
@@ -92,6 +127,9 @@ Entries are written for people who use Fusor or script against it.
 
 ### Fixed
 
+- In a plain folder or a Git repository with no commits, Fusor could put a landing
+  on hold with `SnapshotFailed` while cleaning up a finished task. It now rechecks
+  the directory if a Git ref or lock disappears during the snapshot.
 - `fusor setup` on a terminal no longer shows a key typed or pasted just before a key
   prompt or while a key is checked, and what you type before a `[y/N]` question appears
   no longer answers it. While setup is not asking such a question, Ctrl+Z and Ctrl+\ do

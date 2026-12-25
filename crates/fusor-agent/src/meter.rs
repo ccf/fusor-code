@@ -20,6 +20,7 @@ struct State {
     direct: Decimal,
     limit: Option<Decimal>,
     has_plan: bool,
+    partial: bool,
     usage: Usage,
 }
 
@@ -31,6 +32,7 @@ impl SpendMeter {
                 direct: Decimal::ZERO,
                 limit,
                 has_plan: false,
+                partial: false,
                 usage: Usage::default(),
             }),
             parent,
@@ -84,6 +86,19 @@ impl SpendMeter {
     /// Whether any attempt under this meter was covered by the plan.
     pub fn has_plan(&self) -> bool {
         self.lock().has_plan
+    }
+
+    /// The displayed amount excludes an unknown charge. This flag has no
+    /// effect on the totals or the budget.
+    pub fn mark_partial(&self) {
+        self.lock().partial = true;
+        if let Some(parent) = &self.parent {
+            parent.mark_partial();
+        }
+    }
+
+    pub fn is_partial(&self) -> bool {
+        self.lock().partial
     }
 
     /// Everything charged to this meter, through it or through a meter below it.

@@ -293,14 +293,23 @@ impl Card {
         parts.height()
     }
 
+    /// The card with all spacing, before adding an optional typed line.
+    pub fn full_height(&self, app: &App, width: u16) -> usize {
+        self.sections(app, width, &app.prompt).spaced_height() + 2
+    }
+
     pub fn layout(&self, app: &App, width: u16, room: usize) -> Layout {
         let mut parts = self.sections(app, width, &app.prompt);
-        let core = parts.height();
-        let inside = core
-            + usize::from(!parts.command.is_empty())
-            + usize::from(!parts.facts.is_empty())
-            + usize::from(!parts.answers.is_empty());
-        if core <= room {
+        if parts.height() <= room {
+            let inside = parts.spaced_height();
+            // Keep both margins and all card rows ahead of the invocation and its gap.
+            if inside + 4 <= room
+                && let Some(text) = app.approvals.typed()
+            {
+                let mut prefix = crate::row_lines(&[app.skill_row(text)], width, app);
+                prefix.push(Line::default());
+                parts.title.splice(..0, prefix);
+            }
             return parts.join(inside + 2 <= room, inside <= room, true);
         }
         parts.pack(&self.answers);
@@ -405,6 +414,13 @@ impl Card {
 impl Sections {
     fn height(&self) -> usize {
         self.title.len() + self.command.len() + self.facts.len() + self.answers.len()
+    }
+
+    fn spaced_height(&self) -> usize {
+        self.height()
+            + usize::from(!self.command.is_empty())
+            + usize::from(!self.facts.is_empty())
+            + usize::from(!self.answers.is_empty())
     }
 
     fn pack(&mut self, choices: &[Choice]) {

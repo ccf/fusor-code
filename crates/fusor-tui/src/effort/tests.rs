@@ -58,7 +58,7 @@ async fn an_effort_change_starts_at_the_next_request_and_the_next_attempt() {
     )]));
     let (l, sup) = launched(&fx, script, side.clone(), openai(vec![])).await;
     let mut c = chat_sized(l, 100, 40);
-    assert!(c.app.status_line().contains("Effort: Medium"));
+    assert!(c.app.status_line().contains(" · medium effort · "));
     let text = after(&mut c, "/effort high");
     let note = "effort: high from the lead's next request and the sidekick's next attempt.";
     assert!(text.contains(note), "{}", text.0);
@@ -70,12 +70,27 @@ async fn an_effort_change_starts_at_the_next_request_and_the_next_attempt() {
         (Effort::High, Effort::High)
     );
     // Every line that names an effort names the one in use.
-    assert!(c.app.status_line().contains("Effort: High"));
-    let text = after(&mut c, "/status");
-    assert!(text.contains("model: anthropic:claude-opus-5-5 · effort high"));
-    assert!(text.contains("sidekick: anthropic:claude-haiku-5-5 · effort high"));
-    let text = after(&mut c, "/cost");
-    assert_eq!(text.times("claude-haiku-5-5 · effort high"), 2);
+    assert!(c.app.status_line().contains(" · high effort · "));
+    let text = c.report("/status");
+    assert!(
+        text.contains("Lead Opus 5.5 high effort Anthropic API key"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Sidekick Haiku 5.5 high effort Anthropic API key"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Anthropic the lead claude-opus-5-5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Anthropic the sidekick claude-haiku-5-5"),
+        "{text}"
+    );
+    let cost = c.cost_report().await;
+    assert!(cost.contains("Sidekick Haiku 5.5 $0.00"), "{cost}");
+    assert!(!cost.contains("effort"), "{cost}");
 
     c.send("where is the readme?");
     c.pump_until(|c| has(&c.committed(), "t1 found it") && !c.app.busy)
@@ -442,8 +457,8 @@ async fn effort_max_in_settings_is_shown_and_never_rounded() {
         (lead(&c), sup.sidekick_effort()),
         (Effort::Max, Effort::Medium)
     );
-    assert!(c.app.status_line().contains("Effort: Max"));
-    assert!(after(&mut c, "/status").contains("· effort max"));
+    assert!(c.app.status_line().contains(" · max effort · "));
+    assert!(c.report("/status").contains("Lead Opus 5.5 max effort"));
     c.app.pause();
     c.send("/model save");
     c.app.pause();

@@ -2,7 +2,7 @@
 //! body or supporting-file I/O. Both the operation and the selected file must pass the
 //! live policy before use.
 
-use super::skill_shell::{Stopped, starts_request};
+use super::skill_shell::{Invocation, Stopped, starts_request};
 use super::*;
 use crate::changes::TYPED_PREFIX;
 use crate::extensions::{Extensions, safe, typed_command};
@@ -762,7 +762,7 @@ impl Session {
         // Provider call ids can repeat. Log sequence numbers are unique
         // across all turns of the session, including after a restart.
         let id = format!("skill-{call_seq}");
-        let expanded = self.expand_skill(&skill, &arguments, id, false, cancel);
+        let expanded = self.expand_skill(&skill, &arguments, id, Invocation::default(), cancel);
         Ok(Some(match expanded.await? {
             Ok((placement, body)) => {
                 self.queue_skill(placement, body);
@@ -870,18 +870,18 @@ impl Session {
     }
 
     /// Read and expand a body that passed the policy, and put its tool lists in force
-    /// once all its commands have run. `starts`: a new request begins with it.
+    /// once all its commands have run.
     async fn expand_skill(
         &mut self,
         skill: &Skill,
         arguments: &str,
         id: String,
-        starts: bool,
+        invocation: Invocation<'_>,
         cancel: &CancellationToken,
     ) -> Result<Result<(SkillPlacement, String), Stopped>, StoreError> {
         let body = match self.expansion(skill, arguments) {
             Ok(expansion) => {
-                let run = self.fill_in(skill, expansion, &id, starts, cancel);
+                let run = self.fill_in(skill, expansion, &id, invocation, cancel);
                 match run.await? {
                     Ok(body) => body,
                     Err(stopped) => return Ok(Err(stopped)),
@@ -965,6 +965,10 @@ impl Session {
             Ok(call) => call,
             Err(why) => return refused(&self.scanner.redact(&why).text),
         };
+        let invocation = Invocation {
+            typed: (self.live.is_some() && !policy.unattended).then_some(text),
+            starts,
+        };
         let mut decision = self.skill_decision(&call, &policy, &cwd, &input);
         if let Decision::Ask { reason, .. } | Decision::Deny { reason } = &mut decision {
             if let Some(rule) = unclear {
@@ -997,7 +1001,8 @@ impl Session {
                     input: &input,
                     cwd: &cwd,
                 };
-                let details = ApprovalDetails::for_call(&policy, &tool, &reason);
+                let mut details = ApprovalDetails::for_call(&policy, &tool, &reason);
+                details.typed = invocation.typed.map(str::to_owned);
                 let asked = self.ask_person(tool, reason, class, details, &cancel);
                 let Some(answered) = asked.await else {
                     return refused("interrupted");
@@ -1019,7 +1024,7 @@ impl Session {
         }
         // Counted over the whole session, compacted and resumed parts included.
         let id = format!("{TYPED_PREFIX}{}", 1 + self.invocations());
-        let expanded = self.expand_skill(&skill, arguments, id, starts, &cancel);
+        let expanded = self.expand_skill(&skill, arguments, id, invocation, &cancel);
         Ok(match expanded.await? {
             Ok((placement, body)) => Typed::Ran(placement, body),
             Err(stopped) => return refused(&self.scanner.redact(&stopped.line()).text),

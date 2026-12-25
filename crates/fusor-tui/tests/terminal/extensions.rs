@@ -47,6 +47,12 @@ fn a_skill_and_a_command_run_from_the_menu() {
     rig.see("space turn on");
     rig.send("\x1b");
     rig.see("› ");
+    rig.see(READY);
+    let history = rig.screen_with_history();
+    for line in ["› /release Friday", "› /review:links docs and site"] {
+        assert_eq!(history.matches(line).count(), 1, "{history}");
+    }
+    assert!(!history.contains("› /extensions"), "{history}");
     std::thread::sleep(Duration::from_millis(1200));
     rig.send("/rev");
     rig.see("› /rev");

@@ -215,10 +215,16 @@ async fn a_typed_sidekick_changes_the_next_attempt_and_the_status() {
     let away = openai(vec![call("k1", "Report", report("found"))]);
     let side = Arc::new(FakeProvider::default());
     let (mut c, sup) = opened(&fx, lead, side.clone(), away.clone()).await;
-    c.send("/status");
-    let before = said(&mut c);
-    assert!(before.contains("sidekick: anthropic:claude-haiku-5-5 · effort medium"));
-    assert!(c.app.status_line().contains("Sidekick: Haiku 5.5"));
+    let before = c.report("/status");
+    assert!(
+        before.contains("Sidekick Haiku 5.5 medium effort Anthropic API key"),
+        "{before}"
+    );
+    assert!(
+        before.contains("Anthropic the sidekick claude-haiku-5-5"),
+        "{before}"
+    );
+    assert!(c.app.status_line().contains("Sidekick Haiku 5.5"));
 
     c.send("/model sidekick luna");
     assert_eq!(question(&mut c), LUNA_QUESTION);
@@ -230,17 +236,23 @@ async fn a_typed_sidekick_changes_the_next_attempt_and_the_status() {
                 files they name, are sent to OpenAI. Its effort is high, its default here. It \
                 was medium.";
     assert!(text.contains(note), "{}", text.0);
-    assert!(c.app.status_line().contains("Sidekick: GPT-6 Luna"));
-    for command in ["/status", "/cost"] {
-        c.send(command);
-        let text = said(&mut c);
-        assert!(text.contains("profile: claude-opus-5-5+gpt-6-luna@1/max"));
-        assert!(
-            text.contains("sidekick: openai:gpt-6-luna · effort high"),
-            "{}",
-            text.0
-        );
-    }
+    assert!(c.app.status_line().contains("Sidekick GPT-6 Luna"));
+    let status = c.report("/status");
+    assert!(
+        status.contains("Profile claude-opus-5-5+gpt-6-luna@1/max"),
+        "{status}"
+    );
+    assert!(
+        status.contains("Sidekick GPT-6 Luna high effort OpenAI API key, set in this session"),
+        "{status}"
+    );
+    assert!(
+        status.contains("OpenAI the sidekick gpt-6-luna"),
+        "{status}"
+    );
+    let cost = c.cost_report().await;
+    assert!(cost.contains("Sidekick GPT-6 Luna $0.00"), "{cost}");
+    assert!(!cost.contains("Haiku"), "{cost}");
     match records(&fx, &c).as_slice() {
         [
             LogEvent::ModelSwitch {
@@ -369,9 +381,8 @@ Enter change · Esc keep Haiku 5.5";
     assert!(text.contains(done), "{}", text.0);
     // t2 still sends to Anthropic, and `/status` says so while it does. One task runs at a
     // time, so t1 starts after it.
-    let other = "tasks in progress still send code to: Anthropic";
-    c.send("/status");
-    assert!(said(&mut c).contains(other), "{}", c.screen());
+    let other = "Anthropic tasks in progress claude-haiku-5-5";
+    assert!(c.report("/status").contains(other), "{}", c.screen());
     side.release_at(1);
     c.pump_until(|c| {
         ["t1", "t2"]
@@ -380,9 +391,28 @@ Enter change · Esc keep Haiku 5.5";
     })
     .await;
     assert_eq!(away.requests().len(), 1);
-    let before = said(&mut c).times(other);
-    c.send("/status");
-    assert_eq!(said(&mut c).times(other), before);
+    assert!(!c.report("/status").contains(other));
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_names_running_models_even_at_the_new_sidekicks_provider() {
+    let fx = fixture();
+    let (mut c, _sup, side) = busy(&fx, openai(vec![])).await;
+    c.send("/model sidekick sonnet");
+    confirm(&mut c);
+    let status = c.report("/status");
+    assert!(
+        status.contains("Anthropic the sidekick claude-sonnet-5-5"),
+        "{status}"
+    );
+    let route = "Anthropic tasks in progress claude-haiku-5-5";
+    assert_eq!(status.matches(route).count(), 1, "{status}");
+    side.release_at(1);
+    c.pump_until(|c| panel_row(c, "t2").is_some_and(|r| r.contains("Delivered")))
+        .await;
+    // The paused attempt on Haiku sends nothing.
+    assert!(!c.report("/status").contains(route));
     c.quit().await;
 }
 
@@ -746,11 +776,9 @@ async fn a_refused_sidekick_leaves_the_lead_and_says_so() {
 
 /// The last profile `/status` gave.
 fn profile_shown(c: &mut TestChat) -> String {
-    c.send("/status");
-    let text = said(c).0;
-    let (_, rest) = text.rsplit_once("profile:").unwrap();
-    let end = rest.find("/max").unwrap() + "/max".len();
-    rest[..end].to_owned()
+    let text = c.report("/status");
+    let (_, profile) = text.rsplit_once("Profile ").unwrap();
+    profile.to_owned()
 }
 
 /// A question about the critic alone says too that the change of lead is cancelled.
@@ -1038,6 +1066,11 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
         .await;
     assert!(said(&mut c).contains("type /model sidekick NAME."));
     assert!(!sup.accepting_tasks() && !c.app.status.delegating);
+    let status = c.report("/status");
+    assert!(
+        status.contains("Delegation Off ChatGPT plan limit reached"),
+        "{status}"
+    );
 
     // The task that the plan stopped goes on with the one chosen now.
     c.send("/model sidekick haiku");
@@ -1045,17 +1078,23 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
     confirm(&mut c);
     assert!(sup.accepting_tasks() && c.app.status.delegating);
     assert!(c.app.plan_prompt.row().is_none());
-    c.send("/status");
-    let text = said(&mut c);
-    assert!(text.contains("limit reached"), "{}", text.0);
-    assert!(
-        text.contains("the sidekick has left the plan"),
-        "{}",
-        text.0
-    );
+    let text = c.report("/status");
+    assert!(text.contains("ChatGPT plan limit reached"), "{text}");
+    assert!(text.contains("the sidekick has left the plan"), "{text}");
     c.pump_until(|_| side.requests().len() == 1).await;
     c.pump_until(|c| panel_row(c, "t1").is_none_or(|r| r.contains("Delivered")) && !c.app.busy)
         .await;
+
+    // None closes delegation in its own right. The old stop still applies to Luna.
+    c.send("/model sidekick none");
+    assert_eq!(sup.sidekick(), None);
+    let status = c.report("/status");
+    assert!(
+        said(&mut c).contains(NONE_SAID) && status.contains(NONE_STATUS),
+        "{status}"
+    );
+    c.send("/model sidekick haiku");
+    assert!(sup.accepting_tasks() && c.app.status.delegating);
 
     c.send("/model sidekick luna");
     let asked = question(&mut c);
@@ -1073,6 +1112,58 @@ async fn a_sidekick_off_a_stopped_plan_opens_delegation_again() {
 
 const NONE_SAID: &str = "sidekick: None. The lead does the work itself, and new tasks are refused \
                          until you pick a sidekick.";
+const NONE_STATUS: &str = "Delegation Off you chose no sidekick. /model sidekick NAME chooses one";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_sidekick_does_not_fix_a_failed_policy_reload() {
+    let fx = fixture();
+    let settings = fx.home.join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let provider = Arc::new(FakeProvider::default());
+    let (mut l, sup) = delegating_with(&fx, provider.clone(), provider, None, None, |d| {
+        d.settings_flag = Some(settings.clone());
+        let path = settings.clone();
+        let policy = d.base_policy.clone();
+        d.reload_policy = Arc::new(move || {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap())
+                .map(|_| policy.clone())
+                .map_err(|e| e.to_string())
+        });
+    })
+    .await;
+    l.providers.add_fake(l.deps.provider.clone());
+    let inbox = l.deps.inbox.clone().unwrap();
+    let mut c = chat_sized(l, 80, 40);
+    assert!(sup.accepting_tasks());
+    fs::write(&settings, "{").unwrap();
+    inbox.at_safe_point().await;
+    c.poll_tasks();
+    let blocked = |c: &mut TestChat| {
+        assert!(!sup.accepting_tasks() && !c.app.status.delegating);
+        let status = c.report("/status");
+        let reason = "Delegation Off policy reload failed. Check your settings files";
+        assert!(status.contains(reason), "{status}");
+        assert!(!status.contains("turns it on"), "{status}");
+    };
+    blocked(&mut c);
+    c.send("/model sidekick none");
+    assert_eq!(sup.sidekick(), None);
+    blocked(&mut c);
+    c.send("/model sidekick haiku");
+    assert_eq!(sup.sidekick(), Some(haiku()));
+    blocked(&mut c);
+    let text = said(&mut c);
+    assert!(!text.contains("The lead can delegate again."));
+    assert!(!text.contains(NONE_SAID));
+    assert_eq!(text.times("Delegation off · policy reload failed"), 2);
+
+    fs::write(&settings, "{}").unwrap();
+    inbox.at_safe_point().await;
+    c.poll_tasks();
+    assert!(sup.accepting_tasks() && c.app.status.delegating);
+    assert!(c.report("/status").contains("Delegation On"));
+    c.quit().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn none_works_alone_until_a_sidekick_is_picked() {
@@ -1095,23 +1186,17 @@ async fn none_works_alone_until_a_sidekick_is_picked() {
         }] if *from == haiku()
     ));
     let line = c.app.status_line();
-    assert!(line.contains("Delegation: Off"), "{line}");
-    assert!(!line.contains("Sidekick:"), "{line}");
+    assert!(line.ends_with("No sidekick"), "{line}");
+    assert!(!line.contains("Sidekick "), "{line}");
 
-    for command in ["/status", "/cost"] {
-        let before = said(&mut c);
-        c.send(command);
-        let text = said(&mut c).0.split_off(before.0.len());
-        assert!(text.contains("profile:alone"), "{command}: {text}");
-        assert!(text.contains("sidekick:None"), "{command}: {text}");
-        if command == "/status" {
-            let text = Said(text);
-            assert!(text.contains(
-                "delegation: off (you chose no sidekick; /model sidekick NAME turns it on)"
-            ));
-            assert!(!text.contains("haiku"), "{}", text.0);
-        }
-    }
+    let status = c.report("/status");
+    assert!(status.contains("Profile alone"), "{status}");
+    assert!(status.contains("Sidekick None session"), "{status}");
+    assert!(status.contains(NONE_STATUS), "{status}");
+    assert!(!status.to_lowercase().contains("haiku"), "{status}");
+    let cost = c.cost_report().await;
+    assert!(cost.contains("Sidekick None Critic None"), "{cost}");
+    assert!(!cost.contains("Haiku"), "{cost}");
     c.send("/model sidekick none");
     assert!(said(&mut c).contains("sidekick: already None"));
     assert_eq!(records(&fx, &c).len(), 1);
@@ -1254,8 +1339,13 @@ async fn picking_the_sidekick_in_use_keeps_it_for_a_resume() {
         let side = Arc::new(FakeProvider::default());
         let (mut l, sup) = launched_on(&fx, vec![], side, openai(vec![]), Some(id)).await;
         l.resume = Some(crate::Resumed::default());
+        l.first_run.sidekick_source = Some("--sidekick-model".into());
         let mut c = chat_sized(l, 80, 40);
         assert_eq!(sup.sidekick(), Some(haiku()), "{how}");
+        assert!(
+            c.report("/status")
+                .contains("Anthropic API key, set by --sidekick-model")
+        );
         match how {
             "typed" => c.send("/model sidekick haiku"),
             "screen" => {
@@ -1281,6 +1371,14 @@ async fn picking_the_sidekick_in_use_keeps_it_for_a_resume() {
         let alone = usize::from(matches!(how, "typed" | "screen"));
         assert_eq!(text.times(ALREADY), alone, "{how}: {}", text.0);
         assert!(!text.contains("The lead can delegate again."), "{how}");
+        let status = c.report("/status");
+        assert!(
+            status.contains(
+                "Sidekick Haiku 5.5 medium effort Anthropic API key, set in this session"
+            ),
+            "{how}: {status}"
+        );
+        assert!(!status.contains("--sidekick-model"), "{how}: {status}");
         let made = records(&fx, &c);
         assert!(
             matches!(&made[1..], [LogEvent::ModelSwitch {
@@ -1366,5 +1464,37 @@ async fn save_writes_none_only_when_a_person_chose_it() {
     let mut c = chat_sized(l, 80, 40);
     saved_by(&mut c, &saved).await;
     assert!(!unwrapped(&mut c).contains("The sidekick setting"));
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_sources_follow_a_confirmed_sidekick_and_none() {
+    let fx = fixture();
+    let (mut l, sup) = launched(
+        &fx,
+        vec![],
+        Arc::new(FakeProvider::default()),
+        openai(vec![]),
+    )
+    .await;
+    l.first_run.sidekick_source = Some("--sidekick-model".into());
+    let mut c = chat_sized(l, 80, 40);
+    c.send("/model sidekick luna");
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().sidekick_source.as_deref(),
+        Some("--sidekick-model")
+    );
+    confirm(&mut c);
+    assert_eq!(sup.sidekick(), Some(luna()));
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().sidekick_source.as_deref(),
+        Some("session")
+    );
+    c.send("/model sidekick none");
+    assert_eq!(sup.sidekick(), None);
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().sidekick_source.as_deref(),
+        Some("session")
+    );
     c.quit().await;
 }

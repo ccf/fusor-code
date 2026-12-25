@@ -108,6 +108,11 @@ impl Supervisor {
         st.stopped.is_none() && self.delegation_refusal(&st).is_ok() && !st.policy_blocked
     }
 
+    /// The most recent policy check failed, independently of the sidekick choice.
+    pub fn policy_blocked(&self) -> bool {
+        lock(&self.state).policy_blocked
+    }
+
     pub fn plan_stops(&self) -> PlanStops {
         lock(&self.state).plan_access.view()
     }

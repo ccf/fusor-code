@@ -29,9 +29,7 @@ fn put(base: &Path, path: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 
-/// A chat over the files under `home` and `project`, with no rule for `Skill`.
-fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
-    let mut l = launch(e, provider, None);
+fn catalog(e: &Env) -> SkillCatalog {
     let home = e.base.join("home");
     let vars = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
     let files = StdFs::new(&vars);
@@ -39,13 +37,19 @@ fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
     paths.managed_dir = Some(e.base.join("managed"));
     let trust = TrustState::Trusted;
     let (settings, _) = load_settings(&paths, &files, trust, None);
-    let catalog = SkillCatalog::new(&paths, &files, trust, &settings, Arc::new(|_| true));
+    SkillCatalog::new(&paths, &files, trust, &settings, Arc::new(|_| true))
+}
+
+/// A chat over the files under `home` and `project`, with no rule for `Skill`.
+fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
+    let mut l = launch(e, provider, None);
+    let home = e.base.join("home");
     let now = l.deps.clock.utc_now();
     let meta = l
         .cfg
         .meta(&e.root, &e.root, false, now, AgentRole::Lead, None);
     let session = CreatedSession::lead(&e.store, meta).unwrap();
-    l.deps.session = Some(session.with_skills(catalog));
+    l.deps.session = Some(session.with_skills(catalog(e)));
     l.switch_extension = Arc::new(move |name, on| {
         if name == "fails" {
             return Err("the disk is full".into());
@@ -99,6 +103,45 @@ async fn one_cell_for_the_name_marks_an_extension_too_narrow_to_show() {
     let screen = c.live_region();
     assert_eq!(row(&screen, "❯"), "❯ …  command      on");
     press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn queued_and_sent_skills_redact_display_spacing_only() {
+    let e = env();
+    put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
+    let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+    let mut l = with_skills(&e, held.clone());
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("EXPANDED", "orchard    moonlight");
+    l.deps.scanner = Some(scanner);
+    let mut c = chat_sized(l, 100, 30);
+    c.send("start");
+    held.wait_for(0).await;
+    let typed = "/ship orchard\tmoonlight";
+    c.app.on_paste(typed);
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(c.app.queued(), [typed]);
+    let queued = row(&c.live_region(), "queued:");
+    held.release();
+    held.release();
+    c.idle().await;
+    assert!(
+        held.requests()[1]
+            .messages
+            .iter()
+            .any(|m| m.content.contains(&crate::tests::text(typed)))
+    );
+    assert_eq!(
+        (
+            queued.trim(),
+            row(&c.committed().join("\n"), "› /ship").as_str()
+        ),
+        (
+            "queued: /ship [redacted: EXPANDED]",
+            "› /ship [redacted: EXPANDED]"
+        )
+    );
     c.quit().await;
 }
 
@@ -345,6 +388,7 @@ async fn a_message_after_a_refused_first_command_is_sent_and_shown() {
     c.idle().await;
     assert_eq!(c.app.editor.text(), "/ship");
     let shown = c.committed();
+    assert!(!has(&shown, "› /ship"));
     for text in ["› first of two", "› second of two"] {
         assert!(has(&shown, text), "{shown:#?}");
     }
@@ -364,6 +408,13 @@ fn card_text(c: &mut Chat<TestBackend>) -> String {
         .join(" ")
 }
 
+fn assert_skill_line(c: &mut Chat<TestBackend>, line: &str) {
+    let live = c.live_region();
+    assert_eq!(live.matches(line).count(), 1, "{live}");
+    assert!(live.contains(&format!("{line}\n\n▌ ")), "{live}");
+    assert!(!has(&c.committed(), line), "{}", c.screen());
+}
+
 #[tokio::test]
 async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
     for cols in [100, 60] {
@@ -375,6 +426,19 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
         c.send("/review docs");
         c.pump_until(|c| c.app.approvals.current().is_some()).await;
         let screen = card_text(&mut c);
+        assert_skill_line(&mut c, "› /review docs");
+        let buf = c.term.backend().buffer();
+        let y = crate::tests::rows(buf)
+            .iter()
+            .position(|r| r == "› /review docs")
+            .unwrap() as u16;
+        for x in [0, 2] {
+            assert!(
+                buf[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            );
+        }
         for part in [
             "The review command wants to run a command",
             "git log --oneline -5 'docs'",
@@ -395,6 +459,7 @@ async fn a_projects_command_shows_its_source_the_command_and_the_folder() {
         assert!(c.app.approvals.is_empty());
         c.idle().await;
         assert_eq!(c.app.editor.text(), "/review docs");
+        assert!(!has(&c.committed(), "› /review docs"));
         let notice = c.app.notice.clone().unwrap();
         assert!(
             notice.contains("did not run, denied by the user"),
@@ -485,6 +550,11 @@ async fn a_compact_skill_card_writes_the_full_scrubbed_offer_above() {
     let mut c = chat_sized(l, 40, 14);
     let card = invoke(&mut c, "/release", true).await;
     assert!(card.contains("shown in full above"), "{card}");
+    assert!(!c.live_region().contains("› /release"));
+    assert!(c.committed().join("\n").contains("› /release\n\n▌ "));
+    c.app.notice = Some("Check the new notice.".into());
+    c.draw().unwrap();
+    assert_eq!(prompts(&mut c), ["› /release"]);
     let above = c
         .committed()
         .join("")
@@ -537,6 +607,348 @@ async fn the_description_the_tools_and_the_file_all_show_for_a_long_list() {
         press(&mut c, KeyCode::Esc);
         c.quit().await;
     }
+}
+
+#[tokio::test]
+async fn a_queued_command_without_a_question_keeps_its_place() {
+    let e = env();
+    put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
+    let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+    let mut c = chat_sized(with_skills(&e, held.clone()), 100, 30);
+    c.send("start");
+    held.wait_for(0).await;
+    c.send("first");
+    c.send("/ship");
+    held.release();
+    c.pump_until(|c| has(&c.committed(), "› first")).await;
+    held.release();
+    c.idle().await;
+    let rows = c.committed();
+    let prompts: Vec<_> = rows.iter().filter(|r| r.starts_with('›')).collect();
+    assert_eq!(prompts, ["› start", "› first", "› /ship"]);
+    c.quit().await;
+}
+
+fn ship_launch(e: &Env, held: Arc<HeldProvider>) -> TuiLaunch {
+    put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
+    let mut l = with_skills(e, held);
+    let origin = RuleOrigin {
+        scope: Scope::FusorUser,
+        base_dir: e.base.join("home"),
+    };
+    l.deps.policy.ask.push(parse_rule("Skill", origin).unwrap());
+    l
+}
+
+fn asking_ship(e: &Env, held: Arc<HeldProvider>) -> Chat<TestBackend> {
+    chat_sized(ship_launch(e, held), 100, 30)
+}
+
+fn reopen(e: &Env, id: &fusor_store::SessionId) -> Chat<TestBackend> {
+    let mut l = launch(e, Arc::new(FakeProvider::default()), None);
+    let session = CreatedSession::reopen(&e.store, id).unwrap();
+    l.deps.session = Some(session.with_skills(catalog(e)));
+    l.resume = Some(Default::default());
+    let mut c = chat_sized(l, 100, 30);
+    c.draw().unwrap();
+    c
+}
+
+fn prompts(c: &mut Chat<TestBackend>) -> Vec<String> {
+    c.committed()
+        .into_iter()
+        .filter(|r| r.starts_with('›'))
+        .collect()
+}
+
+async fn queued_batch(e: &Env, critic: bool) -> (Chat<TestBackend>, Arc<HeldProvider>) {
+    let held = Arc::new(HeldProvider::new(vec![end("ALPHA"), end("two")]));
+    let mut l = ship_launch(e, held.clone());
+    if critic {
+        crate::tests::with_critic(e, &mut l, Arc::new(FakeProvider::default()));
+        l.deps.session = l.deps.session.take().map(|s| s.with_skills(catalog(e)));
+    }
+    let mut c = chat_sized(l, 100, 30);
+    c.send("start");
+    held.wait_for(0).await;
+    c.send("first");
+    c.send("/ship");
+    c.send("last");
+    held.release();
+    c.pump_until(|c| !c.app.approvals.is_empty()).await;
+    assert!(card_text(&mut c).contains("you typed /ship"));
+    (c, held)
+}
+
+#[tokio::test]
+async fn interrupting_a_skill_then_clearing_leaves_no_unsent_rows_live_or_on_resume() {
+    let e = env();
+    let (mut c, held) = queued_batch(&e, false).await;
+    c.on_event(crate::tests::ctrl('c'));
+    c.idle().await;
+    assert_eq!(c.app.editor.take(), "/ship");
+    let live = prompts(&mut c);
+    c.send("/clear");
+    let ended = crate::tests::run_to_end(c).await;
+    assert!(ended.cleared);
+    assert_eq!(held.requests().len(), 1);
+    let mut c = reopen(&e, &ended.id);
+    assert_eq!(prompts(&mut c), ["› start"]);
+    assert_eq!(live, ["› start"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_critic_held_answer_precedes_the_whole_batch_live_and_on_resume() {
+    let e = env();
+    let (mut c, held) = queued_batch(&e, true).await;
+    assert!(!has(&c.committed(), "ALPHA"));
+    press(&mut c, KeyCode::Char('y'));
+    held.release();
+    c.idle().await;
+    let conversation = |c: &mut Chat<TestBackend>| {
+        c.committed()
+            .into_iter()
+            .filter(|r| r.starts_with('›') || r.contains("ALPHA"))
+            .collect::<Vec<_>>()
+    };
+    let live = conversation(&mut c);
+    let mut c = reopen(&e, &c.quit().await.id);
+    let expected = ["› start", "● ALPHA", "› first", "› /ship", "› last"];
+    assert_eq!(conversation(&mut c), expected);
+    assert_eq!(live, expected);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_queued_skill_with_an_ask_rule_follows_earlier_messages_live_and_on_resume() {
+    let e = env();
+    let (mut c, held) = queued_batch(&e, false).await;
+    assert_eq!(prompts(&mut c), ["› start"]);
+    assert_skill_line(&mut c, "› /ship");
+    press(&mut c, KeyCode::Char('y'));
+    held.release();
+    c.idle().await;
+    let expected = ["› start", "› first", "› /ship", "› last"];
+    assert_eq!(prompts(&mut c), expected);
+    let mut c = reopen(&e, &c.quit().await.id);
+    assert_eq!(prompts(&mut c), expected);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_queued_skill_question_follows_the_quiet_read_at_a_tool_boundary() {
+    use crate::tests::{read_call, turn};
+    let e = env();
+    put(&e.root, "a.txt", "contents");
+    let held = Arc::new(HeldProvider::new(vec![
+        turn(vec![read_call("r")], fusor_protocol::StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut c = asking_ship(&e, held.clone());
+    c.send("start");
+    held.wait_for(0).await;
+    c.send("/ship");
+    held.release();
+    c.pump_until(|c| !c.app.approvals.is_empty()).await;
+    assert!(card_text(&mut c).contains("you typed /ship"));
+    assert_eq!(c.committed(), ["› start", "", "  Read 1 file"]);
+    assert_skill_line(&mut c, "› /ship");
+    press(&mut c, KeyCode::Char('y'));
+    held.release();
+    c.idle().await;
+    assert_eq!(prompts(&mut c), ["› start", "› /ship"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_queued_skill_waits_for_the_sidekicks_question_to_leave_the_front() {
+    enum End {
+        Answer,
+        Withdraw,
+        InterruptLead,
+    }
+    for end_card in [End::Answer, End::Withdraw, End::InterruptLead] {
+        let e = env();
+        let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+        let mut c = asking_ship(&e, held.clone());
+        c.send("start");
+        held.wait_for(0).await;
+        c.send("/ship");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        c.on_request(
+            fusor_agent::ApprovalRequest {
+                tool: "Bash".into(),
+                input: serde_json::json!({"command":"make"}),
+                cwd: e.root.clone(),
+                reason: "it changes files".into(),
+                details: Default::default(),
+                asker: fusor_agent::Asker::Sidekick {
+                    task: fusor_protocol::task::TaskId(1),
+                    model: "helper".into(),
+                },
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        held.release();
+        c.pump_until(|c| c.app.approvals.waiting() == 2).await;
+        assert!(card_text(&mut c).contains("make"));
+        assert!(!c.live_region().contains("› /ship"));
+        assert_eq!(prompts(&mut c), ["› start"]);
+        match end_card {
+            End::Answer => {
+                press(&mut c, KeyCode::Char('y'));
+                assert_eq!(rx.await.unwrap().answer, fusor_agent::Answer::Yes);
+            }
+            End::Withdraw => {
+                drop(rx);
+                assert!(c.app.withdraw());
+            }
+            End::InterruptLead => {
+                c.on_event(crate::tests::ctrl('c'));
+                c.pump_until(|c| c.app.approvals.waiting() == 1 && !c.app.busy)
+                    .await;
+                drop(rx);
+                assert!(c.app.withdraw());
+                c.draw().unwrap();
+                assert_eq!(prompts(&mut c), ["› start"]);
+                assert_eq!(c.app.editor.take(), "/ship");
+                c.quit().await;
+                continue;
+            }
+        }
+        assert!(card_text(&mut c).contains("you typed /ship"));
+        assert_skill_line(&mut c, "› /ship");
+        press(&mut c, KeyCode::Char('y'));
+        held.release();
+        c.idle().await;
+        assert_eq!(prompts(&mut c), ["› start", "› /ship"]);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_grouped_question_shows_the_typed_line_only_while_its_asker_waits() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![]));
+    let mut c = asking_ship(&e, held);
+    c.send("/ship");
+    let (req, lead) = crate::recv(&mut c.requests).await.unwrap();
+    let mut other = req.clone();
+    other.details.typed = None;
+    other.asker = fusor_agent::Asker::Sidekick {
+        task: fusor_protocol::task::TaskId(1),
+        model: "helper".into(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    c.on_request(other, tx);
+    c.on_request(req, lead);
+    assert_eq!(c.app.approvals.position(), Some((1, 1)));
+    assert!(card_text(&mut c).contains("also applies"));
+    assert_skill_line(&mut c, "› /ship");
+    c.on_event(crate::tests::ctrl('c'));
+    c.pump_until(|c| c.app.approvals.waiting() == 1 && !c.app.busy)
+        .await;
+    assert!(!c.screen().contains("› /ship"), "{}", c.screen());
+    assert_eq!(c.app.editor.take(), "/ship");
+    drop(rx);
+    assert!(c.app.withdraw());
+    c.draw().unwrap();
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn two_equal_queued_questions_with_one_no_send_just_one_message() {
+    for answers in [['n', 'y'], ['y', 'n']] {
+        let e = env();
+        let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+        let mut c = asking_ship(&e, held.clone());
+        c.send("start");
+        held.wait_for(0).await;
+        c.send("/ship");
+        c.send("/ship");
+        held.release();
+        for answer in answers {
+            c.pump_until(|c| !c.app.approvals.is_empty()).await;
+            assert!(card_text(&mut c).contains("you typed /ship"));
+            assert_skill_line(&mut c, "› /ship");
+            press(&mut c, KeyCode::Char(answer));
+        }
+        held.release();
+        c.idle().await;
+        assert_eq!(c.app.editor.take(), "/ship");
+        assert_eq!(prompts(&mut c), ["› start", "› /ship"]);
+        let mut c = reopen(&e, &c.quit().await.id);
+        assert_eq!(prompts(&mut c), ["› start", "› /ship"]);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_queued_skill_refusal_cannot_consume_an_equal_accepted_invocation() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/commands/stamp.md",
+        "Mark it.\n!`mkdir stamp`",
+    );
+    let held = Arc::new(HeldProvider::new(vec![end("one"), end("two")]));
+    let mut l = with_skills(&e, held.clone());
+    let origin = RuleOrigin {
+        scope: Scope::FusorUser,
+        base_dir: e.base.join("home"),
+    };
+    l.deps
+        .policy
+        .allow
+        .push(parse_rule("Bash(mkdir stamp)", origin).unwrap());
+    let mut c = chat_sized(l, 100, 30);
+    c.send("start");
+    held.wait_for(0).await;
+    c.send("/stamp");
+    c.send("/stamp");
+    held.release();
+    c.pump_until(|c| !c.app.approvals.is_empty()).await;
+    assert!(card_text(&mut c).contains("mkdir stamp"));
+    assert_skill_line(&mut c, "› /stamp");
+    assert_eq!(prompts(&mut c), ["› start"]);
+    press(&mut c, KeyCode::Char('y'));
+    held.release();
+    c.idle().await;
+    assert!(e.root.join("stamp").is_dir());
+    assert_eq!(c.app.editor.take(), "/stamp");
+    assert_eq!(held.requests().len(), 2);
+    assert_eq!(prompts(&mut c), ["› start", "› /stamp"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_sent_skill_during_a_pending_resize_appears_once() {
+    use std::time::Instant;
+    let e = env();
+    put(&e.base, "home/.claude/commands/ship.md", "Ship it.");
+    let held = Arc::new(HeldProvider::new(vec![end("done")]));
+    let mut c = chat_sized(with_skills(&e, held.clone()), 100, 30);
+    c.app.transcript.user("earlier");
+    c.draw().unwrap();
+    c.term.backend_mut().resize(60, 30);
+    c.draw().unwrap();
+    let before = c.committed().len();
+    *c.replay_at.as_mut().unwrap() = Instant::now() + crate::tests::WAIT_LIMIT;
+    c.send("/ship");
+    c.pump_until(|c| has(&c.committed(), "› /ship")).await;
+    if let Some(at) = &mut c.replay_at {
+        *at = Instant::now();
+    }
+    c.draw().unwrap();
+    let rows = &c.committed()[before..];
+    for row in ["› earlier", "› /ship"] {
+        assert_eq!(rows.iter().filter(|r| *r == row).count(), 1, "{rows:?}");
+    }
+    held.release();
+    c.idle().await;
+    c.quit().await;
 }
 
 #[tokio::test]
@@ -614,6 +1026,95 @@ async fn invoke(c: &mut Chat<TestBackend>, message: &str, asks: bool) -> String 
 }
 
 #[tokio::test]
+async fn a_typed_skill_precedes_both_questions_then_follows_the_tool_live_and_on_resume() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/skills/changelog/SKILL.md",
+        "List changes.\n!`cat notes`",
+    );
+    put(&e.root, "notes", "release notes");
+    let fake = Arc::new(FakeProvider::new(vec![end("listed")]));
+    let mut l = with_skills(&e, fake.clone());
+    let origin = RuleOrigin {
+        scope: Scope::FusorUser,
+        base_dir: e.base.join("home"),
+    };
+    l.deps.policy.ask.push(parse_rule("Skill", origin).unwrap());
+    let mut c = chat_sized(l, 100, 30);
+    let line = "› /changelog v1.4.0";
+    let first = invoke(&mut c, "/changelog v1.4.0", true).await;
+    assert!(first.contains("you typed /changelog"), "{first}");
+    assert_skill_line(&mut c, line);
+    press(&mut c, KeyCode::Char('y'));
+    c.pump_until(|c| !c.app.approvals.is_empty()).await;
+    assert!(card_text(&mut c).contains("The changelog skill wants to run a command"));
+    assert_skill_line(&mut c, line);
+    assert!(fake.requests().is_empty());
+    press(&mut c, KeyCode::Char('y'));
+    c.idle().await;
+    let check = |text: String| {
+        assert_eq!(text.matches(line).count(), 1, "{text}");
+        let (before, after) = text.split_once(line).unwrap();
+        assert!(
+            before.contains("Bash(cat notes)") && after.contains("listed"),
+            "{text}"
+        );
+    };
+    check(c.committed().join("\n"));
+    assert_eq!(fake.requests().len(), 1);
+    let mut c = reopen(&e, &c.quit().await.id);
+    check(c.committed().join("\n"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_redacted_command_leaves_with_the_card_when_refused_failed_or_interrupted() {
+    for (key, why) in [('n', "denied"), ('y', "failed"), ('c', "interrupted")] {
+        let e = env();
+        put(
+            &e.base,
+            "project/.claude/commands/review.md",
+            "!`cat missing`",
+        );
+        let fake = Arc::new(FakeProvider::new(vec![end("ready")]));
+        let mut l = with_skills(&e, fake.clone());
+        let scanner = Arc::new(fusor_secrets::Scanner::empty());
+        scanner.learn("PRIVATE", "orchard moonlight");
+        l.deps.scanner = Some(scanner);
+        let mut c = chat_sized(l, 60, 30);
+        c.send("start");
+        c.idle().await;
+        let typed = "/review orchard\nmoonlight";
+        c.app.on_paste(typed);
+        press(&mut c, KeyCode::Enter);
+        c.pump_until(|c| !c.app.approvals.is_empty()).await;
+        assert!(card_text(&mut c).contains("The review command wants to run a command"));
+        let line = "› /review [redacted: PRIVATE]";
+        assert_skill_line(&mut c, line);
+        if key == 'c' {
+            c.app
+                .on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        } else {
+            press(&mut c, KeyCode::Char(key));
+        }
+        c.idle().await;
+        assert!(
+            c.app.notice.as_ref().unwrap().contains(why),
+            "{}",
+            c.screen()
+        );
+        assert_eq!(c.app.editor.text(), typed);
+        let shown = c.committed().join("\n");
+        assert!(!shown.contains("› /review"), "{shown}");
+        assert!(!shown.contains("orchard") && !shown.contains("moonlight"));
+        assert_eq!(fake.requests().len(), 1);
+        c.app.editor.take();
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn a_project_yes_keeps_trust_but_warns_about_other_values() {
     let e = env();
     put(
@@ -674,6 +1175,42 @@ async fn sort_warns_about_other_values_before_an_output_option_asks_again() {
     assert_eq!(fake.requests().len(), 1);
     c.app.editor.take();
     c.quit().await;
+}
+
+#[tokio::test]
+async fn the_line_yields_before_the_card_at_14_rows() {
+    for width in [100, 60] {
+        let e = env();
+        put(
+            &e.base,
+            "project/.claude/skills/changelog/SKILL.md",
+            "!`cat $0`",
+        );
+        let mut c = chat_sized(
+            with_skills(&e, Arc::new(FakeProvider::default())),
+            width,
+            14,
+        );
+        let shown = invoke(&mut c, "/changelog v1.4.0", true).await;
+        for part in [
+            "The changelog skill",
+            "cat 'v1.4.0'",
+            "Why",
+            "From",
+            "As cat $0",
+            "Folder",
+            "Other values of $0 may still ask.",
+            "Tab no, and why",
+        ] {
+            assert!(shown.contains(part), "{part}: {}", c.screen());
+        }
+        assert!(!c.screen().contains("› /changelog"), "{}", c.screen());
+        press(&mut c, KeyCode::Char('n'));
+        c.idle().await;
+        assert_eq!(c.app.editor.take(), "/changelog v1.4.0");
+        assert!(prompts(&mut c).is_empty());
+        c.quit().await;
+    }
 }
 
 #[tokio::test]
@@ -829,4 +1366,47 @@ async fn a_literal_project_command_asks_again_when_only_its_file_changes() {
         assert_eq!(fake.requests().len(), 2);
         c.quit().await;
     }
+}
+
+#[tokio::test]
+async fn status_counts_only_enabled_skills_and_commands_including_lead_only_entries() {
+    let e = env();
+    files(&e);
+    // Let the project's release skill win instead of its broken personal namesake.
+    fs::remove_dir_all(e.base.join("home/.claude/skills/release")).unwrap();
+    put(
+        &e.base,
+        "home/.claude/skills/search/SKILL.md",
+        "---\nuser-invocable: false\ndescription: Look up an item.\n---\nLook.",
+    );
+    let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 60, 14);
+    c.send("/status");
+    assert!(
+        has(
+            &c.committed(),
+            "  Skills         2 skills and 2 commands on  /extensions"
+        ),
+        "{}",
+        c.screen()
+    );
+    c.send("/extensions");
+    for _ in 0..6 {
+        if row(&c.live_region(), "❯").contains("/standup") {
+            break;
+        }
+        press(&mut c, KeyCode::Down);
+    }
+    assert!(row(&c.live_region(), "❯").contains("/standup"));
+    press(&mut c, KeyCode::Char(' '));
+    press(&mut c, KeyCode::Esc);
+    c.send("/status");
+    assert!(
+        has(
+            &c.committed(),
+            "  Skills         2 skills and 1 command on  /extensions"
+        ),
+        "{}",
+        c.screen()
+    );
+    c.quit().await;
 }

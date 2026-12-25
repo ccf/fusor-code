@@ -629,3 +629,31 @@ async fn a_save_does_not_say_that_it_holds_before_managed_policy() {
         "{line}"
     );
 }
+
+#[tokio::test]
+async fn status_sources_match_the_opening_roles_and_the_resumed_session() {
+    let f = Fixture::new();
+    let process = f.process();
+    write(
+        &process.paths.project_root.join(".fusor/settings.json"),
+        r#"{"lead":{"model":"opus"}}"#,
+    );
+    let first = chat(process, SOLO).await;
+    let source = ".fusor/settings.json";
+    assert!(lead_row(&first).contains(source), "{}", first.role_lines);
+    assert_eq!(first.first_run.lead_source.as_deref(), Some(source));
+    assert_eq!(
+        first.first_run.sidekick_source.as_deref(),
+        Some("--no-delegate")
+    );
+    drop(first);
+
+    let (id, store) = started(&f, "--trust").await;
+    let run = continued(&f, &store, &[], None).await.unwrap();
+    assert_eq!(run.cfg.model, store.meta(&id).unwrap().model);
+    assert_eq!(run.first_run.lead_source.as_deref(), Some("session"));
+    assert_eq!(
+        run.first_run.sidekick_source.as_deref(),
+        Some("--no-delegate")
+    );
+}

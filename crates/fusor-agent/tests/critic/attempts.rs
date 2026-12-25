@@ -326,6 +326,9 @@ async fn interruption_or_deadline_drops_a_hung_stream_and_discards_advice() {
             }
         );
         held.wait_dropped(0).await;
+        assert!(r.meter.is_partial());
+        assert!(r.meter.parent().unwrap().is_partial());
+        assert_eq!(r.meter.parent().unwrap().spent(), Decimal::ZERO);
         assert!(matches!(
             &r.log().last().unwrap().event,
             LogEvent::CriticFinished {
@@ -350,6 +353,7 @@ async fn a_dropped_attempt_without_usage_has_unknown_cost_but_the_retry_is_charg
     assert_eq!(r.run(&fake).await, Report::Reviewed { major: 0, minor: 0 });
     assert_eq!(r.meter.spent(), Decimal::new(4, 2));
     let log = r.log();
+    assert!(r.meter.parent().unwrap().is_partial());
     let mut receipts = fusor_agent::critic_receipts(&log);
     assert!(matches!(
         &receipts.next().unwrap().event,
@@ -389,6 +393,7 @@ impl Provider for Cancelling<'_> {
 async fn a_completed_but_interrupted_attempt_retains_only_usage() {
     let r = Round::new(None, 5000);
     assert_eq!(r.run(&Cancelling(&r.cancel)).await, Report::Interrupted);
+    assert!(!r.meter.parent().unwrap().is_partial());
     assert!(
         matches!(&r.log().last().unwrap().event, LogEvent::CriticFinished {
         usage: Some(u), outcome: Outcome::Failure(_), closed: true, ..
@@ -418,6 +423,19 @@ async fn malformed_reply_refusal_and_truncation_end_review() {
         ));
         assert_eq!(r.meter.spent(), Decimal::new(4, 2));
     }
+}
+
+#[tokio::test]
+async fn missing_plan_usage_does_not_mean_missing_dollars() {
+    let r = Round::new(None, 5000);
+    let mut stop = error(ErrorClass::PlanLimit).unwrap_err();
+    stop.usage = None;
+    let fake = FakeProvider::new(vec![Err(stop)])
+        .with_id(ProviderId::OpenAi)
+        .on_plan();
+    assert!(matches!(r.run(&fake).await, Report::Disabled(_)));
+    assert!(r.meter.has_plan());
+    assert!(!r.meter.parent().unwrap().is_partial());
 }
 
 #[tokio::test]

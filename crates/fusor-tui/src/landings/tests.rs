@@ -136,6 +136,7 @@ async fn held_landing_shows_a_prompt_row() {
     c.poll_tasks();
     c.draw().unwrap();
     assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    assert!(!has(&c.committed(), "› /land"));
     c.quit().await;
 }
 
@@ -416,6 +417,7 @@ async fn land_command_lists_every_landing() {
     ]);
     c.send("/land");
     let lines = c.committed();
+    assert!(!has(&lines, "› /land"));
     for want in [
         "landings (5):",
         "L1 (t1) landed",
@@ -538,6 +540,31 @@ fn chat_with_held_row(e: &crate::tests::Env) -> Chat<TestBackend> {
     c
 }
 
+#[tokio::test]
+async fn working_hints_follow_the_keys_taken_by_a_held_landing() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.app.busy = true;
+    c.type_str("draft");
+    c.on_event(key(KeyCode::Tab));
+    assert!(c.app.status_rows(100)[0].starts_with("⋅ Working · Esc back · Enter queues  "));
+    c.on_event(key(KeyCode::Char('r')));
+    assert!(c.app.landings.confirming_revert());
+    let line = &c.app.status_rows(100)[0];
+    assert!(line.starts_with("⋅ Working · Esc back  "), "{line}");
+    assert!(!line.contains("Enter"), "{line}");
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(c.app.editor.text(), "draft");
+    assert!(c.app.queued().is_empty());
+    c.on_event(key(KeyCode::Esc));
+    assert!(!c.app.landings.confirming_revert());
+    assert!(c.app.busy && !c.app.interrupting);
+    assert!(c.app.status_rows(100)[0].starts_with("⋅ Working · Esc stops · Enter queues  "));
+    assert_eq!(c.app.editor.take(), "draft");
+    c.app.busy = false;
+    c.quit().await;
+}
+
 /// A held row stays up while the person goes on chatting: the letters of a new message go
 /// to the draft, not to the row, until they press Tab to act on it.
 #[tokio::test]
@@ -565,6 +592,9 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
         Some((LandingId(1), fusor_supervisor::landing::Resolution::Apply))
     );
     assert!(c.app.editor.is_empty());
+    // While the apply runs, /land only lists results. There is no question.
+    c.send("/land");
+    assert!(has(&c.committed(), "› /land"));
     c.quit().await;
 }
 
@@ -904,6 +934,7 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
         assert_eq!(c.app.cleared, cmd == "/clear");
         assert_eq!(c.app.resume, cmd == "/resume");
         let lines = c.committed();
+        assert!(!has(&lines, &format!("› {cmd}")));
         assert!(
             has(
                 &lines,

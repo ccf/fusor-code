@@ -409,7 +409,16 @@ impl App {
             && self.approvals.announce(self.notice.as_deref())
             && let Some(card) = self.card()
         {
-            self.transcript.prompt_card(card.full(self, width));
+            // A new notice or a change of callers can repeat the full card.
+            // Move the typed line into its first copy only.
+            let typed = self.approvals.items.front_mut().and_then(|p| {
+                p.waiters
+                    .iter_mut()
+                    .filter(|w| !w.tx.is_closed())
+                    .find_map(|w| w.typed.take())
+            });
+            let row = typed.map(|text| self.skill_row(&text));
+            self.transcript.prompt_card(row, card.full(self, width));
         }
     }
 }

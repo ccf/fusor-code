@@ -3,7 +3,7 @@
 //! and, for a session that delegated, wasted spend, the delegation share and the routing
 //! overrides from its journal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::str::FromStr;
 
@@ -13,13 +13,14 @@ use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
 use fusor_protocol::{
     Access, AgentRole, CacheTier, CompactionDisposition, CompactionReason, ErrorClass, LogEvent,
-    ModelRef, ProviderId, TierFamily, Timestamp, Usage,
+    ModelRef, ProviderId, SessionMeta, TierFamily, Timestamp, Usage,
 };
 use fusor_provider::cache;
 use fusor_provider::pricing::{
     BUILTIN_PRICES, PriceTable, load_price_table, row_family, turn_cost,
 };
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore, StoreError};
+use fusor_tui::{Charge, CostRole, ModelCost, SessionCost};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use time::{Date, SignedDuration};
@@ -47,6 +48,13 @@ impl Default for Tally {
 }
 
 impl Tally {
+    fn charge(&self) -> Charge {
+        match self.cost_usd {
+            Some(amount) => Charge::Known(amount),
+            None => Charge::Unknown(self.partial_usd()),
+        }
+    }
+
     fn add(&mut self, usage: &Usage, cost: Option<Decimal>) {
         self.absorb(&Self {
             usage: *usage,
@@ -103,6 +111,227 @@ impl Tally {
         v["cache_writes"] = json!(self.usage.cache_writes);
         v
     }
+}
+
+/// /cost needs the split before the summary combines plan records across
+/// roles, and before scouts join the sidekick total. Use the same tallies,
+/// including their checked arithmetic and their partial amounts.
+#[derive(Default)]
+struct RoleCosts {
+    /// Only the background /cost worker reads a past snapshot. On reopen
+    /// we need every record and must still propagate validation errors.
+    at: Option<Timestamp>,
+    lead_log_missing: bool,
+    metered: BTreeMap<(CostRole, String), Tally>,
+    rows: BTreeMap<(CostRole, String), ModelCost>,
+    tasks: BTreeMap<TaskId, (CostRole, StepId)>,
+    expected: BTreeSet<TaskId>,
+    steps: BTreeMap<StepId, StepCost>,
+    unlinked: Decimal,
+    issues: BTreeSet<String>,
+}
+
+/// StepSpend is cumulative across retries and split tasks on the same step.
+#[derive(Default)]
+struct StepCost {
+    checkpoint: Decimal,
+    /// Even a zero checkpoint came from a session.
+    logged: Option<Decimal>,
+}
+
+const UNREADABLE_JOURNAL: &str = "the journal is unreadable";
+
+impl RoleCosts {
+    fn journal(&mut self, journal: &[JournalRecord]) {
+        for r in journal {
+            if self.at.is_some_and(|at| r.ts > at) {
+                break;
+            }
+            match &r.entry {
+                JournalEntry::TaskClaimed { task, envelope, .. } => {
+                    let role = if envelope.base_sha.is_none() {
+                        CostRole::Scout
+                    } else {
+                        CostRole::Sidekick
+                    };
+                    self.tasks.insert(*task, (role, envelope.plan_ref.step));
+                }
+                // A claim can still be queued. A result needs a session of
+                // its own, even if another task on this step spent nothing.
+                JournalEntry::TaskResult { task, .. }
+                | JournalEntry::CriticPending { task, .. }
+                | JournalEntry::TaskMoved {
+                    task,
+                    to:
+                        TaskState::Gates
+                        | TaskState::CitationCheck
+                        | TaskState::Delivered
+                        | TaskState::Waiting,
+                    ..
+                }
+                | JournalEntry::ScoutChecked {
+                    task,
+                    withdrawn: false,
+                    ..
+                } => {
+                    self.expected.insert(*task);
+                }
+                JournalEntry::PlanAccessStopped { tasks, .. } => self.expected.extend(tasks),
+                JournalEntry::StepSpend { step, usd } => {
+                    self.steps.entry(*step).or_default().checkpoint = *usd;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn child(&mut self, task: TaskId, model: &ModelRef, child: Option<&Summary>) {
+        self.expected.remove(&task);
+        let amount = child.map_or(Decimal::ZERO, |s| s.known_usd);
+        let role = if let Some(&(role, step)) = self.tasks.get(&task) {
+            if let Some(s) = self.steps.get_mut(&step) {
+                s.logged = Some(s.logged.unwrap_or_default().saturating_add(amount));
+            }
+            role
+        } else {
+            if !self.issues.contains(UNREADABLE_JOURNAL) {
+                self.issues
+                    .insert("the journal is missing a task claim".into());
+            }
+            self.unlinked = self.unlinked.saturating_add(amount);
+            CostRole::Sidekick
+        };
+        if let Some(child) = child {
+            self.add(role, child);
+        } else {
+            // A missing receipt makes the model's tally partial, even if
+            // another child on this route has a readable charge.
+            self.metered
+                .entry((role, model.to_string()))
+                .or_default()
+                .cost_usd = None;
+        }
+    }
+
+    /// A surviving log can identify the parent even after losing meta.json.
+    /// On reopen only the warning is restored. Leave budget arithmetic alone.
+    fn orphan(
+        &mut self,
+        id: &SessionId,
+        log: &[LogRecord],
+        parent: &str,
+        prices: &PriceTable,
+        total: &mut Tally,
+    ) -> Result<(), StoreError> {
+        if let Some(meta) = logged_meta(log)
+            && let Some(link) = meta.parent.as_ref().filter(|p| p.session == parent)
+        {
+            self.issues
+                .insert("a sidekick session has missing or unreadable metadata".into());
+            if self.at.is_some() {
+                let c = Summary::from_log(id, log, prices, Some(self))?;
+                self.child(link.task, &meta.model, Some(&c));
+                total.absorb(&c.total);
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the displayed total gets the difference. Neither the charged
+    /// amount nor the summary used by a budget check may change.
+    fn display_total(&mut self, mut total: Tally) -> Charge {
+        if !self.expected.is_empty() {
+            self.issues.insert("a sidekick session is missing".into());
+        }
+        // Receipts without a claim may already be in a checkpoint. Subtract
+        // them once from the combined gaps, never from the readable total.
+        let mut gap = Decimal::ZERO;
+        for step in self.steps.values() {
+            if step.logged.is_none() {
+                self.issues
+                    .insert("a checkpoint has no matching sidekick session".into());
+            }
+            let logged = step.logged.unwrap_or_default();
+            if logged != step.checkpoint {
+                self.issues
+                    .insert("a spend checkpoint differs from the sidekick logs".into());
+            }
+            if step.checkpoint > logged {
+                gap = gap.saturating_add(step.checkpoint.saturating_sub(logged));
+            }
+        }
+        if gap > self.unlinked {
+            let extra = gap.saturating_sub(self.unlinked);
+            total.add(&Usage::default(), Some(extra));
+            self.rows.insert(
+                (CostRole::Unattributed, String::new()),
+                ModelCost {
+                    metered: Some(Charge::Known(extra)),
+                    plan: false,
+                },
+            );
+        }
+        if self.issues.is_empty() {
+            total.charge()
+        } else {
+            Charge::Unknown(total.known)
+        }
+    }
+
+    fn add(&mut self, role: CostRole, summary: &Summary) {
+        for (model, tally) in &summary.models {
+            self.metered
+                .entry((role, model.clone()))
+                .or_default()
+                .absorb(tally);
+        }
+        for model in summary.plan_usage.keys() {
+            self.rows.insert(
+                (role, model.clone()),
+                ModelCost {
+                    metered: None,
+                    plan: true,
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn session_cost(
+    store: &SessionStore,
+    id: &SessionId,
+    prices: &PriceTable,
+) -> Result<SessionCost, String> {
+    session_cost_at(store, id, prices, Timestamp::now())
+}
+
+pub(crate) fn session_cost_at(
+    store: &SessionStore,
+    id: &SessionId,
+    prices: &PriceTable,
+    at: Timestamp,
+) -> Result<SessionCost, String> {
+    let mut costs = RoleCosts {
+        at: Some(at),
+        ..Default::default()
+    };
+    let s = Summary::read_session(store, id, prices, Some(&mut costs))
+        .map_err(|err| err.to_string())?;
+    costs.issues.extend(s.cost_issue);
+    let total = costs.display_total(s.total);
+    for (key, tally) in costs.metered {
+        costs.rows.entry(key).or_default().metered = Some(tally.charge());
+    }
+    let issue = (!costs.issues.is_empty())
+        .then(|| costs.issues.into_iter().collect::<Vec<_>>().join(" and "));
+    Ok(SessionCost {
+        total,
+        rows: costs.rows,
+        lead_log_missing: costs.lead_log_missing,
+        stale: prices.is_stale(today()),
+        issue,
+    })
 }
 
 /// The tools that change files, whose failures `fusor stats` counts per model.
@@ -282,6 +511,16 @@ pub struct Summary {
     compaction_waits: CompactionWaits,
 }
 
+/// Read the same prefix even if the worker was delayed or a critic
+/// finished between reads. Keep sequence numbers intact.
+fn through(log: &mut Vec<LogRecord>, at: Option<Timestamp>) {
+    if let Some(at) = at
+        && let Some(end) = log.iter().position(|r| r.ts > at)
+    {
+        log.truncate(end);
+    }
+}
+
 impl Summary {
     /// Each metered turn counts at the `cost_usd` it logged. A failed attempt that was
     /// billed (a `ProviderError` with usage) is priced at its requested model, falling
@@ -290,6 +529,7 @@ impl Summary {
         id: &SessionId,
         records: &[LogRecord],
         prices: &PriceTable,
+        mut costs: Option<&mut RoleCosts>,
     ) -> Result<Self, StoreError> {
         let mut s = Self {
             logged: true,
@@ -305,6 +545,15 @@ impl Summary {
         let mut caller: Option<String> = None;
         let mut pending: BTreeMap<String, String> = BTreeMap::new();
         for row in fusor_agent::classify_compactions(records) {
+            // Only /cost can skip a broken compaction record. Resume and
+            // headless stats still require a valid log throughout.
+            if row.is_err()
+                && let Some(rows) = costs.as_deref_mut().filter(|r| r.at.is_some())
+            {
+                rows.issues
+                    .insert(format!("a record in session {id} is unreadable"));
+                continue;
+            }
             let (record, info) = row?;
             match &record.event {
                 LogEvent::CriticChanged {
@@ -580,7 +829,27 @@ impl Summary {
         id: &SessionId,
         prices: &PriceTable,
     ) -> Result<Self, StoreError> {
-        let mut log = store.read_log(id)?;
+        Self::read_session(store, id, prices, None)
+    }
+
+    fn read_session(
+        store: &SessionStore,
+        id: &SessionId,
+        prices: &PriceTable,
+        costs: Option<&mut RoleCosts>,
+    ) -> Result<Self, StoreError> {
+        let at = costs.as_ref().and_then(|c| c.at);
+        let read = || match store.read_log(id) {
+            Ok(mut log) => {
+                through(&mut log, at);
+                Ok(log)
+            }
+            // The missing start below will flag the loss. Keep reading
+            // the other sessions even when this entire log is gone.
+            Err(_) if at.is_some() => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        let mut log = read()?;
         let live = loop {
             if fusor_agent::unfinished_critic_requests(&log, false)
                 .next()
@@ -593,22 +862,27 @@ impl Summary {
             }
             // The writer may have finished and released the lock since the
             // first read. Check for a late receipt before declaring a crash.
-            let newer = store.read_log(id)?;
+            let newer = read()?;
             if newer.len() == log.len() {
                 break false;
             }
             log = newer;
         };
-        Self::summarize(store, id, prices, &log, live)
+        Self::summarize(store, id, prices, &log, live, costs)
     }
 
-    /// The caller owns the lock but hasn't started a new run yet.
+    /// The caller owns the lock but hasn't started a new run yet. Return the
+    /// display warning separately from the summary used to enforce a cap.
     pub(crate) fn for_reopen(
         store: &SessionStore,
         id: &SessionId,
         prices: &PriceTable,
-    ) -> Result<Self, StoreError> {
-        Self::summarize(store, id, prices, &store.read_log(id)?, false)
+    ) -> Result<(Self, bool), StoreError> {
+        let mut costs = RoleCosts::default();
+        let log = store.read_log(id)?;
+        let s = Self::summarize(store, id, prices, &log, false, Some(&mut costs))?;
+        let partial = matches!(costs.display_total(s.total.clone()), Charge::Unknown(_));
+        Ok((s, partial))
     }
 
     fn summarize(
@@ -617,37 +891,113 @@ impl Summary {
         prices: &PriceTable,
         lead_log: &[LogRecord],
         live: bool,
+        mut costs: Option<&mut RoleCosts>,
     ) -> Result<Self, StoreError> {
-        let mut s = Self::from_log(id, lead_log, prices)?;
+        let at = costs.as_ref().and_then(|c| c.at);
+        let mut s = Self::from_log(id, lead_log, prices, costs.as_deref_mut())?;
         let critic = Self::critic_usage(id, lead_log, &mut s.critic, live);
         // Snapshot the lead's own rows before combining the roles by model.
+        if let Some(rows) = &mut costs {
+            rows.add(CostRole::Lead, &s);
+            rows.add(CostRole::Critic, &critic);
+            if logged_meta(lead_log).is_none() {
+                // Both roles write here. Receipts since a resume establish
+                // only part of their spend. Children have separate logs.
+                rows.lead_log_missing = true;
+                for tally in rows.metered.values_mut() {
+                    tally.cost_usd = None;
+                }
+                rows.issues
+                    .insert("the lead log is missing, incomplete or unreadable".into());
+            }
+        }
         s.lead_models = s.models.clone();
         s.absorb_usage(&critic);
         s.critic_models = critic.models;
         s.critic_plan_usage = critic.plan_usage;
         s.sidekick_usd = Some(Decimal::ZERO);
         let mut spend: Spend = BTreeMap::new();
-        let listed = store.children(id);
+        let listed = store.sessions();
+        if let Some(rows) = &mut costs {
+            match store.read_journal(id) {
+                Ok(journal) => rows.journal(&journal),
+                Err(_) => {
+                    rows.issues.insert(UNREADABLE_JOURNAL.into());
+                }
+            }
+        }
         let unlisted = listed.is_err();
         match listed {
-            Ok(children) => {
+            Ok(list) => {
                 // A child is made after its lead, so only a later unreadable session may be one.
-                s.unreadable = children.unreadable.into_iter().filter(|u| u > id).collect();
-                for child in children.ids {
-                    s.children += 1;
+                s.unreadable = list
+                    .unreadable_ids()
+                    .into_iter()
+                    .filter(|u| u > id)
+                    .collect();
+                let parent = id.to_string();
+                if let Some(rows) = &mut costs {
+                    if !list.sessions.iter().any(|(sid, _)| sid == id) {
+                        rows.issues
+                            .insert("the lead session metadata is missing or unreadable".into());
+                    }
+                    for child in list.orphan_logs.iter().chain(&s.unreadable) {
+                        if child != id
+                            && let Ok(mut log) = store.read_log(child)
+                        {
+                            through(&mut log, at);
+                            rows.orphan(child, &log, &parent, prices, &mut s.total)?;
+                        }
+                    }
+                }
+                for (child, meta) in list.sessions {
+                    let Some(link) = meta.parent.filter(|p| p.session == parent) else {
+                        continue;
+                    };
+                    if at.is_some_and(|at| meta.created_at > at) {
+                        continue;
+                    }
                     let (attempt, cost) = match store.read_log(&child) {
-                        Ok(records) => {
-                            let c = Self::from_log(&child, &records, prices)?;
+                        Ok(mut records) => {
+                            // Metadata can precede SessionStarted. Check the start
+                            // before the cutoff makes this look like a lost log.
+                            if let Some(start) = records.first()
+                                && at.is_some_and(|at| start.ts > at)
+                                && let LogEvent::SessionStarted { meta } = &start.event
+                                && meta.parent.as_ref() == Some(&link)
+                            {
+                                continue;
+                            }
+                            through(&mut records, at);
+                            let c = Self::from_log(&child, &records, prices, costs.as_deref_mut())?;
+                            let attempt = logged_meta(&records)
+                                .and_then(|m| m.parent.as_ref())
+                                .map(|p| (p.task, p.attempt));
+                            if let Some(rows) = &mut costs {
+                                if attempt.is_none() {
+                                    rows.issues
+                                        .insert("a sidekick log is missing or incomplete".into());
+                                }
+                                rows.child(
+                                    link.task,
+                                    &meta.model,
+                                    (!records.is_empty()).then_some(&c),
+                                );
+                            }
                             s.absorb(&child, &c);
-                            (attempt_of(&records), c.total.cost_usd)
+                            (attempt, c.total.cost_usd)
                         }
                         Err(_) => {
-                            s.cost_issue.get_or_insert_with(|| {
-                                format!("the log of sidekick {child} is unreadable")
-                            });
+                            let why = format!("the log of sidekick {child} is unreadable");
+                            if let Some(rows) = &mut costs {
+                                rows.issues.insert(why.clone());
+                                rows.child(link.task, &meta.model, None);
+                            }
+                            s.cost_issue.get_or_insert(why);
                             (None, None)
                         }
                     };
+                    s.children += 1;
                     s.sidekick_usd = s.sidekick_usd.zip(cost).and_then(|(a, b)| a.checked_add(b));
                     if cost.is_none() {
                         s.total.cost_usd = None;
@@ -668,7 +1018,9 @@ impl Summary {
             s.sidekick_usd = None;
             s.total.cost_usd = None;
         }
-        if let Ok(journal) = store.read_journal(id) {
+        if costs.is_none()
+            && let Ok(journal) = store.read_journal(id)
+        {
             s.delegation_share = delegation_share(&journal);
             s.router_overrides = router_overrides(&journal);
             s.wasted_usd = wasted(&journal, lead_log, &spend, prices);
@@ -903,10 +1255,9 @@ fn model_key(requested: Option<&ModelRef>, model: &str) -> String {
 /// Each sidekick session's task and attempt, when its log says, and its spend, when known.
 type Spend = BTreeMap<SessionId, (Option<(TaskId, u8)>, Option<Decimal>)>;
 
-/// The task and attempt a sidekick session's log belongs to.
-fn attempt_of(records: &[LogRecord]) -> Option<(TaskId, u8)> {
+fn logged_meta(records: &[LogRecord]) -> Option<&SessionMeta> {
     records.iter().find_map(|r| match &r.event {
-        LogEvent::SessionStarted { meta } => meta.parent.as_ref().map(|p| (p.task, p.attempt)),
+        LogEvent::SessionStarted { meta } => Some(meta),
         _ => None,
     })
 }
@@ -928,16 +1279,14 @@ fn delegation_share(journal: &[JournalRecord]) -> Option<f64> {
         return None;
     }
     let mut steps = 0usize;
-    let mut claimed: Vec<StepId> = Vec::new();
+    let mut claimed = BTreeSet::new();
     for r in journal {
         match &r.entry {
             JournalEntry::Plan {
                 entry: PlanEntry::Add { .. },
             } => steps += 1,
-            JournalEntry::TaskClaimed { envelope, .. }
-                if !claimed.contains(&envelope.plan_ref.step) =>
-            {
-                claimed.push(envelope.plan_ref.step);
+            JournalEntry::TaskClaimed { envelope, .. } => {
+                claimed.insert(envelope.plan_ref.step);
             }
             _ => {}
         }
@@ -980,8 +1329,12 @@ fn wasted(
     }
     // A sidekick session whose task, attempt or spend is unknown may be wasted spend: the
     // figure is unknown, never smaller (PR #57 G2).
-    if spend.values().any(|(a, c)| a.is_none() || c.is_none()) {
-        return None;
+    // Session ids are in creation order. Only the last session of each
+    // attempt survived its restarts.
+    let mut latest = BTreeMap::new();
+    for (id, (attempt, cost)) in spend {
+        (*cost)?;
+        latest.insert((*attempt)?, id);
     }
     // Each task's last state and the attempts it used.
     let mut last: BTreeMap<TaskId, TaskState> = BTreeMap::new();
@@ -1019,9 +1372,7 @@ fn wasted(
         };
         // The session's attempt number is one more than the attempts used before it.
         let used_up = used.get(task).is_some_and(|u| u >= n);
-        let restarted = spend
-            .iter()
-            .any(|(other, (a, _))| other > id && a.as_ref() == Some(&(*task, *n)));
+        let restarted = latest[&(*task, *n)] != id;
         let ended = matches!(
             last.get(task),
             Some(TaskState::Cancelled | TaskState::Abandoned)
@@ -1776,7 +2127,7 @@ pub(crate) mod tests {
                     },
                 ),
             ];
-            let summary = Summary::from_log(&id, &log, &prices).unwrap();
+            let summary = Summary::from_log(&id, &log, &prices, None).unwrap();
             assert_eq!(summary.models.keys().collect::<Vec<_>>(), [key]);
         }
     }
@@ -1905,6 +2256,783 @@ pub(crate) mod tests {
                 pending: &[],
             },
         )
+    }
+
+    #[test]
+    fn chat_cost_keeps_scout_and_plan_use_separate_on_a_shared_model() {
+        use fusor_tui::{Charge, CostRole, ModelCost};
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let mut private = claim(2, 2);
+        if let JournalEntry::TaskClaimed { envelope, .. } = &mut private {
+            envelope.base_sha = Some(GitSha::parse(&"a".repeat(40)).unwrap());
+        }
+        store.journal_append(&lead, &private).unwrap();
+        let scout = start(&store, Some((&lead, TaskId(1))));
+        let child = start(&store, Some((&lead, TaskId(2))));
+        let retry = start(&store, Some((&lead, TaskId(2))));
+        for (lock, amount) in [
+            (&lead, "0.005"),
+            (&scout, "0.005"),
+            (&child, "0.001"),
+            (&retry, "0.0005"),
+        ] {
+            store.append(lock, &turn(amount, tokens(2))).unwrap();
+        }
+        store.append(&scout, &plan_turn(2)).unwrap();
+        store.append(&lead, &plan_turn(2)).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        let known = |amount| Charge::Known(Decimal::new(amount, 4));
+        assert_eq!(report.total, known(115));
+        assert_eq!(report.rows.len(), 3);
+        for (role, amount, plan) in [
+            (CostRole::Lead, 50, true),
+            (CostRole::Sidekick, 15, false),
+            (CostRole::Scout, 50, true),
+        ] {
+            assert_eq!(
+                report.rows[&(role, KEY.into())],
+                ModelCost {
+                    metered: Some(known(amount)),
+                    plan
+                }
+            );
+        }
+        let summary = Summary::from_session(&store, lead.id(), &prices).unwrap();
+        assert_eq!(
+            summary.sidekick_models[KEY].cost_usd,
+            Some(Decimal::new(65, 4))
+        );
+        assert_eq!(summary.plan_turns(), 2);
+
+        store.append(&retry, &failed_attempt(tokens(1))).unwrap();
+        let mut unpriced = prices;
+        unpriced.models.clear();
+        let partial = session_cost(&store, lead.id(), &unpriced).unwrap();
+        assert_eq!(partial.total, Charge::Unknown(Some(Decimal::new(115, 4))));
+        assert_eq!(
+            partial.rows[&(CostRole::Sidekick, KEY.into())].metered,
+            Some(Charge::Unknown(Some(Decimal::new(15, 4))))
+        );
+        assert!(partial.issue.unwrap().contains("no model price"));
+    }
+
+    #[test]
+    fn wasted_spend_keeps_only_the_latest_restart_of_each_task_and_attempt() {
+        let (_, summary) = session_with(|store, lead| {
+            store.journal_append(lead, &init(lead)).unwrap();
+            for (task, amount) in [
+                (1, "0.01"),
+                (2, "0.02"),
+                (1, "0.04"),
+                (1, "0.08"),
+                (2, "0.16"),
+            ] {
+                let child = start(store, Some((lead, TaskId(task))));
+                store.append(&child, &turn(amount, tokens(1))).unwrap();
+            }
+        });
+        assert_eq!(summary.wasted_usd, Some(Decimal::new(7, 2)));
+    }
+
+    #[test]
+    fn chat_cost_keeps_readable_receipts_when_the_journal_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.25", tokens(1))).unwrap();
+        std::fs::write(
+            store.log_path(lead.id()).with_file_name("journal.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        let amount = Decimal::new(25, 2);
+        assert_eq!(report.total, Charge::Unknown(Some(amount)));
+        assert_eq!(
+            report.rows[&(CostRole::Lead, KEY.into())].metered,
+            Some(Charge::Known(amount))
+        );
+        assert!(report.issue.unwrap().contains("journal"));
+        assert_eq!(
+            Summary::from_session(&store, lead.id(), &prices)
+                .unwrap()
+                .total
+                .cost_usd,
+            Some(amount)
+        );
+    }
+
+    #[test]
+    fn chat_cost_notices_a_lost_lead_log_after_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.25", tokens(1))).unwrap();
+        let id = *lead.id();
+        drop(lead);
+        std::fs::remove_file(store.log_path(&id)).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lead = store.lock_session(&id).unwrap().unwrap();
+        assert!(Summary::for_reopen(&store, &id, &prices).unwrap().1);
+        store
+            .append(
+                &lead,
+                &LogEvent::SessionResumed {
+                    model: store.meta(&id).unwrap().model,
+                    fusor_version: "test".into(),
+                },
+            )
+            .unwrap();
+        for cents in [0, 4] {
+            let report = session_cost(&store, &id, &prices).unwrap();
+            assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(cents, 2))));
+            assert!(report.issue.unwrap().contains("lead log"));
+            assert!(Summary::for_reopen(&store, &id, &prices).unwrap().1);
+            store.append(&lead, &turn("0.04", tokens(1))).unwrap();
+        }
+    }
+
+    #[test]
+    fn chat_cost_marks_the_lead_model_partial_after_losing_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.25", tokens(1))).unwrap();
+        let id = *lead.id();
+        drop(lead);
+        std::fs::remove_file(store.log_path(&id)).unwrap();
+        assert!(session_cost(&store, &id, &prices).unwrap().lead_log_missing);
+
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lead = store.lock_session(&id).unwrap().unwrap();
+        store
+            .append(
+                &lead,
+                &LogEvent::SessionResumed {
+                    model: store.meta(&id).unwrap().model,
+                    fusor_version: "test".into(),
+                },
+            )
+            .unwrap();
+        store.append(&lead, &turn("0.04", tokens(1))).unwrap();
+        let report = session_cost(&store, &id, &prices).unwrap();
+        assert_eq!(
+            report.rows[&(CostRole::Lead, KEY.into())].metered,
+            Some(Charge::Unknown(Some(Decimal::new(4, 2))))
+        );
+    }
+
+    #[test]
+    fn chat_cost_ignores_a_scout_started_after_the_cutoff_on_a_shared_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let first = start(&store, Some((&lead, TaskId(1))));
+        store.append(&first, &turn("0.04", tokens(1))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 4)).unwrap();
+        store.journal_append(&lead, &claim(2, 1)).unwrap();
+        let second = start(&store, Some((&lead, TaskId(2))));
+        let at = store.meta(second.id()).unwrap().created_at;
+        assert!(store.read_log(second.id()).unwrap()[0].ts > at);
+        store.append(&second, &turn("0.10", tokens(1))).unwrap();
+
+        let report = session_cost_at(&store, lead.id(), &prices, at).unwrap();
+        let known = Charge::Known(Decimal::new(4, 2));
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())].metered,
+            Some(known)
+        );
+        assert_eq!(report.total, known);
+        assert!(report.issue.is_none());
+    }
+
+    #[test]
+    fn chat_cost_keeps_a_shared_scout_model_partial_when_one_log_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let first = start(&store, Some((&lead, TaskId(1))));
+        store.append(&first, &turn("0.10", tokens(1))).unwrap();
+        store.journal_append(&lead, &claim(2, 1)).unwrap();
+        let second = start(&store, Some((&lead, TaskId(2))));
+        store.append(&second, &turn("0.04", tokens(1))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 14)).unwrap();
+        std::fs::remove_file(store.log_path(first.id())).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(14, 2))));
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())].metered,
+            Some(Charge::Unknown(Some(Decimal::new(4, 2))))
+        );
+        assert_eq!(
+            report.rows[&(CostRole::Unattributed, String::new())].metered,
+            Some(Charge::Known(Decimal::new(10, 2)))
+        );
+    }
+
+    fn claim(task_id: u32, step: u32) -> JournalEntry {
+        let mut claim = crate::launch::tests::scout_claim();
+        if let JournalEntry::TaskClaimed { task, envelope, .. } = &mut claim {
+            *task = TaskId(task_id);
+            envelope.task_id = *task;
+            envelope.plan_ref.step = StepId(step);
+        }
+        claim
+    }
+
+    fn checkpoint(step: u32, cents: i64) -> JournalEntry {
+        JournalEntry::StepSpend {
+            step: StepId(step),
+            usd: Decimal::new(cents, 2),
+        }
+    }
+
+    #[test]
+    fn chat_cost_keeps_checkpoint_gaps_off_a_later_models_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let first = start(&store, Some((&lead, TaskId(1))));
+        store.append(&first, &turn("0.10", tokens(1))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 10)).unwrap();
+        std::fs::remove_file(store.log_path(first.id())).unwrap();
+        store.journal_append(&lead, &claim(2, 1)).unwrap();
+        let retry = start(&store, Some((&lead, TaskId(2))));
+        let mut later = turn("0.04", tokens(1));
+        if let LogEvent::ModelTurn { model, .. } = &mut later {
+            *model = "later".into();
+        }
+        store.append(&retry, &later).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(10, 2))));
+        assert!(report.issue.unwrap().contains("log"));
+        for (role, model, cents) in [
+            (CostRole::Scout, "openai:later", 4),
+            (CostRole::Unattributed, "", 6),
+        ] {
+            assert_eq!(
+                report.rows[&(role, model.into())].metered,
+                Some(Charge::Known(Decimal::new(cents, 2)))
+            );
+        }
+        // Only the newer session's metadata survives. It cannot identify a payer.
+        std::fs::remove_dir_all(store.log_path(first.id()).parent().unwrap()).unwrap();
+        std::fs::remove_file(store.log_path(retry.id())).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 10)).unwrap();
+        store.journal_append(&lead, &checkpoint(2, 5)).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(15, 2))));
+        assert_eq!(report.rows.len(), 2);
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())].metered,
+            Some(Charge::Unknown(None))
+        );
+        assert_eq!(
+            report.rows[&(CostRole::Unattributed, String::new())].metered,
+            Some(Charge::Known(Decimal::new(15, 2)))
+        );
+    }
+
+    #[test]
+    fn chat_cost_reads_lead_children_and_journal_as_of_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.25", tokens(1))).unwrap();
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store.append(&child, &turn("0.04", tokens(1))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 4)).unwrap();
+        let at = store.read_journal(lead.id()).unwrap().last().unwrap().ts;
+        store
+            .append(
+                &lead,
+                &LogEvent::SessionResumed {
+                    model: ModelRef {
+                        provider: ProviderId::Anthropic,
+                        model: "later".into(),
+                    },
+                    fusor_version: "test".into(),
+                },
+            )
+            .unwrap();
+        store.append(&lead, &turn("0.11", tokens(1))).unwrap();
+        store.append(&child, &turn("0.02", tokens(1))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 6)).unwrap();
+        let later = start(&store, Some((&lead, TaskId(2))));
+        store.append(&later, &plan_turn(1)).unwrap();
+        let report = session_cost_at(&store, lead.id(), &prices, at).unwrap();
+        assert_eq!(report.total, Charge::Known(Decimal::new(29, 2)));
+        assert!(report.issue.is_none());
+        assert_eq!(report.rows.len(), 2);
+        for (role, cents) in [(CostRole::Lead, 25), (CostRole::Scout, 4)] {
+            assert_eq!(
+                report.rows[&(role, KEY.into())].metered,
+                Some(Charge::Known(Decimal::new(cents, 2)))
+            );
+        }
+        assert_eq!(
+            Summary::from_session(&store, lead.id(), &prices)
+                .unwrap()
+                .total
+                .cost_usd,
+            Some(Decimal::new(42, 2))
+        );
+    }
+
+    #[test]
+    fn chat_cost_detects_a_lost_plan_only_session_on_a_shared_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.25", tokens(1))).unwrap();
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store.append(&child, &plan_turn(1)).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 0)).unwrap();
+        store.journal_append(&lead, &JournalEntry::TaskResult {
+            task: TaskId(1),
+            result: serde_json::from_value(json!({
+                "task_id":"t1","plan_ref":{"step":"s1","version":1},"status":"done",
+                "review":{"diffstat":[],"hunks":[],"omitted":[],"full":true,"sampled":false,"logs":{}},
+                "checks":{},"flags":[],
+                "report":{"claimed_status":"done","findings":[],"open_questions":[],"notes":"done"}
+            })).unwrap(),
+        }).unwrap();
+        store.journal_append(&lead, &claim(2, 1)).unwrap();
+        // A queued claim alone need not have a session yet.
+        let amount = Decimal::new(25, 2);
+        assert_eq!(
+            session_cost(&store, lead.id(), &prices).unwrap().total,
+            Charge::Known(amount)
+        );
+        // A report already in citation checking came from a running session.
+        let checking = moved(TaskId(2), TaskState::Running, TaskState::CitationCheck);
+        store.journal_append(&lead, &checking).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(amount)));
+        assert!(report.issue.unwrap().contains("session"));
+        let other = start(&store, Some((&lead, TaskId(2))));
+        store.append(&other, &plan_turn(1)).unwrap();
+        std::fs::remove_dir_all(store.log_path(child.id()).parent().unwrap()).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(amount)));
+        assert!(report.issue.unwrap().contains("session"));
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())],
+            ModelCost {
+                metered: None,
+                plan: true
+            }
+        );
+        let (summary, partial) = Summary::for_reopen(&store, lead.id(), &prices).unwrap();
+        assert!(partial);
+        assert_eq!(summary.total.cost_usd, Some(amount));
+    }
+
+    #[test]
+    fn chat_cost_keeps_readable_turns_within_a_damaged_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        for lock in [&lead, &child] {
+            store.append(lock, &turn("0.10", tokens(1))).unwrap();
+            store
+                .append(
+                    lock,
+                    &LogEvent::CompactionClosed {
+                        id: 99,
+                        disposition: CompactionDisposition::Cancelled,
+                        join_reason: None,
+                        waited_ms: None,
+                    },
+                )
+                .unwrap();
+            store.append(lock, &turn("0.04", tokens(1))).unwrap();
+        }
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(28, 2))));
+        assert!(report.issue.unwrap().contains("unreadable"));
+        for role in [CostRole::Lead, CostRole::Scout] {
+            assert_eq!(
+                report.rows[&(role, KEY.into())].metered,
+                Some(Charge::Known(Decimal::new(14, 2)))
+            );
+        }
+        assert!(Summary::from_session(&store, lead.id(), &prices).is_err());
+        assert!(Summary::for_reopen(&store, lead.id(), &prices).is_err());
+    }
+
+    #[test]
+    fn chat_cost_keeps_other_logs_and_checkpoints_when_one_log_is_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.25", tokens(1))).unwrap();
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store
+            .append(
+                &child,
+                &LogEvent::CompactionClosed {
+                    id: 99,
+                    disposition: CompactionDisposition::Cancelled,
+                    join_reason: None,
+                    waited_ms: None,
+                },
+            )
+            .unwrap();
+        let retry = start(&store, Some((&lead, TaskId(1))));
+        store.append(&retry, &turn("0.04", tokens(1))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 14)).unwrap();
+        // The same error must still stop resume and headless stats.
+        assert!(Summary::for_reopen(&store, lead.id(), &prices).is_err());
+        assert!(Summary::from_session(&store, lead.id(), &prices).is_err());
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(39, 2))));
+        let why = report.issue.unwrap();
+        assert!(
+            why.contains("unreadable") && why.contains("checkpoint"),
+            "{why}"
+        );
+        for (role, model, cents) in [
+            (CostRole::Lead, KEY, 25),
+            (CostRole::Scout, KEY, 4),
+            (CostRole::Unattributed, "", 10),
+        ] {
+            assert_eq!(
+                report.rows[&(role, model.into())].metered,
+                Some(Charge::Known(Decimal::new(cents, 2)))
+            );
+        }
+        std::fs::write(store.log_path(lead.id()), "{}\n").unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(14, 2))));
+        assert!(report.issue.unwrap().contains("lead log"));
+    }
+
+    #[test]
+    fn chat_cost_checks_a_zero_checkpoint_and_the_leads_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 0)).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::ZERO)));
+        assert!(report.issue.unwrap().contains("session"));
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store.append(&child, &plan_turn(1)).unwrap();
+        assert_eq!(
+            session_cost(&store, lead.id(), &prices).unwrap().total,
+            Charge::Known(Decimal::ZERO)
+        );
+        std::fs::remove_file(store.log_path(lead.id()).with_file_name("meta.json")).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::ZERO)));
+        assert!(report.issue.unwrap().contains("metadata"));
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())],
+            ModelCost {
+                metered: None,
+                plan: true
+            }
+        );
+    }
+
+    #[test]
+    fn chat_cost_recovers_a_child_from_its_log_without_changing_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store.append(&child, &turn("0.04", tokens(1))).unwrap();
+        let meta = store.log_path(child.id()).with_file_name("meta.json");
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&meta).unwrap();
+            } else {
+                std::fs::write(&meta, "{").unwrap();
+            }
+            let report = session_cost(&store, lead.id(), &prices).unwrap();
+            let amount = Decimal::new(4, 2);
+            assert_eq!(report.total, Charge::Unknown(Some(amount)));
+            assert!(report.issue.unwrap().contains("metadata"));
+            assert_eq!(
+                report.rows[&(CostRole::Scout, KEY.into())].metered,
+                Some(Charge::Known(amount))
+            );
+            let (summary, partial) = Summary::for_reopen(&store, lead.id(), &prices).unwrap();
+            assert!(partial);
+            assert_eq!(summary.known_usd, Decimal::ZERO);
+            assert_eq!(summary.total.cost_usd, missing.then_some(Decimal::ZERO));
+            assert_eq!(
+                Summary::from_session(&store, lead.id(), &prices)
+                    .unwrap()
+                    .total,
+                summary.total
+            );
+        }
+    }
+
+    #[test]
+    fn chat_cost_notices_a_missing_journal_only_when_expected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        assert_eq!(
+            session_cost(&store, lead.id(), &prices).unwrap().total,
+            Charge::Known(Decimal::ZERO)
+        );
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let scout = start(&store, Some((&lead, TaskId(1))));
+        store.append(&scout, &turn("0.04", tokens(1))).unwrap();
+        std::fs::remove_file(store.log_path(lead.id()).with_file_name("journal.jsonl")).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        let amount = Decimal::new(4, 2);
+        assert_eq!(report.total, Charge::Unknown(Some(amount)));
+        assert!(report.issue.unwrap().contains("journal"));
+        assert_eq!(
+            report.rows[&(CostRole::Sidekick, KEY.into())].metered,
+            Some(Charge::Known(amount))
+        );
+        // Resume can recreate a journal without restoring any claims.
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .journal_append(&lead, &JournalEntry::FolderFiles { loaded: false })
+            .unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(amount)));
+        assert!(report.issue.unwrap().contains("journal"));
+        store.journal_append(&lead, &claim(2, 2)).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(amount)));
+        assert!(report.issue.unwrap().contains("journal"));
+    }
+
+    #[test]
+    fn chat_cost_keeps_a_missing_childs_checkpoint_without_changing_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.25", tokens(1))).unwrap();
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store.append(&child, &turn("0.10", tokens(2))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 10)).unwrap();
+        std::fs::remove_file(store.log_path(child.id())).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(35, 2))));
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())].metered,
+            Some(Charge::Unknown(None))
+        );
+        assert_eq!(
+            report.rows[&(CostRole::Unattributed, String::new())].metered,
+            Some(Charge::Known(Decimal::new(10, 2)))
+        );
+        let issue = report.issue.unwrap();
+        assert!(
+            issue.contains("log") && issue.contains("checkpoint"),
+            "{issue}"
+        );
+        assert_eq!(
+            Summary::from_session(&store, lead.id(), &prices)
+                .unwrap()
+                .total
+                .cost_usd,
+            Some(Decimal::new(25, 2))
+        );
+        let (reopened, partial) = Summary::for_reopen(&store, lead.id(), &prices).unwrap();
+        assert!(partial);
+        assert_eq!(reopened.total.cost_usd, Some(Decimal::new(25, 2)));
+        assert_eq!(reopened.known_usd, Decimal::new(25, 2));
+
+        // The same checkpoint also covers an unpriced attempt on another
+        // model. Neither model can claim all ten cents.
+        let retry = start(&store, Some((&lead, TaskId(1))));
+        let mut attempt = failed_attempt(tokens(2));
+        if let LogEvent::ProviderError { model: Some(m), .. } = &mut attempt {
+            m.model = "unpriced".into();
+        }
+        store.append(&retry, &attempt).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(35, 2))));
+        for key in [KEY, "openai:unpriced"] {
+            assert_eq!(
+                report.rows[&(CostRole::Scout, key.into())].metered,
+                Some(Charge::Unknown(None))
+            );
+        }
+        assert_eq!(
+            report.rows[&(CostRole::Unattributed, String::new())].metered,
+            Some(Charge::Known(Decimal::new(10, 2)))
+        );
+    }
+
+    #[test]
+    fn chat_cost_reports_a_missing_log_even_without_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        let child = start(&store, Some((&lead, TaskId(1))));
+        std::fs::remove_file(store.log_path(child.id())).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::ZERO)));
+        assert_eq!(
+            report.rows[&(CostRole::Sidekick, KEY.into())].metered,
+            Some(Charge::Unknown(None))
+        );
+        assert!(report.issue.unwrap().contains("log"));
+        std::fs::remove_file(store.log_path(lead.id())).unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::ZERO)));
+        let why = report.issue.unwrap();
+        assert!(
+            why.contains("lead log") && why.contains("sidekick log"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn chat_cost_compares_cumulative_step_spend_before_grouping_scouts_by_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        let checkpoint = |cents| store.journal_append(&lead, &checkpoint(1, cents)).unwrap();
+        for (n, amount) in [(1, "0.01"), (2, "0.02")] {
+            store.journal_append(&lead, &claim(n, 1)).unwrap();
+            let scout = start(&store, Some((&lead, TaskId(n))));
+            store.append(&scout, &turn(amount, tokens(1))).unwrap();
+            checkpoint(i64::from(n * 2 - 1));
+        }
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Known(Decimal::new(3, 2)));
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())].metered,
+            Some(report.total)
+        );
+        assert!(report.issue.is_none());
+        let retry = start(&store, Some((&lead, TaskId(2))));
+        store.append(&retry, &turn("0.04", tokens(1))).unwrap();
+        for cents in [7, 8] {
+            let report = session_cost(&store, lead.id(), &prices).unwrap();
+            assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(cents, 2))));
+            assert!(report.issue.unwrap().contains("checkpoint"));
+            checkpoint(8);
+        }
+    }
+
+    #[test]
+    fn chat_cost_does_not_double_count_a_checkpoint_without_its_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store.append(&child, &turn("0.10", tokens(1))).unwrap();
+        for (cents, known) in [(9, 10), (10, 10), (12, 12)] {
+            store.journal_append(&lead, &checkpoint(1, cents)).unwrap();
+            let report = session_cost(&store, lead.id(), &prices).unwrap();
+            assert_eq!(report.total, Charge::Unknown(Some(Decimal::new(known, 2))));
+            assert!(report.issue.unwrap().contains("checkpoint"));
+            assert_eq!(report.rows.len(), if cents > 10 { 2 } else { 1 });
+            if cents > 10 {
+                assert_eq!(
+                    report.rows[&(CostRole::Unattributed, String::new())].metered,
+                    Some(Charge::Known(Decimal::new(2, 2)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chat_cost_reports_an_unreadable_log_once_and_keeps_the_resume_diagnosis() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        let child = start(&store, Some((&lead, TaskId(1))));
+        std::fs::write(store.log_path(child.id()), "{}\n").unwrap();
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        let issue = report.issue.unwrap();
+        assert_eq!(issue.matches("unreadable").count(), 1, "{issue}");
+        let (reopened, partial) = Summary::for_reopen(&store, lead.id(), &prices).unwrap();
+        assert!(partial);
+        assert_eq!(
+            reopened.cost_issue,
+            Summary::from_session(&store, lead.id(), &prices)
+                .unwrap()
+                .cost_issue
+        );
+    }
+
+    #[test]
+    fn chat_cost_identifies_missing_child_records_even_after_an_unpriced_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lead = start(&store, None);
+        store.append(&lead, &turn("0.01", tokens(1))).unwrap();
+        store.append(&lead, &failed_attempt(tokens(1))).unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        let corrupt = |id: &SessionId| {
+            // Valid JSON marks a committed record. A torn tail is ignored.
+            std::fs::write(store.log_path(id), "{}\n").unwrap();
+            assert!(store.read_log(id).is_err());
+        };
+        corrupt(child.id());
+        let mut prices = test_prices();
+        prices.models.clear();
+        let cost = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(cost.total, Charge::Unknown(Some(Decimal::new(1, 2))));
+        let issue = cost.issue.unwrap();
+        assert!(
+            issue.contains("no model price") && issue.contains("unreadable"),
+            "{issue}"
+        );
+        let (reopened, partial) = Summary::for_reopen(&store, lead.id(), &prices).unwrap();
+        assert!(partial);
+        assert_eq!(
+            reopened.cost_issue,
+            Summary::from_session(&store, lead.id(), &prices)
+                .unwrap()
+                .cost_issue
+        );
+        corrupt(lead.id());
+        let report = session_cost(&store, lead.id(), &prices).unwrap();
+        assert_eq!(report.total, Charge::Unknown(Some(Decimal::ZERO)));
+        let why = report.issue.unwrap();
+        assert!(
+            why.contains("lead log") && why.contains("sidekick"),
+            "{why}"
+        );
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub fn name(model: &ModelRef) -> String {
         .to_owned()
 }
 
-fn provider_name(provider: ProviderId) -> &'static str {
+pub(crate) fn provider_name(provider: ProviderId) -> &'static str {
     match provider {
         Anthropic => "Anthropic",
         OpenAi => "OpenAI",

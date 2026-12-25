@@ -3,29 +3,37 @@
 
 use std::sync::Arc;
 
+use crossterm::event::KeyCode;
 use fusor_agent::{ContextReading, EffortSwitch, SpendMeter};
 use fusor_policy::PermissionMode;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use rust_decimal::Decimal;
-use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::models;
 use crate::palette::Palette;
+use crate::words::{line_width, width as cells};
 
 pub(crate) const SEP: &str = " · ";
-const LEAD: &str = "Lead: ";
+const GAP: usize = 2;
 
-/// A state followed by its key help, including any space between them.
-pub(crate) type Hint = (&'static str, &'static str);
+/// A state and a series of keys with the dim words that follow each key.
+/// An empty key introduces words before the first key, or a pause with no keys.
+pub(crate) type Hint = (&'static str, &'static [(&'static str, &'static str)]);
 
 /// Prefer the full wording, then shorter complete instructions. Only the
 /// shortest variant can be clipped on an exceptionally narrow screen.
 fn hint(width: usize, choices: &[Hint]) -> Hint {
     choices
         .iter()
-        .find(|(state, keys)| state.width() + keys.width() <= width)
+        .find(|(state, keys)| {
+            let help: usize = keys
+                .iter()
+                .map(|(key, words)| cells(key) + cells(words))
+                .sum();
+            cells(state) + help <= width
+        })
         .or_else(|| choices.last())
         .copied()
         .unwrap_or_default()
@@ -63,7 +71,7 @@ impl Default for Status {
 }
 
 impl Status {
-    fn context_percent(&self) -> Option<String> {
+    pub(crate) fn context_percent(&self) -> Option<String> {
         let window = self.window?;
         let tokens = self.context.map_or(0, |c| c.tokens);
         let percent = tokens.saturating_mul(100) / window.max(1);
@@ -75,22 +83,25 @@ impl Status {
         Some(format!("{mark}{percent}%"))
     }
 
-    /// How much of the model's window is in use, for `/status`.
-    pub fn context_use(&self) -> String {
-        match self.context_percent() {
-            None => "context: window unknown".into(),
-            Some(percent) => format!("context {percent}"),
-        }
+    fn spend_parts(&self) -> (String, &'static str) {
+        let spent = self.meter.as_ref().map_or(Decimal::ZERO, |m| m.spent());
+        let note = match self
+            .meter
+            .as_deref()
+            .map(|m| (m.has_plan(), m.is_partial()))
+        {
+            Some((true, true)) => " metered partial",
+            Some((true, false)) => " metered",
+            Some((false, true)) => " partial",
+            _ => "",
+        };
+        (usd(spent), note)
     }
 
     /// The session's spend so far, in dollars and cents.
     pub fn spend(&self) -> String {
-        let spent = self.meter.as_ref().map_or(Decimal::ZERO, |m| m.spent());
-        let mut text = usd(spent);
-        if self.meter.as_ref().is_some_and(|m| m.has_plan()) {
-            text.push_str(" metered");
-        }
-        text
+        let (amount, note) = self.spend_parts();
+        amount + note
     }
 }
 
@@ -102,89 +113,86 @@ pub(crate) fn capitalized(text: &str) -> String {
     text
 }
 
-fn mode_fact(mode: PermissionMode, width: usize) -> (&'static str, &'static str) {
-    let name = match mode {
+pub(crate) fn mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
         PermissionMode::Default => "Default",
         PermissionMode::AcceptEdits => "Accept edits",
         PermissionMode::Plan => "Plan",
         PermissionMode::Auto => "Auto",
         PermissionMode::DontAsk => "Don't ask",
         PermissionMode::BypassPermissions => "Bypass permissions",
-    };
-    if "Mode: ".width() + name.width() <= width {
-        ("Mode: ", name)
-    } else if let Some((word, _)) = name.split_once(' ')
-        && word.width() == width
-    {
-        // Don't spend the last cell of a whole word on a truncation mark.
-        ("", word)
+    }
+}
+
+fn clean(mut name: String) -> String {
+    name.retain(|ch| !ch.is_control());
+    name
+}
+
+/// Fit the two ends independently. Never cut into the right group.
+fn aligned(mut left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
+    let gap = width.saturating_sub(line_width(&left) + line_width(&right));
+    if gap >= GAP && !right.spans.is_empty() {
+        left.push_span(" ".repeat(gap));
+        left.spans.extend(right.spans);
+        left
     } else {
-        ("", name)
+        models::fit(left, width)
     }
 }
 
 impl App {
-    /// The current lead owns its access label. A pending switch is optional.
-    fn lead(&self, room: usize) -> String {
-        let Some(ctl) = &self.ctl else {
-            return self.status.model.clone();
-        };
-        let mut lead = models::name(&ctl.model);
-        lead.retain(|ch| !ch.is_control());
-        // A plan charge on the session meter could be from a sidekick or a past lead.
-        if ctl.plan_provider == Some(ctl.model.provider) {
-            lead.push_str(" Using ChatGPT plan");
-        }
-        if let Some(next) = ctl.waiting() {
-            let mut suffix = format!(" ({} {})", models::name(&next), ctl.change_time(&next));
-            suffix.retain(|ch| !ch.is_control());
-            if lead.width() + suffix.width() <= room {
-                lead.push_str(&suffix);
-            }
-        }
-        lead
-    }
-
-    /// Reserve the state before its spark, and the lead before the working hint.
-    fn state_and_lead(
-        &self,
-        width: usize,
-        exhausted: bool,
-        c: &Palette,
-    ) -> (Line<'static>, String, bool) {
+    /// Leave room for the state before its spark and for the keys before the facts.
+    fn state(&self, width: usize, exhausted: bool, c: &Palette) -> Line<'static> {
         let prompt = self.status_hints();
-        let mut ready = false;
-        // Only a question, or a stop that the person has to lift, needs them.
         let mut needed = false;
-        let mut working = false;
         let choices: &[Hint] = match (prompt, self.quitting, self.busy) {
             (Some(hints), _, _) => {
                 needed = self.asking();
                 hints
             }
-            (None, true, true) => &[("Quitting after this turn", ""), ("Quitting", "")],
-            (None, true, false) => &[("Quitting", "")],
+            (None, true, true) => &[("Quitting after this turn", &[]), ("Quitting", &[])],
+            (None, true, false) => &[("Quitting", &[])],
             (None, false, true) if self.interrupting => {
-                &[("Interrupting…", ""), ("Interrupting", "")]
+                &[("Interrupting…", &[]), ("Interrupting", &[])]
             }
-            (None, false, true) => {
-                working = true;
-                &[("Working", "")]
-            }
+            (None, false, true) if self.landings.confirming_revert() => &[
+                ("Working", &[("", SEP), ("Esc", " back")]),
+                ("Working", &[]),
+            ],
+            (None, false, true) if self.landings.owns_escape() => &[
+                (
+                    "Working",
+                    &[("", SEP), ("Esc", " back · "), ("Enter", " queues")],
+                ),
+                ("Working", &[("", SEP), ("Esc", " back")]),
+                ("Working", &[]),
+            ],
+            (None, false, true) => &[
+                (
+                    "Working",
+                    &[("", SEP), ("Esc", " stops · "), ("Enter", " queues")],
+                ),
+                ("Working", &[("", SEP), ("Esc", " stops")]),
+                ("Working", &[]),
+            ],
             (None, false, false) if exhausted => {
                 needed = true;
-                &[("Budget reached", ""), ("Budget…", ""), ("Budget", "")]
+                &[("Budget reached", &[]), ("Budget…", &[]), ("Budget", &[])]
             }
-            (None, false, false) => {
-                ready = true;
-                &[("Ready", "")]
-            }
+            (None, false, false) => &[("Ready", &[])],
         };
-        let (state, mut keys) = hint(width, choices);
-        // Keys that do nothing yet are not where the person can act.
-        let waits = self.approvals.current().is_some() && self.pausing(std::time::Instant::now());
+        let show_spark = prompt.is_none() && self.busy;
+        // The working hint must fit with the spark or fall back to a shorter
+        // variant. A state without keys can use the spark's cells itself.
+        let room = if show_spark && !self.quitting && !self.interrupting {
+            width.saturating_sub(2)
+        } else {
+            width
+        };
+        let (state, keys) = hint(room, choices);
         let mut line = Line::default();
-        if prompt.is_none() && self.busy && state.width() + 2 <= width {
+        if show_spark && cells(state) + 2 <= width {
             line.push_span(Span::styled(self.spark.0.to_string(), c.spark));
             line.push_span(" ");
         }
@@ -192,32 +200,33 @@ impl App {
             let style = if needed { c.need } else { c.plain };
             line.push_span(Span::styled(state, style.add_modifier(Modifier::BOLD)));
         }
-        let room = width.saturating_sub(line.width() + keys.width());
-        let prefix = SEP.width() + LEAD.width();
-        let lead = self.lead(room.saturating_sub(prefix));
-        if working {
-            let available = if !lead.is_empty() && prefix + lead.width() <= room {
-                room - prefix - lead.width()
-            } else {
-                room
-            };
-            keys = [
-                " (Esc or Ctrl+C interrupts · Enter queues)",
-                " (Esc stops · Enter queues)",
-            ]
-            .into_iter()
-            .find(|keys| keys.width() <= available)
-            .unwrap_or("");
-        }
-        for (i, key) in keys.split(SEP).enumerate() {
-            if i > 0 {
-                line.push_span(Span::styled(SEP, c.dim));
-            }
+        let now = std::time::Instant::now();
+        for &(key, words) in keys {
             if !key.is_empty() {
-                line.push_span(Span::styled(key, if waits { c.dim } else { c.act }));
+                let waiting = match key {
+                    "p" | "c" => self.quit_dialog.as_ref().is_some_and(|q| !q.drawn),
+                    "Esc" => {
+                        self.repeat_blocked(KeyCode::Esc, false, now)
+                            || self.plan_prompt.in_front()
+                                && !self.plan_prompt.confirming()
+                                && self.answers_wait(now)
+                    }
+                    "Enter" => {
+                        self.repeat_blocked(KeyCode::Enter, false, now)
+                            || self.approval_enter_blocked(now)
+                    }
+                    _ => false,
+                };
+                let style = if waiting {
+                    c.dim
+                } else {
+                    c.act.add_modifier(Modifier::BOLD)
+                };
+                line.push_span(Span::styled(key, style));
             }
+            line.push_span(Span::styled(words, c.dim));
         }
-        (line, lead, ready)
+        line
     }
 
     pub(crate) fn palette(&self) -> Palette {
@@ -230,17 +239,12 @@ impl App {
         )
     }
 
-    pub fn status_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let width = usize::from(width);
-        let c = self.palette();
+    fn context_fact(&self, c: &Palette) -> Line<'static> {
         let s = &self.status;
-        let exhausted = s.meter.as_ref().is_some_and(|m| m.exhausted());
-        let (state, lead, ready) = self.state_and_lead(width, exhausted, &c);
-        let context = s
-            .context_percent()
-            .unwrap_or_else(|| "Window unknown".into());
-        // Follow the lead's compaction threshold, using the same share of the
-        // full window even if automatic compaction is disabled.
+        let Some(percent) = s.context_percent() else {
+            return Line::from(Span::styled("Window unknown", c.dim));
+        };
+        // Follow the lead's compaction threshold even if automatic compaction is off.
         let threshold = self
             .ctl
             .as_ref()
@@ -250,64 +254,173 @@ impl App {
             .context
             .zip(threshold)
             .is_some_and(|(used, at)| used.tokens >= at);
-
-        let effort = s.effort.as_ref().map_or("", |e| e.get().as_str());
-        let effort = capitalized(effort);
-        // Keep a prefix of each row. Drop help, cost, context, effort, then lead.
-        let first = fit_row(
-            state,
-            width,
-            &c,
-            [
-                (LEAD, lead, c.plain),
-                ("Effort: ", effort, c.plain),
-                (
-                    "Context: ",
-                    context,
-                    if high {
-                        c.plain.add_modifier(Modifier::BOLD)
-                    } else {
-                        c.plain
-                    },
-                ),
-                (
-                    "Cost: ",
-                    s.spend(),
-                    if exhausted { c.need } else { c.plain },
-                ),
-                (
-                    "",
-                    if ready { "/help for commands" } else { "" }.into(),
-                    c.act,
-                ),
-            ],
-        );
-
-        // The reviewer and sandbox are unavailable in this build, in every mode.
-        let delegation = if s.delegating { "On" } else { "Off" };
-        let (label, name) = mode_fact(s.mode, width);
-        let scouts = match self.panel.scouts {
-            0 => String::new(),
-            n => n.to_string(),
+        let style = if high {
+            c.plain.add_modifier(Modifier::BOLD)
+        } else {
+            c.plain
         };
-        // The next task's. Each row of the task list names its own.
-        let sidekick = self.ctl.as_ref().and_then(|ctl| ctl.sidekick());
-        let mut sidekick = sidekick.map_or_else(String::new, |m| models::name(&m));
-        sidekick.retain(|ch| !ch.is_control());
-        let second = fit_row(
-            Line::default(),
-            width,
-            &c,
-            [
-                (label, name.into(), c.plain),
-                ("Scouts: ", scouts, c.plain),
-                ("Delegation: ", delegation.into(), c.plain),
-                ("Sidekick: ", sidekick, c.plain),
-                ("Sandbox: ", "Off".into(), c.plain),
-                ("Auto reviewer: ", "Off".into(), c.plain),
-            ],
+        Line::from(vec![
+            Span::styled(percent, style),
+            Span::styled(" context", c.dim),
+        ])
+    }
+
+    /// Reserve the cost first, then the lead, context and finally effort. Draw
+    /// these in reading order, leaving the amount in the last column.
+    fn facts(&self, room: usize, compact: bool, exhausted: bool, c: &Palette) -> Line<'static> {
+        let s = &self.status;
+        let (amount, note) = s.spend_parts();
+        let mut cost = Line::from(Span::styled(
+            amount,
+            if exhausted { c.need } else { c.plain },
+        ));
+        if !note.is_empty() {
+            cost.push_span(Span::styled(note, c.dim));
+        }
+        let cost_width = line_width(&cost);
+        if cost_width >= room {
+            return cost;
+        }
+
+        let lead = clean(
+            self.ctl
+                .as_ref()
+                .map_or_else(|| s.model.clone(), |ctl| models::name(&ctl.model)),
         );
-        vec![first, second]
+        let mut free = room - cost_width;
+        let mut right = Line::default();
+        let sep = Span::styled(SEP, c.dim);
+        let gap = cells(SEP);
+        if !lead.is_empty() {
+            let needed = cells(&lead) + gap;
+            if needed > free {
+                return cost;
+            }
+            free -= needed;
+            right.push_span(Span::styled(lead, c.plain));
+            right.push_span(sep.clone());
+        }
+        let context = self.context_fact(c);
+        if let Some(left) = free.checked_sub(line_width(&context) + gap) {
+            if let Some(effort) = &s.effort {
+                let short = effort.get().as_str();
+                let full = format!("{short} effort");
+                let effort = if !compact && cells(&full) + gap <= left {
+                    full
+                } else {
+                    short.to_owned()
+                };
+                if cells(&effort) + gap <= left {
+                    right.push_span(Span::styled(effort, c.dim));
+                    right.push_span(sep.clone());
+                }
+            }
+            right.spans.extend(context.spans);
+            right.push_span(sep);
+        }
+        right.spans.extend(cost.spans);
+        right
+    }
+
+    fn settings(&self, width: usize, c: &Palette) -> Line<'static> {
+        let mode = self.status.mode;
+        let style = match mode {
+            PermissionMode::Default => c.dim,
+            PermissionMode::BypassPermissions => c.plain.add_modifier(Modifier::BOLD),
+            _ => c.plain,
+        };
+        let mut name = mode_name(mode);
+        if let Some((word, _)) = name.split_once(' ')
+            && cells(word) == width
+        {
+            name = word;
+        }
+        let mut left = Line::from(Span::styled(name, style));
+        if mode != PermissionMode::BypassPermissions && line_width(&left) + cells(" mode") <= width
+        {
+            left.push_span(Span::styled(" mode", style));
+        }
+        let ctl = self.ctl.as_ref();
+        let sidekick = match ctl.and_then(|ctl| ctl.sidekick()) {
+            Some(model) => {
+                let off = if self.status.delegating {
+                    ""
+                } else {
+                    " · off"
+                };
+                format!("Sidekick {}{off}", clean(models::name(&model)))
+            }
+            None if self.status.delegating => "Sidekick on".to_owned(),
+            None => "No sidekick".to_owned(),
+        };
+        // Fit notes only in the space left beside the sidekick. Reserve the
+        // pending lead's name before adding optional details.
+        let room = width.saturating_sub(line_width(&left));
+        let mut free = room.checked_sub(cells(&sidekick) + GAP).unwrap_or(room);
+        let pending = ctl.and_then(|ctl| {
+            let next = ctl.waiting()?;
+            let model = clean(models::name(&next));
+            let when = ctl.change_time(&next);
+            Some([
+                format!("Next lead {model} {when}"),
+                format!("Lead {model} {when}"),
+                format!("Next lead {model}"),
+            ])
+        });
+        let size = |text: &str| cells(SEP) + cells(text);
+        let mut note = |text: &str| {
+            left.push_span(Span::styled(SEP, c.dim));
+            left.push_span(Span::styled(text.to_owned(), c.dim));
+        };
+        let reserve = pending
+            .as_ref()
+            .map(|[_, _, short]| size(short))
+            .filter(|&n| n <= free)
+            .unwrap_or(0);
+        if self.panel.scouts > 0 {
+            let n = self.panel.scouts;
+            let label = if n == 1 { "scout" } else { "scouts" };
+            let scouts = format!("{n} {label}");
+            if size(&scouts) + reserve <= free {
+                note(&scouts);
+                free -= size(&scouts);
+            }
+        }
+        // Shorten the plan note if that keeps the switch timing visible.
+        // A plan charge on the meter may belong to a sidekick or a past lead.
+        if ctl.is_some_and(|ctl| ctl.plan_provider == Some(ctl.model.provider)) {
+            let short = "Using plan";
+            let keep = pending
+                .as_ref()
+                .map(|[_, timed, _]| size(timed))
+                .filter(|&n| n + size(short) <= free)
+                .unwrap_or(reserve);
+            if let Some(plan) = ["Using ChatGPT plan", "ChatGPT plan", short]
+                .into_iter()
+                .find(|text| size(text) + keep <= free)
+            {
+                note(plan);
+                free -= size(plan);
+            }
+        }
+        if let Some(lead) = pending
+            .as_ref()
+            .and_then(|labels| labels.iter().find(|text| size(text) <= free))
+        {
+            note(lead);
+        }
+        let right = Line::from(Span::styled(sidekick, c.dim));
+        aligned(left, right, width)
+    }
+
+    pub fn status_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let width = usize::from(width);
+        let c = self.palette();
+        let exhausted = self.status.meter.as_ref().is_some_and(|m| m.exhausted());
+        let state = self.state(width, exhausted, &c);
+        let room = width.saturating_sub(line_width(&state) + GAP);
+        let facts = self.facts(room, width <= 60, exhausted, &c);
+        vec![aligned(state, facts, width), self.settings(width, &c)]
     }
 
     #[cfg(test)]
@@ -324,36 +437,6 @@ impl App {
     }
 }
 
-/// Append whole facts only. The first item (state or mode) always gets a row,
-/// even if a very narrow window can show only part of it.
-fn fit_row(
-    mut row: Line<'static>,
-    width: usize,
-    colours: &Palette,
-    facts: impl IntoIterator<Item = (&'static str, String, Style)>,
-) -> Line<'static> {
-    for (label, value, style) in facts {
-        if value.is_empty() {
-            continue;
-        }
-        if !row.spans.is_empty() {
-            if row.width() + SEP.width() + label.width() + value.width() > width {
-                // Signal when even delegation is hidden on a tiny terminal.
-                if label == "Delegation: " && row.width() < width {
-                    row.push_span(Span::styled("…", colours.dim));
-                }
-                break;
-            }
-            row.push_span(Span::styled(SEP, colours.dim));
-        }
-        if !label.is_empty() {
-            row.push_span(Span::styled(label, colours.dim));
-        }
-        row.push_span(Span::styled(value, style));
-    }
-    models::fit(row, width)
-}
-
 /// `$1.23`, or `<$0.01` for a spend too small to show in cents.
 pub fn usd(d: Decimal) -> String {
     if d > Decimal::ZERO && d < Decimal::new(1, 2) {
@@ -363,16 +446,13 @@ pub fn usd(d: Decimal) -> String {
     }
 }
 
-/// The sandbox as this build has it (Ruling T2).
-pub const SANDBOX: &str = "sandbox: off (not in this build)";
-
 /// `parts` joined with ` · ` into rows of at most `width` columns, breaking only between
 /// parts; a part wider than `width` takes a row of its own.
 pub fn pack(parts: &[String], width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for p in parts {
         match rows.last_mut() {
-            Some(row) if row.chars().count() + SEP.chars().count() + p.chars().count() <= width => {
+            Some(row) if cells(row) + cells(SEP) + cells(p) <= width => {
                 row.push_str(SEP);
                 row.push_str(p);
             }

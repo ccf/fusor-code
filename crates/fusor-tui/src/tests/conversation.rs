@@ -527,7 +527,7 @@ fn only_logged_events_close_the_run() {
     a.transcript.aside_note("two");
     assert_eq!(plain(&mut a), ["", "  two"]);
     run(&mut a, "WebFetch", "a", "", false);
-    a.transcript.prompt_card(vec![Line::from("▌ allow?")]);
+    a.transcript.prompt_card(None, vec![Line::from("▌ allow?")]);
     assert_eq!(plain(&mut a), ["", "▌ allow?"]);
     a.transcript.finish();
     assert_eq!(plain(&mut a), ["", "  Searched 1 pattern, fetched 1 page"]);
@@ -626,11 +626,10 @@ fn trailing_blank_lines_never_double_the_gap() {
     let (mut a, _rx) = app(&env());
     run(&mut a, "Bash", "printf", "a\n\n", false);
     a.transcript.aside_note("x\n\n");
-    a.transcript.prompt_card(vec![
-        Line::from("▌ allow?"),
-        Line::default(),
-        Line::default(),
-    ]);
+    a.transcript.prompt_card(
+        None,
+        vec![Line::from("▌ allow?"), Line::default(), Line::default()],
+    );
     a.transcript.user("yes\n\n");
     a.transcript.aside_note("   \n\n");
     a.transcript.note("next");
@@ -778,7 +777,7 @@ fn blank_lines_inside_output_are_kept_as_part_of_the_block() {
         command: vec![Line::from("begin"), Line::default(), Line::from("end")],
         ..Default::default()
     };
-    a.transcript.prompt_card(card.full(&a, 80));
+    a.transcript.prompt_card(None, card.full(&a, 80));
     let buf = screen(&take(&mut a, 80));
     let lines = rows(&buf);
     assert_eq!(buf[(0, 6)].fg, a.palette().need.fg.unwrap());

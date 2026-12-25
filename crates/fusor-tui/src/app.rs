@@ -30,6 +30,7 @@ use crate::plan_prompt;
 use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
+use crate::words::Typed;
 
 /// How far the person is in answering the prompt on screen.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub struct App {
     pub tools: ToolRows,
     pub editor: Editor,
     pub files: Files,
+    /// Session reads belong to this chat and finish before it hands off the terminal.
+    pub costs: tokio::task::JoinSet<Result<Vec<Row>, String>>,
     /// A one-line message under the transcript, such as why a message was not sent.
     pub notice: Option<String>,
     /// Optional release notice, below the other status facts.
@@ -139,7 +142,7 @@ pub struct App {
     guard: Option<Instant>,
     /// When a prompt over the warning last gave the keys back to it.
     keys_back: Option<Instant>,
-    /// The warning's answer row was last drawn saying its keys wait.
+    /// The warning or plan prompt was last drawn with keys waiting.
     settling: bool,
     /// Ring the terminal's bell at the next draw.
     pub bell: bool,
@@ -181,6 +184,7 @@ impl App {
             tools: ToolRows::new(colours),
             editor: Editor::default(),
             files: Files::default(),
+            costs: Default::default(),
             notice: None,
             update_notice: None,
             busy: false,
@@ -238,7 +242,7 @@ impl App {
         self.has_overlay() && !self.plan_prompt.in_front()
     }
 
-    fn has_overlay(&self) -> bool {
+    pub(crate) fn has_overlay(&self) -> bool {
         self.list_open() || self.warning.is_some()
     }
 
@@ -283,10 +287,10 @@ impl App {
         self.settling = true;
     }
 
-    /// Whether the warning's answer row just stopped saying its keys wait, so the screen
-    /// changes.
+    /// Redraw once when the warning or the plan prompt starts taking keys.
     pub fn settle(&mut self, now: Instant) -> bool {
-        let waits = self.warning.is_some() && self.answers_wait(now);
+        let waits =
+            (self.warning.is_some() || self.plan_prompt.in_front()) && self.answers_wait(now);
         std::mem::replace(&mut self.settling, waits) && !waits
     }
 
@@ -303,6 +307,11 @@ impl App {
     pub fn wait_out(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.closed_by = Some((Instant::now(), key.code, ctrl));
+    }
+
+    pub(crate) fn repeat_blocked(&self, key: KeyCode, ctrl: bool, now: Instant) -> bool {
+        self.closed_by
+            .is_some_and(|(at, code, c)| (code, c) == (key, ctrl) && typing(Some(at), now))
     }
 
     pub fn set_rows(&mut self, rows: u16) {
@@ -373,14 +382,11 @@ impl App {
         let withdrawn =
             !(ctrl && key.code == KeyCode::Char('c')) && self.withdrawn_input(read, now);
         // Any other key ends the wait: the same key after it is meant.
-        if let Some((at, code, c)) = self.closed_by.take()
-            && (code, c) == (key.code, ctrl)
-            && typing(Some(at), now)
-        {
-            self.closed_by = Some((at, code, c));
+        if self.repeat_blocked(key.code, ctrl, now) {
             self.plan_prompt.leave_front();
             return;
         }
+        self.closed_by = None;
         let chord = std::mem::take(&mut self.chord);
         let armed = std::mem::take(&mut self.quit_armed);
         if withdrawn || (key.code == KeyCode::Enter && self.approval_enter_blocked(read)) {
@@ -549,6 +555,16 @@ impl App {
         self.steer.pending()
     }
 
+    pub(crate) fn queued_row(&self, text: &str) -> Row {
+        let shown = Typed::Queued.show(text, self.scanner.as_deref());
+        Row::note(format!("queued: {shown}"))
+    }
+
+    fn show_sent(&mut self, text: &str) {
+        self.transcript
+            .user(&Typed::Sent.show(text, self.scanner.as_deref()));
+    }
+
     /// Sends `text` to the idle lead. The first message, the session's prompt, shows at once;
     /// every later one shows when the request that carries it is built.
     fn send(&mut self, text: String) -> bool {
@@ -556,10 +572,9 @@ impl App {
             self.notice = Some("the session has ended".into());
             return false;
         }
-        // One that names a skill or command can still be refused. The session says when it
-        // is sent.
+        // A skill or command can still be refused. Wait for its sent echo.
         if !std::mem::replace(&mut self.started, true) && typed_command(&text).is_none() {
-            self.transcript.user(&text);
+            self.show_sent(&text);
         }
         self.busy = true;
         true
@@ -659,6 +674,11 @@ impl App {
     /// prompt appears and the person has not typed for a while; one that appears while they
     /// type waits for them to pause.
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
+        // The lead reached a tool boundary. Show any completed quiet calls
+        // above the question, even while its next messages are still unsent.
+        if req.details.typed.is_some() {
+            self.transcript.close_run();
+        }
         match self.approvals.push(req, waiter) {
             QueueChange::Front => self.prompt_shown(Instant::now()),
             QueueChange::Callers => self.callers_changed(),
@@ -1062,8 +1082,8 @@ impl App {
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
             LiveEvent::HumanSent(texts) => {
-                for t in &texts {
-                    self.transcript.user(t);
+                for text in texts {
+                    self.show_sent(&text);
                 }
                 self.steer.resumed();
                 self.busy = true;
@@ -1183,6 +1203,14 @@ impl App {
                         warning.reset();
                     }
                 }
+                // Choosing the first model again sets it in this session. An automatic
+                // undo, on the other hand, restores its original setting.
+                if undone.is_none()
+                    && let Some(ctl) = &mut self.ctl
+                    && ctl.first_lead.as_ref() == Some(&to)
+                {
+                    ctl.first_lead = None;
+                }
                 // Events arrive in order, each with the session's model at that moment.
                 self.show_model(to);
                 self.transcript.aside_note(&line);
@@ -1300,6 +1328,18 @@ impl App {
         self.sendable(text)
     }
 
+    pub(crate) fn command_row(&self, line: &str) -> Row {
+        let text = Typed::Command.show(line, self.scanner.as_deref());
+        Row::new(Kind::Command, format!("› {text}"))
+    }
+
+    pub(crate) fn skill_row(&self, line: &str) -> Row {
+        Row {
+            kind: Kind::Prompt,
+            ..self.command_row(line)
+        }
+    }
+
     fn sendable(&mut self, text: String) -> Option<String> {
         if self.quitting || self.ending {
             self.notice = Some("not sent: the session is ending".into());
@@ -1414,36 +1454,64 @@ impl App {
     pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
             return Some(match self.prompt {
-                _ if self.pausing(Instant::now()) => {
-                    &[("", "(keys active in a moment)"), ("", "Wait")]
-                }
-                PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],
+                _ if self.pausing(Instant::now()) => &[
+                    ("", &[("", "(keys active in a moment)")]),
+                    ("", &[("", "Wait")]),
+                ],
+                PromptInput::Choosing => &[("Waiting for your answer", &[]), ("Waiting", &[])],
                 PromptInput::Comment(_) => &[
-                    ("", "Type why, Enter sends · Esc goes back"),
-                    ("", "Enter sends · Esc back"),
-                    ("", "Esc back"),
+                    (
+                        "",
+                        &[
+                            ("", "Type why, "),
+                            ("Enter", " sends · "),
+                            ("Esc", " goes back"),
+                        ],
+                    ),
+                    ("", &[("Enter", " sends · "), ("Esc", " back")]),
+                    ("", &[("Esc", " back")]),
                 ],
                 PromptInput::Lasting { .. } if self.approvals.scope_clipped.get() => {
                     if self.approvals.session_only() {
-                        &[("", "Esc back")]
+                        &[("", &[("Esc", " back")])]
                     } else {
-                        &[("", "Tab scope · Esc back"), ("", "Esc back")]
+                        &[
+                            ("", &[("Tab", " scope · "), ("Esc", " back")]),
+                            ("", &[("Esc", " back")]),
+                        ]
                     }
                 }
                 PromptInput::Lasting { .. } if self.approvals.session_only() => &[
-                    ("", "Enter allows for this session · Esc goes back"),
-                    ("", "Enter yes · Esc back"),
-                    ("", "Esc back"),
+                    (
+                        "",
+                        &[
+                            ("Enter", " allows for this session · "),
+                            ("Esc", " goes back"),
+                        ],
+                    ),
+                    ("", &[("Enter", " yes · "), ("Esc", " back")]),
+                    ("", &[("Esc", " back")]),
                 ],
                 PromptInput::Lasting { .. } => &[
                     (
-                        "Don't ask again:",
-                        " Enter sends · Tab changes the scope · Esc goes back",
+                        "Don't ask again",
+                        &[
+                            ("", " · "),
+                            ("Enter", " sends · "),
+                            ("Tab", " changes the scope · "),
+                            ("Esc", " goes back"),
+                        ],
                     ),
-                    ("", "Tab scope · Enter yes · Esc back"),
-                    ("", "Tab scope Enter yes Esc back"),
-                    ("", "Enter yes · Esc back"),
-                    ("", "Esc back"),
+                    (
+                        "",
+                        &[("Tab", " scope · "), ("Enter", " yes · "), ("Esc", " back")],
+                    ),
+                    (
+                        "",
+                        &[("Tab", " scope "), ("Enter", " yes "), ("Esc", " back")],
+                    ),
+                    ("", &[("Enter", " yes · "), ("Esc", " back")]),
+                    ("", &[("Esc", " back")]),
                 ],
             });
         }
@@ -1452,17 +1520,39 @@ impl App {
         }
         if self.plan_prompt.in_front() {
             return Some(&[
-                ("ChatGPT plan:", " choose a letter · Esc: not now"),
-                ("", "Esc: not now"),
+                (
+                    "ChatGPT plan",
+                    &[("", " · choose a letter · "), ("Esc", " not now")],
+                ),
+                ("", &[("Esc", " not now")]),
             ]);
         }
         if self.files.open() {
             return Some(&[
-                ("", "↑↓ select · Tab or Enter inserts · Esc closes"),
-                ("", "↑↓ pick Tab/Enter add Esc back"),
-                ("", "Tab/Enter insert · Esc close"),
-                ("", "Tab add · Esc close"),
-                ("", "Esc close"),
+                (
+                    "",
+                    &[
+                        ("↑↓", " select · "),
+                        ("Tab", " or "),
+                        ("Enter", " inserts · "),
+                        ("Esc", " closes"),
+                    ],
+                ),
+                (
+                    "",
+                    &[
+                        ("↑↓", " pick "),
+                        ("Tab", "/"),
+                        ("Enter", " add "),
+                        ("Esc", " back"),
+                    ],
+                ),
+                (
+                    "",
+                    &[("Tab", "/"), ("Enter", " insert · "), ("Esc", " close")],
+                ),
+                ("", &[("Tab", " add · "), ("Esc", " close")]),
+                ("", &[("Esc", " close")]),
             ]);
         }
         None

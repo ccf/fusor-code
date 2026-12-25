@@ -50,7 +50,7 @@ fn ask() -> Vec<Value> {
 
 // Look for the status on a parsed screen. Raw output has colour escapes between
 // the spans, and even the trust question can contain "Ready" in a folder name.
-const READY: &str = "Ready · Lead: ";
+const READY: &str = "Ready  ";
 /// The flags that take a launch straight to the chat.
 const CHAT: [&str; 4] = [
     "--trust",
@@ -90,16 +90,24 @@ fn ready(screen: &str) -> bool {
     let Some(mode) = status.next() else {
         return false;
     };
-    // When even the label won't fit, only the mode value is shown.
     let mode = mode.trim_end();
-    mode.starts_with("Mode: ")
-        || MODES.iter().any(|&(_, name)| {
-            mode == name
-                || name.split_whitespace().next() == Some(mode)
-                || mode
-                    .strip_suffix('…')
-                    .is_some_and(|s| !s.is_empty() && name.starts_with(s))
-        })
+    MODES.iter().any(|&(_, name)| {
+        mode.starts_with(&format!("{} ", mode_title(name)))
+            || mode == mode_title(name)
+            || mode == name
+            || name.split_whitespace().next() == Some(mode)
+            || mode
+                .strip_suffix('…')
+                .is_some_and(|s| !s.is_empty() && name.starts_with(s))
+    })
+}
+
+fn mode_title(name: &str) -> String {
+    if name == "Bypass permissions" {
+        name.to_owned()
+    } else {
+        format!("{name} mode")
+    }
 }
 
 #[test]
@@ -109,11 +117,11 @@ fn only_the_chat_status_signals_readiness() {
     ));
     assert!(!ready("Trusted /tmp/Ready/project for this session."));
     assert!(!ready(
-        "Ready · Lead: Opus 5.5\nMode: Default\n›\n⋅ Working"
+        "Ready  Opus 5.5 · $0.00\nDefault mode\n›\n⋅ Working"
     ));
-    assert!(!ready("›\nReady · Lead: Opus 5.5\nStill drawing"));
-    assert!(ready("›\n─────\nReady · Lead: Opus 5.5\nMode: Default"));
-    assert!(ready("›\nReady · Lead: Opus 5.5…"));
+    assert!(!ready("›\nReady  Opus 5.5 · $0.00\nStill drawing"));
+    assert!(ready("›\n─────\nReady  Opus 5.5 · $0.00\nDefault mode"));
+    assert!(ready("›\nReady  $0.00"));
     assert!(ready("›\nReady\nDefault…"));
     assert!(ready("›\nReady\nAccept"));
     assert!(ready("›\nReady\nDefa…"));
@@ -231,7 +239,9 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
     rig.send("/clear\r");
     rig.see("starting a new session");
     rig.see(READY);
-    assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches(LAST_LINE).count(), 1);
+    assert!(!history.contains("› /clear"), "{history}");
     assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
     rig.quit();
 }
@@ -261,8 +271,11 @@ fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
     assert_eq!(
         &rows[editor + 2..],
         [
-            "Ready · Lead: Opus 5.5 · Effort: Medium · Context: 0% · Cost: $0.00".to_owned(),
-            "Mode: Default · Delegation: On · Sidekick: Haiku 5.5 · Sandbox: Off".to_owned(),
+            format!(
+                "{:<35}Opus 5.5 · medium effort · 0% context · $0.00",
+                "Ready"
+            ),
+            format!("{:<62}Sidekick Haiku 5.5", "Default mode"),
         ],
         "{first}"
     );
@@ -312,7 +325,7 @@ fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
     rig.send("/model openai:gpt-6-luna\r");
     rig.see("enter change");
     rig.send("\r");
-    rig.see(ASKED);
+    rig.see(NEXT_LEAD);
     rig.send("check the environment\r");
     rig.see("Waiting for your answer");
     rig.see("Sidekick: Haiku 5.5 · Running · ");
@@ -322,7 +335,7 @@ fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
         panic!("{screen}");
     };
     assert!(state.starts_with("Waiting for your answer"), "{screen}");
-    assert!(mode.contains("Delegation: On"), "{screen}");
+    assert!(mode.ends_with("Sidekick Haiku 5.5"), "{screen}");
     assert_eq!(
         *hint, "Task approvals · y to allow · Esc to deny",
         "{screen}"
@@ -404,10 +417,10 @@ fn a_live_scout_asks_in_place_and_shows_its_checked_evidence_with_or_without_git
         rig.send("/model openai:gpt-6-luna\r");
         rig.see("enter change");
         rig.send("\r");
-        rig.see(ASKED);
+        rig.see(NEXT_LEAD);
         rig.send("check the release\r");
         for part in [
-            "Scouts: 1",
+            "1 scout",
             "Waiting for your answer",
             "When is the release?",
             "Allow Read?",
@@ -423,7 +436,7 @@ fn a_live_scout_asks_in_place_and_shows_its_checked_evidence_with_or_without_git
         rig.see("release at noon");
         rig.see("1 dropped");
         rig.see(READY);
-        assert!(!rig.screen().contains("Scouts: 1"));
+        assert!(!rig.screen().contains("1 scout"));
         assert!(!rig.output.contains("fabricated"));
         rig.quit();
         assert!(!home.path().join(".local/state/fusor/tasks").exists());
@@ -436,8 +449,8 @@ const DARK_REPLY: &str = "\x1b]11;rgb:1212/1A1A/0000\x07";
 const LIGHT_REPLY: &str = "\x1b]11;rgba:f/ee/FFF/ffff\x1b\\";
 const ON_DARK: vt100::Color = vt100::Color::Rgb(59, 157, 255);
 const ON_LIGHT: vt100::Color = vt100::Color::Rgb(0, 85, 170);
-const DARK_GREY: vt100::Color = vt100::Color::Rgb(139, 148, 158);
-const LIGHT_GREY: vt100::Color = vt100::Color::Rgb(89, 99, 110);
+const DARK_GREY: vt100::Color = vt100::Color::Rgb(75, 83, 93);
+const LIGHT_GREY: vt100::Color = vt100::Color::Rgb(175, 184, 193);
 
 // Stop before the first cursor query so the test can answer OSC 11 itself.
 fn background_query(args: &[&str], fgbg: &str, before: &str) -> Rig {
@@ -472,10 +485,12 @@ fn assert_chat_colours(rig: &Rig, accent: vt100::Color, grey: Option<vt100::Colo
     let prompt = screen.cell(editor, 0).unwrap();
     assert_eq!(prompt.contents(), "›");
     assert_eq!(prompt.fgcolor(), accent);
-    let rule = screen.cell(editor + 1, 0).unwrap();
-    assert_eq!(rule.contents(), "─");
-    assert_eq!(rule.fgcolor(), grey.unwrap_or(vt100::Color::Default));
-    assert_eq!(rule.dim(), grey.is_none());
+    for y in [editor - 1, editor + 1] {
+        let rule = screen.cell(y, 0).unwrap();
+        assert_eq!(rule.contents(), "─");
+        assert_eq!(rule.fgcolor(), grey.unwrap_or(vt100::Color::Default));
+        assert_eq!(rule.dim(), grey.is_none());
+    }
     assert_eq!(rig.output.matches(BACKGROUND_QUERY).count(), 1);
 }
 
@@ -666,9 +681,9 @@ fn only_the_last_colorfgbg_field_selects_light_background_accents() {
         let cell = |x| screen.cell(y, x).unwrap();
         assert_eq!(cell(0).fgcolor(), vt100::Color::Default, "{fgbg}");
         assert!(cell(0).bold());
-        assert!(cell(6).dim() && cell(8).dim());
-        assert_eq!(cell(14).fgcolor(), vt100::Color::Default);
-        assert!(!cell(14).dim());
+        assert!(cell(64).dim() && cell(66).dim());
+        assert_eq!(cell(55).fgcolor(), vt100::Color::Default);
+        assert!(!cell(55).dim());
         rig.quit();
     }
 }
@@ -685,7 +700,7 @@ fn no_color_leaves_both_status_rows_plain() {
     );
     let screen = rig.parser.screen();
     let (editor, _) = screen.cursor_position();
-    for (y, prefix) in [(editor + 2, READY), (editor + 3, "Mode:")] {
+    for (y, prefix) in [(editor + 2, READY), (editor + 3, "Default mode")] {
         assert!(
             screen
                 .rows(0, 100)
@@ -771,6 +786,7 @@ fn the_picker_opens_and_closes_on_a_real_terminal() {
     assert_eq!(rig.trimmed_screen(), before);
     let history = rig.screen_with_history();
     assert!(!history.contains("Choose models"), "{history}");
+    assert!(!history.contains("› /model"), "{history}");
     assert_eq!(history.matches("hello").count(), 1, "{history}");
     assert_eq!(history.matches('─').count(), 200, "{history}");
     assert!(!rig.output.contains("\x1b[1;1r"), "{history}");
@@ -855,7 +871,8 @@ fn the_lead_moves_to_another_provider_on_a_real_terminal() {
     // The answer row appears after a full second without a key.
     rig.see("enter change");
     rig.send("\r");
-    rig.see("Opus 5.5 (GPT-6 Luna next turn)");
+    rig.ready_with("Opus 5.5");
+    rig.see(NEXT_LEAD);
     rig.see("from the next turn");
     rig.send("continue\r");
     rig.see("from luna");
@@ -887,6 +904,7 @@ fn with_openai(cols: u16, rows: u16) -> Rig {
 
 const SENT_TO_OPENAI: &str = "Sent to    OpenAI as well, from the next turn";
 const ASKED: &str = "GPT-6 Luna next turn";
+const NEXT_LEAD: &str = "Next lead GPT-6 Luna next turn";
 
 // On 7 rows the warning does not fit, and what is written above the area leaves the
 // screen at once. The row that names where the conversation goes stays in the area, and
@@ -904,7 +922,7 @@ fn a_short_terminal_shows_where_the_conversation_goes_before_it_takes_the_answer
     let history = rig.screen_with_history();
     assert!(!history.contains(ASKED), "{history}");
     rig.send("\r");
-    rig.see(ASKED);
+    rig.see(NEXT_LEAD);
     rig.quit();
 }
 
@@ -930,7 +948,7 @@ fn a_terminal_too_small_to_show_where_the_conversation_goes_takes_no_answer() {
     rig.see(SENT_TO_OPENAI);
     rig.see("enter change");
     rig.send("\r");
-    rig.see(ASKED);
+    rig.see(NEXT_LEAD);
     rig.quit();
 }
 
@@ -1504,10 +1522,10 @@ fn the_spark_pulses_while_the_lead_works() {
         rig.send("start\r");
         rig.see("first stream");
         let first = rig.working_spark();
-        let colour = rig.foreground(&format!("{first} Working (")).unwrap();
+        let colour = rig.foreground(&format!("{first} Working · Esc")).unwrap();
         assert_eq!(colour == vt100::Color::Default, !env.is_empty(), "{env:?}");
         assert_eq!(
-            rig.foreground("Working ("),
+            rig.foreground("Working · Esc"),
             Some(vt100::Color::Default),
             "{env:?}"
         );
@@ -1549,12 +1567,18 @@ fn finish_working_turn() -> Rig {
 }
 
 fn gated_tool(pair: PtyPair) -> (Rig, fs::File) {
+    gated_tool_in(pair, |_| {})
+}
+
+fn gated_tool_in(pair: PtyPair, setup: impl FnOnce(&TempDir)) -> (Rig, fs::File) {
     let script = vec![
         json!({"type":"tool_use", "id":"b1", "name":"Bash",
             "input":{"command":"read line < gate && echo \"$line\""}}),
         reply("finished the tool"),
     ];
-    let mut rig = Rig::spawn(pair, false, script, false);
+    let home = Rig::home(false, script);
+    setup(&home);
+    let mut rig = Rig::spawn_in(pair, false, home, &[]);
     // Hold the tool on a FIFO until the test releases it. Open both ends here
     // so a failure to start the tool can't block the test itself.
     let gate = rig.project.join("gate");
@@ -2130,11 +2154,16 @@ fn a_switch_without_delegation_is_restored_on_resume() {
     for mode in ["acceptEdits", "plan"] {
         rig.send(&format!("/permissions {mode}\r"));
         rig.see(&format!("mode: {mode}"));
+        let command = format!("› /permissions {mode}");
+        rig.assert_command(&command, &format!("  mode: {mode}"));
         rig.send("/resume\r");
         rig.see("Resume a session");
         rig.send("\r");
         rig.see(READY);
         rig.assert_restored(mode);
+        let history = rig.screen_with_history();
+        assert_eq!(history.matches(&command).count(), 1, "{history}");
+        assert!(!history.contains("› /resume"), "{history}");
     }
     rig.quit();
 }
@@ -2592,17 +2621,35 @@ fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
 }
 
 #[test]
+fn status_and_cost_keep_their_command_in_scrollback() {
+    let mut rig = Rig::spawn(open_size(100, 14), false, vec![], false);
+    rig.status_report();
+    rig.send("/cost\r");
+    rig.wait_for("the cost report", |r| {
+        r.screen_with_history().contains("/stats has the tokens.")
+    });
+    rig.assert_command("› /status", "  Models");
+    rig.assert_command("› /cost", "  $0.00 so far in this session");
+    rig.quit();
+}
+
+#[test]
 fn narrow_status_keeps_delegation_and_drops_the_sandbox() {
     let mut rig = Rig::start(40, true, held());
     let screen = rig.screen();
-    let mode = "Mode: Default · Delegation: Off";
-    assert!(screen.contains(mode), "{screen}");
+    let mode = format!("{:<29}No sidekick", "Default mode");
+    assert!(screen.contains(&mode), "{screen}");
+    assert!(screen.contains("Opus 5.5 · 0% context · $0.00"), "{screen}");
     assert!(!screen.contains("Sandbox:"), "{screen}");
     rig.send("start\r");
     rig.see("first stream");
     let working = rig.screen();
-    assert!(working.contains("Lead: Opus 5.5"), "{working}");
-    assert!(working.contains(mode), "{working}");
+    let state = format!("{} Working · Esc stops · Enter queues", rig.working_spark());
+    assert!(
+        working.lines().any(|line| line.trim_end() == state),
+        "{working}"
+    );
+    assert!(working.contains(&mode), "{working}");
     assert!(!working.contains("Sandbox:"), "{working}");
     rig.interrupt_and_quit();
 }
@@ -2621,8 +2668,8 @@ fn a_narrow_terminal_keeps_the_approval_command_in_view() {
         "▌ command",
         "▌   touch made.txt",
         "▌ y    Yes, once",
-        "Waiting for your answer",
-        "…",
+        "Waiting for your answer  $0.00",
+        "Default mode       No sidekick",
     ] {
         assert!(prompt.contains(part), "{part} missing in {screen}");
     }
@@ -2646,7 +2693,7 @@ fn a_narrow_terminal_keeps_the_file_list_in_view() {
         "d.rs",
         "› @",
         "↑↓ pick Tab/Enter add Esc back",
-        "…",
+        "Default mode       No sidekick",
     ] {
         assert!(screen.contains(part), "{part} missing in {screen}");
     }
@@ -2662,7 +2709,12 @@ fn a_narrow_terminal_keeps_the_slash_popup_in_view() {
     rig.send("/");
     rig.see("› /");
     let screen = rig.screen();
-    for part in ["/model", "/permissions", "/quit", "…"] {
+    for part in [
+        "/model",
+        "/permissions",
+        "/quit",
+        "Default mode       No sidekick",
+    ] {
         assert!(screen.contains(part), "{part} missing in {screen}");
     }
     rig.send("\x7f");
@@ -3150,7 +3202,7 @@ impl Rig {
             .find_map(|row| {
                 let mut chars = row.chars();
                 let glyph = chars.next()?;
-                (matches!(glyph, '⋅' | '✧' | '✦') && chars.as_str().starts_with(" Working ("))
+                (matches!(glyph, '⋅' | '✧' | '✦') && chars.as_str().starts_with(" Working · Esc"))
                     .then_some(glyph)
             })
             .unwrap_or_else(|| panic!("missing spark before working:\n{screen}"))
@@ -3295,10 +3347,14 @@ impl Rig {
     fn assert_mode(&self, mode: &str) {
         let screen = self.screen();
         let mut lines = screen.lines().rev();
-        let status = lines.find(|line| line.starts_with("Mode: ")).unwrap();
-        assert!(lines.next().unwrap().starts_with(READY), "{screen}");
         let (_, name) = MODES.iter().find(|(key, _)| *key == mode).unwrap();
-        assert!(status.starts_with(&format!("Mode: {name} · ")), "{screen}");
+        let prefix = format!("{} ", mode_title(name));
+        let status = lines.find(|line| line.starts_with(&prefix)).unwrap();
+        assert!(
+            status.contains("sidekick") || status.contains("Sidekick"),
+            "{screen}"
+        );
+        assert!(lines.next().unwrap().starts_with(READY), "{screen}");
     }
 
     fn assert_restored(&self, mode: &str) {
@@ -3384,6 +3440,56 @@ impl Rig {
             self.wait_for(text, |rig| ready(&rig.screen()));
         } else {
             self.wait_for(text, |rig| rig.screen().contains(text));
+        }
+    }
+
+    fn ready_with(&mut self, lead: &str) {
+        self.wait_for(lead, |r| {
+            let screen = r.screen();
+            ready(&screen)
+                && screen.lines().any(|row| {
+                    row.strip_prefix(READY)
+                        .is_some_and(|facts| facts.trim_start().starts_with(lead))
+                })
+        });
+    }
+
+    fn assert_command(&self, command: &str, first: &str) {
+        let history = self.screen_with_history();
+        assert_eq!(history.matches(command).count(), 1, "{history}");
+        let rows: Vec<_> = history.lines().map(str::trim_end).collect();
+        assert!(
+            rows.windows(5)
+                .any(|w| !w[0].is_empty() && w[1..] == ["", command, "", first]),
+            "{history}"
+        );
+    }
+
+    /// Read only the new report. Its first group can be in scrollback by
+    /// the time the bug report identifiers arrive.
+    fn status_report(&mut self) -> String {
+        let start = self.output.len();
+        self.send("/status\r");
+        self.wait_for("the new status report", |r| {
+            r.output[start..].contains("Profile")
+        });
+        let history = self.screen_with_history();
+        let (_, body) = history
+            .rsplit_once("  Models")
+            .unwrap_or_else(|| panic!("{history}"));
+        let (facts, bug) = body
+            .split_once("For a bug report")
+            .unwrap_or_else(|| panic!("{body}"));
+        let (_, profile) = bug.split_once("Profile").unwrap_or_else(|| panic!("{bug}"));
+        let profile = profile.lines().next().unwrap();
+        let report = format!("{facts} For a bug report Profile {profile}");
+        report.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn check_status(&mut self, expected: &[&str]) {
+        let report = self.status_report();
+        for part in expected {
+            assert!(report.contains(part), "{part} missing in {report}");
         }
     }
 

@@ -26,6 +26,8 @@ pub struct ApprovalDetails {
     /// A grant can help the session, but would change nothing for this task alone.
     pub session_only: bool,
     pub skill: Option<SkillCommand>,
+    /// Original input for a live skill question. The UI redacts it when drawing the line.
+    pub typed: Option<String>,
     /// A sidekick in the root of its own working copy.
     pub private_copy: bool,
     pub home: PathBuf,

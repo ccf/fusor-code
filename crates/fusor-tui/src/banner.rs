@@ -601,7 +601,7 @@ mod tests {
     }
 
     // The README opens with a picture of Fusor starting, built from captures of the
-    // real program. Its last frame must match the resting banner, roles and status rows.
+    // real program. Its last frame must match the resting banner, roles, input and status rows.
     #[tokio::test]
     async fn the_readme_logo_is_the_launch_banner() {
         use super::picture::{WIDTH, resting_rows};
@@ -660,8 +660,28 @@ mod tests {
             ]
         );
         let e = env();
-        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.stand_in = Some(fusor_protocol::ModelRef {
+            provider: fusor_protocol::ProviderId::Anthropic,
+            model: "claude-haiku-5-5".into(),
+        });
+        let mut c = chat(l);
         c.app.status.delegating = true;
+        c.app.background = crate::palette::Background::Dark;
+        c.app.set_colours(true, true, false);
+        c.draw().unwrap();
+        let backend = c.term.backend();
+        let editor = backend.cursor_position().y;
+        let screen = crate::tests::rows(backend.buffer());
+        assert_eq!(
+            rows[22..25],
+            screen[usize::from(editor - 1)..=usize::from(editor + 1)]
+        );
+        let Color::Rgb(r, g, b) = backend.buffer()[(0, editor - 1)].fg else {
+            panic!("expected a true colour input rule");
+        };
+        let rule = format!(r##"fill="#{r:02x}{g:02x}{b:02x}">{}</tspan>"##, rows[22]);
+        assert_eq!(svg.matches(&rule).count(), 2);
         assert_eq!(rows[25..27], c.app.status_rows(WIDTH));
         c.quit().await;
     }

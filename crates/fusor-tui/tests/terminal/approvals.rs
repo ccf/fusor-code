@@ -267,6 +267,97 @@ fn a_file_card_keeps_only_the_summary_and_diff_above() {
     rig.quit();
 }
 
+const TYPED: &str = "› /changelog v1.4.0";
+const SKILL: &str = "▌ The changelog skill wants to run a command";
+
+fn skill_question(cols: u16, rows: u16) -> Rig {
+    let home = Rig::home(false, vec![reply("changes listed")]);
+    let project = home.path().join("project");
+    let dir = project.join(".claude/skills/changelog");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), "List the changes.\n!`cat $0`").unwrap();
+    fs::write(project.join("v1.4.0"), "release notes").unwrap();
+    let mut rig = Rig::spawn_in(open_size(cols, rows), false, home, &[]);
+    rig.send("/changelog v1.4.0\r");
+    rig.see(WAITING);
+    rig
+}
+
+#[test]
+fn the_typed_skill_moves_from_the_question_to_chat_when_sent_at_100_and_60_columns() {
+    for cols in [100, 60] {
+        let mut rig = skill_question(cols, 30);
+        rig.assert_command(TYPED, SKILL);
+        let screen = rig.parser.screen();
+        let y = screen
+            .rows(0, cols)
+            .position(|s| s.trim_end() == TYPED)
+            .unwrap() as u16;
+        assert_eq!(screen.cell(y, 0).unwrap().fgcolor(), ON_DARK);
+        assert!(screen.cell(y, 0).unwrap().bold());
+        assert!(screen.cell(y, 2).unwrap().bold());
+        rig.send("y");
+        rig.see("changes listed");
+        rig.see(READY);
+        let history = rig.screen_with_history();
+        assert_eq!(history.matches(TYPED).count(), 1, "{history}");
+        assert!(!history.contains(SKILL), "{history}");
+        rig.quit();
+    }
+}
+
+#[test]
+fn at_14_rows_the_skill_line_gives_way_to_the_card_and_returns_only_as_a_draft_on_refusal() {
+    for cols in [100, 60] {
+        let mut rig = skill_question(cols, 14);
+        let screen = rig.screen();
+        for text in [
+            SKILL,
+            "▌   cat 'v1.4.0'",
+            "▌ Why",
+            "▌ From",
+            "▌ As",
+            "▌ Folder",
+            "Other values of $0 may still ask.",
+            "Tab no, and why",
+        ] {
+            assert!(screen.contains(text), "{text} missing in {screen}");
+        }
+        assert!(!rig.screen_with_history().contains(TYPED), "{screen}");
+        rig.send("n");
+        rig.see("not sent:");
+        rig.see(TYPED);
+        rig.send("\x15");
+        rig.wait_for("the cleared draft", |r| !r.screen().contains(TYPED));
+        let history = rig.screen_with_history();
+        assert!(!history.contains(TYPED), "{history}");
+        rig.quit();
+    }
+}
+
+#[test]
+fn a_queued_message_precedes_the_skill_only_when_both_are_sent() {
+    let (mut rig, mut release) = gated_tool_in(open_size(100, 30), |home| {
+        let dir = home.path().join("project/.claude/commands");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ship.md"), "Ship it.\n!`echo ready`").unwrap();
+    });
+    rig.send("first\r/ship\r");
+    rig.see("queued: /ship");
+    writeln!(release, "tool done").unwrap();
+    rig.see(WAITING);
+    let history = rig.screen_with_history();
+    assert!(!history.contains("› first"), "{history}");
+    rig.assert_command("› /ship", "▌ The ship command wants to run a command");
+    rig.send("y");
+    rig.see("finished the tool");
+    rig.see(READY);
+    rig.assert_command("› first", "› /ship");
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches("› /ship").count(), 1, "{history}");
+    rig.quit();
+}
+
 #[test]
 fn the_project_skill_card_names_its_source_and_warns_other_values_may_still_ask() {
     let home = Rig::home(false, vec![reply("first list"), reply("second list")]);
