@@ -11,6 +11,7 @@
 //! 2. it is committed on the tip as the harness identity, with a one-line subject and the
 //!    `Fusor-Task` and `Fusor-Patch-Id` trailers;
 //! 3. a patch ID other than the reviewed one sends the task back to Review (Ruling 37);
+//!    otherwise a change to an approved file needs a new answer before the gates run;
 //! 4. the merged-tree gates (Ruling 19) run against a baseline at the tip;
 //! 5. the step's status is read from the plan again, with "built on" (Ruling 52);
 //! 6. `MergeIntent` is journalled and the integration ref advanced from the tip, which a
@@ -31,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fusor_agent::approval::{MergeDetails, MergeDiff, MergeFile};
+use fusor_agent::approval::{MergeCause, MergeDetails, MergeDiff, MergeFile};
 use fusor_agent::{Answer, ApprovalDetails, ApprovalRequest, Asker, LeadEvent};
 use fusor_git::merge::{self, MergeOutcome};
 use fusor_git::task_fs::{self, create_private_dir};
@@ -51,7 +52,7 @@ use fusor_tools::reap::Reaped;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{self, Item};
-use crate::flags::{self, exec_key, needs_merge_approval};
+use crate::flags::{self, ExecFiles, needs_merge_approval};
 use crate::gates::{
     Baseline, GateMode, GateReport, GateRun, GateSet, GateVerdict, LogSink, Unreaped, gate_commit,
     run_gates,
@@ -141,13 +142,16 @@ pub(crate) struct QueueState {
 }
 
 impl QueueState {
-    /// The last keyed answer journalled for `task` and `key`: `Some(true)` for a Yes.
-    fn answer(&self, task: TaskId, key: &str) -> Option<bool> {
-        self.answers
-            .iter()
-            .rev()
-            .find(|a| a.task == task && a.key == key)
-            .map(|a| a.yes)
+    /// An old key can still prove a refusal, but never a yes.
+    fn answer(&self, task: TaskId, key: &str, files: &ExecFiles) -> Option<bool> {
+        let lookup = |key: &str| {
+            self.answers
+                .iter()
+                .rev()
+                .find(|a| a.task == task && a.key == key)
+                .map(|a| a.yes)
+        };
+        lookup(key).or_else(|| lookup(&files.legacy_key()).filter(|yes| !yes))
     }
 }
 
@@ -419,6 +423,21 @@ fn built_on(
 /// `paths`, one per line, for an envelope.
 fn path_lines(paths: &[PathBuf]) -> String {
     paths.iter().map(|p| format!("{}\n", p.display())).collect()
+}
+
+fn approval_command(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn up_front_answer() -> ApprovalRecord {
+    ApprovalRecord {
+        answer: RecordedAnswer::Yes,
+        source: AnswerSource::UpFront,
+    }
 }
 
 /// The exact comparison that supplied the approval key also supplies the blob IDs.
@@ -875,9 +894,10 @@ impl Supervisor {
                 return;
             }
         };
-        if !self.merge_approval(id, &e, &head, &flags).await {
+        let paths = needs_merge_approval(&flags);
+        let Some(mut approved) = self.reviewed_approval(id, &e, &head, &flags, &paths).await else {
             return;
-        }
+        };
         let (h, from, hd) = (self.private().harness.clone(), e.from.clone(), head.clone());
         let reviewed = match blocking(move || diff::patch_id(&h, &from, &hd)).await {
             Some(Ok(p)) => p,
@@ -987,6 +1007,28 @@ impl Supervisor {
                     return;
                 }
             };
+            // These are the immutable tip and commit passed to advance below.
+            // A moved ref loses that conditional update and repeats this check.
+            if !paths.is_empty() {
+                // The merged flags retain the old name and can add the destination of a rename.
+                let current = ExecFiles::new(&needs_merge_approval(&merged_flags), &changes);
+                if current != approved {
+                    if !self
+                        .merge_approval(
+                            id,
+                            &e,
+                            &merged_flags,
+                            changes.clone(),
+                            &current,
+                            Some(&approved),
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    approved = current;
+                }
+            }
             // Step 4.
             let (checks, order, logs) = match self.merge_gates(id, &e, &tip, &commit).await {
                 Gated::Pass {
@@ -1090,15 +1132,17 @@ impl Supervisor {
         .await;
     }
 
-    /// The merge-time approval of executable config (Rulings 53, 68 and 70): `true` to go
-    /// on. A keyed answer journalled for this task and key decides; otherwise an unattended
-    /// run answers up front under `--approve-exec-config` or parks, and an attended one asks
-    /// the user (`Asker::Runtime`). A `No` nobody gave (`AnswerSource::Unavailable`) is no
-    /// refusal: it is never journalled with the key, and the entry waits to ask again.
-    async fn merge_approval(&self, id: TaskId, e: &Entry, head: &GitSha, flags: &[Flag]) -> bool {
-        let paths = needs_merge_approval(flags);
+    /// Step 0. Keep just the entries that the question and its key covered.
+    async fn reviewed_approval(
+        &self,
+        id: TaskId,
+        e: &Entry,
+        head: &GitSha,
+        flags: &[Flag],
+        paths: &[PathBuf],
+    ) -> Option<ExecFiles> {
         if paths.is_empty() {
-            return true;
+            return Some(ExecFiles::default());
         }
         let (h, from, hd) = (self.private().harness.clone(), e.from.clone(), head.clone());
         let changes = match blocking(move || diff::changes(&h, &from, &hd)).await {
@@ -1115,16 +1159,29 @@ impl Supervisor {
                     "",
                 )
                 .await;
-                return false;
+                return None;
             }
         };
-        let key = exec_key(&paths, &changes);
-        let command: String = paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let recorded = lock(&self.state).queue.answer(id, &key);
+        let files = ExecFiles::new(paths, &changes);
+        self.merge_approval(id, e, flags, changes, &files, None)
+            .await
+            .then_some(files)
+    }
+
+    /// Ask a person only about changed paths. The unattended flag answers
+    /// every missing key, including after a rebase. A recorded refusal wins.
+    async fn merge_approval(
+        &self,
+        id: TaskId,
+        e: &Entry,
+        flags: &[Flag],
+        changes: Vec<FileChange>,
+        files: &ExecFiles,
+        approved: Option<&ExecFiles>,
+    ) -> bool {
+        let paths = files.changed_since(approved);
+        let key = files.key();
+        let recorded = lock(&self.state).queue.answer(id, &key, files);
         match recorded {
             Some(true) => return true,
             Some(false) => {
@@ -1132,15 +1189,14 @@ impl Supervisor {
                     .await;
                 return false;
             }
+            // A retry can drop a previously added path and leave all others intact.
+            None if paths.is_empty() => return true,
             None => {}
         }
+        let command = approval_command(&paths);
         if !self.attended {
             if self.approve_exec_config {
-                let answer = ApprovalRecord {
-                    answer: RecordedAnswer::Yes,
-                    source: AnswerSource::UpFront,
-                };
-                return self.record_answer(id, &command, answer, &key, true);
+                return self.record_answer(id, &command, up_front_answer(), &key, true);
             }
             self.exec_refused(
                 id,
@@ -1150,12 +1206,17 @@ impl Supervisor {
             .await;
             return false;
         }
-        let (files, other_files) = tokio::select! {
+        let (mut files, other_files) = tokio::select! {
             files = merge_files(self.private().harness.clone(), &paths, flags, changes, self.limits.diff_max_bytes) => files,
             _ = e.token.cancelled() => return false,
         };
         if !self.still_queued(id) {
             return false;
+        }
+        if approved.is_some() {
+            for file in &mut files {
+                file.causes.insert(0, MergeCause::ChangedAfterApproval);
+            }
         }
         let req = ApprovalRequest {
             details: ApprovalDetails {
@@ -2089,7 +2150,7 @@ struct Pending<'a> {
 impl MergeQueue {
     /// Finishes the queue entries an ended session left in Merge queue (Rulings 38 and 70),
     /// in task order, with no model call and no approver. `session` is the session's own
-    /// lock, which reconcile holds. Each entry starts at step 0, whose answer comes only from
+    /// lock, which reconcile holds. The initial and post-rebase answers come only from
     /// that session's journal: a keyed `Yes` for the task and key, or, when its
     /// `SessionInit` has `approve_exec_config` (unattended `-p` only), an `UpFront` answer
     /// journalled into it. The reconciling run's own flag is no input here. Without either
@@ -2314,7 +2375,7 @@ impl Pending<'_> {
             _ => BTreeSet::new(),
         };
         // Step 0.
-        let flags = match flags_between(
+        let (flags, changes) = match flags_between(
             &h,
             &self.deps.user,
             &from,
@@ -2323,41 +2384,13 @@ impl Pending<'_> {
             t.flags.clone(),
             &self.deps.limits,
         ) {
-            Ok((f, _)) => f,
+            Ok(pair) => pair,
             Err(e) => return self.park_why(id, "flags", &e),
         };
         let paths = needs_merge_approval(&flags);
-        if !paths.is_empty() {
-            let Ok(changes) = diff::changes(&h, &from, &head) else {
-                return self.park(id, "exec_config");
-            };
-            let key = exec_key(&paths, &changes);
-            match self.fold.answers.answer(id, &key) {
-                Some(true) => {}
-                Some(false) => return self.park(id, "exec_config"),
-                None if self.fold.approve_exec_config && !self.fold.attended => {
-                    let command = paths
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.journal(&JournalEntry::Approval {
-                        task: Some(id),
-                        command,
-                        answer: ApprovalRecord {
-                            answer: RecordedAnswer::Yes,
-                            source: AnswerSource::UpFront,
-                        },
-                        exec_key: Some(key.clone()),
-                    })?;
-                    self.fold.answers.answers.push(KeyedAnswer {
-                        task: id,
-                        key,
-                        yes: true,
-                    });
-                }
-                None => return self.park(id, "exec_config"),
-            }
+        let mut approved = ExecFiles::new(&paths, &changes);
+        if !paths.is_empty() && !self.merge_approval(id, &approved, None)? {
+            return self.park(id, "exec_config");
         }
         let Ok(reviewed) = diff::patch_id(&h, &from, &head) else {
             return self.park(id, "merge_flaky");
@@ -2378,7 +2411,7 @@ impl Pending<'_> {
             if pid != reviewed {
                 return self.park(id, "patch_changed");
             }
-            let merged_flags = match flags_between(
+            let (merged_flags, changes) = match flags_between(
                 &h,
                 &self.deps.user,
                 &tip,
@@ -2387,9 +2420,19 @@ impl Pending<'_> {
                 flags.clone(),
                 &self.deps.limits,
             ) {
-                Ok((f, _)) => f,
+                Ok(pair) => pair,
                 Err(e) => return self.park_why(id, "flags", &e),
             };
+            if !paths.is_empty() {
+                // The merged flags retain the old name and can add the destination of a rename.
+                let current = ExecFiles::new(&needs_merge_approval(&merged_flags), &changes);
+                if current != approved {
+                    if !self.merge_approval(id, &current, Some(&approved))? {
+                        return self.park(id, "exec_config");
+                    }
+                    approved = current;
+                }
+            }
             // Step 4.
             if let Some(reason) = self.gates(id, &brief, &tip, &commit, &overridden).await? {
                 return self.park(id, reason);
@@ -2418,6 +2461,39 @@ impl Pending<'_> {
             return self.finish(id, tip, commit, pid, flags, false).await;
         }
         self.park(id, "merge_flaky")
+    }
+
+    /// Reuse the original session's answer or let its flag answer for this
+    /// comparison. A later run cannot grant approval to a session it recovers.
+    fn merge_approval(
+        &mut self,
+        id: TaskId,
+        files: &ExecFiles,
+        approved: Option<&ExecFiles>,
+    ) -> Result<bool, String> {
+        let key = files.key();
+        if let Some(yes) = self.fold.answers.answer(id, &key, files) {
+            return Ok(yes);
+        }
+        let paths = files.changed_since(approved);
+        if paths.is_empty() {
+            return Ok(true);
+        }
+        if self.fold.attended || !self.fold.approve_exec_config {
+            return Ok(false);
+        }
+        self.journal(&JournalEntry::Approval {
+            task: Some(id),
+            command: approval_command(&paths),
+            answer: up_front_answer(),
+            exec_key: Some(key.clone()),
+        })?;
+        self.fold.answers.answers.push(KeyedAnswer {
+            task: id,
+            key,
+            yes: true,
+        });
+        Ok(true)
     }
 
     /// Step 4 for reconcile: `Some(reason)` to park; a flaky run gets one more.

@@ -116,6 +116,7 @@ pub(super) fn preview(
 fn why(cause: &MergeCause, scanner: Option<&Scanner>) -> String {
     use ProtectedClass::*;
     match cause {
+        MergeCause::ChangedAfterApproval => "changed after you said yes, so Fusor asks again.",
         MergeCause::Protected(BuildScripts) => "can run commands on your computer, so you decide.",
         MergeCause::Protected(Ci) => "can change what runs in automated checks.",
         MergeCause::Protected(AgentConfig) => "can change what a coding agent runs.",
@@ -256,4 +257,44 @@ pub(super) fn paths(req: &ApprovalRequest) -> impl Iterator<Item = &str> {
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
+}
+
+#[test]
+fn a_second_merge_question_explains_what_changed_alongside_the_original_reason() {
+    use fusor_agent::approval::{ApprovalDetails, MergeDetails};
+    use fusor_protocol::AskClass;
+    use fusor_protocol::task::TaskId;
+
+    let req = ApprovalRequest {
+        tool: "Merge".into(),
+        input: serde_json::json!({"task":"t1", "paths":["build.sh"]}),
+        cwd: "/repo".into(),
+        reason: "approval required".into(),
+        asker: Asker::Runtime { task: TaskId(1) },
+        class: AskClass::Person,
+        details: ApprovalDetails {
+            merge: Some(MergeDetails {
+                title: "Make the build script executable".into(),
+                files: vec![MergeFile {
+                    path: "build.sh".into(),
+                    causes: vec![
+                        MergeCause::ChangedAfterApproval,
+                        MergeCause::Protected(ProtectedClass::BuildScripts),
+                    ],
+                    before_mode: Some(0o100644),
+                    after_mode: Some(0o100755),
+                    diff: MergeDiff::Unavailable,
+                }],
+                other_files: vec![],
+            }),
+            ..Default::default()
+        },
+    };
+    let facts = card(&req, "/repo", None).facts;
+    for reason in [
+        "build.sh changed after you said yes, so Fusor asks again.",
+        "build.sh can run commands on your computer, so you decide.",
+    ] {
+        assert!(facts.iter().any(|(_, line)| line.to_string() == reason));
+    }
 }

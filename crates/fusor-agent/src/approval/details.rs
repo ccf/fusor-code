@@ -59,6 +59,8 @@ pub struct MergeFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeCause {
+    /// The file in the proposed merge differs from the version the person approved.
+    ChangedAfterApproval,
     Protected(ProtectedClass),
     /// The Git setting whose program path covers the file.
     InTreeProgram(String),

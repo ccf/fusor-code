@@ -1,5 +1,6 @@
 //! Recovery of an unfinished setup can itself fail, and must be tried again
 //! whenever the lead sends the task back to its setup.
+//! A recovered merge needs a yes that covers both versions of each file.
 
 use super::*;
 use fusor_git::fusorignore;
@@ -155,6 +156,80 @@ async fn stale_ref_locks_in_a_folders_history_do_not_block_the_checkout() {
 async fn review(h: &H, action: &str) -> ToolOutput {
     h.tool("TaskReview", json!({"action": action, "task": "t1"}))
         .await
+}
+
+#[tokio::test]
+async fn resume_reuses_a_merge_yes_only_when_it_proves_both_versions() {
+    use fusor_protocol::journal::{AnswerSource, ApprovalRecord, FileChange, RecordedAnswer};
+    use fusor_supervisor::flags::exec_key;
+    use sha2::{Digest, Sha256};
+
+    for (before, legacy) in [("old\n", false), ("old\n", true), ("different\n", false)] {
+        let repo = Repo::with(&[("build.rs", "old\n")]);
+        let h = H::try_new(repo, Opts::default()).await.unwrap();
+        h.sup.hold_queue_for_tests(true);
+        h.router.sidekick("t1", writes_done("ready"));
+        let file = h.task_dir(1).join("work/build.rs");
+        h.router
+            .before("t1", 2, move || fs::write(file, "new\n").unwrap());
+        let step = h.add_step("update build.rs").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        h.next_events().await.unwrap();
+        assert!(!review(&h, "accept").await.is_error);
+
+        // A crash after the yes and before MergeIntent. The result blob
+        // always matches, including when the person saw a different base.
+        let blob = |s: &str| h.repo.harness.hash_blob(s.as_bytes()).unwrap().to_string();
+        let after = blob("new\n");
+        let key = if legacy {
+            // The old key covered a length-prefixed path and only the result.
+            let mut hash = Sha256::new();
+            hash.update(8u64.to_be_bytes());
+            hash.update(format!("build.rs100644 {after}\n"));
+            hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        } else {
+            let change = FileChange {
+                path: "build.rs".into(),
+                before: Some((0o100644, blob(before))),
+                after: Some((0o100644, after)),
+            };
+            exec_key(&["build.rs".into()], &[change])
+        };
+        append(
+            &h,
+            J::Approval {
+                task: Some(TaskId(1)),
+                command: "build.rs".into(),
+                answer: ApprovalRecord {
+                    answer: RecordedAnswer::Yes,
+                    source: AnswerSource::User,
+                },
+                exec_key: Some(key),
+            },
+        );
+        let h = reopen(h).await;
+        h.until_state_within(1, S::Merged, 60).await;
+        let asks = h
+            .approver
+            .asked()
+            .into_iter()
+            .filter_map(|r| r.details.merge)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asks.len(),
+            usize::from(legacy || before != "old\n"),
+            "{before:?} {legacy}"
+        );
+        if let Some(ask) = asks.first() {
+            assert_eq!(
+                ask.files[0].diff,
+                fusor_agent::approval::MergeDiff::Text {
+                    before: "old\n".into(),
+                    after: "new\n".into(),
+                }
+            );
+        }
+    }
 }
 
 async fn refuses_take_over(h: &H) {

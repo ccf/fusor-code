@@ -202,6 +202,11 @@ Entries are written for people who use Fusor or script against it.
 
 ### Fixed
 
+- If a file changes after you approve a merge, Fusor shows the new diff
+  for that file and asks again. For example, making a build script
+  executable now needs another yes if another task changed its contents.
+  In unattended runs, `--approve-exec-config` still covers every version
+  of the file, including after a restart.
 - With delegation on, chat shows a streaming answer even when new text
   keeps arriving. A permission question follows the text already queued.
 - A reviewed answer gives back its extra screen space when it appears.
