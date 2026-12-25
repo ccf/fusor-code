@@ -1,11 +1,14 @@
 # Status rows, /status and /cost
 
-Build items 11 and 19 together. Keep the input, start block, task list, questions,
-menu, chat and waiting-change behaviour as they are. Nothing here changes a
-permission, a request, an account, a charge or a stored record.
+Build items 11 and 19 together. Preserve input editing, the start block,
+task list, questions, menu and waiting-change behaviour. Nothing here
+changes a permission, a request, an account, a charge or a stored record.
 
 ## Rulings
 
+- Use a quieter grey for both lines around the input when the terminal
+  reports its background and supports true colour. Use `#4b535d` on dark
+  and `#afb8c1` on light. Keep the existing fallback everywhere else.
 - Measure both rows and both reports in the cells Ratatui draws, one grapheme
   at a time. Keep each amount whole. If even the amount alone is wider than
   the terminal, wrap the report without losing any digits.
@@ -36,20 +39,28 @@ permission, a request, an account, a charge or a stored record.
   report in scrollback even when the window is short.
 - When a slash command writes a report or note in chat, show the submitted
   line above it, as in `› /status` and `› /cost` in pictures 08a and 08b.
-  Use the sent message style and one blank row between blocks. Redact both
-  the original line and the flattened display text. Shorten with an ellipsis
-  at the current width. Show /cost as soon as it is requested and append the
-  result when it arrives, even if other rows have appeared in between.
-  Bring a pending resize replay forward for commands and reports, as for
-  approval cards.
+  Use the sent message style and one blank row between blocks. Shorten with
+  an ellipsis at the current width. Show /cost as soon as it is requested
+  and append the result when it arrives, even if other rows have appeared
+  in between.
+  Bring a pending resize replay forward for sent messages, commands and
+  reports, as for approval cards.
+- Use one display function for commands, queued and sent messages, the
+  resume list and replay. Check for secrets both before formatting and in
+  the final text, including after expanding tabs, joining lines and
+  collapsing spaces. Preserve the original input for delivery and recall.
 - Leave out this live row for built-ins that open a screen, ask a question
   (including a held landing offered by /land), set a notice outside chat or
   end the session. Show /land when it only lists results.
 - For a typed skill or project command, show its single redacted line above
-  its first question, as in `› /changelog v1.4.0`. Keep it there on approval,
-  refusal, failure or interruption. Without a question, keep the usual order
-  of sent messages. Resume shows the recorded message once in its original
-  place. Leave the lead's input, session records and Up recall alone.
+  its first question, as in `› /changelog v1.4.0`. Give each invocation its
+  own live identity. Carry the line with the waiting asker until that card
+  comes to the front, even if another card is withdrawn. Finish earlier
+  activity and show earlier accepted inputs first. Keep the line on approval,
+  refusal, failure or interruption. Match outcomes by identity, even when
+  the same command was queued twice. Without a question, keep the usual
+  delivery order. Accepted messages appear once in the same order live and
+  on resume. Keep display identities out of requests and records.
 - Models gives effort, payer and the setting shown at launch. Carry the resolved
   source through resume, changes and undo. Omit missing sources. Include a
   pending lead, the reason for disabled delegation and critic depth or the
@@ -83,7 +94,9 @@ permission, a request, an account, a charge or a stored record.
   each result once to the requesting chat. Keep readable charges on their
   models. Explain missing or unreadable logs, sessions and journals, including
   a lost log after resume and a vanished task that spent no dollars. A queued
-  claim alone needs no session yet.
+  claim alone needs no session yet. When a scout's metadata exists at the
+  cutoff but its log starts later, leave it out of that snapshot. Keep
+  the known subtotal for other scouts on the same model.
 - Compare each step's logs with its latest cumulative spend checkpoint.
   Mark disagreements and show incomplete totals as `Unknown ($X known)`,
   including a known zero. Count every charge the readers return. Add only the excess
@@ -98,7 +111,10 @@ permission, a request, an account, a charge or a stored record.
 The existing readers can reject a whole log or journal after one malformed
 record. A missing zero-dollar retry can go unnoticed when another attempt
 survives, and a broken compaction link can hide a charge. Recovery in these
-cases is separate work (findings 3, 5 and 6).
+cases is separate work (findings 3, 5 and 6 from the earlier review).
+Also defer the second part of finding 5 in the second review. A truncated
+scout log with a surviving end record but no start can make the model
+subtotal look complete even when a checkpoint shows more spend.
 
 ## Files
 
@@ -114,8 +130,8 @@ cases is separate work (findings 3, 5 and 6).
 - In fusor-agent, carry the display flag for unknown charges on the meter
   and identify the typed skill being checked on the live UI channel.
   In fusor-supervisor, expose the existing policy reload state for /status.
-- Update the two pinned rows in docs/assets/fusor-startup.svg and describe the
-  visible changes under Unreleased in CHANGELOG.md.
+- Update the status rows and input lines in docs/assets/fusor-startup.svg
+  and describe the visible changes under Unreleased in CHANGELOG.md.
 
 ## Tests
 
@@ -132,7 +148,12 @@ Check the gateway with credentials and IPv6. Preserve existing behavioural
 checks and the startup picture comparison. Check command spacing and style,
 redaction before and after flattening, recall, a pending resize replay and a
 report during a streaming answer. Check a typed skill before its first
-question, after it ends and on resume. Check the /cost row before releasing
+question, after it ends and on resume. Queue identical commands with one
+refused. Check a sidekick question answered or withdrawn ahead of a skill,
+an interruption behind that question, an earlier queued message under a
+Skill ask rule and a quiet Read before the question. Resize before sending
+a skill that needs no question. Check a shared scout model across a start
+after the cutoff. Check the /cost row before releasing
 a delayed read and the result after another command. Check the skill
 question at 100 and 60 columns in the terminal tests. Compile those tests
 without running them. Check formatting, both offline lint configurations

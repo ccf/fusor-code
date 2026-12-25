@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use fusor_secrets::Scanner;
 use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -63,12 +64,49 @@ fn wrap_styled(line: &Line<'_>, width: u16, indent: Option<usize>) -> Vec<Line<'
 
 /// `text` as it is drawn: a tab is four spaces and other control characters are dropped.
 pub fn drawn(text: &str) -> impl Iterator<Item = char> {
-    text.chars()
-        .flat_map(|c| {
-            let (c, n) = if c == '\t' { (' ', 4) } else { (c, 1) };
-            std::iter::repeat_n(c, n)
-        })
-        .filter(|c| !c.is_control())
+    expanded_tabs(text).filter(|c| !c.is_control())
+}
+
+fn expanded_tabs(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(|c| {
+        let (c, n) = if c == '\t' { (' ', 4) } else { (c, 1) };
+        std::iter::repeat_n(c, n)
+    })
+}
+
+/// The same input can appear in several forms, each with its own spacing.
+pub(crate) enum Typed {
+    Command,
+    Sent,
+    Queued,
+    Resume,
+}
+
+impl Typed {
+    /// Changing whitespace can both break a match and create one. Scan before
+    /// formatting and again on the exact text that will be drawn.
+    pub(crate) fn show(self, text: &str, scanner: Option<&Scanner>) -> String {
+        let scanner = scanner.cloned().unwrap_or_else(Scanner::empty);
+        let typed = scanner.redact(text).text;
+        let shown = match self {
+            Self::Command => crate::shown_safely(&typed.replace(['\n', '\r', '\t'], " ")),
+            Self::Sent => expanded_tabs(&typed)
+                .filter(|c| *c == '\n' || !c.is_control())
+                .collect(),
+            Self::Queued => drawn(&typed.replace('\n', " ↵ ")).collect(),
+            Self::Resume => {
+                crate::shown_safely(&typed.split_whitespace().collect::<Vec<_>>().join(" "))
+            }
+        };
+        if shown == text {
+            return shown;
+        }
+        let redacted = scanner.redact(&shown).text;
+        match self {
+            Self::Command | Self::Resume => crate::shown_safely(&redacted),
+            Self::Sent | Self::Queued => redacted,
+        }
+    }
 }
 
 /// The columns before the first word of `text`: its indent, and marks such as `●`, a bullet

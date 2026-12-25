@@ -1,9 +1,10 @@
 //! The approval prompts: every `Ask` the policy leaves, queued oldest first and answered by
 //! the person at the keyboard.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use fusor_agent::live::InputId;
 use fusor_agent::{Answer, Answered, ApprovalCoverage, ApprovalRequest, Asker};
 use fusor_policy::GrantScope;
 use fusor_protocol::journal::AnswerSource;
@@ -14,6 +15,7 @@ mod display;
 struct Waiter {
     req: ApprovalRequest,
     tx: oneshot::Sender<Answered>,
+    skill: Option<(InputId, String)>,
 }
 
 /// One prompt: a request and every asker waiting on its answer, each with who it is.
@@ -56,6 +58,8 @@ pub enum QueueChange {
 #[derive(Default)]
 pub struct ApprovalQueue {
     items: VecDeque<Pending>,
+    /// Unshown inputs in submission order. Only the first ask takes its line.
+    pub(crate) inputs: BTreeMap<InputId, String>,
     /// Time on screen of withdrawn or answered cards and choices, until the reader catches up.
     withdrawn: VecDeque<(Instant, Option<Instant>)>,
     /// The last rendering cut off part of the selected scope.
@@ -66,14 +70,20 @@ pub struct ApprovalQueue {
 
 impl ApprovalQueue {
     /// Queues `req`, whose answer goes back through `waiter`.
-    pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> QueueChange {
+    pub fn push(&mut self, mut req: ApprovalRequest, tx: oneshot::Sender<Answered>) -> QueueChange {
+        // Identity is for display only. Keep it out of the grouping decision.
+        let skill = req
+            .details
+            .typed
+            .take()
+            .and_then(|id| self.inputs.remove_entry(&id));
         if let Some((i, p)) = self
             .items
             .iter_mut()
             .enumerate()
             .find(|(_, p)| same(p.request(), &req))
         {
-            p.waiters.push(Waiter { req, tx: waiter });
+            p.waiters.push(Waiter { req, tx, skill });
             p.announced = None;
             return if i == 0 {
                 QueueChange::Callers
@@ -85,7 +95,7 @@ impl ApprovalQueue {
             folder: display::folder(&req),
             command: display::command(&req),
             preview: None,
-            waiters: vec![Waiter { req, tx: waiter }],
+            waiters: vec![Waiter { req, tx, skill }],
             announced: None,
             accept_from: None,
             shown: None,
@@ -95,6 +105,24 @@ impl ApprovalQueue {
         } else {
             QueueChange::Behind
         }
+    }
+
+    /// The lead checks inputs in order. At the first question, any earlier
+    /// inputs left after refusals have been accepted but not yet displayed.
+    pub fn take_skill(&mut self) -> Option<(Vec<String>, String)> {
+        let (id, text) = self
+            .items
+            .front_mut()?
+            .waiters
+            .iter_mut()
+            .filter(|w| !w.tx.is_closed())
+            .find_map(|w| w.skill.take())?;
+        let before = self
+            .inputs
+            .extract_if(..id, |_, _| true)
+            .map(|(_, t)| t)
+            .collect();
+        Some((before, text))
     }
 
     /// Drops every asker that stopped waiting, and every prompt left with none.

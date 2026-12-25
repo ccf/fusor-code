@@ -8,6 +8,23 @@ use serde_json::Value;
 
 use crate::inbox::Pause;
 
+/// Identifies one input in this chat only, including attempts that never enter history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InputId(pub(crate) u64);
+
+/// In a batch with a skill, the display already has the text by the time it is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveMessage {
+    Text(String),
+    Pending(InputId),
+}
+
+impl From<&str> for LiveMessage {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
 /// The ordinary prompt as measured by the provider, or an estimate of the next input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextReading {
@@ -61,9 +78,10 @@ pub enum LiveEvent {
         content: String,
         is_error: bool,
     },
-    /// The typed line being checked, in case its approval needs a prompt.
-    /// Only an accepted message reaches history.
-    CheckingSkill(String),
+    /// A message that may appear with an approval before its sent echo.
+    PendingInput { id: InputId, text: String },
+    /// This invocation will have no sent echo. Refused returns the original input separately.
+    SkillDropped(InputId),
     /// A skill or command that lists tools is in use from now until the request ends.
     SkillActive {
         name: String,
@@ -126,8 +144,8 @@ pub enum LiveEvent {
         until: Timestamp,
     },
     /// The person's messages, as the request that carries them is built: after the tool
-    /// results they follow. Not the run's prompt.
-    HumanSent(Vec<String>),
+    /// results they follow. Includes a typed skill accepted as the first prompt.
+    HumanSent(Vec<LiveMessage>),
 }
 
 /// A time for a person to read, in the user's time zone.

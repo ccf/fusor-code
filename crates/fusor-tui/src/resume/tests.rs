@@ -197,6 +197,43 @@ async fn a_report_command_is_redacted_only_for_display_and_left_out_of_replay() 
 }
 
 #[tokio::test]
+async fn picker_and_replay_redact_display_spacing_only() {
+    let e = env();
+    let scanner = Arc::new(Scanner::empty());
+    scanner.learn("JOINED", "silver birch");
+    scanner.learn("TRIMMED", "bright sky");
+    scanner.learn("EXPANDED", "orchard    moonlight");
+    scanner.learn("COLLAPSED", "orchard moonlight");
+    let typed = "find silver\nbirch bright   sky orchard\tmoonlight";
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let l = launch(&e, fake, Some(scanner.clone()));
+    let prices = l.deps.prices.clone();
+    let mut c = chat(l);
+    c.app.on_paste(typed);
+    c.app
+        .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    c.idle().await;
+    let live = c.committed();
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    assert_eq!(first_prompt(&log), Some(typed));
+    let replay = transcript_tail(&log, &e.root, &scanner, &Palette::default());
+    let list = choices(&e.store, &e.root, &scanner, &prices, None, true);
+    assert_eq!(
+        (
+            list[0].prompt.as_str(),
+            live[1].as_str(),
+            replay[1].text.as_str()
+        ),
+        (
+            "find [redacted: JOINED] [redacted: TRIMMED] [redacted: COLLAPSED]",
+            "  birch bright   sky [redacted: EXPANDED]",
+            "  birch bright   sky [redacted: EXPANDED]",
+        )
+    );
+}
+
+#[tokio::test]
 async fn replay_and_picker_redact_a_now_known_secret() {
     let e = env();
     // The old launch didn't know the value. Normalizing spaces before scanning

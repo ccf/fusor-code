@@ -125,9 +125,9 @@
 <text class="k10" y="231"><tspan x="40.8" textLength="58.8">Saving…</tspan></text>
 <text class="k11" y="231"><tspan x="40.8" textLength="663.6">Trusted /Users/you/src/app. Fusor asks again only if its settings change. fusor</tspan></text>
 <text class="k11" y="248"><tspan x="40.8" textLength="210">trust --forget undoes it.</tspan></text>
-<text class="k12 z" y="435"><tspan x="40.8" textLength="672" fill="#7d8590">────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text class="k12 z" y="435"><tspan x="40.8" textLength="672" fill="#4b535d">────────────────────────────────────────────────────────────────────────────────</tspan></text>
 <text class="k12 z" y="452"><tspan x="40.8" fill="#39c5cf" font-weight="bold">›</tspan></text>
-<text class="k12 z" y="469"><tspan x="40.8" textLength="672" fill="#7d8590">────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text class="k12 z" y="469"><tspan x="40.8" textLength="672" fill="#4b535d">────────────────────────────────────────────────────────────────────────────────</tspan></text>
 <text class="k12 z" y="486"><tspan x="40.8" textLength="42" font-weight="bold">Ready</tspan>                              <tspan x="334.8" textLength="67.2">Opus 5.5</tspan> <tspan x="410.4" textLength="142.8" fill="#8b949e">· medium effort ·</tspan> <tspan x="561.6" textLength="16.8">0%</tspan> <tspan x="586.8" textLength="75.6" fill="#8b949e">context ·</tspan> <tspan x="670.8" textLength="42">$0.00</tspan></text>
 <text class="k12 z" y="503"><tspan x="40.8" textLength="100.8" fill="#8b949e">Default mode</tspan>                                                  <tspan x="561.6" textLength="151.2" fill="#8b949e">Sidekick Haiku 5.5</tspan></text>
 <path class="k13" fill="#b1d8ff" d="M57.6 48h8.7v17.3h-8.7zM57.6 65h8.7v17.3h-8.7zM57.6 82h8.7v17.3h-8.7zM57.6 99h8.7v17.3h-8.7zM57.6 116h8.7v17.3h-8.7z"/>

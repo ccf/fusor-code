@@ -63,6 +63,14 @@ impl Palette {
         }
     }
 
+    pub fn input_rule(&self) -> Style {
+        match self.background {
+            Background::Unknown => self.dim,
+            Background::Dark => Style::new().fg(Color::Rgb(75, 83, 93)),
+            Background::Light => Style::new().fg(Color::Rgb(175, 184, 193)),
+        }
+    }
+
     /// Stored rows and picker layouts can outlive the palette that built them.
     /// Resolve dim markers on both whole lines and individual spans at draw time.
     pub fn resolve(&self, mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {

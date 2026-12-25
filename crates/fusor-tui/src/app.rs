@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_agent::extensions::{Typable, typed_command};
+use fusor_agent::live::LiveMessage;
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
@@ -30,6 +31,7 @@ use crate::plan_prompt;
 use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
+use crate::words::Typed;
 
 /// How far the person is in answering the prompt on screen.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -86,9 +88,6 @@ pub struct App {
     chord: bool,
     /// The first message was sent: it is the session's prompt.
     started: bool,
-    /// The lead checks typed skills one at a time, but can send several together.
-    checking_skill: Option<String>,
-    shown_skills: Vec<String>,
     /// Ctrl+C was pressed on an empty, idle editor: a second one quits.
     quit_armed: bool,
     /// The messages sent in this repo, for Up and Down.
@@ -201,8 +200,6 @@ impl App {
             send_after: None,
             chord: false,
             started: false,
-            checking_skill: None,
-            shown_skills: Vec::new(),
             quit_armed: false,
             history,
             quitting: false,
@@ -559,6 +556,16 @@ impl App {
         self.steer.pending()
     }
 
+    pub(crate) fn queued_row(&self, text: &str) -> Row {
+        let shown = Typed::Queued.show(text, self.scanner.as_deref());
+        Row::note(format!("queued: {shown}"))
+    }
+
+    fn show_sent(&mut self, text: &str) {
+        self.transcript
+            .user(&Typed::Sent.show(text, self.scanner.as_deref()));
+    }
+
     /// Sends `text` to the idle lead. The first message, the session's prompt, shows at once;
     /// every later one shows when the request that carries it is built.
     fn send(&mut self, text: String) -> bool {
@@ -568,7 +575,7 @@ impl App {
         }
         // A typed skill appears at its first question or when sent.
         if !std::mem::replace(&mut self.started, true) && typed_command(&text).is_none() {
-            self.transcript.user(&text);
+            self.show_sent(&text);
         }
         self.busy = true;
         true
@@ -668,13 +675,6 @@ impl App {
     /// prompt appears and the person has not typed for a while; one that appears while they
     /// type waits for them to pause.
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
-        if req.asker == fusor_agent::Asker::Lead
-            && (req.tool == "Skill" || req.details.skill.is_some())
-            && let Some(text) = self.checking_skill.take()
-        {
-            self.transcript.block([self.command_row(&text)]);
-            self.shown_skills.push(text);
-        }
         match self.approvals.push(req, waiter) {
             QueueChange::Front => self.prompt_shown(Instant::now()),
             QueueChange::Callers => self.callers_changed(),
@@ -685,6 +685,7 @@ impl App {
     /// A key may now answer different callers or grant a different scope.
     /// The refusal field still owns exactly the same editing keys.
     fn callers_changed(&mut self) {
+        self.show_skill_prompt();
         match self.prompt {
             PromptInput::Comment(_) => self.callers_changed_in_comment = true,
             PromptInput::Choosing if self.approvals.unread() => {}
@@ -799,6 +800,7 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
+        self.show_skill_prompt();
         // A key for the plan row can already be on its way to this prompt.
         if self.plan_prompt.in_front() || typing(self.last_key, now) {
             self.guard = Some(now);
@@ -1036,7 +1038,12 @@ impl App {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
-            LiveEvent::CheckingSkill(text) => self.checking_skill = Some(text),
+            LiveEvent::PendingInput { id, text } => {
+                self.approvals.inputs.insert(id, text);
+            }
+            LiveEvent::SkillDropped(id) => {
+                self.approvals.inputs.remove(&id);
+            }
             LiveEvent::SkillActive { name, tools } => {
                 let text = format!("{name}, without asking: {tools}");
                 self.transcript.under(text);
@@ -1079,9 +1086,13 @@ impl App {
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
             LiveEvent::HumanSent(texts) => {
-                for t in &texts {
-                    if !self.take_skill_prompt(t) {
-                        self.transcript.user(t);
+                for message in texts {
+                    let text = match message {
+                        LiveMessage::Text(text) => Some(text),
+                        LiveMessage::Pending(id) => self.approvals.inputs.remove(&id),
+                    };
+                    if let Some(text) = text {
+                        self.show_sent(&text);
                     }
                 }
                 self.steer.resumed();
@@ -1135,9 +1146,6 @@ impl App {
                 waiting,
                 more,
             } => {
-                for t in &texts {
-                    self.take_skill_prompt(t);
-                }
                 self.files.close();
                 self.editor.prepend_messages(&texts);
                 let why = format!("not sent: {reason}");
@@ -1330,28 +1338,19 @@ impl App {
         self.sendable(text)
     }
 
-    /// Retire one invocation, even when the same line was queued twice.
-    fn take_skill_prompt(&mut self, text: &str) -> bool {
-        if let Some(i) = self.shown_skills.iter().position(|s| s == text) {
-            self.shown_skills.remove(i);
-            return true;
+    fn show_skill_prompt(&mut self) {
+        if let Some((before, text)) = self.approvals.take_skill() {
+            for line in before {
+                self.show_sent(&line);
+            }
+            self.transcript.finish();
+            self.transcript.block([self.command_row(&text)]);
         }
-        if self.checking_skill.as_deref() == Some(text) {
-            self.checking_skill = None;
-        }
-        false
     }
 
-    /// Flattening can both break a match and create one. Scan both forms.
     pub(crate) fn command_row(&self, line: &str) -> Row {
-        let scanner = self
-            .scanner
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(Scanner::empty);
-        let text = scanner.redact(line).text.replace(['\n', '\r', '\t'], " ");
-        let text = scanner.redact(&crate::shown_safely(&text)).text;
-        Row::new(Kind::Command, format!("› {}", crate::shown_safely(&text)))
+        let text = Typed::Command.show(line, self.scanner.as_deref());
+        Row::new(Kind::Command, format!("› {text}"))
     }
 
     fn sendable(&mut self, text: String) -> Option<String> {

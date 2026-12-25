@@ -957,9 +957,17 @@ impl Summary {
                     if at.is_some_and(|at| meta.created_at > at) {
                         continue;
                     }
-                    s.children += 1;
                     let (attempt, cost) = match store.read_log(&child) {
                         Ok(mut records) => {
+                            // Metadata can precede SessionStarted. Check the start
+                            // before the cutoff makes this look like a lost log.
+                            if let Some(start) = records.first()
+                                && at.is_some_and(|at| start.ts > at)
+                                && let LogEvent::SessionStarted { meta } = &start.event
+                                && meta.parent.as_ref() == Some(&link)
+                            {
+                                continue;
+                            }
                             through(&mut records, at);
                             let c = Self::from_log(&child, &records, prices, costs.as_deref_mut())?;
                             let attempt = logged_meta(&records)
@@ -989,6 +997,7 @@ impl Summary {
                             (None, None)
                         }
                     };
+                    s.children += 1;
                     s.sidekick_usd = s.sidekick_usd.zip(cost).and_then(|(a, b)| a.checked_add(b));
                     if cost.is_none() {
                         s.total.cost_usd = None;
@@ -2418,6 +2427,32 @@ pub(crate) mod tests {
             report.rows[&(CostRole::Lead, KEY.into())].metered,
             Some(Charge::Unknown(Some(Decimal::new(4, 2))))
         );
+    }
+
+    #[test]
+    fn chat_cost_ignores_a_scout_started_after_the_cutoff_on_a_shared_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let prices = test_prices();
+        let lead = start(&store, None);
+        store.journal_append(&lead, &claim(1, 1)).unwrap();
+        let first = start(&store, Some((&lead, TaskId(1))));
+        store.append(&first, &turn("0.04", tokens(1))).unwrap();
+        store.journal_append(&lead, &checkpoint(1, 4)).unwrap();
+        store.journal_append(&lead, &claim(2, 1)).unwrap();
+        let second = start(&store, Some((&lead, TaskId(2))));
+        let at = store.meta(second.id()).unwrap().created_at;
+        assert!(store.read_log(second.id()).unwrap()[0].ts > at);
+        store.append(&second, &turn("0.10", tokens(1))).unwrap();
+
+        let report = session_cost_at(&store, lead.id(), &prices, at).unwrap();
+        let known = Charge::Known(Decimal::new(4, 2));
+        assert_eq!(
+            report.rows[&(CostRole::Scout, KEY.into())].metered,
+            Some(known)
+        );
+        assert_eq!(report.total, known);
+        assert!(report.issue.is_none());
     }
 
     #[test]

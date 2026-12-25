@@ -449,8 +449,8 @@ const DARK_REPLY: &str = "\x1b]11;rgb:1212/1A1A/0000\x07";
 const LIGHT_REPLY: &str = "\x1b]11;rgba:f/ee/FFF/ffff\x1b\\";
 const ON_DARK: vt100::Color = vt100::Color::Rgb(59, 157, 255);
 const ON_LIGHT: vt100::Color = vt100::Color::Rgb(0, 85, 170);
-const DARK_GREY: vt100::Color = vt100::Color::Rgb(139, 148, 158);
-const LIGHT_GREY: vt100::Color = vt100::Color::Rgb(89, 99, 110);
+const DARK_GREY: vt100::Color = vt100::Color::Rgb(75, 83, 93);
+const LIGHT_GREY: vt100::Color = vt100::Color::Rgb(175, 184, 193);
 
 // Stop before the first cursor query so the test can answer OSC 11 itself.
 fn background_query(args: &[&str], fgbg: &str, before: &str) -> Rig {
@@ -485,10 +485,12 @@ fn assert_chat_colours(rig: &Rig, accent: vt100::Color, grey: Option<vt100::Colo
     let prompt = screen.cell(editor, 0).unwrap();
     assert_eq!(prompt.contents(), "›");
     assert_eq!(prompt.fgcolor(), accent);
-    let rule = screen.cell(editor + 1, 0).unwrap();
-    assert_eq!(rule.contents(), "─");
-    assert_eq!(rule.fgcolor(), grey.unwrap_or(vt100::Color::Default));
-    assert_eq!(rule.dim(), grey.is_none());
+    for y in [editor - 1, editor + 1] {
+        let rule = screen.cell(y, 0).unwrap();
+        assert_eq!(rule.contents(), "─");
+        assert_eq!(rule.fgcolor(), grey.unwrap_or(vt100::Color::Default));
+        assert_eq!(rule.dim(), grey.is_none());
+    }
     assert_eq!(rig.output.matches(BACKGROUND_QUERY).count(), 1);
 }
 
@@ -1565,12 +1567,18 @@ fn finish_working_turn() -> Rig {
 }
 
 fn gated_tool(pair: PtyPair) -> (Rig, fs::File) {
+    gated_tool_in(pair, |_| {})
+}
+
+fn gated_tool_in(pair: PtyPair, setup: impl FnOnce(&TempDir)) -> (Rig, fs::File) {
     let script = vec![
         json!({"type":"tool_use", "id":"b1", "name":"Bash",
             "input":{"command":"read line < gate && echo \"$line\""}}),
         reply("finished the tool"),
     ];
-    let mut rig = Rig::spawn(pair, false, script, false);
+    let home = Rig::home(false, script);
+    setup(&home);
+    let mut rig = Rig::spawn_in(pair, false, home, &[]);
     // Hold the tool on a FIFO until the test releases it. Open both ends here
     // so a failure to start the tool can't block the test itself.
     let gate = rig.project.join("gate");

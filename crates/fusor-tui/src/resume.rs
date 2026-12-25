@@ -24,6 +24,7 @@ use rust_decimal::Decimal;
 use crate::palette::Palette;
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
+use crate::words::Typed;
 
 /// The most transcript lines a resumed session replays into the scrollback.
 pub const TAIL_LINES: usize = 200;
@@ -150,7 +151,7 @@ pub(crate) fn transcript_tail(
         match &record.event {
             LogEvent::HistoryMessage { .. } => {
                 for text in user_text(record, legacy_first) {
-                    t.user(&scanner.redact(text).text);
+                    t.user(&Typed::Sent.show(text, Some(scanner)));
                 }
             }
             LogEvent::CompactionStarted { .. } if !info.background => t.close_run(),
@@ -478,12 +479,7 @@ pub fn choices(
         .filter(|(_, m)| m.parent.is_none() && canonical(&m.project_root) == root)
         .filter_map(|(id, meta)| {
             let log = store.read_log(id).ok()?;
-            let prompt = scanner
-                .redact(first_prompt(&log)?)
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let prompt = Typed::Resume.show(first_prompt(&log)?, Some(scanner));
             // Costs too large to add are unknown, as in `fusor stats`.
             let spend = fusor_agent::billed_costs(&log, prices)
                 .try_fold(Decimal::ZERO, |sum, cost| sum.checked_add(cost?));

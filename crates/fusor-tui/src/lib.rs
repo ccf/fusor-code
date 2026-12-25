@@ -1160,9 +1160,10 @@ impl<B: Backend + Clone> Chat<B> {
                 refused = true;
                 first = inbox.next_first(&c).await?;
             }
-            // The chat has shown any other first message.
-            if refused || typed_command(&first).is_some() {
-                let _ = said.send(LiveEvent::HumanSent(vec![first.clone()]));
+            // The chat showed the original plain prompt. The session echoes
+            // typed invocations with their own live identity.
+            if refused && typed_command(&first).is_none() {
+                let _ = said.send(LiveEvent::HumanSent(vec![first.as_str().into()]));
             }
             Some(session.run(first, c).await)
         });
@@ -1578,11 +1579,14 @@ impl<B: Backend + Clone> Chat<B> {
             }
         }
         let pending = self.app.transcript.take_pending();
-        // Bring a pending resize replay forward so a new question, command
-        // or report cannot be printed again at the same width.
-        let immediate = pending
-            .iter()
-            .any(|row| matches!(row.kind, Kind::Prompt | Kind::Command | Kind::Report));
+        // A sent skill with no question is a user row. Include it and
+        // the rest of its batch in the replay at this width, just once.
+        let immediate = pending.iter().any(|row| {
+            matches!(
+                row.kind,
+                Kind::User | Kind::Prompt | Kind::Command | Kind::Report
+            )
+        });
         let start = if self.replay_due() || (immediate && self.replay_at.is_some()) {
             self.replay_at = None;
             0

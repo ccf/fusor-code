@@ -293,6 +293,29 @@ fn the_typed_skill_stays_above_its_question_once_at_100_and_60_columns() {
 }
 
 #[test]
+fn a_queued_message_precedes_the_skill_and_its_question() {
+    let (mut rig, mut release) = gated_tool_in(open_size(100, 30), |home| {
+        let dir = home.path().join("project/.claude/commands");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ship.md"), "Ship it.\n!`echo ready`").unwrap();
+    });
+    rig.send("first\r/ship\r");
+    rig.see("queued: /ship");
+    writeln!(release, "tool done").unwrap();
+    rig.see(WAITING);
+    rig.assert_command("› first", "› /ship");
+    rig.assert_command("› /ship", "▌ The ship command wants to run a command");
+    rig.send("y");
+    rig.see("finished the tool");
+    rig.see(READY);
+    let history = rig.screen_with_history();
+    for line in ["› first", "› /ship"] {
+        assert_eq!(history.matches(line).count(), 1, "{history}");
+    }
+    rig.quit();
+}
+
+#[test]
 fn the_project_skill_card_names_its_source_and_warns_other_values_may_still_ask() {
     let home = Rig::home(false, vec![reply("first list"), reply("second list")]);
     let project = home.path().join("project");

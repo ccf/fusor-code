@@ -42,13 +42,17 @@ Entries are written for people who use Fusor or script against it.
   ready. A command entered during a resize and its report each appear
   once. These rows stay out of the model's input and resumed chats.
 - When a skill or project command asks permission, the line you typed
-  appears once above its first question, even if you say no. Resumed
-  chats still show sent commands in their original place. For display,
-  Fusor checks for secrets before and after putting arguments on one line.
+  appears once when its first question comes to the front, even if you
+  say no. Earlier activity and messages stay above it. Sent commands
+  keep their order in live and resumed chats, even when you queue the
+  same command twice or resize the window. Fusor checks for secrets
+  before and after formatting text in chat, the queue and the resume list.
 - The two status rows keep the current action and its keys on the left and
   the session cost on the right. The second row names the mode and sidekick.
   It shows pending lead changes when space allows. Keys dim while temporarily
   ignored. The footer and `/status` mark partial spend, including after resume.
+  The lines around the input use a quieter grey when Fusor knows the
+  terminal background and can use true colour.
 - `/status` groups model settings, session details and code destinations,
   with the session ID and profile last. It names models still receiving code
   from running tasks and the host and port of a configured API gateway.
@@ -62,7 +66,8 @@ Entries are written for people who use Fusor or script against it.
   are missing or disagree, it explains why the total is incomplete and
   shows the known amount. A missing lead log leaves metered lead and critic
   charges unknown. If one scout's receipt is missing, the model's subtotal
-  shows how much the other scouts spent. Spend known only from task
+  shows how much the other scouts spent. A scout that started after you
+  asked leaves that subtotal unchanged. Spend known only from task
   checkpoints appears under `Unattributed`. You can keep typing or
   interrupt the lead while the report loads.
 - When Fusor asks permission, a card shows who is asking, why and what each

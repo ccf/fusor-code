@@ -153,8 +153,7 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     }
     // Sent while the lead works, and not yet taken by it.
     for q in app.queued() {
-        let queued = Row::note(format!("queued: {}", q.replace('\n', " ↵ ")));
-        block(row_lines(&[queued], width, app));
+        block(row_lines(&[app.queued_row(&q)], width, app));
     }
     block(notice_lines(app, width));
     if !lines.is_empty() && app.transcript.live_starts_block() {
@@ -397,10 +396,9 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     }
     let top = render_bottom(frame, content, lines) - border;
     if border > 0 {
-        let mut block = Block::new().borders(Borders::TOP | Borders::BOTTOM);
-        if app.colour_enabled {
-            block = block.border_style(c.muted());
-        }
+        let block = Block::new()
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(c.input_rule());
         frame.render_widget(
             block,
             Rect {
@@ -1038,6 +1036,36 @@ mod tests {
                 visible.last().unwrap().width() as u16,
                 (bottom - 1) as u16,
             ));
+        }
+    }
+
+    #[test]
+    fn the_input_rules_use_quieter_greys_only_on_known_true_colour_backgrounds() {
+        use crate::palette::Background::{Dark, Light, Unknown};
+
+        let (mut a, _rx) = app(&env());
+        let plain = Modifier::empty();
+        for (bg, enabled, rgb, fg, modifier) in [
+            (Dark, true, true, Color::Rgb(75, 83, 93), plain),
+            (Light, true, true, Color::Rgb(175, 184, 193), plain),
+            (Unknown, true, true, Color::Reset, Modifier::DIM),
+            (Dark, true, false, Color::Reset, Modifier::DIM),
+            (Light, false, true, Color::Reset, plain),
+        ] {
+            a.background = bg;
+            a.set_colours(enabled, rgb, true);
+            let term = draw(&a, LIVE_HEIGHT);
+            let buf = term.backend().buffer();
+            let editor = term.backend().cursor_position().y;
+            for y in [editor - 1, editor + 1] {
+                for x in 0..buf.area.width {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.symbol(), "─");
+                    assert_eq!(cell.fg, fg);
+                    assert_eq!(cell.bg, Color::Reset);
+                    assert_eq!(cell.modifier, modifier);
+                }
+            }
         }
     }
 
