@@ -2143,8 +2143,46 @@ fn merge(files: Vec<fusor_agent::approval::MergeFile>) -> ApprovalRequest {
     request.details.merge = Some(fusor_agent::approval::MergeDetails {
         title: "Add a Makefile with check and lint targets".into(),
         files,
+        other_files: vec![],
     });
     request
+}
+
+#[test]
+fn merge_explains_a_path_kept_from_an_earlier_version() {
+    use fusor_agent::approval::{MergeCause, MergeDiff, MergeFile};
+    use fusor_protocol::task::ProtectedClass;
+    let (mut app, _rx) = crate::tests::app(&env());
+    let request = merge(vec![MergeFile {
+        path: "build.rs".into(),
+        causes: vec![MergeCause::Protected(ProtectedClass::BuildScripts)],
+        before_mode: None,
+        after_mode: None,
+        diff: MergeDiff::Unavailable,
+    }]);
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(request, tx);
+    app.announce_prompt(60, false);
+    let preview = app.transcript.take_pending();
+    assert!(
+        !preview.iter().any(|r| r.text.contains("could not read")),
+        "{preview:?}"
+    );
+    let card = app.card().unwrap();
+    let text = card
+        .facts
+        .iter()
+        .map(|(_, l)| l.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for part in [
+        "earlier version",
+        "build.rs",
+        "can run commands",
+        "unchanged",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
 }
 
 #[test]
@@ -2206,7 +2244,7 @@ fn private_merge_shows_the_edit_once_and_a_single_question_at_both_widths() {
                 .add_modifier
                 .contains(Modifier::BOLD | Modifier::UNDERLINED)
         );
-        for (width, height) in [(100, 9), (60, 11)] {
+        for (width, height) in [(100, 10), (60, 12)] {
             let lines = card.full(&app, width);
             let rows: Vec<_> = lines.iter().filter(|l| !l.spans.is_empty()).collect();
             assert_eq!(rows.len(), height, "{rows:?}");
@@ -2232,6 +2270,10 @@ fn private_merge_shows_the_edit_once_and_a_single_question_at_both_widths() {
                 assert_eq!(rows[4].to_string(), "▌         decide.");
                 assert_eq!(rows[6].to_string(), "▌         Fusor's private copy.");
             }
+            assert_eq!(
+                rows[height - 5].to_string(),
+                "▌ Shown   Files that need your approval."
+            );
             assert_eq!(rows[height - 3].to_string(), "▌ y    Yes, merge it there");
             assert_eq!(rows[height - 2].to_string(), "▌ n    No");
             assert_eq!(rows[height - 1].to_string(), "▌ Tab  No, and say why");
@@ -2305,7 +2347,7 @@ fn merge_names_each_actual_cause_and_explains_missing_diffs_without_printing_raw
     }
     let card = app.card().unwrap();
     let facts: Vec<_> = card.facts.iter().map(|(_, l)| l.to_string()).collect();
-    assert_eq!(facts.len(), 8);
+    assert_eq!(facts.len(), 9);
     for (row, term) in facts.iter().zip([
         "Write 大  [redacted: TEST]",
         "automated",
@@ -2315,6 +2357,7 @@ fn merge_names_each_actual_cause_and_explains_missing_diffs_without_printing_raw
         "tools",
         "run commands",
         "private copy",
+        "Files that need your approval.",
     ]) {
         assert!(row.contains(term), "{term}: {row}");
     }
@@ -2336,6 +2379,111 @@ fn merge_names_each_actual_cause_and_explains_missing_diffs_without_printing_raw
                 .all(|l| crate::words::line_width(l) <= width.into())
         );
     }
+}
+
+#[test]
+fn merge_preview_identifies_link_targets_even_when_the_bytes_match() {
+    use fusor_agent::approval::{MergeDiff, MergeFile};
+    let (mut app, _rx) = crate::tests::app(&env());
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TARGET", "orchard  moonlight");
+    scanner.learn("CLEANED", "apple?moonlight");
+    app.scanner = Some(scanner);
+    let link = Some(0o120000);
+    let regular = Some(0o100644);
+    let file = |path: &str, before_mode, after_mode, before: &str, after: &str| MergeFile {
+        path: path.into(),
+        causes: vec![],
+        before_mode,
+        after_mode,
+        diff: MergeDiff::Text {
+            before: before.into(),
+            after: after.into(),
+        },
+    };
+    let request = merge(vec![
+        file("Makefile", link, link, "a.mk", "b.mk"),
+        file("same", regular, link, "dest", "dest"),
+        file("reverse", link, regular, "here", "here"),
+        file("new", None, link, "", "orchard  moonlight"),
+        file("old", link, None, "apple\u{202e}moonlight", ""),
+        file("script", link, Some(0o100755), "run.sh", "#!/bin/sh\n"),
+        file(
+            "huge",
+            regular,
+            link,
+            &"line\n".repeat(crate::diff::DIFF_CAP),
+            "next",
+        ),
+        MergeFile {
+            diff: MergeDiff::Withheld,
+            ..file("secret", link, link, "", "")
+        },
+    ]);
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(request.clone(), tx);
+    app.announce_prompt(60, false);
+    let rows = app.transcript.take_pending();
+    let text = rows
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for term in [
+        "Makefile  Changes symbolic link from “a.mk” to “b.mk”",
+        "same  Replaces file with symbolic link to “dest”",
+        "reverse  Replaces symbolic link to “here” with file",
+        "new  Creates symbolic link to “[redacted: TARGET]”",
+        "old  Deletes symbolic link to “[redacted: CLEANED]”",
+        "script  Replaces symbolic link to “run.sh” with executable file",
+        "+#!/bin/sh",
+        "huge  Replaces file with symbolic link to “next”  The diff is too large",
+        "secret  Changes symbolic link  Fusor withheld this diff",
+    ] {
+        assert!(text.contains(term), "{term}: {text}");
+    }
+    assert!(!text.contains("moonlight"));
+    assert_eq!(app.approvals.current(), Some(&request));
+}
+
+#[test]
+fn merge_preview_identifies_gitlinks_as_submodules() {
+    use fusor_agent::approval::{MergeDiff, MergeFile};
+    let (mut app, _rx) = crate::tests::app(&env());
+    let submodule = Some(0o160000);
+    let file = |path: &str, before_mode, after_mode| MergeFile {
+        path: path.into(),
+        causes: vec![],
+        before_mode,
+        after_mode,
+        diff: MergeDiff::Unavailable,
+    };
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(
+        merge(vec![
+            file("module", submodule, submodule),
+            file("added", None, submodule),
+            file("gone", submodule, None),
+            file("ordinary", Some(0o100644), None),
+        ]),
+        tx,
+    );
+    app.announce_prompt(60, false);
+    let rows = app.transcript.take_pending();
+    let text = rows
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for term in [
+        "module  Updates Git submodule",
+        "added  Creates Git submodule",
+        "gone  Deletes Git submodule",
+        "ordinary  Deletes the file  Fusor could not read the diff.",
+    ] {
+        assert!(text.contains(term), "{term}: {text}");
+    }
+    assert_eq!(text.matches("could not read").count(), 1);
 }
 
 #[test]
@@ -2456,5 +2604,33 @@ fn merge_preview_preserves_line_numbers_and_names_a_final_newline_change() {
         "  2 +after",
     ] {
         assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[test]
+fn merge_counts_all_other_files_and_fits_whole_scanned_names() {
+    let (mut app, _rx) = crate::tests::app(&env());
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard  moonlight");
+    app.scanner = Some(scanner);
+    let mut request = merge(vec![]);
+    request.details.merge.as_mut().unwrap().other_files = vec![
+        "界".repeat(90),
+        "done.txt".into(),
+        "orchard  moonlight.rs".into(),
+    ];
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(request, tx);
+    for width in [60, 100] {
+        let rows = app.card().unwrap().full(&app, width);
+        let line = rows
+            .iter()
+            .map(ToString::to_string)
+            .find(|s| s.contains("3 other files"))
+            .unwrap();
+        assert!(line.contains("done.txt") && line.ends_with('…'), "{line}");
+        assert_eq!(line.contains("[redacted: TEST].rs"), width == 100, "{line}");
+        assert!(!line.contains("orchard") && !line.contains('界'), "{line}");
+        assert!(crate::words::width(&line) <= usize::from(width));
     }
 }

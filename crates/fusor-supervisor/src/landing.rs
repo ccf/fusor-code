@@ -280,9 +280,9 @@ struct Rec {
     state: LandingState,
     /// Every change written so far, by its first intent (`before` the original).
     landed: Vec<FileChange>,
-    /// A file proved to be in the change by the live hold check. A flag
-    /// alone can survive a rebase which removed that file from the patch.
-    held_file: Option<PathBuf>,
+    /// Display only. Keep the comparison separate from the state that
+    /// resolve_shown checks and from the journal.
+    chat_files: Option<Arc<[FileChange]>>,
     /// The files of the last intent, until its terminal record (an ended session's journal).
     open_intent: Vec<FileChange>,
     /// The lead-owned step added for it, once.
@@ -752,14 +752,12 @@ pub fn landing_flags(flags: &[Flag], changes: &[FileChange]) -> Vec<Flag> {
     out
 }
 
-fn held_file(flags: &[Flag], changes: &[FileChange]) -> Option<PathBuf> {
-    let mut paths = flags.iter().flat_map(crate::flags::paths_of);
-    let first = paths.next()?;
-    (paths.all(|p| p == first) && changes.iter().any(|c| c.path == first && !gitlink(c)))
-        .then(|| first.to_owned())
-}
+/// Complete comparisons for held changes with a private copy. Share them
+/// across polls so the chat need not read Git or copy a large file list per frame.
+pub type ChatFiles = BTreeMap<LandingId, Arc<[FileChange]>>;
 
-fn gitlink(c: &FileChange) -> bool {
+/// Gitlinks are left out even when approved.
+pub fn gitlink(c: &FileChange) -> bool {
     [&c.before, &c.after]
         .iter()
         .any(|s| s.as_ref().is_some_and(|(m, _)| *m == MODE_GITLINK))
@@ -1163,7 +1161,15 @@ impl Landings<'static> {
     pub(crate) fn restore(&self, journal: &[JournalRecord]) -> Result<(), LandingError> {
         let mut fold = Fold::read_with(journal.iter().map(|r| &r.entry), true)?;
         *lock_recs(&self.recs) = if let Some(ctx) = self.ctx.get() {
-            fold.records(ctx)
+            let mut records = fold.records(ctx);
+            for r in &mut records {
+                if r.chat_files.is_none() && matches!(r.state, LandingState::Held(_)) {
+                    r.chat_files = diff::changes(&ctx.h, &r.base, &r.theirs)
+                        .ok()
+                        .map(Into::into);
+                }
+            }
+            records
         } else {
             // The journal alone can describe earlier work. Preserve the
             // recorded flags, but never schedule even a queued landing.
@@ -1401,7 +1407,7 @@ impl<'a> Landings<'a> {
                     steps: Vec::new(),
                     state: LandingState::Queued,
                     landed: Vec::new(),
-                    held_file: None,
+                    chat_files: None,
                     open_intent: Vec::new(),
                     step: None,
                     ready: true,
@@ -1462,20 +1468,15 @@ impl<'a> Landings<'a> {
         lock_recs(&self.recs).iter().map(Rec::info).collect()
     }
 
-    /// The chat can name a change for a file only when the comparison
-    /// confirmed that file. Older journal records need no new fields.
-    pub fn list_for_chat(&self) -> (Vec<LandingInfo>, BTreeMap<LandingId, PathBuf>) {
+    /// Use a single snapshot for the question and the files behind it.
+    pub fn list_for_chat(&self) -> (Vec<LandingInfo>, ChatFiles) {
         let records = lock_recs(&self.recs);
-        let names = records
+        let files = records
             .iter()
-            .filter_map(|r| {
-                if !matches!(r.state, LandingState::Held(HoldReason::Flagged(_))) {
-                    return None;
-                }
-                Some((r.id, r.held_file.clone()?))
-            })
+            .filter(|r| matches!(r.state, LandingState::Held(_)))
+            .filter_map(|r| Some((r.id, r.chat_files.clone()?)))
             .collect();
-        (records.iter().map(Rec::info).collect(), names)
+        (records.iter().map(Rec::info).collect(), files)
     }
 
     pub(crate) fn private_history(&self) -> bool {
@@ -1606,7 +1607,7 @@ impl<'a> Landings<'a> {
             steps: vec![step],
             state: LandingState::Queued,
             landed: Vec::new(),
-            held_file: None,
+            chat_files: None,
             open_intent: Vec::new(),
             step: None,
             ready: false,
@@ -1670,7 +1671,7 @@ impl<'a> Landings<'a> {
             steps,
             state: LandingState::Queued,
             landed: Vec::new(),
-            held_file: None,
+            chat_files: None,
             open_intent: Vec::new(),
             step: None,
             ready: true,
@@ -1746,7 +1747,7 @@ impl<'a> Landings<'a> {
             steps: Vec::new(),
             state: LandingState::Held(HoldReason::Flagged(flags)),
             landed: Vec::new(),
-            held_file: None,
+            chat_files: None,
             open_intent: Vec::new(),
             step: None,
             ready: true,
@@ -1782,7 +1783,7 @@ impl<'a> Landings<'a> {
                 steps: Vec::new(),
                 state: LandingState::Held(HoldReason::Flagged(flags)),
                 landed: Vec::new(),
-                held_file: None,
+                chat_files: None,
                 open_intent: Vec::new(),
                 step: None,
                 ready: true,
@@ -2193,11 +2194,9 @@ impl<'a> Landings<'a> {
             // The flags the user approved it with hold it no more (re-review N3).
             .filter(|f| !rec.approved.contains(f))
             .collect();
+            self.update(id, |r| r.chat_files = Some(changes.into()));
             if !holds.is_empty() {
-                self.update(id, |r| {
-                    r.held_file = held_file(&holds, &changes);
-                    r.flags = rec.flags;
-                });
+                self.update(id, |r| r.flags = rec.flags);
                 return self.hold(id, HoldReason::Flagged(holds), None);
             }
             if matches!(rec.kind, LandingKind::Final { .. })
@@ -2318,7 +2317,7 @@ impl<'a> Landings<'a> {
             .collect();
         if !unapproved.is_empty() {
             self.update(id, |r| {
-                r.held_file = held_file(&unapproved, &files);
+                r.chat_files = Some(files.into());
                 r.flags.extend(unapproved.iter().cloned());
             });
             return self.hold(id, HoldReason::Flagged(unapproved), None);
@@ -2411,6 +2410,8 @@ impl<'a> Landings<'a> {
                 self.landed(id, paths, fallback, kept_stage, not_landed, lk)
             }
             Terminal::Held(reason) => {
+                // The actual plan may have followed a rename in the folder.
+                self.update(id, |r| r.chat_files = Some(files.into()));
                 drop(lk);
                 self.hold(id, reason, kept_stage)
             }
@@ -2449,7 +2450,10 @@ impl<'a> Landings<'a> {
             })
             .map_err(LandingError::Failed)?;
         let rec = self.rec(id)?;
-        self.update(id, |r| r.state = LandingState::Landed);
+        self.update(id, |r| {
+            r.state = LandingState::Landed;
+            r.chat_files = None;
+        });
         // What it wrote, for the session's next sync (PR #51, Greptile rounds 1 to 3): only
         // those paths, so an edit the user made elsewhere before it still syncs, and a
         // gitlink left out is not recorded as written.
@@ -2738,7 +2742,7 @@ impl<'a> Landings<'a> {
             steps: self.task_steps.get(&m.task).copied().into_iter().collect(),
             state: LandingState::Queued,
             landed: Vec::new(),
-            held_file: None,
+            chat_files: None,
             open_intent: Vec::new(),
             step: None,
             ready: true,
@@ -4375,7 +4379,7 @@ impl Fold {
                         steps: st,
                         state: LandingState::Queued,
                         landed: Vec::new(),
-                        held_file: None,
+                        chat_files: None,
                         open_intent: Vec::new(),
                         step: None,
                         ready: true,
@@ -4456,6 +4460,11 @@ impl Fold {
                             _ => Vec::new(),
                         };
                         push_landed(&mut r.landed, &files, Some(&at_after));
+                        // A planned write may have followed a folder rename.
+                        // Preserve the actual destinations for a resumed view.
+                        if !files.is_empty() {
+                            r.chat_files = Some(files.into());
+                        }
                         if let HoldReason::Flagged(fl) = reason {
                             for f in fl {
                                 if !r.flags.contains(f) {
@@ -4751,6 +4760,58 @@ mod tests {
             commit: GitSha::parse(&"a".repeat(40)).unwrap(),
         });
         assert!(journal_landings(&entries).is_err());
+    }
+
+    #[test]
+    fn a_resumed_partial_write_keeps_the_planned_names_for_chat() {
+        let sha = |c: char| GitSha::parse(&c.to_string().repeat(40)).unwrap();
+        let branch = BranchState::Branch("refs/heads/main".into());
+        let kind = LandingKind::Final {
+            tip: sha('b'),
+            tasks: vec![TaskId(1)],
+        };
+        let landing = LandingId(1);
+        let files = vec![
+            change("moved/build.rs", None, Some(0o100644)),
+            change("done.txt", None, Some(0o100644)),
+        ];
+        let entries = [
+            JournalEntry::SessionInit {
+                repo: "/r".into(),
+                harness_repo: "/h".into(),
+                integration_ref: "refs/fusor/integration/s".into(),
+                base: sha('a'),
+                branch: branch.clone(),
+                attended: false,
+                land: LandMode::Hold,
+                approve_exec_config: false,
+                policy_hashes: Default::default(),
+            },
+            JournalEntry::LandingQueued {
+                landing,
+                kind: kind.clone(),
+            },
+            JournalEntry::LandingIntent {
+                landing,
+                kind,
+                files: files.clone(),
+                stage: "/r/.stage".into(),
+                stage_nonce: "n".into(),
+                branch,
+            },
+            JournalEntry::LandingHeld {
+                landing,
+                reason: HoldReason::WriteFailed {
+                    error: "disk full".into(),
+                    paths: vec!["moved/build.rs".into()],
+                    landed_paths: vec!["done.txt".into()],
+                },
+                stage_kept: None,
+            },
+        ];
+        let fold = Fold::read(&entries).unwrap();
+        assert_eq!(fold.recs[0].chat_files.as_deref(), Some(files.as_slice()));
+        assert_eq!(fold.recs[0].landed_paths(), [PathBuf::from("done.txt")]);
     }
 
     #[test]

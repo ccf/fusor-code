@@ -252,9 +252,8 @@ impl App {
         {
             let req = p.request();
             if req.tool == "Merge" {
-                p.preview = Some(diff::for_merge(
-                    req.details.merge.as_ref(),
-                    super::merge::paths(req),
+                p.preview = Some(super::merge::preview(
+                    req,
                     self.scanner.as_deref(),
                     &palette,
                 ));

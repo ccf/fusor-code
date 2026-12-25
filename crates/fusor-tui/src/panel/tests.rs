@@ -1155,7 +1155,6 @@ async fn gate_override_shows_as_a_labelled_row() {
         [
             "→ t1  The lead overrode failing checks: the test is known to flake",
             "→ s2  The lead chose to delegate: a mechanical rename (the router said: the brief names src/auth/login.rs, kept on the lead)",
-            "→ t1  Queued L1 for your folder",
             "✓ t1  L1 applied in your folder",
         ]
     );
@@ -2641,7 +2640,6 @@ async fn attended_landing_applies_while_the_lead_waits() {
         "→ t1  write done.txt",
         "✓ t1  Done, checked and accepted by the lead",
         "✓ t1  Merged in Fusor's private copy",
-        "→ t1  Queued L1 for your folder",
     ] {
         assert_eq!(
             lines.iter().filter(|s| s.contains(expected)).count(),
@@ -2649,6 +2647,7 @@ async fn attended_landing_applies_while_the_lead_waits() {
             "{expected} in {lines:#?}"
         );
     }
+    assert!(!has(&lines, "Queued L1 for your folder"), "{lines:#?}");
     // The earlier approval was for a command.
     assert!(!has(&lines, "You said yes: merged"), "{lines:#?}");
     assert!(

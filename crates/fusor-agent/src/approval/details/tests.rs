@@ -10,6 +10,7 @@ fn merge_display_fields_are_redacted_before_the_card_is_queued() {
     let mut details = ApprovalDetails {
         merge: Some(MergeDetails {
             title: format!("Update {secret}"),
+            other_files: vec![format!("{secret}/done.txt")],
             files: vec![MergeFile {
                 path: format!("{secret}/build.rs"),
                 causes: vec![MergeCause::InTreeProgram(secret.clone())],
@@ -26,7 +27,7 @@ fn merge_display_fields_are_redacted_before_the_card_is_queued() {
     details.redact(&scanner, "");
     let text = format!("{:?}", details.merge.unwrap());
     assert!(!text.contains(&secret), "{text}");
-    assert_eq!(text.matches("[redacted: aws_access_key_id]").count(), 5);
+    assert_eq!(text.matches("[redacted: aws_access_key_id]").count(), 6);
 }
 
 fn policy() -> (TempDir, Policy) {

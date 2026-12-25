@@ -35,6 +35,42 @@ fn press(a: &mut App, code: KeyCode) {
 }
 
 #[test]
+fn the_reminder_has_one_blank_row_on_each_side_when_there_is_room() {
+    for width in [60, 100] {
+        let (mut a, _rx) = app(&env());
+        a.on_tasks(
+            vec![
+                crate::panel::tests::row(1, TaskState::Merged),
+                crate::panel::tests::row(2, TaskState::Running),
+            ],
+            vec![],
+        );
+        a.on_landings(vec![held(1)]);
+        a.editor.set("draft");
+        let height = crate::live_height(30, &a);
+        let screen = rows(&frame(&mut a, width, height));
+        assert_eq!(screen[0], "", "{screen:?}");
+        assert!(screen[1].starts_with("│ "), "{screen:?}");
+        assert!(screen[2].starts_with("│ Held as L1"), "{screen:?}");
+        assert!(screen[3].starts_with("│ Tab to answer"), "{screen:?}");
+        assert_eq!(screen[4], "", "{screen:?}");
+        assert_eq!(screen[5], "─".repeat(width.into()));
+        assert_eq!(screen[6], "› draft");
+
+        // The spaces go before the hint or a task does.
+        let screen = rows(&frame(&mut a, width, 9));
+        assert!(screen[0].starts_with("│ "), "{screen:?}");
+        assert!(screen[1].starts_with("│ Held as L1"), "{screen:?}");
+        assert!(screen[2].starts_with("│ Tab to answer"), "{screen:?}");
+        assert_eq!(screen[3], "› draft");
+        assert!(
+            screen[4].contains("t1") && screen[5].contains("t2"),
+            "{screen:?}"
+        );
+    }
+}
+
+#[test]
 fn a_change_waits_above_the_draft_then_takes_its_place_until_escape() {
     for width in [60, 100] {
         let (mut a, _rx) = app(&env());
@@ -42,7 +78,15 @@ fn a_change_waits_above_the_draft_then_takes_its_place_until_escape() {
         task.title = "Add a Makefile with check and lint targets".into();
         a.on_tasks(vec![task], vec![]);
         a.on_landings(vec![held(1)]);
-        a.landings.subjects.insert(LandingId(1), "Makefile".into());
+        a.landings.files.insert(
+            LandingId(1),
+            vec![fusor_protocol::journal::FileChange {
+                path: "Makefile".into(),
+                before: None,
+                after: Some((0o100644, "a".repeat(40))),
+            }]
+            .into(),
+        );
         a.editor.set("draft 草");
         let closed = rows(&frame(&mut a, width, 14));
         assert!(
@@ -184,7 +228,15 @@ fn only_the_waiting_status_and_bar_need_attention() {
         a.set_colours(enabled, rgb, background == Light);
         let c = a.palette();
         a.on_landings(vec![held(1)]);
-        a.landings.subjects.insert(LandingId(1), "Makefile".into());
+        a.landings.files.insert(
+            LandingId(1),
+            vec![fusor_protocol::journal::FileChange {
+                path: "Makefile".into(),
+                before: None,
+                after: Some((0o100644, "a".repeat(40))),
+            }]
+            .into(),
+        );
         for width in [60, 100] {
             let buf = frame(&mut a, width, 14);
             let top = rows(&buf)

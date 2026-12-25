@@ -9,18 +9,17 @@
 //! while it lands, and its outcome is noted in the transcript.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{JournalEntry, LandingId, LandingKind};
+use fusor_protocol::journal::{FileChange, HoldReason, JournalEntry, LandingId, LandingKind};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{
-    JournalLandings, LandingError, LandingInfo, LandingOutcome, LandingState, Resolution,
-    RevertOutcome, inspection_note, journal_landings,
+    ChatFiles, JournalLandings, LandingError, LandingInfo, LandingOutcome, LandingState,
+    Resolution, RevertOutcome, inspection_note, journal_landings,
 };
 use fusor_supervisor::{RunReport, Supervisor, reconcile};
 use tokio::sync::mpsc;
@@ -28,7 +27,8 @@ use tokio::task::JoinSet;
 
 use crate::approvals::{PAUSE, typing};
 use crate::delegation::{file_error, paths, plain, shown_text};
-use display::{details, shown_reason};
+use display::details;
+pub(crate) use display::shown_reason;
 
 /// A resolve that finished: the landing, what was asked and how it ended.
 pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>);
@@ -47,7 +47,7 @@ pub struct LandingView {
     scanner: Option<Scanner>,
     /// Every landing, as last polled.
     list: Vec<LandingInfo>,
-    pub(crate) subjects: BTreeMap<LandingId, PathBuf>,
+    pub(crate) files: ChatFiles,
     /// A scout-only resume can display a previous run's journal but cannot
     /// act on it without reopening the original private copy.
     read_only: Option<String>,
@@ -87,20 +87,25 @@ impl LandingView {
 
     pub(crate) fn restore(&mut self, sup: &Supervisor, id: &SessionId) {
         self.read_only = sup.private_unavailable().then(|| id.tag());
-        self.update(sup.landings().list(), None);
+        let (list, files) = sup.landings().list_for_chat();
+        self.files = files;
+        self.update(list, None);
     }
 
     /// Takes the landings as they are now. Returns whether a held landing's row has just
     /// appeared, for the bell.
     pub fn update(&mut self, list: Vec<LandingInfo>, last_key: Option<Instant>) -> bool {
+        let warned = self.revert_releases_queue();
         let old = std::mem::replace(&mut self.list, list);
         let held: BTreeSet<LandingId> = self.held().map(|l| l.id).collect();
         self.later.retain(|id| held.contains(id));
         let now = self.current().map(|l| l.id);
         // A previous write can finish or a retry can change the reason
-        // without allocating another id. The old card no longer applies.
+        // without allocating another id. A new queued write can also
+        // change the warning on a revert already on screen.
         if let Some(current) = self.current()
-            && old.iter().find(|l| l.id == current.id) != Some(current)
+            && (old.iter().find(|l| l.id == current.id) != Some(current)
+                || warned != self.revert_releases_queue())
         {
             self.disarm();
             self.announced = false;
@@ -119,6 +124,10 @@ impl LandingView {
             self.guard = Some(at);
         }
         true
+    }
+
+    fn changes(&self, id: LandingId) -> Option<&[FileChange]> {
+        self.files.get(&id).map(AsRef::as_ref)
     }
 
     fn held(&self) -> impl Iterator<Item = &LandingInfo> {
@@ -238,6 +247,20 @@ impl LandingView {
         self.confirm.is_some()
     }
 
+    /// After a successful revert the supervisor runs the first unsettled
+    /// landing if it is queued. Another hold in front still blocks it.
+    fn revert_releases_queue(&self) -> bool {
+        let Some(id) = self.confirm else {
+            return false;
+        };
+        self.list
+            .iter()
+            .find(|l| {
+                l.id != id && !matches!(l.state, LandingState::Landed | LandingState::Reverted)
+            })
+            .is_some_and(|next| next.id > id && next.state == LandingState::Queued)
+    }
+
     /// A running apply or revert replaces the question with a progress row.
     pub(crate) fn offers_actions(&self) -> bool {
         self.running.is_none() && self.current().is_some()
@@ -292,7 +315,12 @@ impl LandingView {
         }
         match key.code {
             KeyCode::Char('v' | 'a' | 'r' | 'l') if !ready => return (true, Vec::new()),
-            KeyCode::Char('v') => return (true, details(l, true, self.scanner.as_ref())),
+            KeyCode::Char('v') => {
+                return (
+                    true,
+                    details(l, true, self.scanner.as_ref(), self.changes(id)),
+                );
+            }
             KeyCode::Char('a') => self.request = Some((l.clone(), Resolution::Apply)),
             KeyCode::Char('r') => self.confirm = Some(id),
             KeyCode::Char('l') => {
@@ -305,10 +333,8 @@ impl LandingView {
                 );
             }
             KeyCode::Esc | KeyCode::Tab => {}
-            _ => {
-                self.clear_focus();
-                return (false, Vec::new());
-            }
+            KeyCode::BackTab => return (false, Vec::new()),
+            _ => return (true, Vec::new()),
         }
         self.clear_focus();
         (true, Vec::new())
@@ -340,9 +366,25 @@ impl LandingView {
         self.take_shown_request().map(|(shown, r)| (shown.id, r))
     }
 
+    pub(crate) fn awaiting_hold(&self, id: LandingId) -> bool {
+        self.read_only.is_none()
+            && self.running.is_none()
+            && self.current().is_none()
+            && self
+                .list
+                .iter()
+                .find(|l| l.id == id)
+                .is_none_or(|l| l.state == LandingState::Queued)
+    }
+
     /// The revert worker knows which later landings must be reverted
     /// first. Its journal entry can only say there was a conflict.
-    pub(crate) fn show_report(&mut self, id: LandingId, what: Reported) -> bool {
+    pub(crate) fn show_report(
+        &mut self,
+        id: LandingId,
+        what: Reported,
+        hold: Option<&HoldReason>,
+    ) -> bool {
         if let Some((running, action)) = self.running
             && id == running
         {
@@ -350,6 +392,15 @@ impl LandingView {
                 return false;
             }
             self.reported = Some(what);
+        } else if self.running.is_none()
+            && let Some(reason) = hold
+            && let Some(l) = self.current()
+            && l.id == id
+            && matches!(&l.state, LandingState::Held(h) if h == reason)
+        {
+            // The live reminder gives this exact reason. Keep the outcome
+            // of an explicit retry, and holds with no reminder of their own.
+            return false;
         }
         true
     }
@@ -420,7 +471,7 @@ impl LandingView {
         }
         let mut out = vec![format!("landings ({}):", self.list.len())];
         for l in &self.list {
-            out.extend(details(l, false, self.scanner.as_ref()));
+            out.extend(details(l, false, self.scanner.as_ref(), self.changes(l.id)));
         }
         out
     }
@@ -661,7 +712,7 @@ impl Drop for Report {
     }
 }
 
-pub(crate) type DisplayList = (Vec<LandingInfo>, BTreeMap<LandingId, PathBuf>);
+pub(crate) type DisplayList = (Vec<LandingInfo>, ChatFiles);
 
 /// Runs the person's resolves against the supervisor's landings, one task each.
 pub struct Driver {

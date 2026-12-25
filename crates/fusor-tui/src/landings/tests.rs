@@ -146,7 +146,7 @@ async fn the_merge_previews_only_the_listed_files_and_n_refuses_it_immediately()
         assert!(card.contains(part), "{part}: {card}");
     }
     assert!(
-        !card.contains("done.txt") && !card.contains("\"paths\""),
+        card.contains("1 other file") && card.contains("done.txt") && !card.contains("\"paths\""),
         "{card}"
     );
     assert!(c.app.landings.current().is_none());
@@ -187,14 +187,26 @@ async fn held_landing_shows_a_prompt_row() {
         "{shown}"
     );
     assert!(shown.contains(TAB_HINT), "{shown}");
+    assert!(!shown.contains("The build.rs change"), "{shown}");
     // Nothing landed yet.
     assert_eq!(user_file(&fx, "build.rs"), None);
     // Tab puts the row in front; `v` writes its reasons in full above.
     open_card(&mut c);
+    assert_eq!(
+        c.app.folder_card().unwrap().title,
+        "Apply this 2-file change to your folder?"
+    );
     c.on_event(key(KeyCode::Char('v')));
     c.draw().unwrap();
     assert!(has(&c.committed(), "L1 (t1) held"), "{}", c.screen());
     assert!(has(&c.committed(), "build.rs"), "{}", c.screen());
+    for path in ["build.rs", "done.txt"] {
+        assert!(
+            has(&c.committed(), &format!("To apply: {path}")),
+            "{}",
+            c.screen()
+        );
+    }
     // `l` puts it off: the row goes and the person types freely; /land brings it back.
     c.on_event(key(KeyCode::Char('l')));
     c.draw().unwrap();
@@ -263,6 +275,7 @@ async fn a_resolve_in_flight_is_awaited_when_the_chat_ends() {
     open_card(&mut c);
     c.type_str("a");
     assert_eq!(reminder(&c), "L1: applying…");
+    c.draw().unwrap();
     c.send("/clear");
     assert!(c.app.cleared, "{}", c.screen());
     let said_held = has(&c.committed(), "L1 stays held");
@@ -358,7 +371,8 @@ async fn revert_asks_then_restores_the_tree() {
     c.draw().unwrap();
     // It asks first, and nothing has run.
     let shown = c.live_region();
-    assert!(shown.contains("Revert the build.rs change?"), "{shown}");
+    assert!(shown.contains("Revert this change?"), "{shown}");
+    assert!(shown.contains("L1 · 1 task (t1)"), "{shown}");
     assert!(shown.contains("▌ y    Yes, revert it"), "{shown}");
     assert!(shown.contains("▌ n    No. Esc does the same."), "{shown}");
     // Nothing of it reached the tree, so the question does not promise a restore.
@@ -409,7 +423,7 @@ fn info(id: u32, task: u32, state: LandingState) -> LandingInfo {
 }
 
 #[tokio::test]
-async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
+async fn an_immediate_apply_reports_the_new_hold_once_after_the_first_reminder() {
     for queued in [true, false] {
         apply_during_plan_add(queued).await;
     }
@@ -440,8 +454,8 @@ async fn apply_during_plan_add(queued: bool) {
             .unwrap();
     };
 
-    // Publish just as the list is read. A journal poll before this read would miss
-    // the first hold and leave both notes to be suppressed by the apply outcome.
+    // Publish just as the list is read. Only the first reason belongs
+    // to the reminder. The later one is the result of an explicit apply.
     c.poll_tasks_with(|_| {
         hold(HoldReason::Requested);
         (
@@ -449,6 +463,7 @@ async fn apply_during_plan_add(queued: bool) {
             Default::default(),
         )
     });
+    assert!(reminder(&c).contains("Held as L1, because a pause before writing was requested."));
     c.app
         .on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     c.app.landings.rendered(true);
@@ -459,6 +474,7 @@ async fn apply_during_plan_add(queued: bool) {
         c.app.landings.take_request(),
         Some((landing, Resolution::Apply))
     );
+    c.draw().unwrap();
     c.send("look up the docs");
     lead.release();
     lead.wait_for(1).await;
@@ -493,10 +509,15 @@ async fn apply_during_plan_add(queued: bool) {
     lead.release();
     c.idle().await;
     let notes = c.committed().join("\n");
-    assert_eq!(notes.matches("L1 ").count(), 2, "{notes}");
-    assert_eq!(notes.matches("L1 still held").count(), 1, "{notes}");
-    assert_eq!(notes.matches("L1 held:").count(), 1, "{notes}");
-    assert!(notes.contains("L1 held: held as requested"), "{notes}");
+    assert_eq!(notes.matches("L1 ").count(), 1, "{notes}");
+    assert_eq!(
+        notes
+            .matches("L1 still held: its checks were overridden")
+            .count(),
+        1,
+        "{notes}"
+    );
+    assert_eq!(notes.matches("L1 held:").count(), 0, "{notes}");
     c.quit().await;
 }
 
@@ -528,6 +549,7 @@ async fn landing_names_are_literal_and_scanned_on_the_row_in_view_and_in_land() 
     c.draw().unwrap();
     let view = c.committed().join("\n");
     c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
     let before = c.committed().len();
     c.send("/land");
     let listing = c.committed()[before..].join("\n");
@@ -714,13 +736,20 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert!(has(&c.committed(), "L1 still held"), "{}", c.screen());
-    // Said once: the first hold's note, then the outcome line, not the note again.
+    // The reminder explains the initial hold. Keep only the retry outcome in chat.
     let notes = c
         .committed()
         .iter()
         .filter(|l| l.contains("L1 held:"))
         .count();
-    assert_eq!(notes, 1, "{}", c.screen());
+    assert_eq!(notes, 0, "{}", c.screen());
+    assert_eq!(
+        c.committed()
+            .iter()
+            .filter(|l| l.contains("L1 still held"))
+            .count(),
+        1
+    );
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("mine\n"));
     // The person moves theirs aside: the next apply lands.
     fs::remove_file(fx.user.join("done.txt")).unwrap();
@@ -763,7 +792,12 @@ fn a_row_that_appears_while_typing_waits_for_a_pause() {
     assert!(v.on_key(tab).0);
     assert!(v.takes_key(&a, now));
     let k = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
-    assert!(!v.on_key(k).0, "other keys go to the editor");
+    assert!(v.on_key(k).0, "no editing while the card is open");
+    assert!(v.takes_key(&a, now));
+    v.rendered(true);
+    v.drawn();
+    assert!(v.on_key(tab).0);
+    assert!(!v.on_key(k).0, "other keys go to the visible editor");
     assert!(!v.takes_key(&a, now), "and back to typing");
 }
 
@@ -781,6 +815,85 @@ fn chat_with_held_row(e: &crate::tests::Env) -> Chat<TestBackend> {
     )]);
     c.app.pause();
     c
+}
+
+#[tokio::test]
+async fn neither_folder_question_lets_keys_or_paste_reach_the_hidden_draft() {
+    for confirm in [false, true] {
+        for busy in [false, true] {
+            let e = env();
+            let mut c = chat_with_held_row(&e);
+            c.app.busy = busy;
+            c.type_str("draft");
+            c.on_event(key(KeyCode::Left));
+            let draft = c.app.editor.clone();
+            open_card(&mut c);
+            if confirm {
+                c.on_event(key(KeyCode::Char('r')));
+                c.draw().unwrap();
+            }
+            for event in [
+                key(KeyCode::Enter),
+                key(KeyCode::Char('z')),
+                key(KeyCode::Backspace),
+                key(KeyCode::Left),
+                Event::Paste("another\nline".into()),
+                crate::tests::ctrl('u'),
+                crate::tests::ctrl('c'),
+            ] {
+                c.on_event(event.clone());
+                assert_eq!(c.app.editor, draft, "{event:?}, confirm={confirm}");
+                assert_eq!(c.app.busy, busy);
+                assert!(c.app.queued().is_empty());
+                assert!(c.app.landings.open(), "{event:?}");
+            }
+            assert_eq!(c.app.interrupting, busy);
+            c.on_event(key(KeyCode::Esc));
+            c.draw().unwrap();
+            assert!(c.live_region().contains("› draft"));
+            c.type_str("!");
+            assert_eq!(c.app.editor.take(), "draf!t");
+            c.app.busy = false;
+            c.quit().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ctrl_c_can_still_quit_from_a_folder_card_with_a_draft() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.type_str("draft");
+    open_card(&mut c);
+    c.on_event(crate::tests::ctrl('c'));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("press Ctrl+C again to quit"));
+    c.on_event(crate::tests::ctrl('c'));
+    c.draw().unwrap();
+    assert!(c.app.quit_dialog.is_some());
+    assert_eq!(c.app.editor.text(), "draft");
+    c.on_event(key(KeyCode::Enter));
+    assert!(c.app.quitting);
+    run_to_end(c).await;
+}
+
+#[tokio::test]
+async fn delayed_input_for_a_folder_question_cannot_edit_or_send_the_draft() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.type_str("draft");
+    open_card(&mut c);
+    c.on_event(key(KeyCode::Esc));
+    let read = std::time::Instant::now();
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(c.app.editor.text(), "draft");
+    c.draw().unwrap();
+    c.on_event_at(key(KeyCode::Char('x')), read);
+    c.on_event_at(Event::Paste("not mine".into()), read);
+    c.on_event_at(key(KeyCode::Enter), read);
+    assert!(!c.app.busy);
+    assert_eq!(c.app.editor.take(), "draft");
+    c.quit().await;
 }
 
 #[tokio::test]
@@ -833,6 +946,7 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
     );
     assert!(c.app.editor.is_empty());
     // While the apply runs, /land only lists results. There is no question.
+    c.draw().unwrap();
     c.send("/land");
     assert!(has(&c.committed(), "› /land"));
     c.quit().await;
@@ -927,6 +1041,7 @@ async fn a_changed_hold_needs_a_fresh_draw_even_with_the_same_id() {
     let screen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(screen.contains("try to restore first.rs"), "{screen}");
     assert!(!screen.contains("Nothing was written"), "{screen}");
+    assert!(!screen.contains("Nothing from this change"), "{screen}");
 
     // An ordinary poll of the same facts must not consume a real answer.
     c.app.on_landings(vec![updated]);
@@ -1048,20 +1163,261 @@ async fn an_approval_prompt_closes_the_revert_question() {
     }
 }
 
-// In a window that cuts the question, never show yes without what it would undo.
+#[tokio::test]
+async fn a_revert_warns_only_about_queued_changes_it_can_release() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    let held = info(1, 1, LandingState::Held(HoldReason::Requested));
+    let queued = info(2, 2, LandingState::Queued);
+    let warning = "Other queued changes may now be written.";
+    for other in [
+        vec![],
+        vec![info(2, 2, LandingState::Held(HoldReason::Requested))],
+        vec![
+            info(2, 2, LandingState::Held(HoldReason::Requested)),
+            info(3, 3, LandingState::Queued),
+        ],
+        vec![info(2, 2, LandingState::Landed)],
+    ] {
+        let mut list = vec![held.clone()];
+        list.extend(other);
+        c.app.on_landings(list);
+        c.app.landings.ask_revert();
+        c.draw().unwrap();
+        let screen = c.live_region();
+        assert!(!screen.contains("stays as it is"), "{screen}");
+        assert!(!screen.contains(warning), "{screen}");
+        assert!(screen.contains("Nothing from this change"), "{screen}");
+    }
+    // A change joins the queue while the question is visible. The old
+    // question never mentioned the possible write, so wait for the redraw.
+    c.app.on_landings(vec![held, queued]);
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
+    let screen = c.live_region();
+    assert!(screen.contains(warning), "{screen}");
+    assert!(screen.contains("Nothing from this change"), "{screen}");
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), super::Resolution::Revert))
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_combined_revert_keeps_the_facts_and_both_answers_at_60_by_14() {
+    for (count, written, visible) in [(9, false, 1), (1_000, true, 1), (12, true, 12)] {
+        let e = env();
+        let mut c = chat_with_held_row(&e);
+        let mut held = info(
+            42,
+            1,
+            LandingState::Held(HoldReason::SnapshotFailed {
+                reason: "disk full".into(),
+            }),
+        );
+        held.kind = LandingKind::Final {
+            tip: GitSha::try_from("ab".repeat(20)).unwrap(),
+            tasks: (1..=count).map(TaskId).collect(),
+        };
+        if written {
+            held.landed = vec!["界".repeat(200).into(), "other.rs".into()];
+        }
+        let mut tasks = (1..=visible)
+            .map(|i| crate::panel::tests::row(i, fusor_protocol::task::TaskState::Merged))
+            .collect::<Vec<_>>();
+        tasks[0].title = "界".repeat(200);
+        c.app.on_tasks(tasks, vec![]);
+        c.app
+            .on_landings(vec![held, info(43, 2, LandingState::Queued)]);
+        c.term.backend_mut().resize(60, 14);
+        open_card(&mut c);
+        c.on_event(key(KeyCode::Char('r')));
+        c.draw().unwrap();
+        let shown = c.live_region();
+        let text = shown
+            .replace('▌', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for fact in [
+            format!("L42 · {count} tasks").as_str(),
+            "Undoes the change in Fusor's private copy",
+            if written {
+                "try to restore the 2 files it wrote"
+            } else {
+                "No files to restore"
+            },
+            "Other queued changes may now be written.",
+            if visible == 1 {
+                "y Yes, revert it"
+            } else {
+                "y yes, revert"
+            },
+            if visible == 1 {
+                "n No. Esc does the same."
+            } else {
+                "n no"
+            },
+        ] {
+            assert!(text.contains(fact), "{fact} in {shown}");
+        }
+        c.on_event(key(KeyCode::Char('y')));
+        assert_eq!(
+            c.app.landings.take_request(),
+            Some((LandingId(42), super::Resolution::Revert))
+        );
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn long_paths_leave_room_for_restore_and_queue_facts_at_60_by_14() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.app.ctl.as_mut().unwrap().policy.project_root = format!("/{}", "界".repeat(200)).into();
+    let mut held = info(
+        42,
+        1,
+        LandingState::Held(HoldReason::SnapshotFailed {
+            reason: "disk full".into(),
+        }),
+    );
+    held.kind = LandingKind::Final {
+        tip: GitSha::try_from("ab".repeat(20)).unwrap(),
+        tasks: (1..=9).map(TaskId).collect(),
+    };
+    held.landed = vec![
+        "alpha-file.txt".into(),
+        "large-tree.txt".into(),
+        "gamma-file.txt".into(),
+    ];
+    c.app
+        .on_landings(vec![held, info(43, 2, LandingState::Queued)]);
+    c.term.backend_mut().resize(60, 14);
+    c.app.landings.ask_revert();
+    c.draw().unwrap();
+    let screen = c.live_region().replace('▌', "");
+    let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "L42 · 9 tasks",
+        "Undoes the change in Fusor's private copy",
+        "Fusor will try to restore alpha-file.txt, large-tree.txt, gamma-file.txt.",
+        "Other queued changes may now be written.",
+        "y Yes, revert it",
+        "n No. Esc does the same.",
+    ] {
+        assert!(text.contains(fact), "{fact} in {screen}");
+    }
+    c.on_event(key(KeyCode::Char('n')));
+    assert!(!c.app.landings.confirming_revert());
+    assert_eq!(c.app.landings.take_request(), None);
+    c.quit().await;
+}
+
+// Keep the original small-window boundaries. A short question must
+// still show the person's whole decision, including the folder fact.
 #[tokio::test]
 async fn a_revert_question_that_does_not_fit_can_only_be_closed() {
-    for (cols, short) in [
-        (24, &[6, 5, 3][..]),
-        (30, &[5, 3]),
-        (80, &[2]),
-        (12, &[11, 6]),
+    for (cols, rows, whole) in [
+        (24, 6, true),
+        (24, 5, false),
+        (24, 3, false),
+        (30, 5, true),
+        (30, 3, false),
+        (80, 2, true),
+        (12, 11, true),
+        (12, 6, false),
     ] {
         let e = env();
         let mut c = chat_with_held_row(&e);
-        // The folder in this fixture can wrap differently on each platform.
+        c.term.backend_mut().resize(cols, rows);
+        c.draw().unwrap();
         c.app.landings.ask_revert();
-        let fit = c.app.folder_card().unwrap().packed(&c.app, cols) as u16 + 2;
+        c.draw().unwrap();
+        let shown = c.live_region();
+        let case = format!("{cols}x{rows}:\n{shown}");
+        let text = shown
+            .replace('▌', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(shown.contains("Revert L1?"), whole, "{case}");
+        for fact in [
+            "1 task in Fusor's private copy.",
+            "Not in your folder.",
+            "[y]es",
+            "[n]o",
+        ] {
+            assert_eq!(text.contains(fact), whole, "{case}");
+        }
+        assert_eq!(shown.contains("too small"), !whole, "{case}");
+        if cols >= 24 {
+            assert!(shown.contains("Waiting for your answer"), "{case}");
+            if rows >= 5 {
+                assert!(shown.contains("Default mode"), "{case}");
+            }
+        }
+        c.on_event(key(KeyCode::Char('y')));
+        assert_eq!(c.app.landings.take_request().is_some(), whole, "{case}");
+        if !whole {
+            assert!(c.app.landings.confirming_revert(), "{case}");
+            c.on_event(key(KeyCode::Esc));
+            assert!(!c.app.landings.confirming_revert(), "{case}");
+        }
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_short_revert_must_never_omit_a_notice_or_a_queued_write() {
+    for queued in [false, true] {
+        let e = env();
+        let mut c = chat_with_held_row(&e);
+        if queued {
+            c.app.on_landings(vec![
+                info(1, 1, LandingState::Held(HoldReason::Requested)),
+                info(2, 2, LandingState::Queued),
+            ]);
+        } else {
+            c.app.notice = Some("Check the branch.".into());
+        }
+        c.term.backend_mut().resize(80, 2);
+        c.app.landings.ask_revert();
+        c.draw().unwrap();
+        assert!(c.live_region().contains("too small"));
+        c.on_event(key(KeyCode::Char('y')));
+        assert_eq!(c.app.landings.take_request(), None);
+        c.on_event(key(KeyCode::Esc));
+        c.quit().await;
+    }
+}
+
+// In a window that cuts the question, never show yes without what it would undo.
+#[tokio::test]
+async fn a_revert_with_a_prior_write_needs_the_full_question() {
+    for (cols, fit, short) in [
+        (24, 15, &[6, 5, 3][..]),
+        (30, 10, &[5, 3]),
+        (60, 8, &[4]),
+        (80, 7, &[2]),
+        (12, 65, &[11, 6]),
+    ] {
+        let e = env();
+        let mut c = chat_with_held_row(&e);
+        // Use the same folder label on every platform.
+        c.app.ctl.as_mut().unwrap().policy.project_root = "/src/client".into();
+        let mut held = info(
+            1,
+            1,
+            LandingState::Held(HoldReason::SnapshotFailed {
+                reason: "disk full".into(),
+            }),
+        );
+        held.landed.push("readme-file.rs".into());
+        c.app.on_landings(vec![held]);
         for rows in short.iter().copied().chain([fit - 1, fit]) {
             let whole = rows == fit;
             c.term.backend_mut().resize(cols, rows);
@@ -1076,6 +1432,12 @@ async fn a_revert_question_that_does_not_fit_can_only_be_closed() {
                 .to_lowercase();
             assert_eq!(words.contains("revertthischange?"), whole, "{case}");
             assert_eq!(words.contains("folder"), whole, "{case}");
+            assert_eq!(words.contains("/src/client"), whole, "{case}");
+            assert_eq!(
+                words.contains("trytorestorereadme-file.rs"),
+                whole,
+                "{case}"
+            );
             assert_eq!(words.contains("yyes,revert"), whole, "{case}");
             assert_eq!(words.contains("nno"), whole, "{case}");
             assert_eq!(shown.contains("too small"), !whole, "{case}");
@@ -1137,10 +1499,18 @@ async fn a_landing_held_over_many_files_can_be_applied() {
 }
 
 #[tokio::test]
-async fn a_paste_returns_the_keys_to_the_draft() {
+async fn a_paste_only_reaches_the_draft_after_the_card_closes() {
     let e = env();
     let mut c = chat_with_held_row(&e);
     c.on_event(key(KeyCode::Tab));
+    c.on_event(Event::Paste("draft ".into()));
+    c.type_str("avrl");
+    assert!(c.app.editor.is_empty());
+    assert!(c.app.landings.open());
+    assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
     c.on_event(Event::Paste("draft ".into()));
     c.type_str("avrl");
     assert_eq!(c.app.editor.take(), "draft avrl");
@@ -1156,15 +1526,20 @@ async fn a_paste_returns_the_keys_to_the_draft() {
 }
 
 #[tokio::test]
-async fn an_editor_shortcut_returns_the_keys_to_the_draft() {
+async fn an_editor_shortcut_only_reaches_the_visible_draft() {
     let e = env();
     let mut c = chat_with_held_row(&e);
     c.type_str("draft");
     c.on_event(key(KeyCode::Tab));
-    c.on_event(Event::Key(KeyEvent::new(
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL,
-    )));
+    c.on_event(crate::tests::ctrl('a'));
+    c.type_str("a");
+    assert_eq!(c.app.editor.text(), "draft");
+    assert!(c.app.landings.open());
+    assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
+    c.on_event(crate::tests::ctrl('a'));
     c.type_str("a");
     assert_eq!(c.app.editor.take(), "adraft");
     assert_eq!(c.app.landings.take_request(), None);
@@ -1333,19 +1708,32 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
     }
 }
 
-fn check_held_history(lines: &[String]) {
+fn check_held_history(lines: &[String], replay: bool) {
     let history = lines.join("\n");
     for line in [
         "  Planned 1 step",
         "→ t1  write the files",
         "✓ t1  Done, checked and accepted by the lead",
         "✓ t1  You said yes: merged in Fusor's private copy",
-        "→ t1  Queued L1 for your folder",
-        "? t1  L1 held:",
     ] {
         assert_eq!(history.matches(line).count(), 1, "{line} in {history}");
     }
+    assert_eq!(
+        history.matches("? t1  L1 held:").count(),
+        usize::from(replay),
+        "{history}"
+    );
+    assert_eq!(
+        history
+            .matches("? t1  L1 held: build.rs is a protected file.")
+            .count(),
+        usize::from(replay),
+        "{history}"
+    );
     for missing in [
+        "Queued L1 for your folder",
+        "flag to review",
+        "flags to review",
         "allowed · Merge",
         "TaskReview",
         "Delegate ·",
@@ -1364,7 +1752,7 @@ async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
     until_held(&mut c, &side).await;
     c.poll_tasks();
     c.draw().unwrap();
-    check_held_history(&c.committed());
+    check_held_history(&c.committed(), false);
     let id = c.quit().await.id;
     // The run is over: its supervisor lets go of the session.
     drop(first);
@@ -1404,10 +1792,19 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     );
     assert!(has(&lines, TAB_HINT), "{}", c.screen());
     assert!(!has(&lines, "/quit"), "{}", c.screen());
-    check_held_history(&lines);
+    check_held_history(&lines, true);
 
     c.app.pause();
     open_card(&mut c);
+    c.on_event(key(KeyCode::Char('v')));
+    c.draw().unwrap();
+    for path in ["build.rs", "done.txt"] {
+        assert!(
+            has(&c.committed(), &format!("To apply: {path}")),
+            "{}",
+            c.screen()
+        );
+    }
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
@@ -1446,6 +1843,7 @@ async fn a_scout_only_resume_lists_an_earlier_held_edit_without_offering_resolut
     c.draw().unwrap();
     assert!(c.app.delegating);
     c.poll_tasks();
+    check_held_history(&c.committed(), true);
     let before = c.committed().len();
     c.send("/land");
     let lines = c.committed()[before..].join(" ");
@@ -1506,7 +1904,7 @@ async fn a_resumed_session_lists_its_held_landing() {
     assert!(!c.app.delegating);
     c.draw().unwrap();
     let tag = id.tag();
-    check_held_history(&c.committed());
+    check_held_history(&c.committed(), true);
     assert!(
         has(
             &c.committed(),
@@ -1617,6 +2015,7 @@ async fn each_quit_choice_waits_for_a_resolve_in_flight() {
         let mut list = c.landings.as_ref().expect("delegating").list();
         list.push(info(2, 2, LandingState::Held(HoldReason::Requested)));
         c.app.on_landings(list);
+        c.draw().unwrap();
         c.send("/quit");
         assert!(c.app.quit_dialog.is_some(), "{choice}: {}", c.screen());
         c.on_event(key(KeyCode::Char(choice)));
@@ -1660,6 +2059,7 @@ async fn shutdown_does_not_repeat_an_apply_already_in_the_journal() {
     c.app.pause();
     open_card(&mut c);
     c.type_str("a");
+    c.draw().unwrap();
     c.send("/quit");
     let outcome = tokio::time::timeout(WAIT_LIMIT, &mut c.session)
         .await
@@ -1696,6 +2096,7 @@ async fn a_landing_still_held_after_its_apply_finishes_during_quit_exits_needs_y
     open_card(&mut c);
     c.type_str("a");
     assert_eq!(reminder(&c), "L1: applying…");
+    c.draw().unwrap();
     c.send("/quit");
     assert!(c.app.quitting && c.app.end_choice.is_none());
 
@@ -1868,7 +2269,7 @@ async fn a_retry_that_writes_files_invalidates_an_unpolled_revert_confirmation()
         c.app.folder_card().unwrap().facts[2]
             .1
             .to_string()
-            .contains("Nothing was written")
+            .contains("Nothing from this change was written here.")
     );
     // Another action completes without a UI poll. This yes must not
     // restore files that weren't written when the question was drawn.
@@ -1900,7 +2301,7 @@ fn full_details_name_the_kind_of_secret_without_raw_rule_ids() {
         kind: "aws_access_key_id".into(),
     };
     let held = info(1, 1, LandingState::Held(HoldReason::Flagged(vec![flag])));
-    let text = super::details(&held, true, None).join("\n");
+    let text = super::details(&held, true, None, None).join("\n");
     assert!(
         text.contains("AWS access key ID") && !text.contains("aws_access_key_id"),
         "{text}"
@@ -1970,4 +2371,67 @@ fn a_folder_conflict_names_the_files_and_only_known_prerequisites() {
             && text.contains("disk full"),
         "{text}"
     );
+}
+
+#[test]
+fn retained_reasons_describe_an_earlier_version_only() {
+    use fusor_protocol::journal::FileChange;
+    let (mut a, _rx) = crate::tests::app(&env());
+    let flags = vec![
+        Flag::ModeChange { path: "a".into() },
+        Flag::Symlink { path: "b".into() },
+        Flag::ProtectedPath {
+            path: "Makefile".into(),
+            class: ProtectedClass::BuildScripts,
+        },
+        Flag::Symlink {
+            path: "link".into(),
+        },
+    ];
+    a.on_landings(vec![info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(flags)),
+    )]);
+    a.landings.files.insert(
+        LandingId(1),
+        vec![
+            FileChange {
+                path: "a".into(),
+                before: Some((0o100644, "a".repeat(40))),
+                after: Some((0o100644, "b".repeat(40))),
+            },
+            FileChange {
+                path: "link".into(),
+                before: None,
+                after: Some((0o120000, "a".repeat(40))),
+            },
+        ]
+        .into(),
+    );
+    let why = a
+        .folder_reminder(100)
+        .into_iter()
+        .map(|l| l.to_string())
+        .collect::<String>();
+    assert!(why.contains("earlier version"), "{why}");
+    a.landings.focused = true;
+    let card = a.folder_card().unwrap();
+    let facts = card
+        .facts
+        .iter()
+        .map(|(_, l)| l.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for text in [facts, a.landings.list_lines().join(" ")] {
+        assert_eq!(text.matches("earlier version").count(), 3, "{text}");
+        assert!(
+            text.contains("creates or updates a symbolic link at link"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("creates or updates a symbolic link at b"),
+            "{text}"
+        );
+    }
 }

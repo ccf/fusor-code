@@ -404,6 +404,15 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
             lines.push(Line::styled(format!("{mark}{path}"), style));
         }
     }
+    // Share the spare rows around a held change. Only move a blank
+    // below the reminder if one can stay above it, after live output.
+    if before_rule > 0
+        && app.landings.offers_actions()
+        && chat.len() + lines.len() + 2 <= usize::from(content.height)
+    {
+        lines.insert(before_rule, Line::default());
+        before_rule += 1;
+    }
     // The reminder is outside the draft. Its last line and the
     // completion popup retain priority when only a few lines fit.
     let cut = lines.len().saturating_sub(usize::from(content.height));
@@ -519,7 +528,12 @@ pub(crate) fn scrolled(text: &[char], cursor: usize, width: u16, label: usize) -
 /// Status and task rows accompany the question. Preserve the compact
 /// card even if that means the task list has to shrink.
 fn footer(app: &App, area: Rect, card: &crate::card::Card) -> u16 {
-    let status = 2_u16.min(area.height.saturating_sub(COMPACT_PROMPT_ROWS).max(1));
+    let minimum = if app.landings.confirming_revert() {
+        1
+    } else {
+        COMPACT_PROMPT_ROWS
+    };
+    let status = 2_u16.min(area.height.saturating_sub(minimum).max(1));
     if app.panel.height() == 0 {
         return status;
     }
@@ -549,11 +563,16 @@ pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
             full
         }
     } else {
-        let budget = room
-            .saturating_sub(4)
-            .max(card.packed(app, area.width))
-            .min(room);
-        card.layout(app, area.width, budget).lines.len()
+        // The confirmation must be readable in place. Use any spare
+        // rows for the full answers before leaving space for scrollback.
+        let budget = if app.landings.confirming_revert() {
+            room
+        } else {
+            room.saturating_sub(4)
+                .max(card.packed(app, area.width))
+                .min(room)
+        };
+        prompt_layout(app, &card, area.width, budget).lines.len()
     };
     Some(below.saturating_add(height as u16).min(area.height))
 }
@@ -561,7 +580,19 @@ pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
 fn prompt_body(app: &App, area: Rect) -> Option<Layout> {
     let card = app.live_card()?;
     let room = area.height.saturating_sub(footer(app, area, &card));
-    Some(card.layout(app, area.width, usize::from(room)))
+    Some(prompt_layout(app, &card, area.width, usize::from(room)))
+}
+
+fn prompt_layout(app: &App, card: &crate::card::Card, width: u16, room: usize) -> Layout {
+    let mut body = card.layout(app, width, room);
+    if !body.fits
+        && let Some(lines) = app.compact_revert(width)
+        && lines.len() <= room
+    {
+        body.lines = lines;
+        body.fits = true;
+    }
+    body
 }
 
 /// Whether the full prompt fits in the live region. True without a prompt.

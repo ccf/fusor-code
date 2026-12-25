@@ -44,6 +44,8 @@ pub struct MergeDetails {
     pub title: String,
     /// In approval order, including paths whose preview is unavailable.
     pub files: Vec<MergeFile>,
+    /// Remaining paths in that comparison. Never part of the approval key.
+    pub other_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,9 @@ impl ApprovalDetails {
         }
         if let Some(merge) = &mut self.merge {
             clean(&mut merge.title);
+            for path in &mut merge.other_files {
+                clean(path);
+            }
             for file in &mut merge.files {
                 clean(&mut file.path);
                 for cause in &mut file.causes {

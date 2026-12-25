@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 mod display;
 mod merge;
 pub(crate) use display::folder_name;
+pub(crate) use merge::other_files;
 
 struct Waiter {
     req: ApprovalRequest,

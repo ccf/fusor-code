@@ -661,13 +661,9 @@ async fn an_apply_racing_a_plan_result_matches_replay_once() {
             b.chat.poll_tasks();
             b.chat.app.on_resolved(&done);
         }
-        let mut rows = [
-            "→ t1  Queued L1 for your folder",
-            "  Planned 1 step",
-            "✓ t1  L1 applied in your folder",
-        ];
+        let mut rows = ["  Planned 1 step", "✓ t1  L1 applied in your folder"];
         if !result_first {
-            rows.swap(1, 2);
+            rows.swap(0, 1);
         }
         b.check(&rows).await;
     }
@@ -779,4 +775,57 @@ async fn withdrawn_evidence_waiting_behind_a_result_does_not_split_the_plan() {
         "  Scout · t1 · result withdrawn · 1 dropped",
     ])
     .await;
+}
+
+#[test]
+fn a_hold_cut_from_replay_keeps_its_reason_until_settled() {
+    use fusor_protocol::journal::HoldReason;
+    use fusor_protocol::task::{Flag, ProtectedClass};
+    let mut progress = crate::delegation::Progress::default();
+    let mut notes = vec![];
+    let ts = Timestamp::now();
+    for n in [1, 2] {
+        let note = progress
+            .note(&JournalEntry::LandingHeld {
+                landing: LandingId(n),
+                reason: HoldReason::Flagged(vec![Flag::ProtectedPath {
+                    path: "Makefile".into(),
+                    class: ProtectedClass::BuildScripts,
+                }]),
+                stage_kept: None,
+            })
+            .unwrap();
+        notes.push((ts, note));
+    }
+    notes.push((
+        ts,
+        progress
+            .note(&JournalEntry::Landed {
+                landing: LandingId(1),
+                fallback: vec![],
+                not_landed: vec![],
+                stage_kept: None,
+            })
+            .unwrap(),
+    ));
+    notes.extend((0..TAIL_LINES).map(|_| (ts, Notice::from("later"))));
+    let tail = replay(
+        &[],
+        Path::new("/repo"),
+        &Scanner::empty(),
+        &Palette::default(),
+        notes,
+    );
+    let text = tail
+        .iter()
+        .map(|row| row.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("L1 held"), "{text}");
+    assert_eq!(
+        text.matches("L2 held: Makefile is a protected file.")
+            .count(),
+        1,
+        "{text}"
+    );
 }

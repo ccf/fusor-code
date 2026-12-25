@@ -38,12 +38,21 @@ Entries are written for people who use Fusor or script against it.
 
 - Before merging a sidekick's change, Fusor shows the task title, the
   edits to the files that need your approval and why each one needs it.
-  If a preview is unavailable, Fusor lists the file and says why.
-  This approval covers the merge in Fusor's private copy.
+  It counts the other files in the merge and names them where they fit.
+  The preview identifies submodules and shows symbolic link targets.
+  Fusor explains unavailable previews and says when a reason for review
+  belongs to an earlier version. Your yes covers the whole merge in
+  Fusor's private copy.
 - Chat counts changes waiting for your folder. You can keep typing or
   press Tab to review a change, apply it, revert it or leave it for later.
-  The separate revert question explains which files Fusor would try to
-  restore. Each question waits until it is on screen to accept an answer.
+  Press `v` to see the file list. Your draft stays intact while either
+  question is open. The revert question fits at 60×14 even for a change
+  spanning many tasks. It explains what Fusor would try to restore and
+  warns when other queued changes could reach your folder.
+  Each question waits until it is on screen to accept an answer.
+- Chat leaves room around the reminder above the input and skips repeated
+  queue and hold notices. Resumed and read-only chats explain why each
+  change is waiting. Changes still in the queue keep their own line.
 - In chat, the task list now starts just under the input rule or one row
   below a question. It takes space only while tasks are listed, so enabling
   delegation leaves startup notes in view. A bold question mark shows

@@ -504,6 +504,7 @@ pub struct JournalCursor {
     id: SessionId,
     offset: u64,
     pub timeline: Timeline,
+    awaiting: Vec<(Timestamp, Notice)>,
     /// An unreadable journal cannot confirm that queued evidence still stands.
     pub read_failed: bool,
     pub progress: Progress,
@@ -516,6 +517,7 @@ impl JournalCursor {
             id,
             offset: 0,
             timeline: Timeline::default(),
+            awaiting: Vec::new(),
             read_failed: false,
             progress: Progress::default(),
         }
@@ -523,9 +525,20 @@ impl JournalCursor {
 
     /// Register outcomes as soon as they arrive, even when an earlier
     /// live event is still queued ahead of the notice.
-    pub fn collect(&mut self, landings: &mut crate::landings::LandingView) {
+    pub fn collect(&mut self, landings: &mut crate::landings::LandingView, refreshed: bool) {
+        // An event read between polls can predate publication of the hold.
+        // Give the next landing snapshot a chance to supply its reminder.
+        if refreshed {
+            for (ts, mut note) in self.awaiting.drain(..) {
+                if note.register(landings) {
+                    self.timeline.push(ts, note);
+                }
+            }
+        }
         for (ts, mut note) in self.poll() {
-            if note.register(landings) {
+            if note.awaiting_reminder(landings) {
+                self.awaiting.push((ts, note));
+            } else if note.register(landings) {
                 self.timeline.push(ts, note);
             }
         }
@@ -546,6 +559,9 @@ impl JournalCursor {
     /// A cancellation normally waits one batch for its reason or a
     /// replacement. At shutdown there will be no next batch.
     pub fn finish(&mut self) -> Vec<Notice> {
+        for (ts, note) in self.awaiting.drain(..) {
+            self.timeline.push(ts, note);
+        }
         for (ts, note) in self.progress.notes(&[], true) {
             self.timeline.push(ts, note);
         }

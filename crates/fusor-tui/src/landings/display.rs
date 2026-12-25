@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fusor_protocol::journal::{HoldReason, LandingKind, NotLanded};
+use fusor_protocol::journal::{FileChange, HoldReason, LandingKind, NotLanded};
 use fusor_protocol::task::{Flag, ProtectedClass};
 use fusor_secrets::Scanner;
 use fusor_supervisor::landing::{LandingInfo, LandingState, Resolution};
@@ -50,9 +50,51 @@ fn marked(value: String) -> Span<'static> {
     Span::styled(value, Modifier::BOLD | Modifier::UNDERLINED)
 }
 
+/// Review reasons can survive a rebase. Even a path that still occurs
+/// in the comparison need no longer change mode, become a link or go away.
+fn earlier(flag: &Flag, changes: &[FileChange]) -> bool {
+    // A capture refusal can itself explain why a path is missing.
+    if matches!(
+        flag,
+        Flag::CaptureRefused { .. }
+            | Flag::SecretName { .. }
+            | Flag::Oversize { .. }
+            | Flag::CrossDevice { .. }
+            | Flag::EmbeddedRepo { .. }
+            | Flag::CaseCollision { .. }
+            | Flag::Filtered { .. }
+    ) {
+        return false;
+    }
+    fusor_supervisor::flags::paths_of(flag)
+        .into_iter()
+        .any(|path| {
+            let Some(change) = changes.iter().find(|c| c.path == path) else {
+                return true;
+            };
+            let before = change.before.as_ref().map(|s| s.0);
+            let after = change.after.as_ref().map(|s| s.0);
+            match flag {
+                Flag::ModeChange { .. } => !matches!(
+                    (before, after),
+                    (Some(0o100644), Some(0o100755)) | (Some(0o100755), Some(0o100644))
+                ),
+                Flag::Symlink { .. } => after != Some(0o120000),
+                Flag::RemovedTest { .. } => after.is_some(),
+                Flag::Submodule { .. } => !fusor_supervisor::landing::gitlink(change),
+                _ => false,
+            }
+        })
+}
+
 /// A clause after "because", including the full stop. Highlight the
 /// relevant name, independently of other words that might match it.
-fn flag_line(flag: &Flag, scanner: Option<&Scanner>, short: bool) -> Line<'static> {
+fn flag_line(
+    flag: &Flag,
+    scanner: Option<&Scanner>,
+    short: bool,
+    changes: Option<&[FileChange]>,
+) -> Line<'static> {
     let literal = |s: &str| shown_text(s, scanner);
     let file = |prefix: &str, path: &Path, suffix: &str| {
         Line::from(vec![
@@ -61,7 +103,27 @@ fn flag_line(flag: &Flag, scanner: Option<&Scanner>, short: bool) -> Line<'stati
             Span::raw(suffix.to_owned()),
         ])
     };
-    match flag {
+    let old = changes.is_some_and(|files| earlier(flag, files));
+    let mut line = match flag {
+        Flag::ProtectedPath { path, .. } if old => {
+            file("an earlier version changed the protected file ", path, ".")
+        }
+        Flag::Symlink { path } if old => file(
+            "an earlier version created or updated a symbolic link at ",
+            path,
+            ".",
+        ),
+        Flag::ModeChange { path } if old => {
+            file("an earlier version changed permission to run ", path, ".")
+        }
+        Flag::Symlink { path } if changes.is_none() => file(
+            "a reviewed version created or updated a symbolic link at ",
+            path,
+            ".",
+        ),
+        Flag::ModeChange { path } if changes.is_none() => {
+            file("a reviewed version changed permission to run ", path, ".")
+        }
         Flag::ProtectedPath { path, .. } => file("", path, " is a protected file."),
         Flag::RemovedTest { path } => file("the test file ", path, " was removed."),
         Flag::OutsideBrief { path } => file("", path, " is outside the task's requested files."),
@@ -113,17 +175,33 @@ fn flag_line(flag: &Flag, scanner: Option<&Scanner>, short: bool) -> Line<'stati
         Flag::BuiltOnSuperseded { step } => Line::from(format!(
             "this work relies on a replaced result from step {step}."
         )),
+    };
+    if old
+        && !matches!(
+            flag,
+            Flag::ProtectedPath { .. } | Flag::Symlink { .. } | Flag::ModeChange { .. }
+        )
+    {
+        line.spans.insert(0, Span::raw("in an earlier version, "));
     }
+    line
 }
 
-fn reasons(reason: &HoldReason, scanner: Option<&Scanner>, short: bool) -> Vec<Line<'static>> {
+fn reasons(
+    reason: &HoldReason,
+    scanner: Option<&Scanner>,
+    short: bool,
+    changes: Option<&[FileChange]>,
+) -> Vec<Line<'static>> {
     let mut lines = vec![];
     let flags = match reason {
         HoldReason::Flagged(flags) if flags.is_empty() => {
             return vec![Line::from("this change needs review.")];
         }
         HoldReason::Flagged(flags) => flags,
-        HoldReason::GateOverride => return vec![flag_line(&Flag::GateOverride, scanner, short)],
+        HoldReason::GateOverride => {
+            return vec![flag_line(&Flag::GateOverride, scanner, short, changes)];
+        }
         HoldReason::TreeMoved { paths, .. } => {
             return vec![if paths.is_empty() {
                 Line::from("files changed in your folder.")
@@ -174,13 +252,21 @@ fn reasons(reason: &HoldReason, scanner: Option<&Scanner>, short: bool) -> Vec<L
         flags
             .iter()
             .take(limit)
-            .map(|f| flag_line(f, scanner, short)),
+            .map(|f| flag_line(f, scanner, short, changes)),
     );
     lines
 }
 
-pub(super) fn shown_reason(reason: &HoldReason, scanner: Option<&Scanner>) -> String {
-    let lines = reasons(reason, scanner, false);
+pub(crate) fn shown_reason(reason: &HoldReason, scanner: Option<&Scanner>) -> String {
+    reason_text(reason, scanner, None)
+}
+
+fn reason_text(
+    reason: &HoldReason,
+    scanner: Option<&Scanner>,
+    changes: Option<&[FileChange]>,
+) -> String {
+    let lines = reasons(reason, scanner, false, changes);
     shown_text(
         &lines
             .iter()
@@ -208,7 +294,12 @@ fn protected_kind(class: ProtectedClass) -> &'static str {
 
 /// Both v and /land retain the individual names, diagnostic details and
 /// categories without exposing the journal's field names.
-pub(super) fn details(l: &LandingInfo, written: bool, scanner: Option<&Scanner>) -> Vec<String> {
+pub(super) fn details(
+    l: &LandingInfo,
+    written: bool,
+    scanner: Option<&Scanner>,
+    changes: Option<&[FileChange]>,
+) -> Vec<String> {
     let label = match &l.kind {
         LandingKind::Merge { task, .. } => format!("{} ({task})", l.id),
         LandingKind::Final { .. } => format!("{} (final)", l.id),
@@ -216,7 +307,7 @@ pub(super) fn details(l: &LandingInfo, written: bool, scanner: Option<&Scanner>)
     };
     let state = match &l.state {
         LandingState::Queued => "queued".into(),
-        LandingState::Held(h) => format!("held: {}", shown_reason(h, scanner)),
+        LandingState::Held(h) => format!("held: {}", reason_text(h, scanner, changes)),
         LandingState::Landed => "landed".into(),
         LandingState::Reverted => "reverted".into(),
         LandingState::Interrupted => {
@@ -259,7 +350,10 @@ pub(super) fn details(l: &LandingInfo, written: bool, scanner: Option<&Scanner>)
         };
         for f in flags {
             if !described {
-                out.push(format!("    Also, {}", flag_line(f, scanner, false)));
+                out.push(format!(
+                    "    Also, {}",
+                    flag_line(f, scanner, false, changes)
+                ));
             }
             match f {
                 Flag::ProtectedPath { path, class } => out.push(format!(
@@ -277,6 +371,31 @@ pub(super) fn details(l: &LandingInfo, written: bool, scanner: Option<&Scanner>)
         }
     }
     if written {
+        if let Some(changes) = changes {
+            if changes.is_empty() {
+                out.push("    No files changed in this comparison.".into());
+            } else {
+                out.push(
+                    "    Fusor checks your folder again when applying and may follow renames."
+                        .into(),
+                );
+            }
+            for change in changes {
+                let path = name(&change.path, scanner);
+                if fusor_supervisor::landing::gitlink(change) {
+                    out.push(format!("    Submodule, not written: {path}"));
+                } else if !l.landed.contains(&change.path) {
+                    let action = if change.after.is_none() {
+                        "To delete"
+                    } else {
+                        "To apply"
+                    };
+                    out.push(format!("    {action}: {path}"));
+                }
+            }
+        } else {
+            out.push("    The complete file list is unavailable.".into());
+        }
         for path in &l.landed {
             out.push(format!("    written {}", name(path, scanner)));
         }
@@ -316,8 +435,13 @@ fn before_write(reason: &HoldReason) -> bool {
 
 impl App {
     fn folder_subject(&self, l: &LandingInfo) -> Option<String> {
-        let path = self.landings.subjects.get(&l.id)?;
-        let file = name(path, self.scanner.as_deref());
+        let [change] = self.landings.changes(l.id)? else {
+            return None;
+        };
+        if fusor_supervisor::landing::gitlink(change) || !l.landed.is_empty() {
+            return None;
+        }
+        let file = name(&change.path, self.scanner.as_deref());
         (words::width(&file) <= 32).then(|| format!("the {file} change"))
     }
 
@@ -357,7 +481,7 @@ impl App {
         } else {
             format!("Check your folder before applying {}", l.id)
         };
-        let reasons = reasons(reason, scanner, true);
+        let reasons = reasons(reason, scanner, true, self.landings.changes(l.id));
         let mut why = format!("Held as {}, because {}", l.id, reasons[0]);
         if reasons.len() > 1 {
             why.push_str(" More reasons on Tab.");
@@ -426,6 +550,50 @@ impl App {
         rows
     }
 
+    /// A confirmation can share one line with its answers only if
+    /// there are no other facts about writes or warnings to show.
+    pub(crate) fn compact_revert(&self, width: u16) -> Option<Vec<Line<'static>>> {
+        if !self.landings.confirming_revert()
+            || self.approvals.current().is_some()
+            || self.notice.is_some()
+            || self
+                .landings
+                .list
+                .iter()
+                .any(|l| l.state == LandingState::Queued)
+        {
+            return None;
+        }
+        let l = self.landings.current()?;
+        if !l.landed.is_empty()
+            || !matches!(&l.state, LandingState::Held(reason) if before_write(reason))
+        {
+            return None;
+        }
+        let count = match &l.kind {
+            LandingKind::Merge { .. } => 1,
+            LandingKind::Final { tasks, .. } => tasks.len(),
+            LandingKind::Revert { .. } => return None,
+        };
+        let unit = if count == 1 { "task" } else { "tasks" };
+        let c = self.palette();
+        let line = Line::from(vec![
+            Span::styled(
+                format!("Revert {}?", l.id),
+                c.need.add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                " {count} {unit} in Fusor's private copy. Not in your folder. "
+            )),
+            Span::styled("[y]es [n]o", c.act.add_modifier(Modifier::BOLD)),
+        ]);
+        let mut rows = words::wrap_line(&line, width.saturating_sub(2));
+        for row in &mut rows {
+            row.spans.insert(0, Span::styled("▌ ", c.need));
+        }
+        Some(rows)
+    }
+
     pub(crate) fn folder_card(&self) -> Option<Card> {
         if !self.landings.open() {
             return None;
@@ -441,6 +609,10 @@ impl App {
             .unwrap_or_else(|| "this change".into());
         let title = if revert {
             format!("Revert {what}?")
+        } else if let Some(files) = self.landings.changes(l.id)
+            && files.len() > 1
+        {
+            format!("Apply this {}-file change to your folder?", files.len())
         } else {
             format!("Put {what} in your folder?")
         };
@@ -453,24 +625,38 @@ impl App {
             LandingKind::Final { tasks, .. } => tasks.as_slice(),
             LandingKind::Revert { .. } => &[],
         };
-        if tasks.is_empty() {
+        if revert {
+            // The first card names every task. The confirmation must fit
+            // even when the final change includes the whole session.
+            let label = match (&l.kind, tasks) {
+                (LandingKind::Revert { of, .. }, _) => format!("{} · Revert of {of}", l.id),
+                (_, [one]) => format!("{} · 1 task ({one})", l.id),
+                (_, [one, two]) => format!("{} · 2 tasks ({one}, {two})", l.id),
+                _ => format!("{} · {} tasks", l.id, tasks.len()),
+            };
+            card.facts.push((
+                "Change",
+                Line::styled(shown_text(&label, scanner), Modifier::BOLD),
+            ));
+        } else if tasks.is_empty() {
             let label = match l.kind {
                 LandingKind::Revert { of, .. } => format!("Revert of {of}"),
                 _ => format!("Final change {}", l.id),
             };
             card.facts
                 .push(("Change", Line::styled(label, Modifier::BOLD)));
-        }
-        for (i, task) in tasks.iter().enumerate() {
-            let mut text = shown_text(&task.to_string(), scanner);
-            if let Some(title) = self.panel.title(*task) {
-                text.push_str("  ");
-                text.push_str(&task_title(title, scanner));
+        } else {
+            for (i, task) in tasks.iter().enumerate() {
+                let mut text = shown_text(&task.to_string(), scanner);
+                if let Some(title) = self.panel.title(*task) {
+                    text.push_str("  ");
+                    text.push_str(&task_title(title, scanner));
+                }
+                card.facts.push((
+                    if i == 0 { "Change" } else { "" },
+                    Line::styled(shown_text(&text, scanner), Modifier::BOLD),
+                ));
             }
-            card.facts.push((
-                if i == 0 { "Change" } else { "" },
-                Line::styled(shown_text(&text, scanner), Modifier::BOLD),
-            ));
         }
         let folder = self.ctl.as_ref().map_or_else(
             || "Your folder".into(),
@@ -495,24 +681,34 @@ impl App {
                 Choice::new("y", "Yes, revert it", "yes, revert"),
                 Choice::new("n", "No. Esc does the same.", "no"),
             ];
+            // At 60 columns each fact has 50 cells after its label. Keep
+            // room for punctuation and use a count for longer lists.
+            let folder = if words::width(&folder) <= 48 {
+                &folder
+            } else {
+                "Your folder"
+            };
             if l.landed.is_empty() {
                 if before_write(reason) {
-                    format!("{folder} stays as it is. Nothing was written there.")
+                    format!("{folder}. Nothing from this change was written here.")
                 } else {
-                    format!("{folder} stays as it is. No files to restore.")
+                    format!("{folder}. No files to restore for this change.")
                 }
             } else {
                 let mut files = names(&l.landed, scanner, true);
-                if words::width(&files) > 100 {
+                if words::width(&files) > 48 {
                     files = match l.landed.len() {
                         1 => "the file it wrote".into(),
                         n => format!("the {n} files it wrote"),
                     };
                 }
-                format!("In {folder}, Fusor will try to restore {files}.")
+                format!("{folder}. Fusor will try to restore {files}.")
             }
         } else {
-            for (i, mut line) in reasons(reason, scanner, false).into_iter().enumerate() {
+            for (i, mut line) in reasons(reason, scanner, false, self.landings.changes(l.id))
+                .into_iter()
+                .enumerate()
+            {
                 let (label, prefix) = if i == 0 {
                     ("Why", "Fusor held it because ")
                 } else {
@@ -561,6 +757,10 @@ impl App {
         };
         card.facts
             .push(("Folder", Line::from(shown_text(&location, scanner))));
+        if self.landings.revert_releases_queue() {
+            card.facts
+                .push(("", Line::from("Other queued changes may now be written.")));
+        }
         Some(card)
     }
 }
@@ -761,9 +961,15 @@ mod tests {
                 path: "Makefile".into(),
                 class: ProtectedClass::BuildScripts,
             }]))]);
-            a.landings
-                .subjects
-                .insert(fusor_protocol::journal::LandingId(1), "Makefile".into());
+            a.landings.files.insert(
+                fusor_protocol::journal::LandingId(1),
+                vec![fusor_protocol::journal::FileChange {
+                    path: "Makefile".into(),
+                    before: None,
+                    after: Some((0o100644, "a".repeat(40))),
+                }]
+                .into(),
+            );
             for width in [60, 100] {
                 let reminder = a.folder_reminder(width);
                 assert_eq!(
@@ -818,11 +1024,12 @@ mod tests {
             a.landings.ask_revert();
             let card = a.folder_card().unwrap();
             assert_eq!(card.title, "Revert the Makefile change?");
+            assert_eq!(card.facts[0].1.to_string(), "L1 · 1 task (t1)");
             assert!(
                 card.facts[2]
                     .1
                     .to_string()
-                    .contains("Nothing was written there.")
+                    .contains("Nothing from this change was written here.")
             );
             assert_eq!(
                 card.answers.iter().map(|a| a.key).collect::<Vec<_>>(),
@@ -881,7 +1088,9 @@ mod tests {
                 assert!(text.contains(term), "{text}");
             }
             assert!(
-                !text.contains("Nothing was written") && !text.contains("not changed yet"),
+                !text.contains("Nothing was written")
+                    && !text.contains("Nothing from this change")
+                    && !text.contains("not changed yet"),
                 "{text}"
             );
             for width in [4, 9, 60, 100] {

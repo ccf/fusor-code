@@ -274,6 +274,29 @@ pub(crate) fn replay(
     }
     t.unfinished(&mut tools);
     let mut rows = t.take_pending();
+    // A read-only chat may have no live reminder. Preserve the latest
+    // outstanding reason or queue line when the replay window cuts it off.
+    let mut waiting = std::collections::BTreeMap::new();
+    if rows.len() > TAIL_LINES {
+        use crate::delegation::NoticeKind::{Settled, Waiting};
+        for (i, row) in rows.iter().enumerate() {
+            match row.kind {
+                Kind::Delegation(Waiting(id)) => {
+                    waiting.insert(id, i);
+                }
+                Kind::Delegation(Settled(id)) => {
+                    waiting.remove(&id);
+                }
+                _ => {}
+            }
+        }
+    }
+    let first = rows.len().saturating_sub(TAIL_LINES);
+    let reminders: Vec<_> = waiting
+        .into_values()
+        .filter(|&i| i < first)
+        .map(|i| rows[i].clone())
+        .collect();
     let cut = retain_tail(&mut rows);
     if cut > 0 {
         if rows[0].kind != Kind::Blank {
@@ -286,6 +309,7 @@ pub(crate) fn replay(
             )),
         );
     }
+    rows.extend(reminders);
     rows
 }
 

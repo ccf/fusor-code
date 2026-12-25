@@ -989,6 +989,7 @@ async fn merge_card_uses_only_the_listed_files_from_the_reviewed_commit() {
     let detail = req.details.merge.unwrap();
     assert_eq!(detail.title, "Add  build steps.");
     assert_eq!(detail.files.len(), 2);
+    assert_eq!(detail.other_files, ["done.txt"]);
     for (shown, (path, body)) in detail.files.iter().zip([files[2], files[0]]) {
         assert_eq!(shown.path, path);
         assert_eq!(

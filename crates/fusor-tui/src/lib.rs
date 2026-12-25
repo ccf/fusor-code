@@ -1224,15 +1224,15 @@ impl<B: Backend + Clone> Chat<B> {
         // The supervisor journals a hold before publishing it. Read in reverse order
         // so a prompt's first hold note is seen before an apply can suppress a repeat.
         if let Some(d) = &self.landings {
-            let (held, subjects) = list(d);
-            self.app.landings.subjects = subjects;
+            let (held, files) = list(d);
+            self.app.landings.files = files;
             self.app.on_landings(held);
         }
         // A plan stop closes delegation. Read first, its prompt never shows beside a status
         // that still has delegation open.
         let stops = self.sup.as_ref().map(|sup| sup.plan_stops());
         if let (Some(sup), Some(journal)) = (&self.sup, &mut self.journal) {
-            journal.collect(&mut self.app.landings);
+            journal.collect(&mut self.app.landings, true);
             // Check after reading. A live event may have arrived during the poll.
             let notes = if self.live.is_empty() {
                 journal.through(None)
@@ -1270,7 +1270,7 @@ impl<B: Backend + Clone> Chat<B> {
         }
         if let Some(journal) = &mut self.journal {
             if let Some(ts) = ev.record_time() {
-                journal.collect(&mut self.app.landings);
+                journal.collect(&mut self.app.landings, false);
                 self.app.task_notes(journal.through(Some(ts)));
             } else if matches!(ev, LiveEvent::TextDelta(_))
                 || !self.queued_text.is_empty()
@@ -1623,7 +1623,7 @@ impl<B: Backend + Clone> Chat<B> {
             || self.replay_at.is_some() && self.recent.iter().any(transcript::Row::is_evidence))
             && let Some(journal) = &mut self.journal
         {
-            journal.collect(&mut self.app.landings);
+            journal.collect(&mut self.app.landings, false);
             if self.live.is_empty() {
                 self.app.task_notes(journal.through(None));
             }

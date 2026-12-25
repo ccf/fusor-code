@@ -54,6 +54,9 @@ async fn a_key_session_never_shows_the_row() {
     assert!(c.live_region().contains("▌ l    Later."));
     assert!(c.live_region().contains("▌ Esc  Back to typing"));
     assert!(!c.screen().contains("ChatGPT"));
+    press(&mut c, Esc);
+    c.draw().unwrap();
+    assert!(!c.app.landings.open());
     c.quit().await;
 }
 

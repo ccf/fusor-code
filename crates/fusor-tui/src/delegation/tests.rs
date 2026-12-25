@@ -713,3 +713,68 @@ fn an_override_without_check_results_does_not_claim_failed_checks() {
         .unwrap();
     assert_eq!(note.text, "The lead overrode the gate: capture unavailable");
 }
+
+#[test]
+fn a_queue_line_survives_only_without_an_outcome_even_across_polls() {
+    use fusor_protocol::task::{Flag, ProtectedClass};
+    let record = |seq, entry| JournalRecord {
+        seq,
+        ts: Timestamp::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        entry,
+    };
+    let queued = |n| {
+        record(
+            n as u64,
+            JournalEntry::LandingQueued {
+                landing: LandingId(n),
+                kind: LandingKind::Merge {
+                    task: TaskId(n),
+                    commit: GitSha::parse(&"a".repeat(40)).unwrap(),
+                },
+            },
+        )
+    };
+    let records = [
+        queued(1),
+        queued(2),
+        queued(3),
+        record(
+            4,
+            JournalEntry::Landed {
+                landing: LandingId(1),
+                fallback: vec![],
+                stage_kept: None,
+                not_landed: vec![],
+            },
+        ),
+        record(
+            5,
+            JournalEntry::LandingHeld {
+                landing: LandingId(2),
+                reason: HoldReason::Flagged(vec![Flag::ProtectedPath {
+                    path: "Makefile".into(),
+                    class: ProtectedClass::BuildScripts,
+                }]),
+                stage_kept: None,
+            },
+        ),
+    ];
+    for split in 0..=records.len() {
+        let mut progress = Progress::default();
+        let mut notes = progress.notes(&records[..split], false);
+        notes.extend(progress.notes(&records[split..], true));
+        let text = notes
+            .into_iter()
+            .map(|(_, n)| n.draw(&Palette::default(), None).text)
+            .collect::<Vec<_>>();
+        assert_eq!(text.len(), 3, "split {split}: {text:?}");
+        for row in [
+            "✓ t1  L1 applied in your folder",
+            "? t2  L2 held: Makefile is a protected file.",
+            "→ t3  Queued L3 for your folder",
+        ] {
+            assert!(text.iter().any(|n| n == row), "{text:?}");
+        }
+    }
+}

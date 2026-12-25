@@ -18,6 +18,8 @@ pub(crate) struct Card {
     /// One line per hard break, with any underlining already applied.
     pub command: Rows,
     pub facts: Vec<(&'static str, Line<'static>)>,
+    /// Count every other path covered by the merge. Show whole names as space permits.
+    pub other_files: Vec<String>,
     pub answers: Vec<Choice>,
     pub scopes: Option<(String, String)>,
     pub scope_title: Option<String>,
@@ -405,6 +407,16 @@ impl Card {
             PromptInput::Choosing => {
                 for (name, value) in &self.facts {
                     facts.extend(page.rows(Some(Span::styled(*name, c.dim)), 10, value.clone()));
+                }
+                if !self.other_files.is_empty() {
+                    let text =
+                        crate::approvals::other_files(&self.other_files, width.saturating_sub(10));
+                    let safe = crate::delegation::shown_text(&text, app.scanner.as_deref());
+                    facts.extend(page.rows(
+                        Some(Span::styled("Also", c.dim)),
+                        10,
+                        Line::from(safe),
+                    ));
                 }
                 for answer in &self.answers {
                     let text = if answer.key == "n"

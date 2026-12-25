@@ -429,7 +429,7 @@ async fn merge_files(
     flags: &[Flag],
     changes: Vec<FileChange>,
     mut budget: u64,
-) -> Vec<MergeFile> {
+) -> (Vec<MergeFile>, Vec<String>) {
     let withheld = diff::withheld(flags);
     let mut causes = BTreeMap::<_, Vec<_>>::new();
     for (path, cause) in flags.iter().filter_map(flags::merge_cause) {
@@ -472,7 +472,11 @@ async fn merge_files(
             files[i].diff = diff;
         }
     }
-    files
+    let others = changes
+        .into_keys()
+        .map(|p| p.display().to_string())
+        .collect();
+    (files, others)
 }
 
 /// Read neither side until both fit in the remaining budget. A missing object,
@@ -1144,7 +1148,7 @@ impl Supervisor {
             .await;
             return false;
         }
-        let files = tokio::select! {
+        let (files, other_files) = tokio::select! {
             files = merge_files(self.private().harness.clone(), &paths, flags, changes, self.limits.diff_max_bytes) => files,
             _ = e.token.cancelled() => return false,
         };
@@ -1157,6 +1161,7 @@ impl Supervisor {
                 merge: Some(MergeDetails {
                     title: e.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
                     files,
+                    other_files,
                 }),
                 ..Default::default()
             },
