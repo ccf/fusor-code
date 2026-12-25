@@ -1264,7 +1264,7 @@ async fn none_waits_until_no_task_is_unfinished() {
         press(&mut c, KeyCode::Down);
     }
     let screen = c.live_region();
-    assert!(screen.contains("❯  None          busy"), "{screen}");
+    assert!(screen.contains("❯  None           busy"), "{screen}");
     let squeezed: String = screen.split_whitespace().collect();
     assert!(squeezed.contains(&why.split_whitespace().collect::<String>()));
     press(&mut c, KeyCode::Char(' '));

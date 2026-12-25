@@ -469,7 +469,7 @@ impl Board {
         let widths = self.widths(width);
         let details = columns.iter().enumerate().flat_map(|(i, column)| {
             let priced = width >= EVERY_PRICE || i == self.column as usize;
-            let grid = Grid::new(column, widths[i], priced);
+            let grid = Grid::new(column, widths[i], priced, &self.host);
             let rows = column.rows.iter();
             rows.map(move |row| words(&grid.detail(row), width).len())
         });
@@ -502,13 +502,18 @@ impl Board {
         facts: Vec<String>,
         (width, height): (usize, usize),
         style: Style,
+        scanner: Option<&fusor_secrets::Scanner>,
     ) -> Vec<Line<'static>> {
+        // The title reaches the right edge. Leave the grid and detail at their usual width.
+        let title_width = width;
+        let width = width.min(usize::from(super::MAX_WIDTH));
+        let chat = matches!(self.host, Host::Chat);
         let widths = self.widths(width);
         let on_scale = self.focus == Focus::Effort;
         let focus = self.column as usize;
         let priced = |i: usize| width >= EVERY_PRICE || i == focus;
         let grids: Vec<_> = (0..3)
-            .map(|i| Grid::new(&columns[i], widths[i], priced(i)))
+            .map(|i| Grid::new(&columns[i], widths[i], priced(i), &self.host))
             .collect();
         let at = self.position(self.column, &columns[focus]);
         let row = &columns[focus].rows[at];
@@ -521,6 +526,7 @@ impl Board {
         let details = details.chain([words(&scale.detail, width).len()]);
         let longest = details.max().unwrap_or(1);
         let detail = match &self.refusal {
+            Some(why) if chat => words(&crate::words::Typed::Command.show(why, scanner), width),
             Some(why) => words(why, width),
             None if on_scale => words(&scale.detail, width),
             None => words(&grids[focus].detail(row), width),
@@ -545,7 +551,8 @@ impl Board {
             .unwrap_or(1);
         let spare = height.saturating_sub(frame + all + reserved);
         let subtitle = spare >= 1;
-        let blanks = spare.saturating_sub(1).min(2);
+        let top = chat && spare >= 2;
+        let blanks = spare.saturating_sub(1 + usize::from(top)).min(2);
         let room = height.saturating_sub(frame + reserved).max(1);
         let shown = all.min(room);
 
@@ -553,11 +560,22 @@ impl Board {
         let first = window(at, own, shown);
         let count = (own > shown).then(|| format!("{}-{} of {own}", first + 1, first + shown));
         let count_width = count.as_ref().map_or(0, |c| c.width() + 1);
-        let mut title = Line::from(first_fit(&TITLES, width.saturating_sub(count_width)).bold());
+        let room = title_width.saturating_sub(count_width);
+        let mut title = if chat {
+            let mut title = Line::from("Choose models".bold());
+            counted(&mut title, "USD per million tokens, in/out".into(), room);
+            title
+        } else {
+            Line::from(first_fit(&TITLES, room).bold())
+        };
         if let Some(count) = count {
-            counted(&mut title, count, width);
+            counted(&mut title, count, title_width);
         }
-        let mut lines = vec![title];
+        let mut lines = Vec::new();
+        if top {
+            lines.push(Line::default());
+        }
+        lines.push(title);
         if subtitle {
             // A lead that policy fixes cannot be typed either.
             let open = self.focus == Focus::Column(Role::Lead)
@@ -573,7 +591,9 @@ impl Board {
             if widths[i] > 0 {
                 let text = Span::raw(format!("{:<1$}", role.title(), widths[i]));
                 let bold = i == focus && !on_scale;
-                heading.push_span(if bold {
+                heading.push_span(if bold && chat {
+                    text.style(style).bold()
+                } else if bold {
                     text.bold()
                 } else {
                     text.style(Palette::DIM)
@@ -625,7 +645,16 @@ impl Board {
         };
         lines.push(Line::from(footer).style(Palette::DIM));
         // Never cut silently: a line that does not fit ends in `…`.
-        lines.into_iter().map(|line| fit(line, width)).collect()
+        lines
+            .into_iter()
+            .map(|line| {
+                if chat {
+                    crate::words::menu_line(line, title_width, scanner)
+                } else {
+                    fit(line, width)
+                }
+            })
+            .collect()
     }
 
     /// Names only the keys that do something: Space on a row that can be picked, and Enter
@@ -747,39 +776,53 @@ fn first_fit(forms: &[&'static str; 3], width: usize) -> &'static str {
 /// How one column fits its width.
 struct Grid {
     width: usize,
+    /// Cells for a name and its price, clear of the next column.
+    inner: usize,
     /// Prices and reasons are shown.
     priced: bool,
     /// Where they start, counted from the names.
     pad: usize,
+    chat: bool,
 }
 
 impl Grid {
-    fn new(column: &Column, width: usize, priced: bool) -> Self {
-        // A space stays free before the next column.
-        let inner = width.saturating_sub(MARKS + 1);
+    fn new(column: &Column, width: usize, priced: bool, host: &Host) -> Self {
+        let chat = matches!(host, Host::Chat);
+        // A priced column narrower than PRICED stands alone. In chat its
+        // final cell can supply the second space before a price.
+        let trailing = usize::from(!chat || width >= PRICED);
+        let inner = width.saturating_sub(MARKS + trailing);
         // Auto's name can be longer than any other, and it has no price to line up.
         let fits = |row: &&Row| {
             matches!(row.choice, Choice::Model(_))
-                && row.name.width() + 1 + side(row).width() <= inner
+                && crate::words::width(&row.name) + 1 + usize::from(chat) + side(row).width()
+                    <= inner
         };
-        let names = column.rows.iter().filter(fits).map(|r| r.name.width());
+        let names = column
+            .rows
+            .iter()
+            .filter(fits)
+            .map(|r| crate::words::width(&r.name));
         Self {
             width,
+            inner,
             priced,
             pad: names.max().unwrap_or(0),
+            chat,
         }
     }
 
     /// The gap before the price or reason, which is shown whole or not at all. A column
     /// without prices still tells the lead in use from the one that waits.
     fn gap(&self, row: &Row) -> Option<usize> {
-        let (name, side) = (row.name.width(), side(row).width());
+        let (name, side) = (crate::words::width(&row.name), side(row).width());
+        let gap = 1 + usize::from(self.chat && self.priced);
         let room = self
-            .width
-            .checked_sub(MARKS + 1 + name + side)
-            .filter(|room| *room > 0 && side > 0)?;
+            .inner
+            .checked_sub(name + side)
+            .filter(|room| *room >= gap && side > 0)?;
         match (self.priced, row.reason) {
-            (true, _) => Some((self.pad.saturating_sub(name) + 1).min(room)),
+            (true, _) => Some((self.pad.saturating_sub(name) + gap).min(room)),
             (false, IN_USE) => Some(1),
             (false, _) => None,
         }
@@ -807,13 +850,16 @@ impl Grid {
         });
         let mark = if marked { "✓ " } else { "  " };
         let name = shorten_name(&row.name, self.width.saturating_sub(MARKS + 1));
-        let mut text = format!("{mark}{name}");
+        let mut used = MARKS + crate::words::width(&name);
+        line.push_span(Span::styled(mark, style));
+        let bold = marked && self.chat;
+        line.push_span(Span::styled(name, if bold { style.bold() } else { style }));
         if let Some(gap) = self.gap(row) {
-            text.push_str(&" ".repeat(gap));
-            text.push_str(side(row));
+            let suffix = format!("{}{}", " ".repeat(gap), side(row));
+            used += suffix.width();
+            line.push_span(Span::styled(suffix, style));
         }
-        let rest = self.width.saturating_sub(1 + text.width());
-        line.push_span(Span::styled(text, style));
+        let rest = self.width.saturating_sub(used);
         line.push_span(" ".repeat(rest));
     }
 }

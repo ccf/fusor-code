@@ -456,9 +456,9 @@ impl Ask for FirstScreen<'_> {
         let width = drawn_width(width);
         let facts = self.wrapped(&columns, width);
         let size = (width, usize::from(height));
-        let mut lines = self
-            .board
-            .lines(&columns, &scale, facts, size, Palette::terminal().act);
+        let mut lines =
+            self.board
+                .lines(&columns, &scale, facts, size, Palette::terminal().act, None);
         if waiting && let Some(keys) = lines.last_mut() {
             *keys = Line::from("keys active in a moment").style(Palette::DIM);
         }

@@ -26,7 +26,8 @@ use crate::tests::{
 };
 use crate::{Chat, TuiLaunch};
 
-const TITLE: &str = "Choose models · List rates in USD per million tokens, input/output";
+const TITLE: &str =
+    "Choose models                                     USD per million tokens, in/out";
 
 #[test]
 fn plain_and_styled_text_stop_at_the_same_word_end() {
@@ -142,7 +143,8 @@ async fn the_model_command_opens_the_picker_and_esc_closes_it() {
     let before = c.committed();
     c.send("/model");
     let live = c.live_region();
-    assert_eq!(live.lines().next(), Some(TITLE));
+    assert_eq!(live.lines().next(), Some(""));
+    assert_eq!(live.lines().nth(1), Some(TITLE));
     assert!(live.contains("❯✓ Opus 5.5"));
     assert!(!live.contains("────────") && !live.contains("Ready  "));
     c.on_event(key(KeyCode::Esc));
@@ -475,7 +477,8 @@ async fn the_picker_takes_its_rows_and_gives_them_back() {
         let original = area(&mut c, usual);
         c.send("/model");
         assert_eq!(area(&mut c, picker).y, original.y);
-        assert_eq!(c.live_region().lines().next(), Some(TITLE));
+        assert_eq!(c.live_region().lines().next(), Some(""));
+        assert_eq!(c.live_region().lines().nth(1), Some(TITLE));
         assert_eq!(c.committed(), before);
         close_picker(&mut c);
         assert_eq!(area(&mut c, usual), original);
@@ -626,7 +629,8 @@ async fn the_task_panel_stays_above_the_open_picker() {
     area(&mut c, 15);
     let live = c.live_region();
     assert!(live.lines().next().unwrap().contains("first task"));
-    assert_eq!(live.lines().nth(1), Some(TITLE));
+    assert_eq!(live.lines().nth(1), Some(""));
+    assert_eq!(live.lines().nth(2), Some(TITLE));
     c.app.on_tasks(vec![task(1, "updated task")], vec![]);
     c.draw().unwrap();
     assert!(
@@ -1061,11 +1065,20 @@ fn rendered(app: &App, width: u16, height: u16) -> Vec<String> {
     let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|frame| crate::render(app, frame)).unwrap();
     let screen = rows(term.backend().buffer());
-    assert!(
-        screen
-            .iter()
-            .all(|s| s.width() <= usize::from(width.min(96)))
-    );
+    for row in &screen {
+        if row.starts_with("Choose models") && width > 96 {
+            assert_eq!(
+                row,
+                &format!(
+                    "{:<1$}USD per million tokens, in/out",
+                    "Choose models",
+                    usize::from(width) - 30
+                )
+            );
+        } else {
+            assert!(row.width() <= usize::from(width.min(96)), "{row}");
+        }
+    }
     screen
 }
 
@@ -2117,7 +2130,7 @@ async fn a_too_large_entry_opens_the_warning_with_compact_first_only() {
     c.send("/model");
     pick(&mut c, "Fable 5.2");
     let picker = rendered(&c.app, 96, 14).join(" ");
-    assert!(picker.contains("Fable 5.2     too large"), "{picker}");
+    assert!(picker.contains("Fable 5.2      too large"), "{picker}");
     let detail = "claude-fable-5-2 · Anthropic, your API key · too large (30,021 of 25,000 tokens)";
     assert!(picker.contains(detail), "{picker}");
     assert!(picker.contains("compacted first"), "{picker}");

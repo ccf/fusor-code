@@ -861,9 +861,9 @@ fn the_picker_lists_the_bundled_models_on_a_real_terminal() {
         &[("ANTHROPIC_API_KEY", "sk-FAKE-anthropic")],
     );
     rig.send("/model\r");
-    rig.see("❯✓ Opus 5.5      $4/$20");
-    rig.see("Sonnet 5.5    $2/$10");
-    rig.see("Fable 5.2     $8/$40");
+    rig.see("❯✓ Opus 5.5       $4/$20");
+    rig.see("Sonnet 5.5     $2/$10");
+    rig.see("Fable 5.2      $8/$40");
     rig.send("\x1b[A\x1b[A ");
     rig.see("❯✓ Fable 5.2");
     rig.send("\r");
@@ -2032,7 +2032,8 @@ fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     // The picker takes keys: down to the first session, then Enter resumes it.
     rig.send("\x1b[B");
     rig.wait_for("the first session selected", |r| {
-        r.screen().contains("› just now · $0 · one")
+        r.screen()
+            .contains(&format!("❯ {:<83}just now  $0.00", "one"))
     });
     rig.send("\r");
     rig.see(READY);
@@ -2718,9 +2719,9 @@ fn closed_over(before: &str, open: &str) -> String {
         let at = at.unwrap_or_else(|| panic!("{text} missing in\n{pane}"));
         pane.lines().count() - at
     };
-    // The chat's area starts under the reply's last line, the picker at its title.
+    // The chat's area starts under the reply's last line, the picker one row above its title.
     let chat = below(before, "line-30.") - 1;
-    let picker = below(open, "Choose models");
+    let picker = below(open, "Choose models") + 1;
     assert!(
         picker > chat,
         "the picker is no taller than the chat:\n{open}"
@@ -2767,7 +2768,9 @@ fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
     };
     let rows: Vec<_> = open.lines().collect();
     let top = rows.iter().position(|row| row.contains("Choose models"));
-    let picker = rows.len() - top.expect("the picker's title");
+    let gap = top.expect("the picker's title") - 1;
+    assert!(rows[gap].is_empty(), "{open}");
+    let picker = rows.len() - gap;
     assert!(picker <= 14, "the picker takes {picker} rows:\n{open}");
     assert_eq!(picker, 14, "{open}");
     rig.send("\x1b");
@@ -2965,12 +2968,20 @@ fn bare_slash_lists_all_commands_in_a_short_live_region() {
         "/land",
         "/clear",
         "/resume",
-        "/compact",
-        "/sandbox",
+        "/extensions",
+        "/effort",
         "/quit",
     ] {
         assert!(popup.contains(name), "{name} missing in {screen}");
     }
+    assert!(
+        popup.contains("  Fusor") && popup.contains("❯ /model"),
+        "{screen}"
+    );
+    assert!(
+        !popup.contains("/compact") && !popup.contains("/sandbox"),
+        "{screen}"
+    );
     rig.send("\x7f");
     rig.quit();
 }

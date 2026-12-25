@@ -17,6 +17,7 @@ use fusor_supervisor::{Supervisor, TaskRow};
 use futures::StreamExt;
 use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::Size;
+use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use rust_decimal::Decimal;
@@ -25,7 +26,7 @@ use crate::delegation::{Notice, Timeline};
 use crate::palette::Palette;
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
-use crate::words::Typed;
+use crate::words::{self, Typed};
 
 /// The most transcript lines a resumed session replays into the scrollback.
 pub const TAIL_LINES: usize = 200;
@@ -845,14 +846,28 @@ fn ago(then: Timestamp, now: Timestamp) -> String {
 /// The picker's state: the choices and the one selected.
 pub struct Picker {
     choices: Vec<Choice>,
+    scanner: Scanner,
     selected: usize,
     notice: Option<String>,
     /// Whether the last frame showed every line. While it did not, no row is chosen.
     whole: bool,
 }
 
-/// What a window too short for the picker shows in its place.
+/// What a window too small for the picker shows in its place.
 const ENLARGE: &str = "Enlarge the window to choose a session.";
+
+// A mark and space, a wide character and an ellipsis, then the column gap.
+const BEFORE_COST: usize = 2 + 3 + 2;
+
+impl Choice {
+    fn cost(&self) -> String {
+        let label = if self.metered { " metered" } else { "" };
+        self.spend.map_or_else(
+            || "unknown".into(),
+            |s| format!("${:.2}{label}", s.round_dp(2)),
+        )
+    }
+}
 
 /// What a key did to the picker.
 #[derive(Debug, PartialEq, Eq)]
@@ -870,6 +885,7 @@ impl Picker {
     pub fn new(choices: Vec<Choice>) -> Self {
         Self {
             choices,
+            scanner: Scanner::empty(),
             selected: 0,
             notice: None,
             whole: true,
@@ -877,18 +893,24 @@ impl Picker {
     }
 
     /// How many lines the picker needs in a window `width` columns wide, whichever row is
-    /// selected and wherever its refusal is shown: the heading, the rows, a line under
-    /// each row that cannot be resumed, and the rest of the longest refusal once wrapped.
+    /// selected and wherever its refusal is shown. Reserve the title, keys, two gaps,
+    /// prompts, separate costs, a line for each refusal and the rest of the longest one.
     pub fn height(&self, width: u16) -> u16 {
         let notices = self.choices.iter().filter_map(|c| c.notice.as_ref());
         let count = notices.clone().count().min(Self::ROWS);
         let extra = notices
-            .map(|n| crate::render::wrap(&format!("  {n}"), width).len())
+            .map(|n| self.refusal(n, width, "  ").len())
             .max()
             .unwrap_or(1)
             .saturating_sub(1);
         let rows = self.choices.len().min(Self::ROWS);
-        u16::try_from(rows + count + extra + 1).unwrap_or(u16::MAX)
+        let separate = self
+            .choices
+            .iter()
+            .filter(|choice| choice.cost().len() + BEFORE_COST > usize::from(width))
+            .take(rows)
+            .count();
+        u16::try_from(rows + separate + count + extra + 4).unwrap_or(u16::MAX)
     }
 
     /// What to draw in a region of this size: [`Picker::lines`] when every one of them
@@ -896,12 +918,33 @@ impl Picker {
     /// off by the window's edge would leave a row that cannot be resumed looking as if
     /// it could, so until the whole picker is on screen no key but a cancel is taken.
     pub fn frame(&mut self, width: u16, height: u16, now: Timestamp) -> Vec<String> {
-        let lines = self.lines(width, now);
-        self.whole = lines.len() <= usize::from(height);
+        self.styled_frame(width, height, now, Palette::default())
+            .iter()
+            .map(Line::to_string)
+            .collect()
+    }
+
+    fn styled_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+        now: Timestamp,
+        colours: Palette,
+    ) -> Vec<Line<'static>> {
+        let lines = self.layout(width, usize::from(height), now, colours);
+        // Never present a partial price or a metered amount without its label.
+        self.whole = lines.len() <= usize::from(height)
+            && self
+                .visible()
+                .all(|(_, choice)| choice.cost().len() <= usize::from(width));
         if self.whole {
             lines
         } else {
             crate::render::wrap(ENLARGE, width)
+                .into_iter()
+                .take(usize::from(height))
+                .map(|s| words::menu_line(Line::from(s), usize::from(width), Some(&self.scanner)))
+                .collect()
         }
     }
 
@@ -940,48 +983,131 @@ impl Picker {
         Picked::Open
     }
 
-    /// The picker as lines: a heading, then up to [`Picker::ROWS`] choices around the
-    /// selected one, each `› 3h ago · $0.42 · <first prompt>`, cut to `width`.
+    /// The same rows as the terminal, without colour or a height limit.
     pub fn lines(&self, width: u16, now: Timestamp) -> Vec<String> {
-        let mut out = match &self.notice {
-            Some(notice) => crate::render::wrap(notice, width),
-            None => vec!["Resume a session (↑/↓ to move, Enter to resume, Esc to cancel)".into()],
-        };
-        let first = self
-            .selected
-            .saturating_sub(Self::ROWS - 1)
-            .min(self.choices.len().saturating_sub(Self::ROWS));
-        for (i, c) in self.choices.iter().enumerate().skip(first).take(Self::ROWS) {
-            let mark = if i == self.selected { "›" } else { " " };
-            let suffix = if c.metered { " metered" } else { "" };
-            let spend = c.spend.map_or_else(
-                || "unknown".into(),
-                |s| format!("${}{suffix}", s.round_dp(2)),
+        self.layout(width, usize::MAX, now, Palette::default())
+            .iter()
+            .map(Line::to_string)
+            .collect()
+    }
+
+    fn refusal(&self, text: &str, width: u16, indent: &str) -> Vec<String> {
+        let safe = Typed::Command.show(text, Some(&self.scanner));
+        crate::render::wrap(&format!("{indent}{safe}"), width)
+    }
+
+    fn visible(&self) -> impl Iterator<Item = (usize, &Choice)> {
+        let first = (self.selected + 1).saturating_sub(Self::ROWS);
+        self.choices.iter().enumerate().skip(first).take(Self::ROWS)
+    }
+
+    fn prompt(&self, choice: &Choice, room: usize, selected: bool, c: Palette) -> Line<'static> {
+        let prompt = words::menu_line(Line::from(choice.prompt.clone()), room, Some(&self.scanner));
+        if selected {
+            Line::from(vec![
+                Span::styled("❯ ", c.act.bold()),
+                Span::raw(prompt.to_string()).bold(),
+            ])
+        } else {
+            Line::from(vec![Span::raw("  "), Span::raw(prompt.to_string())])
+        }
+    }
+
+    fn layout(&self, width: u16, height: usize, now: Timestamp, c: Palette) -> Vec<Line<'static>> {
+        let cells = usize::from(width);
+        let mut out = Vec::new();
+        if let Some(notice) = &self.notice {
+            out.extend(self.refusal(notice, width, "").into_iter().map(Line::from));
+        } else {
+            let mut title = Line::from(Span::raw("Resume a session").bold());
+            crate::models::counted(
+                &mut title,
+                format!("{} in this folder", self.choices.len()),
+                cells,
             );
-            let mut line = format!("{mark} {} · ", ago(c.last, now));
-            // On a narrow terminal never cut the label off a metered amount.
-            if !c.metered
-                || c.spend.is_none()
-                || line.chars().count() + spend.len() <= usize::from(width)
-            {
-                line.push_str(&spend);
-                line.push_str(" · ");
+            out.push(title);
+        }
+        let heading = out.len();
+        let rows: Vec<_> = self
+            .visible()
+            .map(|(i, choice)| (i, choice, ago(choice.last, now), choice.cost()))
+            .collect();
+        // Both columns are ASCII. Drop age before cost. Never split a metered amount
+        // from its label, and leave at least three cells for the prompt itself.
+        let time = rows.iter().map(|(.., age, _)| age.len()).max().unwrap_or(0);
+        let money = rows.iter().map(|(.., cost)| cost.len()).max().unwrap_or(0);
+        for (i, choice, age, cost) in rows {
+            let selected = i == self.selected;
+            let suffix = if cells >= BEFORE_COST + money + 2 + time {
+                format!("{age:>time$}  {cost:>money$}")
+            } else {
+                cost
+            };
+            if cells < BEFORE_COST + suffix.len() {
+                out.push(self.prompt(choice, cells.saturating_sub(2), selected, c));
+                if cells >= suffix.len() {
+                    out.push(Line::styled(format!("{suffix:>cells$}"), c.muted()));
+                }
+            } else {
+                let mut row = self.prompt(choice, cells - 4 - suffix.len(), selected, c);
+                let gap = cells - words::line_width(&row) - suffix.len();
+                row.push_span(" ".repeat(gap));
+                row.push_span(Span::styled(suffix, c.muted()));
+                out.push(row);
             }
-            line.push_str(&c.prompt);
-            out.push(line.chars().take(usize::from(width)).collect());
             // A long prompt must not hide the hint. Enter moves it to the heading.
-            if let Some(notice) = &c.notice
-                && (i != self.selected || self.notice.is_none())
+            if let Some(notice) = &choice.notice
+                && (!selected || self.notice.is_none())
             {
-                let hint = format!("  {notice}");
-                if i == self.selected {
-                    out.extend(crate::render::wrap(&hint, width));
+                if selected {
+                    out.extend(
+                        self.refusal(notice, width, "  ")
+                            .into_iter()
+                            .map(Line::from),
+                    );
                 } else {
-                    out.push(hint);
+                    out.push(Line::from(format!(
+                        "  {}",
+                        Typed::Command.show(notice, Some(&self.scanner))
+                    )));
                 }
             }
         }
-        out
+        if out.len() + 3 <= height {
+            out.insert(heading, Line::default());
+            out.push(Line::default());
+        }
+        out.push(Self::keys(cells, c));
+        c.resolve(
+            out.into_iter()
+                .map(|line| words::menu_line(line, cells, Some(&self.scanner)))
+                .collect(),
+        )
+    }
+
+    fn keys(cells: usize, c: Palette) -> Line<'static> {
+        let key = |text| Span::styled(text, c.act.bold());
+        let hint = |text| Span::styled(text, c.muted());
+        if cells >= 35 {
+            Line::from(vec![
+                key("↑↓"),
+                hint(" move · "),
+                key("Enter"),
+                hint(" resume · "),
+                key("Esc"),
+                hint(" cancel"),
+            ])
+        } else if cells >= 12 {
+            Line::from(vec![
+                key("↑↓"),
+                hint(" "),
+                key("Enter"),
+                hint(" "),
+                key("Esc"),
+            ])
+        } else {
+            Line::from(key("Esc"))
+        }
     }
 }
 
@@ -991,11 +1117,23 @@ pub async fn pick(
     choices: Vec<Choice>,
     input: &mut crate::Input,
 ) -> std::io::Result<Option<SessionId>> {
+    pick_with_scanner(choices, input, &Scanner::empty()).await
+}
+
+/// Use the launch scanner again after fitting, aligning and wrapping each row.
+pub async fn pick_with_scanner(
+    choices: Vec<Choice>,
+    input: &mut crate::Input,
+    scanner: &Scanner,
+) -> std::io::Result<Option<SessionId>> {
     if choices.is_empty() {
         eprintln!("fusor: no earlier session in this folder to resume");
         return Ok(None);
     }
-    let mut picker = Picker::new(choices);
+    let mut picker = Picker {
+        scanner: scanner.clone(),
+        ..Picker::new(choices)
+    };
     // Room for the selected row's full refusal, including on Enter, at this width; and
     // again at each new width, where the refusal wraps into more or fewer lines.
     let height = |picker: &Picker, size: Size| picker.height(size.width).min(size.height).max(1);
@@ -1004,6 +1142,7 @@ pub async fn pick(
         let mut built: Size = crossterm::terminal::size()?.into();
         let stdout = std::io::stdout();
         let mut term = crate::inline_terminal(input.backend(&stdout), height(&picker, built))?;
+        let colours = Palette::terminal();
         let mut events = input.events();
         let picked = 'picker: loop {
             let now = Timestamp::now();
@@ -1016,11 +1155,7 @@ pub async fn pick(
             }
             term.draw(|f| {
                 let area = f.area();
-                let lines: Vec<Line> = picker
-                    .frame(area.width, area.height, now)
-                    .into_iter()
-                    .map(Line::from)
-                    .collect();
+                let lines = picker.styled_frame(area.width, area.height, now, colours);
                 f.render_widget(Paragraph::new(lines), area);
             })?;
             // Give the reader the first chance to consume SIGWINCH. An immediate

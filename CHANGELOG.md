@@ -10,8 +10,8 @@ Entries are written for people who use Fusor or script against it.
 - Run your own skills and commands in chat by typing `/name` and any arguments.
   Fusor reads command files from `.claude/commands` and `.fusor/commands`,
   yours and the project's, and the lead can use them like skills. They appear
-  in the slash menu, <kbd>Tab</kbd> completion and `/help` after the built-in
-  commands, which always win. Typing the name is your approval, so Fusor asks
+  in the slash menu, <kbd>Tab</kbd> completion and `/help`. Built-in commands
+  still take precedence. Typing the name is your approval, so Fusor asks
   first only if an `ask` rule covers it, and a `deny` rule refuses it. The lead's
   own use still asks unless a rule allows `Skill`.
 - Skills and commands can include the output of shell commands, written as
@@ -36,6 +36,16 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Type `/` to see your skills and commands first, followed by Fusor's.
+  The menu underlines what you've typed. Move with ↑ and ↓, then press
+  <kbd>Tab</kbd> to fill in the name or <kbd>Enter</kbd> to run it.
+  <kbd>Esc</kbd> closes the menu and keeps your draft. Without moving,
+  completion and Enter work as before.
+- `/extensions` shows each entry's state and description beside its name.
+  The marked entry's details and file appear below the list.
+- `/resume` lists sessions by their first prompt, with time and cost lined
+  up on the right. In `/model`, the open column has a blue heading and
+  picked models appear in bold.
 - A new chat shows which models are working, who pays and where your code
   goes, including the host of any configured gateway. Project model choices
   and explicit overrides stay visible. The empty prompt suggests how to

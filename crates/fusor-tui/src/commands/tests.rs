@@ -1609,7 +1609,12 @@ async fn key_help_and_completion_are_unchanged() {
     ];
     let a = &mut c.app;
     type_into(a, "/");
-    assert_eq!(a.popup(), old);
+    assert_eq!(super::popup(a), old);
+    let available = old
+        .into_iter()
+        .filter(|(name, _)| !matches!(*name, "/compact" | "/sandbox"))
+        .collect::<Vec<_>>();
+    assert_eq!(a.popup(), available);
     a.editor.take();
     for (name, _) in old {
         type_into(a, name);
@@ -2267,4 +2272,221 @@ async fn status_groups_large_figures_without_changing_model_ids_or_sources() {
     assert!(status.contains("set in team2026/settings.json"), "{status}");
     assert!(status.contains("Cost $12,345.67 metered"), "{status}");
     c.quit().await;
+}
+
+fn draw_menu(a: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+    term.draw(|frame| crate::render::render(a, frame)).unwrap();
+    a.frame_drawn();
+    crate::tests::rows(term.backend().buffer())
+}
+
+#[test]
+fn slash_menu_marks_matches_and_checks_the_final_joined_text() {
+    let (mut a, _rx) = app(Status::default());
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("JOINED", "mode]  See or switch");
+    a.scanner = Some(scanner);
+    type_into(&mut a, "/");
+    let screen = draw_menu(&mut a, 100, 28).join("\n");
+    assert!(
+        screen.contains("  Fusor\n❯ /model [name]        Choose the lead, sidekick and critic."),
+        "{screen}"
+    );
+    assert!(screen.contains("[redacted: JOINED]"), "{screen}");
+    assert!(!screen.contains("/compact") && !screen.contains("/sandbox"));
+    assert!(screen.contains("/quit                End the session.\n\n› /"));
+}
+
+#[test]
+fn slash_menu_only_takes_the_mark_that_reached_the_screen() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/");
+    draw_menu(&mut a, 60, 14);
+    key(&mut a, KeyCode::Down);
+    let queued = std::time::Instant::now();
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(a.editor.text(), "/");
+    let screen = draw_menu(&mut a, 60, 14).join("\n");
+    assert!(screen.contains("❯ /effort"), "{screen}");
+    a.on_key_at(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), queued);
+    assert_eq!(a.editor.text(), "/");
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/effort ");
+    a.editor.take();
+    type_into(&mut a, "/");
+    draw_menu(&mut a, 100, 25);
+    key(&mut a, KeyCode::Down);
+    draw_menu(&mut a, 4, 14);
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(a.editor.text(), "/");
+    draw_menu(&mut a, 60, 14);
+    a.disarm();
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(a.editor.text(), "/");
+    draw_menu(&mut a, 60, 14);
+    key(&mut a, KeyCode::Enter);
+    assert!(a.editor.is_empty());
+    key(&mut a, KeyCode::Up);
+    assert_eq!(a.editor.text(), "/effort");
+}
+
+#[test]
+fn slash_menu_escape_keeps_the_draft_and_gives_history_back() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/help");
+    key(&mut a, KeyCode::Enter);
+    type_into(&mut a, "/sta");
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.editor.text(), "/sta");
+    key(&mut a, KeyCode::Esc);
+    assert_eq!(a.editor.text(), "/sta");
+    assert!(!draw_menu(&mut a, 60, 14).join("\n").contains("/stats"));
+    key(&mut a, KeyCode::Up);
+    assert_eq!(a.editor.text(), "/help");
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.editor.text(), "/sta");
+    key(&mut a, KeyCode::Char('t'));
+    assert!(draw_menu(&mut a, 60, 14).join("\n").contains("/stats"));
+    key(&mut a, KeyCode::Enter);
+    assert!(a.notice.as_deref().unwrap().contains("There is no /stat."));
+}
+
+#[test]
+fn slash_menu_packs_by_priority_and_moves_through_every_name() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/");
+    let screen = draw_menu(&mut a, 60, 17).join("\n");
+    assert!(screen.contains("  /help    /stats    /quit"), "{screen}");
+    // Even if only one row is missing, the three go together.
+    let almost = draw_menu(&mut a, 60, 18).join("\n");
+    assert!(almost.contains("  /help    /stats    /quit"), "{almost}");
+    for name in ["land", "clear", "model", "effort"] {
+        let line = screen
+            .lines()
+            .find(|r| r.contains(&format!("/{name}")))
+            .unwrap();
+        assert!(line.ends_with(['.', '…']), "{screen}");
+    }
+    for (width, height) in [(60, 14), (100, 14), (22, 9), (15, 5)] {
+        let (mut a, _rx) = app(Status::default());
+        type_into(&mut a, "/");
+        let names = [
+            "/model",
+            "/effort",
+            "/permissions",
+            "/extensions",
+            "/status",
+            "/resume",
+            "/cost",
+            "/land",
+            "/clear",
+            "/help",
+            "/stats",
+            "/quit",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                key(&mut a, KeyCode::Down);
+            }
+            let screen = draw_menu(&mut a, width, height).join("\n");
+            assert_eq!(screen.matches('❯').count(), 1, "{screen}");
+            assert!(
+                screen.contains(&format!("❯ {name}")),
+                "{name} at {width}x{height}: {screen}"
+            );
+            let missing = names.iter().filter(|n| !screen.contains(**n)).count();
+            if missing > 0 {
+                assert!(screen.contains(&format!("+{missing}")), "{screen}");
+            }
+        }
+        key(&mut a, KeyCode::Up);
+        let screen = draw_menu(&mut a, width, height).join("\n");
+        assert!(screen.contains("❯ /stats"), "{screen}");
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.editor.text(), "/stats ");
+    }
+}
+
+#[test]
+fn slash_menu_only_actual_moves_override_the_typed_draft() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/sta");
+    key(&mut a, KeyCode::Up);
+    draw_menu(&mut a, 60, 14);
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/stat");
+    key(&mut a, KeyCode::Down);
+    draw_menu(&mut a, 60, 14);
+    a.on_paste("us");
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/status ");
+    a.editor.take();
+    type_into(&mut a, "/sta");
+    key(&mut a, KeyCode::Down);
+    draw_menu(&mut a, 60, 14);
+    key(&mut a, KeyCode::Char('t'));
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/stat");
+}
+
+#[test]
+fn slash_menu_never_submits_the_prefix_under_a_moved_mark() {
+    for chord in [true, false] {
+        let (mut a, _rx) = app(Status::default());
+        type_into(&mut a, "/sta");
+        key(&mut a, KeyCode::Down);
+        draw_menu(&mut a, 100, 14);
+        let mut ctrl = |code| a.on_key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        if chord {
+            ctrl(KeyCode::Char('x'));
+            ctrl(KeyCode::Char('s'));
+        } else {
+            ctrl(KeyCode::Enter);
+        }
+        key(&mut a, KeyCode::Up);
+        assert_eq!(a.editor.text(), "/stats");
+    }
+}
+
+#[test]
+fn slash_menu_keeps_the_count_beside_a_single_visible_choice() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/");
+    for width in [20, 60, 100] {
+        let screen = draw_menu(&mut a, width, 2);
+        assert!(
+            screen[0].starts_with("❯ /model ") && screen[0].contains("+11"),
+            "{screen:?}"
+        );
+    }
+}
+
+#[test]
+fn slash_menu_esc_during_work_closes_only_the_menu() {
+    let (mut a, _rx) = app(Status::default());
+    a.busy = true;
+    type_into(&mut a, "/m");
+    key(&mut a, KeyCode::Esc);
+    assert_eq!(a.editor.text(), "/m");
+    assert!(!a.interrupting);
+    assert!(!draw_menu(&mut a, 60, 14).join("\n").contains("/model"));
+    key(&mut a, KeyCode::Esc);
+    assert!(a.interrupting);
+}
+
+#[test]
+fn slash_menu_keeps_its_mark_on_keys_that_do_not_change_the_draft() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/sta");
+    key(&mut a, KeyCode::Down);
+    draw_menu(&mut a, 60, 14);
+    key(&mut a, KeyCode::Delete); // At the end already.
+    key(&mut a, KeyCode::Home);
+    key(&mut a, KeyCode::Backspace); // Nothing before the cursor.
+    assert!(draw_menu(&mut a, 60, 14).join("\n").contains("❯ /stats"));
+    key(&mut a, KeyCode::Esc);
+    assert!(a.popup().is_empty());
+    key(&mut a, KeyCode::Backspace);
+    assert!(!draw_menu(&mut a, 60, 14).join("\n").contains("/stats"));
 }

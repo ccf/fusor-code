@@ -247,7 +247,7 @@ pub fn popup(app: &App) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-fn view(app: &App) -> Option<Arc<View>> {
+pub(crate) fn view(app: &App) -> Option<Arc<View>> {
     Some(app.ctl.as_ref()?.extensions.as_ref()?.view())
 }
 

@@ -98,6 +98,22 @@ pub(crate) fn redact_line(line: Line<'static>, scanner: &Scanner) -> Line<'stati
     }
 }
 
+/// Scan joined fields before clipping, then check the exact cells left by
+/// shortening. A redaction can itself be wider than the original field.
+pub(crate) fn menu_line(
+    line: Line<'static>,
+    width: usize,
+    scanner: Option<&Scanner>,
+) -> Line<'static> {
+    use crate::models::fit;
+    let scanner = scanner.cloned().unwrap_or_else(Scanner::empty);
+    let line = redact_line(line, &scanner);
+    if line_width(&line) <= width {
+        return line;
+    }
+    fit(redact_line(fit(line, width), &scanner), width)
+}
+
 fn expanded_tabs(text: &str) -> impl Iterator<Item = char> {
     text.chars().flat_map(|c| {
         let (c, n) = if c == '\t' { (' ', 4) } else { (c, 1) };

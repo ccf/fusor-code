@@ -440,21 +440,5 @@ pub fn usd(d: Decimal) -> String {
     }
 }
 
-/// `parts` joined with ` · ` into rows of at most `width` columns, breaking only between
-/// parts; a part wider than `width` takes a row of its own.
-pub fn pack(parts: &[String], width: usize) -> Vec<String> {
-    let mut rows: Vec<String> = Vec::new();
-    for p in parts {
-        match rows.last_mut() {
-            Some(row) if cells(row) + cells(SEP) + cells(p) <= width => {
-                row.push_str(SEP);
-                row.push_str(p);
-            }
-            _ => rows.push(p.clone()),
-        }
-    }
-    rows
-}
-
 #[cfg(test)]
 mod tests;

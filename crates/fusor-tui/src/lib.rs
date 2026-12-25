@@ -31,6 +31,7 @@ mod render;
 pub mod resume;
 mod scout;
 mod sidekick;
+mod slash;
 mod start;
 mod status;
 mod tool_rows;
@@ -1402,6 +1403,7 @@ impl<B: Backend + Clone> Chat<B> {
                 if (self.app.picker.is_some()
                     || self.app.menu.is_some()
                     || self.app.warning.is_some()
+                    || self.app.slash.selecting_model()
                     || self.app.editor.text().trim_start().starts_with("/model"))
                     && matches!(
                         k.code,
@@ -1466,11 +1468,13 @@ impl<B: Backend + Clone> Chat<B> {
         }
         let result = self.draw_frame();
         if result.is_err() {
+            self.app.slash.disarm();
             self.app.card_draw_failed();
         } else {
             let area = self.term.get_frame().area();
             if !render::can_draw(area) {
                 // A blank frame clears the landing but doesn't reveal the draft.
+                self.app.slash.disarm();
                 self.app.approvals.hidden();
                 self.app.landings.drawn();
             } else {
@@ -1575,7 +1579,9 @@ impl<B: Backend + Clone> Chat<B> {
             return height + u16::from(rows == height + 1);
         }
         let Some(height) = self.app.overlay_rows() else {
-            return live_height(rows, &self.app);
+            // As with the ordinary chat, cap the request when making the viewport.
+            let height = render::slash_height(&self.app, area).max(live_height(rows, &self.app));
+            return height + u16::from(rows.saturating_sub(height) == 1);
         };
         // A short /model warning must keep the chat's space around the task list.
         let mut height = height + self.app.panel.height();

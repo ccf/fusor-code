@@ -184,6 +184,37 @@ pub fn can_draw(area: Rect) -> bool {
     area.height >= 2 && area.width >= 4
 }
 
+fn plan_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(row) = app
+        .plan_prompt
+        .row_with_offer(crate::plan_prompt::offers_key(app))
+    else {
+        return Vec::new();
+    };
+    // Only the first sentence names a cause. The usage step is all hints.
+    let (cause, hints) = row.split_at(row.find(". ").map_or(0, |i| i + 1));
+    let c = app.palette();
+    let line = Line::from(vec![
+        Span::styled(cause, c.need),
+        Span::styled(hints, c.act),
+    ]);
+    wrap_line(&line, width, 0)
+}
+
+/// Two input rules, a single-line command and both status lines, plus
+/// the controls already above or below the editor.
+pub(super) fn slash_height(app: &App, area: Rect) -> u16 {
+    let menu = crate::slash::Menu::new(app).rows_wanted();
+    if menu == 0 {
+        return 0;
+    }
+    let tasks = usize::from(app.panel.height());
+    let plan = plan_lines(app, area.width).len();
+    let held = app.reminder_in(area.width, usize::from(area.height)).len();
+    let height = menu + 5 + tasks + usize::from(tasks > 0) + plan + held;
+    u16::try_from(height).unwrap_or(u16::MAX)
+}
+
 /// Draws the live region, and returns the row where the frame places the cursor: in the
 /// editor or in a prompt's comment.
 pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
@@ -205,29 +236,17 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         .quit_dialog
         .as_ref()
         .map(|d| (d.selected_row(), d.lines()));
-    let popup = app.popup();
-    let names: Vec<_> = popup.iter().map(|(name, _)| name.to_string()).collect();
-    let packed = crate::status::pack(&names, usize::from(area.width));
-    let (more, count) = app.popup_extensions(usize::from(area.height));
-    // The built-in commands keep their rows, and the others share what is left.
-    let compact = packed.len() + usize::from(count > 0);
+    let slash = crate::slash::Menu::new(app);
+    let wanted = slash.rows_wanted();
+    // Protect the mark and, on a long list, the hidden count. Use
+    // spare rows for descriptions without evicting the task list.
+    let compact = wanted.min(2);
     let confirm = confirm_lines(app, area);
-    let mut lines = Vec::new();
-    if prompt.is_none()
-        && dialog.is_none()
-        && !app.plan_prompt.confirming()
-        && let Some(row) = app
-            .plan_prompt
-            .row_with_offer(crate::plan_prompt::offers_key(app))
-    {
-        // Only the first sentence names a cause. The usage step is all hints.
-        let (cause, hints) = row.split_at(row.find(". ").map_or(0, |i| i + 1));
-        let line = Line::from(vec![
-            Span::styled(cause, c.need),
-            Span::styled(hints, c.act),
-        ]);
-        lines = wrap_line(&line, area.width, 0);
-    }
+    let mut lines = if prompt.is_none() && dialog.is_none() && !app.plan_prompt.confirming() {
+        plan_lines(app, area.width)
+    } else {
+        Vec::new()
+    };
 
     let (input, mut chat) = match &prompt {
         Some(body) => {
@@ -267,7 +286,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let mut chat_rows = chat.len();
     let menu = compact > 0 || app.files.open();
     if menu {
-        chat_rows += landing.len() + (popup.len() + count).saturating_sub(compact);
+        chat_rows += landing.len() + wanted.saturating_sub(compact);
     }
     // Keep the prompt and every control below it ahead of the task list.
     let (reserved, controls) = if lines.is_empty() && confirm.is_empty() {
@@ -362,10 +381,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         height: above - first,
         ..area
     };
-    let mut popup_room = usize::from(content.height);
-    if !lines.is_empty() {
-        popup_room = popup_room.saturating_sub(lines.len() + landing.len());
-    }
+    let popup_room = usize::from(content.height).saturating_sub(lines.len() + landing.len());
     let mut before_rule = 0;
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
     if let Some((selected, mut rows)) = dialog {
@@ -393,39 +409,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     }
     // The commands that complete what is typed, nearest the editor.
     let dim = c.muted();
-    let whole = popup.len() + count.min(2) <= popup_room;
-    let used = if whole { popup.len() } else { packed.len() };
-    if !whole {
-        for row in packed {
-            lines.push(Line::styled(row, c.act));
-        }
-    } else {
-        for (name, what) in popup {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{name:<13}"), c.act),
-                Span::styled(format!(" {what}"), dim),
-            ]));
-        }
-    }
-    let room = popup_room.saturating_sub(used);
-    let shown = if count > room {
-        room.saturating_sub(1)
-    } else {
-        count
-    };
-    for t in more.iter().take(shown) {
-        let hint = t.hint.iter().map(|h| format!(" {h}")).collect::<String>();
-        let line = Line::from(vec![
-            Span::styled(format!("{:<13}", format!("/{}", t.name)), c.act),
-            Span::raw(hint),
-            Span::styled(format!(" {}", t.description), dim),
-        ]);
-        lines.push(crate::models::fit(line, usize::from(area.width)));
-    }
-    if count > shown && room > 0 {
-        let left = count - shown;
-        lines.push(Line::styled(format!("+{left} more, type to narrow"), dim));
-    }
+    lines.extend(slash.lines(app, usize::from(area.width), popup_room));
     if app.quit_dialog.is_none() && app.files.open() {
         let files = &app.files;
         if files.waiting() {
@@ -1471,7 +1455,7 @@ mod tests {
 
         a.editor.set("/sta");
         let screen = rows(draw(&a, 2).backend().buffer());
-        assert_eq!(screen[0], "/stats · /status");
+        assert_eq!(screen[0], "❯ /status    /stats");
         assert!(screen[1].starts_with("Ready  "));
 
         a.editor.set("draft");
@@ -1674,9 +1658,11 @@ mod tests {
         let term = draw(&a, LIVE_HEIGHT);
         let screen = rows(term.backend().buffer());
         let i = screen.iter().position(|r| r == "› /sta").unwrap();
-        assert_eq!(screen[i - 3], "─".repeat(80));
-        assert!(screen[i - 2].starts_with("/stats "));
-        assert!(screen[i - 1].starts_with("/status "));
+        assert_eq!(screen[i - 5], "─".repeat(80));
+        assert_eq!(screen[i - 4], "  Fusor");
+        assert!(screen[i - 3].starts_with("❯ /status "));
+        assert!(screen[i - 2].starts_with("  /stats "));
+        assert_eq!(screen[i - 1], "");
         assert_eq!(screen[i + 1], "─".repeat(80));
     }
 
@@ -1711,7 +1697,7 @@ mod tests {
             (fit, LIVE_HEIGHT, ""),
             (fit - 1, LIVE_HEIGHT, ""),
             (80, 4, "/"),
-            // The three command descriptions fit until a notice takes a row.
+            // The two command descriptions fit until a notice takes a row.
             (120, 6, "/c"),
         ] {
             let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();

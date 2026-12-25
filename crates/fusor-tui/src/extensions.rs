@@ -1,20 +1,20 @@
 //! `/extensions`: the skills and commands by source, a switch for each, and a refresh.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use fusor_agent::extensions::{Entry, Kind, Reach, Scope, State, View};
+use fusor_secrets::Scanner;
 use ratatui::buffer::CellWidth;
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
-
-use crate::palette::Palette;
 
 use crate::app::App;
-use crate::models::{
-    MAX_WIDTH, PICKER_CAP, counted, fit, limit_rows, right, shorten, shorten_name, words,
-};
+use crate::approvals::folder_name;
+use crate::models::{PICKER_CAP, counted, limit_rows, shorten};
+use crate::palette::Palette;
+use crate::words::{self, Typed};
 
 /// What a chat does to turn a name on or off for this person, in their settings file.
 pub type SwitchExtension = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
@@ -22,10 +22,8 @@ pub type SwitchExtension = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send +
 /// What to use in a window too short for the screen.
 pub(crate) const ELSEWHERE: &str = "fusor config";
 
-/// Rows around the list: the title and the keys.
-const FRAME: usize = 2;
-const MAX_DETAIL: usize = 4;
-const LABEL: usize = 16;
+/// The gap above the title, the title and the keys.
+const FRAME: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct Screen {
@@ -67,7 +65,15 @@ fn label(e: &Entry) -> &'static str {
 }
 
 /// What an entry is, what it runs without asking and its file, which always keeps a row.
-fn detail(e: &Entry, width: usize, most: usize) -> Vec<String> {
+fn detail(
+    e: &Entry,
+    width: usize,
+    most: usize,
+    home: &Path,
+    scanner: Option<&Scanner>,
+) -> Vec<Line<'static>> {
+    let safe = |text: &str| Typed::Command.show(text, scanner);
+    let path = |file: &Path| safe(&folder_name(file, home));
     let text = match &e.state {
         State::On => {
             let reach = match e.reach {
@@ -82,18 +88,57 @@ fn detail(e: &Entry, width: usize, most: usize) -> Vec<String> {
             format!("{reach}{}", e.description)
         }
         State::Off => "Turned off in your settings, for you and the lead.".to_owned(),
-        State::Overridden(by) => format!("{} is used instead.", by.display()),
+        State::Overridden(by) => format!("{} is used instead.", path(by)),
         State::Elsewhere => {
             "For another folder of the project. It comes on when the lead works there.".to_owned()
         }
         State::Skipped(why) => format!("Skipped: {why}."),
     };
-    let tools = cut(&e.tools, width, most.saturating_sub(2));
+    let tools = cut(&safe(&e.tools), width, most.saturating_sub(2));
     let room = most.saturating_sub(1 + tools.len()).max(1);
-    let mut rows = cut(text.trim(), width, room);
+    let mut rows = cut(&safe(text.trim()), width, room);
     rows.extend(tools);
-    if rows.len() < most {
-        rows.push(tail(&e.source, width));
+    let mut rows: Vec<_> = rows.into_iter().map(Line::from).collect();
+    let source = path(Path::new(&safe(&e.source)));
+    let file = file_rows(&source, width, most.saturating_sub(rows.len()));
+    if e.state == State::On && matches!(e.reach, Some(Reach::Listed) | None) {
+        let who = "On for you and the lead";
+        let both = format!("{who} · {source}");
+        if words::width(&both) <= width {
+            rows.push(Line::styled(both, Palette::DIM));
+            return rows;
+        }
+        if rows.len() + file.len() < most && who.len() <= width {
+            rows.push(Line::styled(who, Palette::DIM));
+        }
+    }
+    rows.extend(file);
+    rows
+}
+
+/// Keep the file with as many parent folders as fit. A very short
+/// window keeps the end, so similarly named folders stay distinct.
+fn file_rows(source: &str, width: usize, room: usize) -> Vec<Line<'static>> {
+    let path = |s: &str| Line::styled(s.to_owned(), Palette::DIM);
+    if words::width(source) <= width {
+        return vec![path(source)];
+    }
+    let mut split = source.len();
+    let mut used = 0;
+    for part in source.split_inclusive('/').rev() {
+        used += words::width(part);
+        if used > width {
+            break;
+        }
+        split -= part.len();
+    }
+    let (prefix, file) = source.split_at(split);
+    let mut rows = words::wrap_code(&path(prefix), width as u16);
+    if !file.is_empty() {
+        rows.push(path(file));
+    }
+    if rows.len() > room {
+        return vec![path(&tail(source, width))];
     }
     rows
 }
@@ -103,7 +148,8 @@ fn cut(text: &str, width: usize, most: usize) -> Vec<String> {
     if text.is_empty() || most == 0 {
         return Vec::new();
     }
-    limit_rows(words(text, width), most, width)
+    let rows = words::wrap_line(&Line::from(text), width as u16);
+    limit_rows(rows.iter().map(Line::to_string).collect(), most, width)
 }
 
 /// A path in one row. Its end tells more than its start.
@@ -159,9 +205,133 @@ pub(crate) fn counts(view: &View, number: impl Fn(usize) -> String) -> String {
     )
 }
 
+/// Show the kind down to a one-cell name. Below that, spend its space
+/// on the state and the name. Long names leave room for a description.
+struct Columns {
+    state: usize,
+    name: usize,
+    kind: bool,
+}
+
+impl Columns {
+    fn new(entries: &[&Entry], width: usize) -> Self {
+        // Four cells for the cursor and dot. Two between fields.
+        let kind = width >= 19;
+        let room = width.saturating_sub(6 + if kind { 9 } else { 0 });
+        let state = entries
+            .iter()
+            .map(|e| label(e).len())
+            .max()
+            .unwrap_or(0)
+            .max(3)
+            .min(room.saturating_sub(1));
+        let description = if width >= 40 { width / 4 } else { 0 };
+        let name = entries
+            .iter()
+            .map(|e| words::width(&e.name) + usize::from(e.scope.is_some()))
+            .max()
+            .unwrap_or(0)
+            .min(room.saturating_sub(state + description));
+        Self { state, name, kind }
+    }
+
+    fn row(
+        &self,
+        e: &Entry,
+        selected: bool,
+        width: usize,
+        act: Style,
+        scanner: Option<&Scanner>,
+    ) -> Line<'static> {
+        let mark = if selected {
+            Span::styled("❯", act).bold()
+        } else {
+            Span::raw(" ")
+        };
+        let mut line = Line::from(mark);
+        if width < 3 {
+            return line;
+        }
+        line.push_span(" ");
+        let on = e.state == State::On;
+        let dot = match (on, act.fg) {
+            (true, Some(_)) => Span::raw("●").fg(Color::Green),
+            (true, None) => Span::raw("●"),
+            (false, _) => Span::styled("○", Palette::DIM),
+        };
+        line.push_span(dot);
+        let status = if on { Style::new() } else { Palette::DIM };
+        if self.name == 0 || width < 10 {
+            if width > 4 {
+                line.push_span(Span::styled(
+                    format!(" {}", shorten(label(e), width - 4)),
+                    status,
+                ));
+            }
+            return line;
+        }
+        let state = shorten(label(e), self.state);
+        line.push_span(Span::styled(
+            format!(" {state:<w$}  ", w = self.state),
+            status,
+        ));
+        // Something with no usable name is shown as the file it is.
+        let slash = if e.scope.is_some() { "/" } else { "" };
+        let name = Typed::Command.show(&format!("{slash}{}", e.name), scanner);
+        let name = shorten(&name, self.name);
+        let pad = self.name.saturating_sub(words::width(&name));
+        let style = if selected {
+            Style::new().bold()
+        } else {
+            status
+        };
+        line.push_span(Span::styled(name, style));
+        if self.kind {
+            line.push_span(" ".repeat(pad + 2));
+            line.push_span(Span::styled(e.kind.name(), Palette::DIM));
+            let gap = 9 - e.kind.name().len();
+            let room = width.saturating_sub(words::line_width(&line) + gap);
+            if room > 0 && !e.description.is_empty() {
+                let text = Typed::Command.show(&e.description, scanner);
+                line.push_span(" ".repeat(gap));
+                line.push_span(Span::styled(shorten(&text, room), Palette::DIM));
+            }
+        }
+        line
+    }
+}
+
+fn footer(current: Option<&Entry>, width: usize, act: Style) -> Line<'static> {
+    let space = match current.and_then(switch) {
+        Some(true) => "Space turn on · ",
+        Some(false) => "Space turn off · ",
+        None => "",
+    };
+    let text = [
+        format!("↑↓ move · {space}r look for changes · Esc close"),
+        format!("{space}r refresh · Esc close"),
+        "r refresh · Esc close".to_owned(),
+    ]
+    .into_iter()
+    .find(|text| words::width(text) <= width)
+    .unwrap_or_else(|| "Esc".to_owned());
+    let mut line = Line::default();
+    for part in text.split(" · ") {
+        if !line.spans.is_empty() {
+            line.push_span(Span::styled(" · ", Palette::DIM));
+        }
+        let (key, action) = part.split_once(' ').unwrap_or((part, ""));
+        line.push_span(Span::styled(key.to_owned(), act).bold());
+        if !action.is_empty() {
+            line.push_span(Span::styled(format!(" {action}"), Palette::DIM));
+        }
+    }
+    line
+}
+
 impl Screen {
     pub(crate) fn rows_wanted(&self) -> u16 {
-        PICKER_CAP
+        PICKER_CAP + 1
     }
 
     fn index(&self, entries: &[&Entry]) -> usize {
@@ -175,97 +345,91 @@ impl Screen {
         view: &View,
         (width, height): (u16, u16),
         style: Style,
+        home: &Path,
+        scanner: Option<&Scanner>,
     ) -> Vec<Line<'static>> {
-        let width = usize::from(width.min(MAX_WIDTH));
+        let width = usize::from(width);
         let height = usize::from(height);
         let entries = sorted(view);
         let index = self.index(&entries);
-        let current = entries.get(index);
-        let most = MAX_DETAIL.min(height.saturating_sub(FRAME + 1)).max(1);
-        let about = match (&self.said, current) {
-            (Some(said), _) => cut(said, width, most),
-            (None, Some(e)) => detail(e, width, most),
-            (None, None) => cut(
+        let current = entries.get(index).copied();
+        let most = height.saturating_sub(FRAME + 1);
+        let about = if self.said.is_none()
+            && let Some(e) = current
+        {
+            detail(e, width, most, home, scanner)
+        } else {
+            let said = self.said.as_deref().unwrap_or(
                 "None found. A skill is a folder with a SKILL.md in ~/.claude/skills \
                  or .claude/skills. A command is a .md file in a commands folder beside it.",
-                width,
-                most,
-            ),
+            );
+            cut(&Typed::Command.show(said, scanner), width, most)
+                .into_iter()
+                .map(Line::from)
+                .collect()
         };
-        // A row for each entry, under the name of its group.
+
+        // Give up blank rows before scrolling the list. Only format visible
+        // entries, even for a catalog of hundreds of commands.
+        let capacity = height.saturating_sub(FRAME + about.len());
+        enum Row {
+            Group(&'static str),
+            Entry(usize),
+        }
         let mut rows = Vec::new();
-        let mut cursor_row = 0;
-        let names = entries.iter().map(|e| e.name.width() + 1).max();
-        let kind = "command".len();
-        let name_width = names
-            .unwrap_or(0)
-            .min(width.saturating_sub(kind + LABEL + 6));
+        let mut cursor = 0;
         for (i, e) in entries.iter().enumerate() {
             if i == 0 || group(entries[i - 1]) != group(e) {
-                rows.push(Line::from(group(e).1).style(Palette::DIM));
+                rows.push(Row::Group(group(e).1));
             }
-            let mark = if i == index {
-                cursor_row = rows.len();
-                Span::styled("❯", style)
-            } else {
-                Span::raw(" ")
-            };
-            // Something with no usable name is shown as the file it is.
-            let slash = if e.scope.is_some() { "/" } else { "" };
-            let name = shorten_name(&format!("{slash}{}", e.name), name_width);
-            let pad = name_width.saturating_sub(name.width());
-            let mut line = Line::from(vec![
-                mark,
-                Span::raw(format!(" {name}{}  ", " ".repeat(pad))),
-                Span::raw(e.kind.name()).style(Palette::DIM),
-            ]);
-            // Fit the status separately so a long label cannot hide the type.
-            let status = shorten(label(e), width.saturating_sub(line.width()));
-            right(&mut line, Span::raw(status), width);
-            rows.push(if e.state == State::On {
-                line
-            } else {
-                line.style(Palette::DIM)
-            });
+            if i == index {
+                cursor = rows.len();
+            }
+            rows.push(Row::Entry(i));
         }
-        let capacity = height.saturating_sub(FRAME + about.len()).max(1);
-        let roomy = rows.len() + about.len() + FRAME + 2 <= height;
-        let first = (cursor_row + 1).saturating_sub(capacity);
-        // The name of the group stays over its first entry.
-        let first = if first > 0 && first == cursor_row && capacity > 1 {
-            first - 1
-        } else {
-            first
-        };
+        let spare = capacity.saturating_sub(rows.len());
         let mut heading = Line::from(Span::raw("Skills and commands").bold());
+        let mut count = counts(view, |n| n.to_string());
         if rows.len() > capacity {
-            let count = format!("{} of {}", index + 1, entries.len());
-            counted(&mut heading, count, width);
+            let position = format!("{} of {}", index + 1, entries.len());
+            let both = format!("{position} · {count}");
+            count = if heading.width() + words::width(&both) < width {
+                both
+            } else {
+                position
+            };
         }
-        let mut lines = vec![heading];
-        lines.extend(rows.into_iter().skip(first).take(capacity));
-        if roomy {
+        counted(&mut heading, count, width);
+        let mut lines = vec![Line::default(), heading];
+        let columns = Columns::new(&entries, width);
+        let first = (cursor + 1).saturating_sub(capacity);
+        let mut gaps = spare.saturating_sub(2);
+        for row in rows.into_iter().skip(first).take(capacity) {
+            match row {
+                Row::Group(label) => {
+                    if gaps > 0 {
+                        lines.push(Line::default());
+                        gaps -= 1;
+                    }
+                    lines.push(Line::styled(format!("  {label}"), Palette::DIM));
+                }
+                Row::Entry(i) => {
+                    lines.push(columns.row(entries[i], i == index, width, style, scanner));
+                }
+            }
+        }
+        if spare >= 1 {
             lines.push(Line::default());
         }
-        lines.extend(about.into_iter().map(Line::from));
-        if roomy {
+        lines.extend(about);
+        if spare >= 2 {
             lines.push(Line::default());
         }
-        let space = match current.and_then(|e| switch(e)) {
-            Some(true) => "space turn on · ",
-            Some(false) => "space turn off · ",
-            None => "",
-        };
-        let footer = [
-            format!("↑↓ move · {space}r look for changes · esc close"),
-            format!("{space}r refresh · esc close"),
-            "r refresh · esc close".to_owned(),
-        ]
-        .into_iter()
-        .find(|text| text.width() <= width)
-        .unwrap_or_else(|| "esc".to_owned());
-        lines.push(Line::from(footer).style(Palette::DIM));
-        lines.into_iter().map(|line| fit(line, width)).collect()
+        lines.push(footer(current, width, style));
+        lines
+            .into_iter()
+            .map(|line| words::menu_line(line, width, scanner))
+            .collect()
     }
 }
 

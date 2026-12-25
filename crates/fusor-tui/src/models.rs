@@ -1393,7 +1393,11 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     draw_lines(&panel, frame.buffer_mut());
     let rect = Rect {
         y: area.y + panel.len() as u16,
-        width: area.width.min(MAX_WIDTH),
+        width: if app.warning.is_some() || app.menu.is_some() {
+            area.width.min(MAX_WIDTH)
+        } else {
+            area.width
+        },
         height,
         ..area
     };
@@ -1422,15 +1426,30 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         return;
     }
     if let (Some(screen), Some(shared)) = (&app.extensions, &ctl.extensions) {
-        let lines = screen.lines(&shared.view(), (rect.width, rect.height), style);
+        let lines = screen.lines(
+            &shared.view(),
+            (rect.width, rect.height),
+            style,
+            &ctl.policy.home,
+            app.scanner.as_deref(),
+        );
         draw(lines);
         return;
     }
     let Some(board) = &app.picker else { return };
-    let columns = columns(ctl, board, waiting.as_ref());
+    let mut columns = columns(ctl, board, waiting.as_ref());
     let size = (usize::from(rect.width), usize::from(rect.height));
-    let scale = scale(ctl, app.has_answered);
-    let lines = board.lines(&columns, &scale, vec![], size, style);
+    let mut scale = scale(ctl, app.has_answered);
+    // Scan display copies before a custom name is clipped or a detail wraps.
+    // The actual choices are also used for navigation and stay untouched.
+    let scanner = app.scanner.as_deref();
+    let safe = |text: &str| crate::words::Typed::Command.show(text, scanner);
+    for row in columns.iter_mut().flat_map(|c| &mut c.rows) {
+        row.name = safe(&row.name);
+        row.detail = safe(&row.detail);
+    }
+    scale.detail = safe(&scale.detail);
+    let lines = board.lines(&columns, &scale, vec![], size, style, scanner);
     draw(lines);
 }
 

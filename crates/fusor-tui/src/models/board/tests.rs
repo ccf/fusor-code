@@ -105,6 +105,85 @@ fn confirm(c: &mut Chat<TestBackend>) {
 }
 
 #[tokio::test]
+async fn the_chat_board_separates_the_price_note_focus_and_picks_after_a_resize() {
+    use crate::palette::Background::{Dark, Light, Unknown};
+
+    let e = env();
+    let mut c = sized(&e, 100, 14);
+    c.send("/model");
+    for (enabled, rgb, background, blue) in [
+        (true, true, Dark, Color::Rgb(59, 157, 255)),
+        (true, true, Light, Color::Rgb(0, 85, 170)),
+        (true, true, Unknown, Color::Rgb(59, 157, 255)),
+        (true, false, Unknown, Color::Blue),
+        (false, false, Unknown, Color::Reset),
+    ] {
+        c.app.colour_enabled = enabled;
+        c.app.true_colour = rgb;
+        c.app.background = background;
+        c.app.light_background = false;
+        c.draw().unwrap();
+        let buffer = c.term.backend().buffer();
+        let text = rows(buffer);
+        assert!(text[0].is_empty(), "{text:?}");
+        assert_eq!(
+            text[1],
+            format!("{:<70}USD per million tokens, in/out", "Choose models")
+        );
+        assert!(buffer[(0, 1)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(70, 1)].modifier.contains(Modifier::BOLD));
+        let y = text.iter().position(|l| l.starts_with("Lead")).unwrap() as u16;
+        assert_eq!(buffer[(0, y)].fg, blue);
+        assert!(buffer[(0, y)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(31, y)].modifier.contains(Modifier::BOLD));
+        assert!(buffer[(3, y + 3)].modifier.contains(Modifier::BOLD));
+        assert!(buffer[(34, y + 4)].modifier.contains(Modifier::BOLD));
+        assert!(buffer[(65, y + 1)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(18, y + 3)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(3, y + 1)].modifier.contains(Modifier::BOLD));
+    }
+    c.app.colour_enabled = true;
+    press(&mut c, KeyCode::Tab);
+    press(&mut c, KeyCode::Up);
+    c.term.backend_mut().resize(60, 14);
+    c.draw().unwrap();
+    let buffer = c.term.backend().buffer();
+    let text = rows(buffer);
+    assert!(text[0].is_empty(), "{text:?}");
+    assert_eq!(
+        text[1],
+        "Choose models                 USD per million tokens, in/out"
+    );
+    let y = text.iter().position(|l| l == "Sidekick").unwrap() as u16;
+    assert_eq!(buffer[(0, y)].fg, Color::Blue);
+    assert!(!buffer[(3, y + 3)].modifier.contains(Modifier::BOLD));
+    assert!(buffer[(3, y + 4)].modifier.contains(Modifier::BOLD));
+    assert_eq!(text[usize::from(y + 2)], "   GPT-6.1 Terra  $1/$5");
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn chat_board_checks_whole_names_and_the_text_joined_across_prices() {
+    let e = env();
+    let mut c = sized(&e, 100, 14);
+    c.send("/model");
+    let secret = "私の長いモデル名-abcdefghijklmnopqrstuv";
+    c.app.ctl.as_mut().unwrap().model = model(Anthropic, secret);
+    let scanner = fusor_secrets::Scanner::empty();
+    scanner.learn("NAME", secret);
+    scanner.learn("JOINED", "GPT-6.1 Terra  $1/$5");
+    c.app.scanner = Some(Arc::new(scanner));
+    let screen = drawn(&c, 100, 14).join("\n");
+    assert!(!screen.contains('私'), "{screen}");
+    assert!(screen.contains("[redacted: NAME]"), "{screen}");
+    assert!(!screen.contains("GPT-6.1 Terra  $1/$5"), "{screen}");
+    assert!(screen.contains("[redacted: JOINED]"), "{screen}");
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn one_cell_for_the_name_marks_a_model_too_narrow_to_show() {
     let e = env();
     let mut c = sized(&e, 80, 30);
@@ -123,18 +202,17 @@ async fn three_columns_fit_at_96_and_at_80() {
     pick(&mut c, "GPT-6.3 Astra");
     assert_eq!(
         shown(&mut c),
-        "\
-Choose models · List rates in USD per million tokens, input/output
+        "
+Choose models                                                     USD per million tokens, in/out
 Enter uses your picks in this chat. /model save keeps them for new chats.
 
 Lead                           Sidekick                       Critic
-   Fable 5.2     $8/$40           Sonnet 5.5    $2/$10           None
-   GPT-6.3 Astra $8/$40           GPT-6.1 Terra $1/$5            Auto
- ✓ Opus 5.5      $4/$20           Haiku 5.5     $0.10/$0.50      Fable 5.2     $8/$40
-   GPT-6.2 Sol   $2/$10         ✓ GPT-6 Luna    $0.10/$0.50   ❯✓ GPT-6.3 Astra $8/$40
-                                  None                           Opus 5.5      lead
-                                                                 GPT-6.2 Sol   $2/$10
-
+   Fable 5.2      $8/$40          Sonnet 5.5     $2/$10          None
+   GPT-6.3 Astra  $8/$40          GPT-6.1 Terra  $1/$5           Auto
+ ✓ Opus 5.5       $4/$20          Haiku 5.5      $0.10/$0.50     Fable 5.2      $8/$40
+   GPT-6.2 Sol    $2/$10        ✓ GPT-6 Luna     $0.10/$0.50  ❯✓ GPT-6.3 Astra  $8/$40
+                                  None                           Opus 5.5       lead
+                                                                 GPT-6.2 Sol    $2/$10
 Effort     low ───── [medium] ───── high
 openai:gpt-6.3-astra · OpenAI, your API key · new destination
 ↑↓ move · ←→ column · Tab next · Space pick · Enter use · Esc cancel"
@@ -146,15 +224,14 @@ openai:gpt-6.3-astra · OpenAI, your API key · new destination
     c.send("/model");
     assert_eq!(
         shown(&mut c),
-        "\
-Choose models · List rates in USD per million tokens, input/output
+        "
+Choose models                                     USD per million tokens, in/out
 Enter: this chat. /model save: new chats. Type /model NAME for others.
-
 Lead                          Sidekick                 Critic
-   Fable 5.2     $8/$40          Sonnet 5.5             ✓ None
-   GPT-6.3 Astra $8/$40          GPT-6.1 Terra            Auto
-❯✓ Opus 5.5      $4/$20          Haiku 5.5                Fable 5.2
-   GPT-6.2 Sol   $2/$10        ✓ GPT-6 Luna               GPT-6.3 Astra
+   Fable 5.2      $8/$40         Sonnet 5.5             ✓ None
+   GPT-6.3 Astra  $8/$40         GPT-6.1 Terra            Auto
+❯✓ Opus 5.5       $4/$20         Haiku 5.5                Fable 5.2
+   GPT-6.2 Sol    $2/$10       ✓ GPT-6 Luna               GPT-6.3 Astra
                                  None                     Opus 5.5
                                                           GPT-6.2 Sol
 Effort     low ───── [medium] ───── high
@@ -172,17 +249,16 @@ async fn under_66_columns_one_column_shows_with_the_other_two_picks() {
     c.send("/model");
     assert_eq!(
         shown(&mut c),
-        "\
-Choose models · USD per million tokens, in/out
+        "
+Choose models                 USD per million tokens, in/out
 Enter: this chat. /model save: new chats.
 
 Lead
-   Fable 5.2     $8/$40
-   GPT-6.3 Astra $8/$40
-❯✓ Opus 5.5      $4/$20
-   GPT-6.2 Sol   $2/$10
+   Fable 5.2      $8/$40
+   GPT-6.3 Astra  $8/$40
+❯✓ Opus 5.5       $4/$20
+   GPT-6.2 Sol    $2/$10
 Sidekick GPT-6 Luna · Critic None
-
 Effort     low ───── [medium] ───── high
 anthropic:claude-opus-5-5 · Anthropic, your API key
 ↑↓ move · Tab next · Space pick · Enter use · Esc cancel"
@@ -223,7 +299,7 @@ async fn every_width_and_height_keeps_the_focused_name_and_the_keys() {
                     for height in PICKER_FLOOR..=PICKER_CAP {
                         let (w, h) = (usize::from(width.min(96)), usize::from(height));
                         let lines =
-                            board.lines(&columns, &scale, vec![], (w, h), Default::default());
+                            board.lines(&columns, &scale, vec![], (w, h), Default::default(), None);
                         let lines: Vec<_> = lines.iter().map(ToString::to_string).collect();
                         let case = format!("{role:?} {} {width}x{height}", row.name);
                         assert!(lines.len() <= h, "{case} {lines:#?}");
@@ -266,7 +342,8 @@ async fn a_short_window_drops_blank_rows_then_the_subtitle_then_scrolls() {
     let mut c = sized(&e, 96, 40);
     c.send("/model critic");
     let blank = |rows: &[String]| rows.iter().filter(|r| r.is_empty()).count();
-    let subtitle = |rows: &[String]| rows[1].starts_with("Enter uses");
+    let subtitle =
+        |rows: &[String]| rows[usize::from(rows[0].is_empty()) + 1].starts_with("Enter uses");
     let tall = drawn(&c, 96, 14);
     assert!(subtitle(&tall) && blank(&tall) >= 2);
     let low = drawn(&c, 96, 12);
@@ -307,19 +384,19 @@ async fn marks_do_not_need_colour_and_a_dim_row_is_dim() {
     c.app.colour_enabled = true;
     c.app.true_colour = false;
     c.draw().unwrap();
-    assert_eq!(at(&c, 0, 6).symbol(), "❯");
-    assert_eq!(at(&c, 0, 6).fg, Color::Blue);
-    assert!(at(&c, 0, 3).modifier.contains(Modifier::BOLD));
-    assert!(!at(&c, 3, 6).modifier.contains(Modifier::DIM));
+    assert_eq!(at(&c, 0, 7).symbol(), "❯");
+    assert_eq!(at(&c, 0, 7).fg, Color::Blue);
+    assert!(at(&c, 0, 4).modifier.contains(Modifier::BOLD));
+    assert!(!at(&c, 3, 7).modifier.contains(Modifier::DIM));
     // Sol has no key.
-    assert!(at(&c, 3, 7).modifier.contains(Modifier::DIM));
+    assert!(at(&c, 3, 8).modifier.contains(Modifier::DIM));
+    assert!(!at(&c, 34, 9).modifier.contains(Modifier::DIM));
+    assert!(!at(&c, 34, 5).modifier.contains(Modifier::DIM));
     assert!(!at(&c, 34, 8).modifier.contains(Modifier::DIM));
-    assert!(!at(&c, 34, 4).modifier.contains(Modifier::DIM));
-    assert!(!at(&c, 34, 7).modifier.contains(Modifier::DIM));
     c.app.colour_enabled = false;
     c.draw().unwrap();
-    assert_eq!(at(&c, 0, 6).symbol(), "❯");
-    assert_eq!(at(&c, 0, 6).fg, Color::Reset);
+    assert_eq!(at(&c, 0, 7).symbol(), "❯");
+    assert_eq!(at(&c, 0, 7).fg, Color::Reset);
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }
@@ -491,7 +568,7 @@ async fn the_critic_column_dims_the_lead_in_use_and_the_lead_picked() {
     let e = env();
     let mut c = sized(&e, 96, 40);
     c.send("/model critic");
-    go_to(&mut c, "Opus 5.5      lead");
+    go_to(&mut c, "Opus 5.5       lead");
     let screen = shown(&mut c);
     let why = "Opus 5.5 is the lead, and a model cannot review its own work.";
     assert!(screen.contains(why), "{screen}");
@@ -503,12 +580,12 @@ async fn the_critic_column_dims_the_lead_in_use_and_the_lead_picked() {
     let screen = shown(&mut c);
     assert!(screen.contains("✓ None"), "{screen}");
     across(&mut c, KeyCode::BackTab);
-    go_to(&mut c, "GPT-6.3 Astra lead");
+    go_to(&mut c, "GPT-6.3 Astra  lead");
     let why = "GPT-6.3 Astra is your pick for the lead, and a model cannot review its own work.";
     let screen = shown(&mut c);
     assert!(screen.contains(why), "{screen}");
     // Opus still leads until the change.
-    go_to(&mut c, "Opus 5.5      lead");
+    go_to(&mut c, "Opus 5.5       lead");
     // Auto leaves both out.
     go_to(&mut c, "Auto");
     assert!(shown(&mut c).contains("Picks Fable 5.2 now · Anthropic, your API key"));
@@ -517,7 +594,7 @@ async fn the_critic_column_dims_the_lead_in_use_and_the_lead_picked() {
     // A change that waits is named as one.
     c.send("/model fable");
     c.send("/model critic");
-    go_to(&mut c, "Fable 5.2     lead");
+    go_to(&mut c, "Fable 5.2      lead");
     assert!(shown(&mut c).contains("Fable 5.2 becomes the lead from the next request, and"));
     press(&mut c, KeyCode::Esc);
     c.quit().await;
@@ -641,9 +718,9 @@ async fn a_model_outside_its_column_keeps_a_row_while_in_use() {
     let mut c = chat_sized(l, 96, 40);
     c.send("/model");
     let screen = shown(&mut c);
-    let first = screen.lines().nth(4).unwrap();
-    assert!(first.starts_with("❯✓ claude-own    $4/$20"), "{screen}");
-    assert!(first.contains("✓ Opus 5.5      $4/$20"), "{screen}");
+    let first = screen.lines().nth(5).unwrap();
+    assert!(first.starts_with("❯✓ claude-own     $4/$20"), "{screen}");
+    assert!(first.contains("✓ Opus 5.5       $4/$20"), "{screen}");
     assert!(!screen.contains("claude-other"), "{screen}");
     // Moving on picks from the list. The one in use still has its row.
     pick(&mut c, "Fable 5.2");
@@ -963,7 +1040,7 @@ async fn none_turns_off_a_critic_that_waits_to_lead() {
         squeezed(&screen).contains("GPT-6.3Astrareviewsuntilitleads.PickNonetoturnitoffnow."),
         "{screen}"
     );
-    go_to(&mut c, "GPT-6.3 Astra lead");
+    go_to(&mut c, "GPT-6.3 Astra  lead");
     assert!(squeezed(&shown(&mut c)).contains("Itisyourcriticuntilthen."));
     pick(&mut c, "None");
     press(&mut c, KeyCode::Enter);
@@ -1008,8 +1085,8 @@ async fn a_lead_that_waits_is_not_shown_as_the_one_in_use() {
     confirm(&mut c);
     c.send("/model critic");
     let wide = drawn(&c, 96, 14).join("\n");
-    assert!(wide.contains(" ✓ GPT-6.3 Astra $8/$40"), "{wide}");
-    assert!(wide.contains("   Opus 5.5      in use"), "{wide}");
+    assert!(wide.contains(" ✓ GPT-6.3 Astra  $8/$40"), "{wide}");
+    assert!(wide.contains("   Opus 5.5       in use"), "{wide}");
     let middle = drawn(&c, 80, 14).join("\n");
     assert!(middle.contains("   Opus 5.5 in use"), "{middle}");
     let narrow = drawn(&c, 60, 14).join("\n");
@@ -1073,7 +1150,7 @@ async fn the_lead_column_says_that_other_models_can_be_typed() {
     let hint = "Type /model NAME for others.";
     for width in [96, 80] {
         let rows = drawn(&c, width, 14);
-        assert!(rows[1].contains("/model save") && rows[1].ends_with(hint));
+        assert!(rows[2].contains("/model save") && rows[2].ends_with(hint));
     }
     // That form changes the lead, so the other columns do not name it.
     press(&mut c, KeyCode::Tab);

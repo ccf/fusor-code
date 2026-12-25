@@ -2172,3 +2172,25 @@ async fn the_plan_hint_lights_esc_after_the_typing_pause() {
     press(&mut c, Esc);
     c.quit().await;
 }
+
+#[tokio::test]
+async fn slash_menu_makes_room_for_the_pending_plan_row() {
+    let (_env, mut c) = with_prompt();
+    hooks(&mut c);
+    c.type_str("/");
+    c.draw().unwrap();
+    let screen = c.live_region();
+    assert!(screen.contains("ChatGPT plan limit reached."), "{screen}");
+    assert!(
+        screen.contains("Bring back the ChatGPT plan prompt."),
+        "{screen}"
+    );
+    assert!(screen.contains("List every command."), "{screen}");
+    assert!(
+        screen.contains("Tokens and cost for each model."),
+        "{screen}"
+    );
+    assert!(screen.contains("End the session.\n\n› /"), "{screen}");
+    c.app.editor.take();
+    c.quit().await;
+}

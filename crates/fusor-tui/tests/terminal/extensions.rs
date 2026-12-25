@@ -56,7 +56,7 @@ fn a_skill_and_a_command_run_from_the_menu() {
     let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
     rig.see("1 skill and 1 command are on: /extensions");
     rig.send("/rel");
-    rig.see("[day] Write the release notes.");
+    rig.see("[day]  Write the release notes.");
     rig.send("\t");
     rig.see("› /release");
     rig.send("Friday\r");
@@ -75,7 +75,7 @@ fn a_skill_and_a_command_run_from_the_menu() {
         "{screen}"
     );
     rig.send(" ");
-    rig.see("space turn on");
+    rig.see("Space turn on");
     rig.send("\x1b");
     rig.see("› ");
     rig.see(READY);
@@ -87,7 +87,11 @@ fn a_skill_and_a_command_run_from_the_menu() {
     std::thread::sleep(Duration::from_millis(1200));
     rig.send("/rev");
     rig.see("› /rev");
-    assert!(!rig.screen().contains("/review:links Check"));
+    assert!(
+        !rig.screen()
+            .lines()
+            .any(|s| s.contains("/review:links") && s.contains("Check"))
+    );
     rig.send("\x15");
     rig.quit();
 
