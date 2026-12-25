@@ -472,7 +472,7 @@ impl App {
             return;
         }
         if !ctrl && !completing && self.landings.takes_key(&key, now) {
-            let (took, lines) = self.landings.on_key(key);
+            let (took, lines) = self.landings.on_key_at(key, read);
             if !lines.is_empty() {
                 self.transcript.aside_note(&lines.join("\n"));
             }
@@ -802,6 +802,7 @@ impl App {
     /// The window changed size or could not be drawn in: the questions that cost money or
     /// send code somewhere new are answered only after they are drawn again.
     pub fn disarm(&mut self) {
+        self.landings.disarm();
         self.scope_from = None;
         self.plan_prompt.confirm_drawn = false;
         if let Some(warning) = &mut self.warning {
@@ -1478,6 +1479,18 @@ impl App {
         commands::popup_extensions(self, most)
     }
 
+    pub(crate) fn showing_card(&self) -> bool {
+        self.approvals.current().is_some()
+            || (self.landings.open() && self.quit_dialog.is_none() && self.overlay_rows().is_none())
+    }
+
+    pub(crate) fn live_card(&self) -> Option<crate::card::Card> {
+        if !self.showing_card() {
+            return None;
+        }
+        self.card().or_else(|| self.folder_card())
+    }
+
     /// State and keyboard hints that replace the lead's status and spark.
     pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
@@ -1546,6 +1559,9 @@ impl App {
         if let Some(s) = crate::quit::state(self) {
             return Some(s);
         }
+        if self.landings.open() {
+            return Some(&[("Waiting for your answer", &[]), ("Waiting", &[])]);
+        }
         if self.plan_prompt.in_front() {
             return Some(&[
                 (
@@ -1590,11 +1606,12 @@ impl App {
     pub(crate) fn asking(&self) -> bool {
         self.approvals.current().is_some()
             || self.quit_dialog.is_some()
+            || self.landings.open()
             || (self.end_choice.is_none() && self.plan_prompt.in_front())
     }
 
     pub fn shows_spark(&self) -> bool {
-        self.busy && self.status_hints().is_none()
+        self.busy && self.status_hints().is_none() && self.landings.waiting().next().is_none()
     }
 }
 

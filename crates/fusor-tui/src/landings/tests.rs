@@ -61,22 +61,39 @@ async fn run(
     (c, sup, sidekick)
 }
 
-/// Releases the sidekick and pumps until a held landing's row shows.
-async fn until_held(c: &mut Chat<TestBackend>, sidekick: &HeldProvider) {
+const TAB_HINT: &str = "Tab to answer: view, apply, revert or later";
+
+fn reminder(c: &Chat<TestBackend>) -> String {
+    c.app
+        .folder_reminder(200)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn open_card(c: &mut Chat<TestBackend>) {
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    assert!(c.app.folder_card().is_some(), "{}", c.screen());
+}
+
+/// Release the sidekick until the merge question or a held change appears.
+async fn until_decision(c: &mut Chat<TestBackend>, sidekick: &HeldProvider) {
     // One release per request: enough for every one of the sidekick's.
     for _ in 0..10 {
         sidekick.release();
     }
-    c.pump_until(|c| {
-        c.app.approvals.current().is_some()
-            || c.app.landings.row().is_some_and(|r| r.contains(" held: "))
-    })
-    .await;
+    c.pump_until(|c| c.app.approvals.current().is_some() || reminder(c).contains("Held as L1"))
+        .await;
+}
+
+async fn until_held(c: &mut Chat<TestBackend>, sidekick: &HeldProvider) {
+    until_decision(c, sidekick).await;
     if c.app.approvals.current().is_some() {
         c.app.pause();
         c.on_event(key(KeyCode::Char('y')));
-        c.pump_until(|c| c.app.landings.row().is_some_and(|r| r.contains(" held: ")))
-            .await;
+        c.pump_until(|c| reminder(c).contains("Held as L1")).await;
     }
 }
 
@@ -94,7 +111,65 @@ fn user_file(fx: &Fx, p: &str) -> Option<String> {
     fs::read_to_string(fx.user.join(p)).ok()
 }
 
-/// A build script holds the landing for its flag: the person sees one row naming why.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_merge_previews_only_the_listed_files_and_n_refuses_it_immediately() {
+    use fusor_protocol::journal::{AnswerSource, ApprovalRecord, RecordedAnswer};
+
+    let fx = fixture();
+    let (mut c, sup, side) = run(
+        &fx,
+        &[
+            ("done.txt", "unlisted file contents\n"),
+            ("build.rs", "fn main() {}\n"),
+        ],
+    )
+    .await;
+    until_decision(&mut c, &side).await;
+    let req = c.app.approvals.current().unwrap();
+    assert_eq!(req.input, json!({"task":"t1", "paths":["build.rs"]}));
+    c.app.pause();
+    c.draw().unwrap();
+    let history = c.committed().join("\n");
+    assert!(
+        history.contains("  build.rs  +1\n  1 +fn main() {}"),
+        "{history}"
+    );
+    assert_eq!(history.matches("fn main() {}").count(), 1, "{history}");
+    assert!(!history.contains("unlisted file contents"), "{history}");
+    let card = c.live_region();
+    for part in [
+        "▌ Fusor wants to merge a sidekick's change",
+        "▌ Change  t1  write the files",
+        "▌ Why     build.rs",
+        "▌ n    No",
+    ] {
+        assert!(card.contains(part), "{part}: {card}");
+    }
+    assert!(
+        !card.contains("done.txt") && !card.contains("\"paths\""),
+        "{card}"
+    );
+    assert!(c.app.landings.current().is_none());
+    c.on_event(key(KeyCode::Char('n')));
+    assert!(c.app.approvals.is_empty());
+    c.pump_until(|c| has(&c.committed(), "✗ t1  You declined the merge"))
+        .await;
+    assert!(journal(&fx, &sup).iter().any(|e| matches!(
+        e,
+        JournalEntry::Approval {
+            task: Some(TaskId(1)),
+            command,
+            answer: ApprovalRecord { source: AnswerSource::User, answer: RecordedAnswer::No { comment: None } },
+            exec_key: Some(_),
+        } if command == "build.rs"
+    )));
+    assert!(sup.landings().list().is_empty());
+    assert_eq!(user_file(&fx, "done.txt"), None);
+    assert_eq!(user_file(&fx, "build.rs"), None);
+    c.quit().await;
+}
+
+/// A build script holds the landing. The reminder names its reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn held_landing_shows_a_prompt_row() {
     let fx = fixture();
@@ -108,19 +183,14 @@ async fn held_landing_shows_a_prompt_row() {
     c.draw().unwrap();
     let shown = c.live_region();
     assert!(
-        shown.contains("L1 held: flagged: protected_path \"build.rs\""),
+        shown.contains("Held as L1, because build.rs is a protected file."),
         "{shown}"
     );
-    // The keys, which wrap on a narrow test screen.
-    let row = c.app.landings.row().unwrap_or_default();
-    assert!(
-        row.ends_with("Tab: [v]iew [a]pply [r]evert [l]ater"),
-        "{row}"
-    );
+    assert!(shown.contains(TAB_HINT), "{shown}");
     // Nothing landed yet.
     assert_eq!(user_file(&fx, "build.rs"), None);
     // Tab puts the row in front; `v` writes its reasons in full above.
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('v')));
     c.draw().unwrap();
     assert!(has(&c.committed(), "L1 (t1) held"), "{}", c.screen());
@@ -128,14 +198,14 @@ async fn held_landing_shows_a_prompt_row() {
     // `l` puts it off: the row goes and the person types freely; /land brings it back.
     c.on_event(key(KeyCode::Char('l')));
     c.draw().unwrap();
-    assert!(!c.live_region().contains(" held: "), "{}", c.screen());
+    assert!(!c.live_region().contains("Held as "), "{}", c.screen());
     c.type_str("a");
     assert_eq!(c.app.editor.text(), "a");
     c.app.editor.take();
     c.send("/land");
     c.poll_tasks();
     c.draw().unwrap();
-    assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    assert!(c.live_region().contains("Held as L1"), "{}", c.screen());
     assert!(!has(&c.committed(), "› /land"));
     c.quit().await;
 }
@@ -150,7 +220,7 @@ async fn apply_lands_and_the_row_clears() {
     .await;
     until_held(&mut c, &side).await;
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('a')));
     c.draw().unwrap();
     assert!(c.live_region().contains("L1: applying…"), "{}", c.screen());
@@ -190,9 +260,9 @@ async fn a_resolve_in_flight_is_awaited_when_the_chat_ends() {
         .await;
     let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.type_str("a");
-    assert_eq!(c.app.landings.row().as_deref(), Some("L1: applying…"));
+    assert_eq!(reminder(&c), "L1: applying…");
     c.send("/clear");
     assert!(c.app.cleared, "{}", c.screen());
     let said_held = has(&c.committed(), "L1 stays held");
@@ -283,13 +353,14 @@ async fn revert_asks_then_restores_the_tree() {
     .await;
     until_held(&mut c, &side).await;
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('r')));
     c.draw().unwrap();
     // It asks first, and nothing has run.
     let shown = c.live_region();
-    assert!(shown.contains("revert L1?"), "{shown}");
-    assert!(shown.contains("[y]es [n]o"), "{shown}");
+    assert!(shown.contains("Revert the build.rs change?"), "{shown}");
+    assert!(shown.contains("▌ y    Yes, revert it"), "{shown}");
+    assert!(shown.contains("▌ n    No. Esc does the same."), "{shown}");
     // Nothing of it reached the tree, so the question does not promise a restore.
     assert!(!shown.contains("restores"), "{shown}");
     let reverted = |fx: &Fx, sup: &Supervisor| {
@@ -301,8 +372,8 @@ async fn revert_asks_then_restores_the_tree() {
     // No goes back to the held row; typed keys do nothing while it asks.
     c.on_event(key(KeyCode::Char('n')));
     c.draw().unwrap();
-    assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
-    c.on_event(key(KeyCode::Tab));
+    assert!(c.live_region().contains("Held as L1"), "{}", c.screen());
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('r')));
     c.on_event(key(KeyCode::Char('x')));
     assert!(c.app.editor.is_empty());
@@ -373,13 +444,17 @@ async fn apply_during_plan_add(queued: bool) {
     // the first hold and leave both notes to be suppressed by the apply outcome.
     c.poll_tasks_with(|_| {
         hold(HoldReason::Requested);
-        vec![info(1, 1, LandingState::Held(HoldReason::Requested))]
+        (
+            vec![info(1, 1, LandingState::Held(HoldReason::Requested))],
+            Default::default(),
+        )
     });
+    c.app
+        .on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     c.app.landings.rendered(true);
     c.app.frame_drawn();
-    for code in [KeyCode::Tab, KeyCode::Char('a')] {
-        c.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-    }
+    c.app
+        .on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
     assert_eq!(
         c.app.landings.take_request(),
         Some((landing, Resolution::Apply))
@@ -447,8 +522,8 @@ async fn landing_names_are_literal_and_scanned_on_the_row_in_view_and_in_land() 
     );
     held.landed.push("a  b\norchard  moonlight".into());
     c.app.on_landings(vec![held]);
-    let row = c.app.landings.row().unwrap();
-    c.on_event(key(KeyCode::Tab));
+    let row = reminder(&c);
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('v')));
     c.draw().unwrap();
     let view = c.committed().join("\n");
@@ -540,7 +615,7 @@ async fn held_rows_scan_before_clipping_and_escaping_flag_names() {
         1,
         LandingState::Held(HoldReason::Flagged(vec![flag])),
     )]);
-    let row = c.app.landings.row().unwrap();
+    let row = reminder(&c);
     assert!(
         row.contains("[redacted:") && !row.contains("orchard"),
         "{row}"
@@ -589,13 +664,13 @@ async fn land_command_lists_every_landing() {
     for want in [
         "landings (5):",
         "L1 (t1) landed",
-        "L2 (t2) held: flagged: protected_path \"build.rs\"",
-        "flag {",
-        "L3 (t3) held: the tree changed under it at [\"done.txt\"]",
-        "moved done.txt",
+        "L2 (t2) held: build.rs is a protected file.",
+        "Protected file (build scripts): build.rs",
+        "L3 (t3) held: done.txt changed in your folder.",
+        "Changed in your folder: done.txt",
         "L4 (t4) reverted",
         "L5 (t5) queued",
-        "a held landing's row takes Tab",
+        TAB_HINT,
     ] {
         assert!(has(&lines, want), "{want} in\n{}", c.screen());
     }
@@ -631,11 +706,11 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.draw().unwrap();
     let shown = c.live_region();
     assert!(
-        shown.contains("L1 held: the tree changed under it at [\"done.txt\"]"),
+        shown.contains("Held as L1, because done.txt changed in your folder."),
         "{shown}"
     );
     // Applied while the tree is still moved, it holds again and says so.
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert!(has(&c.committed(), "L1 still held"), "{}", c.screen());
@@ -650,7 +725,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     // The person moves theirs aside: the next apply lands.
     fs::remove_file(fx.user.join("done.txt")).unwrap();
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
@@ -714,12 +789,14 @@ async fn working_hints_follow_the_keys_taken_by_a_held_landing() {
     let mut c = chat_with_held_row(&e);
     c.app.busy = true;
     c.type_str("draft");
-    c.on_event(key(KeyCode::Tab));
-    assert!(c.app.status_rows(100)[0].starts_with("⋅ Working · Esc back · Enter queues  "));
+    open_card(&mut c);
+    assert!(c.app.status_rows(100)[0].starts_with("Waiting for your answer  "));
+    assert!(c.live_region().contains("Esc  Back to typing"));
     c.on_event(key(KeyCode::Char('r')));
+    c.draw().unwrap();
     assert!(c.app.landings.confirming_revert());
     let line = &c.app.status_rows(100)[0];
-    assert!(line.starts_with("⋅ Working · Esc back  "), "{line}");
+    assert!(line.starts_with("Waiting for your answer  "), "{line}");
     assert!(!line.contains("Enter"), "{line}");
     c.on_event(key(KeyCode::Enter));
     assert_eq!(c.app.editor.text(), "draft");
@@ -727,7 +804,7 @@ async fn working_hints_follow_the_keys_taken_by_a_held_landing() {
     c.on_event(key(KeyCode::Esc));
     assert!(!c.app.landings.confirming_revert());
     assert!(c.app.busy && !c.app.interrupting);
-    assert!(c.app.status_rows(100)[0].starts_with("⋅ Working · Esc stops · Enter queues  "));
+    assert!(c.app.status_rows(100)[0].starts_with("1 change waits for you  "));
     assert_eq!(c.app.editor.take(), "draft");
     c.app.busy = false;
     c.quit().await;
@@ -743,17 +820,12 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
         c.type_str(msg);
         assert_eq!(c.app.editor.text(), msg);
         assert_eq!(c.app.landings.take_request(), None, "{msg}");
-        assert!(
-            c.app
-                .landings
-                .row()
-                .is_some_and(|r| r.contains("L1 held: "))
-        );
+        assert!(reminder(&c).contains("Held as L1"));
         c.app.editor.take();
     }
     c.draw().unwrap();
     // Tab puts the row in front; then its letters act.
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('a')));
     assert_eq!(
         c.app.landings.take_request(),
@@ -763,6 +835,134 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
     // While the apply runs, /land only lists results. There is no question.
     c.send("/land");
     assert!(has(&c.committed(), "› /land"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_drawn_reminder_does_not_arm_the_folder_card() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.type_str("draft");
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    let history = c.committed();
+    for answer in ['v', 'a', 'r', 'l'] {
+        c.on_event(key(KeyCode::Char(answer)));
+        assert_eq!(c.app.landings.take_request(), None, "{answer}");
+        assert!(c.app.landings.open(), "{answer}");
+        assert!(!c.app.landings.confirming_revert(), "{answer}");
+        assert_eq!(c.app.editor.text(), "draft");
+    }
+    c.draw().unwrap();
+    assert_eq!(c.committed(), history, "view must wait for a draw too");
+    c.on_event(key(KeyCode::Char('r')));
+    assert!(c.app.landings.confirming_revert());
+    c.on_event(key(KeyCode::Char('n')));
+    assert!(c.app.landings.confirming_revert());
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Char('n')));
+    assert!(!c.app.landings.open());
+    assert_eq!(c.app.editor.take(), "draft");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn folder_answers_read_before_their_card_was_drawn_are_discarded() {
+    use fusor_supervisor::landing::Resolution;
+    use std::time::Instant;
+
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Tab));
+    let queued = Instant::now();
+    c.draw().unwrap();
+    c.on_event_at(key(KeyCode::Char('a')), queued);
+    assert_eq!(c.app.landings.take_request(), None);
+    c.on_event(key(KeyCode::Char('r')));
+    assert!(c.app.landings.confirming_revert());
+    let queued = Instant::now();
+    c.draw().unwrap();
+    c.on_event_at(key(KeyCode::Char('y')), queued);
+    assert_eq!(c.app.landings.take_request(), None);
+    assert!(c.app.landings.confirming_revert());
+    // A redraw of the same question must still accept a key read after its first draw.
+    let seen = Instant::now();
+    c.draw().unwrap();
+    c.on_event_at(key(KeyCode::Char('y')), seen);
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), Resolution::Revert))
+    );
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_changed_hold_needs_a_fresh_draw_even_with_the_same_id() {
+    use fusor_supervisor::landing::Resolution;
+
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    open_card(&mut c);
+    c.on_event(key(KeyCode::Char('r')));
+    c.draw().unwrap();
+    assert!(c.app.landings.confirming_revert());
+
+    let mut updated = info(
+        1,
+        1,
+        LandingState::Held(HoldReason::TreeMoved {
+            paths: vec!["later.rs".into()],
+            landed_paths: vec!["first.rs".into()],
+        }),
+    );
+    updated.landed.push("first.rs".into());
+    c.app.on_landings(vec![updated.clone()]);
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(c.app.landings.take_request(), None);
+    assert!(c.app.landings.confirming_revert());
+    c.draw().unwrap();
+    let screen = c.live_region().replace('▌', "");
+    let screen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(screen.contains("try to restore first.rs"), "{screen}");
+    assert!(!screen.contains("Nothing was written"), "{screen}");
+
+    // An ordinary poll of the same facts must not consume a real answer.
+    c.app.on_landings(vec![updated]);
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), Resolution::Revert))
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn later_does_not_arm_the_next_change_or_count_an_apply_in_flight() {
+    use fusor_supervisor::landing::Resolution;
+
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.app.on_landings(vec![
+        info(1, 1, LandingState::Held(HoldReason::Requested)),
+        info(2, 2, LandingState::Held(HoldReason::Requested)),
+    ]);
+    open_card(&mut c);
+    c.on_event(key(KeyCode::Char('l')));
+    assert!(c.app.status_rows(100)[0].starts_with("2 changes wait for you"));
+    assert!(reminder(&c).contains("Held as L2"));
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    assert_eq!(c.app.landings.take_request(), None);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("held as L2"));
+    c.on_event(key(KeyCode::Char('a')));
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(2), Resolution::Apply))
+    );
+    assert!(c.app.status_rows(100)[0].starts_with("1 change waits for you"));
     c.quit().await;
 }
 
@@ -782,7 +982,7 @@ async fn a_landing_question_not_yet_drawn_takes_no_answer() {
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(c.app.landings.take_request(), None);
     c.draw().unwrap();
-    assert!(c.live_region().contains("revert L1?"));
+    assert!(c.live_region().contains("Revert this change?"));
     c.on_event(key(KeyCode::Char('y')));
     let revert = Some((LandingId(1), Resolution::Revert));
     assert_eq!(c.app.landings.take_request(), revert);
@@ -792,11 +992,14 @@ async fn a_landing_question_not_yet_drawn_takes_no_answer() {
 
 #[tokio::test]
 async fn a_blank_frame_disarms_a_drawn_landing_and_its_revert_question() {
-    for (answer, prompt) in [('y', "revert L1?"), ('a', "[a]pply")] {
+    for (answer, prompt) in [
+        ('y', "Revert this change?"),
+        ('a', "Apply it to your folder"),
+    ] {
         let e = env();
         let mut c = chat_with_held_row(&e);
         c.draw().unwrap();
-        c.on_event(key(KeyCode::Tab));
+        open_card(&mut c);
         if answer == 'y' {
             c.on_event(key(KeyCode::Char('r')));
         }
@@ -822,10 +1025,10 @@ async fn an_approval_prompt_closes_the_revert_question() {
         let e = env();
         let mut c = chat_with_held_row(&e);
         c.draw().unwrap();
-        c.on_event(key(KeyCode::Tab));
+        open_card(&mut c);
         c.on_event(key(KeyCode::Char('r')));
         c.draw().unwrap();
-        assert!(c.live_region().contains("revert L1?"));
+        assert!(c.live_region().contains("Revert this change?"));
         let (tx, rx) = tokio::sync::oneshot::channel();
         c.app.on_request(approval_request(), tx);
         c.app.pause();
@@ -839,49 +1042,56 @@ async fn an_approval_prompt_closes_the_revert_question() {
         c.draw().unwrap();
         c.on_event(key(KeyCode::Char('y')));
         assert_eq!(c.app.landings.take_request(), None, "{withdrawn}");
-        assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+        assert!(c.live_region().contains("Held as L1"), "{}", c.screen());
         assert_eq!(c.app.editor.take(), "y");
         c.quit().await;
     }
 }
 
-// In a window that cuts the question, its keys can show without what they would undo.
+// In a window that cuts the question, never show yes without what it would undo.
 #[tokio::test]
 async fn a_revert_question_that_does_not_fit_can_only_be_closed() {
-    for (cols, rows, whole) in [
-        (24, 6, true),
-        (24, 5, false),
-        (24, 3, false),
-        (30, 5, true),
-        (30, 3, false),
-        (80, 2, true),
-        (12, 11, true),
-        (12, 6, false),
+    for (cols, short) in [
+        (24, &[6, 5, 3][..]),
+        (30, &[5, 3]),
+        (80, &[2]),
+        (12, &[11, 6]),
     ] {
         let e = env();
         let mut c = chat_with_held_row(&e);
-        c.term.backend_mut().resize(cols, rows);
-        c.draw().unwrap();
+        // The folder in this fixture can wrap differently on each platform.
         c.app.landings.ask_revert();
-        c.draw().unwrap();
-        let shown = c.live_region();
-        let case = format!("{cols}x{rows}:\n{shown}");
-        assert_eq!(shown.contains("revert L1?"), whole, "{case}");
-        assert_eq!(shown.contains("]o"), whole, "{case}");
-        assert_eq!(shown.contains("too small"), !whole, "{case}");
-        c.on_event(key(KeyCode::Char('y')));
-        assert_eq!(c.app.landings.take_request().is_some(), whole, "{case}");
-        if !whole {
-            assert!(c.app.landings.confirming_revert(), "{case}");
-            c.on_event(key(KeyCode::Esc));
-            assert!(!c.app.landings.confirming_revert(), "{case}");
+        let fit = c.app.folder_card().unwrap().packed(&c.app, cols) as u16 + 2;
+        for rows in short.iter().copied().chain([fit - 1, fit]) {
+            let whole = rows == fit;
+            c.term.backend_mut().resize(cols, rows);
+            c.app.landings.ask_revert();
+            c.draw().unwrap();
+            let shown = c.live_region();
+            let case = format!("{cols}x{rows}:\n{shown}");
+            let words = shown
+                .replace('▌', "")
+                .split_whitespace()
+                .collect::<String>()
+                .to_lowercase();
+            assert_eq!(words.contains("revertthischange?"), whole, "{case}");
+            assert_eq!(words.contains("folder"), whole, "{case}");
+            assert_eq!(words.contains("yyes,revert"), whole, "{case}");
+            assert_eq!(words.contains("nno"), whole, "{case}");
+            assert_eq!(shown.contains("too small"), !whole, "{case}");
+            c.on_event(key(KeyCode::Char('y')));
+            assert_eq!(c.app.landings.take_request().is_some(), whole, "{case}");
+            if !whole {
+                assert!(c.app.landings.confirming_revert(), "{case}");
+                c.on_event(key(KeyCode::Esc));
+                assert!(!c.app.landings.confirming_revert(), "{case}");
+            }
         }
         c.quit().await;
     }
 }
 
-// The reason can name every file of a large change. Its row still has to fit, or nothing in the
-// chat could apply the landing.
+// Keep every file in the full question and the view. The shorter card still takes apply.
 #[tokio::test]
 async fn a_landing_held_over_many_files_can_be_applied() {
     let e = env();
@@ -901,21 +1111,25 @@ async fn a_landing_held_over_many_files_can_be_applied() {
     c.term.backend_mut().resize(80, 24);
     c.draw().unwrap();
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
-    c.draw().unwrap();
+    let closed = c.live_region();
+    assert!(
+        closed.contains("module/file_00") && closed.contains("… and 19 more"),
+        "{closed}"
+    );
+    open_card(&mut c);
     let shown = c.live_region();
-    for part in [
-        "L1 held: the tree changed",
-        "module/file_00",
-        "…",
-        "[v]iew [a]pply",
-    ] {
+    for part in ["(shown in full above)", "v view", "a apply"] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
+    let above = c.committed().join("\n");
+    assert!(above.contains("changed in your folder"), "{above}");
+    assert!(paths.iter().all(|p| above.contains(p)), "{above}");
     // `v` has them all.
     c.on_event(key(KeyCode::Char('v')));
     c.draw().unwrap();
-    let all: String = c.committed().concat().split_whitespace().collect();
+    let history = c.committed().join("\n");
+    let view = history.strip_prefix(&above).unwrap();
+    let all: String = view.split_whitespace().collect();
     assert!(paths.iter().all(|p| all.contains(p.as_str())), "{all}");
     c.on_event(key(KeyCode::Char('a')));
     assert!(c.app.landings.take_request().is_some());
@@ -932,7 +1146,7 @@ async fn a_paste_returns_the_keys_to_the_draft() {
     assert_eq!(c.app.editor.take(), "draft avrl");
     assert_eq!(c.app.landings.take_request(), None);
     c.draw().unwrap();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.type_str("a");
     assert_eq!(
         c.app.landings.take_request(),
@@ -1030,8 +1244,11 @@ async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
         LandingState::Held(HoldReason::Flagged(vec![])),
     )]);
     c.app.pause();
-    let in_front =
-        |c: &Chat<TestBackend>| c.app.landings.row().is_some_and(|r| r.contains("[Esc]"));
+    let in_front = |c: &Chat<TestBackend>| {
+        c.app
+            .folder_card()
+            .is_some_and(|card| card.answers.iter().any(|choice| choice.key == "Esc"))
+    };
 
     // A command name being typed: Tab completes it, and the row stays behind.
     c.type_str("/cl");
@@ -1175,18 +1392,22 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
         crate::panel::tests::delegating_at(&fx, fake.clone(), fake, None, Some(id)).await;
     let mut c = chat(l);
     c.draw().unwrap();
-    assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    assert!(c.live_region().contains("Held as L1"), "{}", c.screen());
     c.poll_tasks();
     c.send("/land");
     let lines = c.committed();
     assert!(has(&lines, "L1 is still held. Press Tab"), "{}", c.screen());
-    assert!(has(&lines, "L1 (t1) held: flagged"), "{}", c.screen());
-    assert!(has(&lines, "Tab: [v]iew [a]pply"), "{}", c.screen());
+    assert!(
+        has(&lines, "L1 (t1) held: build.rs is a protected file."),
+        "{}",
+        c.screen()
+    );
+    assert!(has(&lines, TAB_HINT), "{}", c.screen());
     assert!(!has(&lines, "/quit"), "{}", c.screen());
     check_held_history(&lines);
 
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
@@ -1229,17 +1450,23 @@ async fn a_scout_only_resume_lists_an_earlier_held_edit_without_offering_resolut
     c.send("/land");
     let lines = c.committed()[before..].join(" ");
     assert!(lines.contains("landings (1)"), "{lines}");
-    assert!(lines.contains("L1 (t1) held: flagged"), "{lines}");
+    assert!(
+        lines.contains("L1 (t1) held: build.rs is a protected file."),
+        "{lines}"
+    );
     assert!(lines.contains("private copy"), "{lines}");
     assert!(
         lines.contains(&format!("fusor land diff {}/L1", id.tag())),
         "{lines}"
     );
     assert!(
-        !lines.contains("Tab") && !lines.contains("[a]pply"),
+        !lines.contains("Tab")
+            && !lines.contains("[a]pply")
+            && !lines.contains("Apply it to your folder"),
         "{lines}"
     );
-    assert!(c.app.landings.row().is_none());
+    assert!(c.app.folder_reminder(100).is_empty());
+    assert!(c.app.folder_card().is_none());
     assert_eq!(c.quit().await.code, 7);
     assert_eq!(user_file(&fx, "done.txt"), None);
 }
@@ -1290,14 +1517,19 @@ async fn a_resumed_session_lists_its_held_landing() {
     );
     c.send("/land");
     let lines = c.committed();
-    assert!(has(&lines, "L1 (t1) held: flagged"), "{}", c.screen());
+    assert!(
+        has(&lines, "L1 (t1) held: build.rs is a protected file."),
+        "{}",
+        c.screen()
+    );
     assert!(
         has(&lines, &format!("`fusor land apply {tag}/L1`")),
         "{}",
         c.screen()
     );
     // Listed, not offered: nothing here could resolve it.
-    assert!(c.app.landings.row().is_none());
+    assert!(c.app.folder_reminder(100).is_empty());
+    assert!(c.app.folder_card().is_none());
     c.quit().await;
 }
 
@@ -1378,9 +1610,9 @@ async fn each_quit_choice_waits_for_a_resolve_in_flight() {
             .await;
         let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
         c.app.pause();
-        c.on_event(key(KeyCode::Tab));
+        open_card(&mut c);
         c.type_str("a");
-        assert_eq!(c.app.landings.row().as_deref(), Some("L1: applying…"));
+        assert_eq!(reminder(&c), "L1: applying…");
         // A second landing still held, so the quit asks first.
         let mut list = c.landings.as_ref().expect("delegating").list();
         list.push(info(2, 2, LandingState::Held(HoldReason::Requested)));
@@ -1426,7 +1658,7 @@ async fn shutdown_does_not_repeat_an_apply_already_in_the_journal() {
     let fx = fixture();
     let mut c = chat_with_a_held_landing(&fx).await;
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.type_str("a");
     c.send("/quit");
     let outcome = tokio::time::timeout(WAIT_LIMIT, &mut c.session)
@@ -1461,9 +1693,9 @@ async fn a_landing_still_held_after_its_apply_finishes_during_quit_exits_needs_y
     let mut c = chat_with_a_held_landing(&fx).await;
     let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.type_str("a");
-    assert_eq!(c.app.landings.row().as_deref(), Some("L1: applying…"));
+    assert_eq!(reminder(&c), "L1: applying…");
     c.send("/quit");
     assert!(c.app.quitting && c.app.end_choice.is_none());
 
@@ -1486,9 +1718,9 @@ async fn the_exit_code_follows_a_resolve_that_finished_during_quit() {
     let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
     c.draw().unwrap();
     c.app.pause();
-    c.on_event(key(KeyCode::Tab));
+    open_card(&mut c);
     c.type_str("a");
-    assert_eq!(c.app.landings.row().as_deref(), Some("L1: applying…"));
+    assert_eq!(reminder(&c), "L1: applying…");
     let ended = finish_after_apply(&fx, c, gate).await;
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert_eq!(ended.code, 0);
@@ -1615,5 +1847,127 @@ fn an_unjournalled_resolution_preserves_file_names() {
     assert_eq!(
         app.transcript.take_pending()[0].text,
         "✓ L1  landed in your working tree: a  b.rs, [1].rs, a?b.rs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_that_writes_files_invalidates_an_unpolled_revert_confirmation() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution, Resolver};
+    let fx = fixture();
+    let (mut c, sup, side) = run(
+        &fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    c.app.pause();
+    open_card(&mut c);
+    c.on_event(key(KeyCode::Char('r')));
+    c.draw().unwrap();
+    assert!(
+        c.app.folder_card().unwrap().facts[2]
+            .1
+            .to_string()
+            .contains("Nothing was written")
+    );
+    // Another action completes without a UI poll. This yes must not
+    // restore files that weren't written when the question was drawn.
+    let id = LandingId(1);
+    let out = sup
+        .landings()
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(out, LandingOutcome::Landed { .. }));
+    c.on_event(key(KeyCode::Char('y')));
+    resolved(&mut c).await;
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
+    assert!(!journal(&fx, &sup).iter().any(|e| matches!(
+        e,
+        JournalEntry::LandingIntent {
+            kind: LandingKind::Revert { .. },
+            ..
+        }
+    )));
+    c.quit().await;
+}
+
+#[test]
+fn full_details_name_the_kind_of_secret_without_raw_rule_ids() {
+    let flag = Flag::SecretContent {
+        path: "build.rs".into(),
+        kind: "aws_access_key_id".into(),
+    };
+    let held = info(1, 1, LandingState::Held(HoldReason::Flagged(vec![flag])));
+    let text = super::details(&held, true, None).join("\n");
+    assert!(
+        text.contains("AWS access key ID") && !text.contains("aws_access_key_id"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_folder_conflict_names_the_files_and_only_known_prerequisites() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution, RevertOutcome};
+    let landing = LandingId(1);
+    let scanner = fusor_secrets::Scanner::empty();
+    scanner.learn("TEST", "orchard  moonlight");
+    let mut view = super::LandingView::new(Some(&scanner));
+    let resolve = |out| {
+        (
+            landing,
+            Resolution::Revert,
+            Ok(LandingOutcome::Reverted(out)),
+        )
+    };
+    for later in [vec![], vec![LandingId(2), LandingId(3)]] {
+        let text = view.resolved(&resolve(RevertOutcome::RevertFirst {
+            landing,
+            later: later.clone(),
+            paths: vec!["a  b.rs".into(), "orchard  moonlight.rs".into()],
+        }));
+        assert!(
+            text.contains("a  b.rs")
+                && text.contains("[redacted: TEST].rs")
+                && !text.contains("moonlight"),
+            "{text}"
+        );
+        assert!(
+            text.contains("conflict") && !text.contains("revert  first"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("revert L2, L3 first"),
+            !later.is_empty(),
+            "{text}"
+        );
+    }
+    let text = view.resolved(&resolve(RevertOutcome::TreeMoved {
+        landing,
+        superseding: GitSha::parse(&"a".repeat(40)).unwrap(),
+        paths: vec!["a.rs".into(), "b.rs".into()],
+        stage_kept: None,
+    }));
+    assert!(
+        text.contains("private copy")
+            && text.contains("folder or branch")
+            && text.contains("a.rs, b.rs"),
+        "{text}"
+    );
+    let text = view.resolved(&resolve(RevertOutcome::RestoreFailed {
+        landing,
+        superseding: GitSha::parse(&"a".repeat(40)).unwrap(),
+        restored: vec!["a.rs".into()],
+        unrestored: vec!["b.rs".into()],
+        error: "disk full".into(),
+        stage_kept: None,
+    }));
+    assert!(
+        text.contains("private copy")
+            && text.contains("restored a.rs")
+            && text.contains("could not restore b.rs")
+            && text.contains("disk full"),
+        "{text}"
     );
 }

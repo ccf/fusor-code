@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::sup::*;
 use common::{brief, git};
-use fusor_agent::approval::nobody_can_answer;
+use fusor_agent::approval::{MergeCause, MergeDiff, nobody_can_answer};
 use fusor_agent::{Answer, Asker, Pause};
 use fusor_git::{BorrowerFactory, CheckoutFactory, TasksRoot};
 use fusor_protocol::journal::{AnswerSource, JournalEntry, RecordedAnswer};
@@ -958,6 +958,184 @@ fn build_brief() -> TaskBrief {
 }
 
 const BUILD: &[(&str, &str)] = &[("build.rs", "fn main() {}\n"), ("done.txt", "done\n")];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_card_uses_only_the_listed_files_from_the_reviewed_commit() {
+    let h = H::new(Opts::default()).await;
+    let files = [BUILD[0], BUILD[1], ("Makefile", "check:\n\ttrue\n")];
+    let mut b = brief(
+        &["build.rs", "done.txt", "Makefile"],
+        &["test -f done.txt"],
+        false,
+    );
+    b.goal = "  Add  build steps.  \nExtra instructions".into();
+    to_review_with(&h, "t1", &files, &b).await;
+    // The folder and task checkout now disagree with the captured work.
+    std::fs::write(h.repo.user.join("Makefile"), "local\n").unwrap();
+    std::fs::write(h.task_dir(1).join("work/build.rs"), "later\n").unwrap();
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::Merged).await;
+    let req = h
+        .approver
+        .asked()
+        .into_iter()
+        .find(|r| matches!(r.asker, Asker::Runtime { .. }))
+        .unwrap();
+    assert_eq!(
+        req.input,
+        json!({"task":"t1","paths":["Makefile","build.rs"]})
+    );
+    assert_eq!(req.details.home, h.repo.home);
+    let detail = req.details.merge.unwrap();
+    assert_eq!(detail.title, "Add  build steps.");
+    assert_eq!(detail.files.len(), 2);
+    for (shown, (path, body)) in detail.files.iter().zip([files[2], files[0]]) {
+        assert_eq!(shown.path, path);
+        assert_eq!(
+            shown.causes,
+            [MergeCause::Protected(ProtectedClass::BuildScripts)]
+        );
+        assert_eq!(shown.before_mode, None);
+        assert_eq!(shown.after_mode, Some(0o100644));
+        assert_eq!(
+            shown.diff,
+            MergeDiff::Text {
+                before: String::new(),
+                after: body.into()
+            }
+        );
+        assert_eq!(blob_at(&h, &tip(&h), path).as_deref(), Some(body));
+    }
+    assert_eq!(keyed_approvals(&h.journal())[0].3, "Makefile, build.rs");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_card_keeps_all_causes_and_lists_even_unshowable_changes() {
+    use std::fs;
+
+    let original = "all:\n".repeat(500);
+    let repo = Repo::with(&[(".github/Makefile", &original), ("justfile", "old\n")]);
+    git(
+        &repo.home,
+        &repo.user,
+        &["config", "core.hooksPath", ".github"],
+    );
+    let h = H::try_new(
+        repo,
+        Opts {
+            limits: Limits {
+                diff_max_bytes: 4096,
+                ..Default::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    h.router.sidekick("t1", vec![call("r1", "Report", json!({
+        "claimed_status": "blocked", "findings": [], "open_questions": ["how?"], "notes": "stuck"
+    }))]);
+    let s = h.add_step("change build files").await;
+    assert!(!h.start(&s, &build_brief()).await.is_error);
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    let out = review(&h, "take_over", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let work = h.task_dir(1).join("work");
+    // The patch is small. Its two complete versions together exceed the budget.
+    fs::write(work.join(".github/Makefile"), format!("{original}new:\n")).unwrap();
+    fs::write(work.join("build.rs"), b"\0\xff").unwrap();
+    fs::write(work.join("Makefile"), ["AKIA", "FAKEEXAMPLE00000"].concat()).unwrap();
+    fs::remove_file(work.join("justfile")).unwrap();
+    fs::write(work.join("done.txt"), "done\n").unwrap();
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    until_state(&h, 1, TaskState::Merged).await;
+    let req = h
+        .approver
+        .asked()
+        .into_iter()
+        .find(|r| matches!(r.asker, Asker::Runtime { .. }))
+        .unwrap();
+    let files = req.details.merge.unwrap().files;
+    assert_eq!(
+        files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        [".github/Makefile", "Makefile", "build.rs", "justfile"]
+    );
+    assert_eq!(
+        files[0].causes,
+        [
+            MergeCause::Protected(ProtectedClass::Ci),
+            MergeCause::Protected(ProtectedClass::BuildScripts),
+            MergeCause::InTreeProgram("core.hookspath".into()),
+        ]
+    );
+    assert_eq!(files[0].diff, MergeDiff::TooLarge);
+    assert_eq!(files[1].diff, MergeDiff::Withheld);
+    assert_eq!(files[2].diff, MergeDiff::Binary);
+    assert_eq!(
+        files[3].diff,
+        MergeDiff::Text {
+            before: "old\n".into(),
+            after: String::new()
+        }
+    );
+    assert_eq!(files[3].before_mode, Some(0o100644));
+    assert_eq!(files[3].after_mode, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_card_never_reuses_a_preview_after_the_reviewed_change_is_replaced() {
+    let h = H::new(Opts::default()).await;
+    to_review_with(&h, "t1", BUILD, &build_brief()).await;
+    // A parallel change added the same build file. The reviewed patch changes,
+    // but the original build flag still requires the second question.
+    let old = tip(&h);
+    let moved = harness_commit(&h, &old, &BUILD[..1]);
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &moved, Some(&old))
+        .unwrap();
+    accept(&h, "t1").await;
+    until("second reviewed result", || {
+        h.journal()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    JournalEntry::TaskResult {
+                        task: TaskId(1),
+                        ..
+                    }
+                )
+            })
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(tip(&h), moved);
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::Merged).await;
+    let asks: Vec<_> = h
+        .approver
+        .asked()
+        .into_iter()
+        .filter(|r| matches!(r.asker, Asker::Runtime { .. }))
+        .map(|r| r.details.merge.unwrap().files)
+        .collect();
+    assert_eq!(asks.len(), 2);
+    assert_eq!(
+        asks[0][0].diff,
+        MergeDiff::Text {
+            before: String::new(),
+            after: BUILD[0].1.into()
+        }
+    );
+    assert_eq!(asks[1].len(), 1);
+    assert_eq!(asks[1][0].path, "build.rs");
+    assert_eq!(asks[1][0].diff, MergeDiff::Unavailable);
+    assert_eq!(asks[1][0].before_mode, None);
+    assert_eq!(asks[1][0].after_mode, None);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn executable_config_asks_before_merge() {

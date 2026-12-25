@@ -5,36 +5,33 @@
 //! with its state.
 //!
 //! The rows come from [`Landings::list`], polled beside the task panel. A resolve runs on its
-//! own task through [`Landings::resolve`] with [`Resolver::User`], so the chat keeps drawing
+//! own task through [`Landings::resolve_shown`], so the chat keeps drawing
 //! while it lands, and its outcome is noted in the transcript.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
+use fusor_protocol::journal::{JournalEntry, LandingId, LandingKind};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore};
-use fusor_supervisor::events::{flag_kind, hold_reason};
-use fusor_supervisor::flags::paths_of;
 use fusor_supervisor::landing::{
-    JournalLandings, LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver,
-    RevertOutcome, inspection_note, journal_landings, reason_lines,
+    JournalLandings, LandingError, LandingInfo, LandingOutcome, LandingState, Resolution,
+    RevertOutcome, inspection_note, journal_landings,
 };
 use fusor_supervisor::{RunReport, Supervisor, reconcile};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::approvals::{PAUSE, typing};
-use crate::delegation::{file_error, hold_text, paths, plain, shown_json, shown_text};
+use crate::delegation::{file_error, paths, plain, shown_text};
+use display::{details, shown_reason};
 
 /// A resolve that finished: the landing, what was asked and how it ended.
 pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>);
-
-/// How much of a held landing's reason its row shows, so that the row fits a normal window.
-const REASON_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reported {
@@ -50,6 +47,7 @@ pub struct LandingView {
     scanner: Option<Scanner>,
     /// Every landing, as last polled.
     list: Vec<LandingInfo>,
+    pub(crate) subjects: BTreeMap<LandingId, PathBuf>,
     /// A scout-only resume can display a previous run's journal but cannot
     /// act on it without reopening the original private copy.
     read_only: Option<String>,
@@ -64,17 +62,19 @@ pub struct LandingView {
     /// The journal can publish the result before the worker returns it.
     reported: Option<Reported>,
     /// A resolve asked for, which the chat starts.
-    request: Option<(LandingId, Resolution)>,
+    request: Option<(LandingInfo, Resolution)>,
     /// The landing whose row was last shown, so a new one is noticed once.
     shown: Option<LandingId>,
     /// Set when a row appears while the person types: until they pause for [`PAUSE`] after
     /// this instant, their keys go to the draft.
     guard: Option<Instant>,
-    /// The landing whose row the last frame showed, and whether it asked about a revert.
-    /// Only what the person has seen is applied or reverted.
-    drawn: Option<(LandingId, bool)>,
-    /// Whether the last frame rendered held the row whole.
-    whole: Cell<bool>,
+    /// First successful draw with these controls. Input can reach us long
+    /// after it was read. A clipped card offers only a way back.
+    drawn: Option<(Instant, bool)>,
+    /// The full version of an overflowing question has already gone into scrollback.
+    announced: bool,
+    /// None if the last frame showed no folder card at all.
+    whole: Cell<Option<bool>>,
 }
 
 impl LandingView {
@@ -93,19 +93,27 @@ impl LandingView {
     /// Takes the landings as they are now. Returns whether a held landing's row has just
     /// appeared, for the bell.
     pub fn update(&mut self, list: Vec<LandingInfo>, last_key: Option<Instant>) -> bool {
-        self.list = list;
+        let old = std::mem::replace(&mut self.list, list);
         let held: BTreeSet<LandingId> = self.held().map(|l| l.id).collect();
         self.later.retain(|id| held.contains(id));
-        if self.confirm.is_some_and(|id| !held.contains(&id)) {
-            self.confirm = None;
-        }
         let now = self.current().map(|l| l.id);
-        if now.is_none() || now == self.shown {
-            self.shown = now;
+        // A previous write can finish or a retry can change the reason
+        // without allocating another id. The old card no longer applies.
+        if let Some(current) = self.current()
+            && old.iter().find(|l| l.id == current.id) != Some(current)
+        {
+            self.disarm();
+            self.announced = false;
+        }
+        if now == self.shown {
             return false;
         }
         self.shown = now;
-        self.focused = false;
+        self.clear_focus();
+        self.close_question();
+        if now.is_none() {
+            return false;
+        }
         let at = Instant::now();
         if typing(last_key, at) {
             self.guard = Some(at);
@@ -142,10 +150,13 @@ impl LandingView {
     /// Held landings left for later on exit, including those put off with `l`. A resolve
     /// in progress will report its own outcome.
     pub fn held_ids(&self) -> Vec<LandingId> {
+        self.waiting().collect()
+    }
+
+    pub(crate) fn waiting(&self) -> impl Iterator<Item = LandingId> {
         self.held()
             .map(|l| l.id)
             .filter(|id| self.running.is_none_or(|(running, _)| running != *id))
-            .collect()
     }
 
     /// The held landing the row shows: the oldest not put off.
@@ -170,89 +181,57 @@ impl LandingView {
         ))
     }
 
-    /// The prompt row's text, when there is one.
-    pub fn row(&self) -> Option<String> {
-        if let Some((id, r)) = self.running {
-            return Some(match r {
-                Resolution::Apply => format!("{id}: applying…"),
-                Resolution::Revert => format!("{id}: reverting…"),
-            });
-        }
-        if let Some(id) = self.confirm {
-            let wrote = self.list.iter().any(|l| l.id == id && !l.landed.is_empty());
-            return Some(format!(
-                "revert {id}? It undoes {} on the integration branch{}  [y]es [n]o",
-                self.what(id),
-                if wrote {
-                    " and restores the files it wrote in your tree"
-                } else {
-                    ""
-                }
-            ));
-        }
-        let l = self.current()?;
-        let LandingState::Held(h) = &l.state else {
-            return None;
-        };
-        // The reason can name every file; `v` and `/land` have all of it.
-        let mut why = shown_reason(h, self.scanner.as_ref());
-        if let Some((end, _)) = why.char_indices().nth(REASON_CHARS) {
-            why.truncate(end);
-            why.push('…');
-        }
-        Some(format!(
-            "{} held: {why}  {}",
-            l.id,
-            if self.focused {
-                "[v]iew [a]pply [r]evert [l]ater [Esc]"
-            } else {
-                "Tab: [v]iew [a]pply [r]evert [l]ater"
-            }
-        ))
+    pub(crate) fn open(&self) -> bool {
+        (self.focused || self.confirming_revert()) && self.offers_actions()
     }
 
-    /// What landing `id` carries, in a few words.
-    fn what(&self, id: LandingId) -> String {
-        match self.list.iter().find(|l| l.id == id).map(|l| &l.kind) {
-            Some(LandingKind::Merge { task, .. }) => format!("{task}'s merge"),
-            _ => "the landing".into(),
-        }
+    pub(crate) fn announce(&mut self) -> bool {
+        !std::mem::replace(&mut self.announced, true)
     }
 
-    /// The renderer says whether its frame holds the row whole.
+    pub(crate) fn draw_failed(&mut self) {
+        self.disarm();
+        self.announced = false;
+    }
+
+    pub(crate) fn shown_above(&self) -> bool {
+        self.announced && !self.confirming_revert()
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.drawn = None;
+        self.before_draw();
+    }
+
+    pub(crate) fn before_draw(&self) {
+        self.whole.set(None);
+    }
+
     pub(crate) fn rendered(&self, whole: bool) {
-        self.whole.set(whole);
-    }
-
-    /// The row in place of one that does not fit while its letters act. Esc still closes it.
-    pub(crate) fn too_small(&self, width: u16) -> Option<&'static str> {
-        const LONG: &str = "window too small to confirm · esc";
-        (self.confirm.is_some() || self.focused).then(|| {
-            if LONG.chars().count() <= usize::from(width) {
-                LONG
-            } else {
-                "too small · esc"
-            }
-        })
+        self.whole.set(Some(whole));
     }
 
     /// The frame last rendered reached the terminal.
     pub(crate) fn drawn(&mut self) {
-        self.drawn = match self.confirm {
-            _ if !self.whole.get() => None,
-            Some(id) => Some((id, true)),
-            None => self.current().map(|l| (l.id, false)),
-        };
+        let visible = self.whole.get().filter(|_| self.open());
+        if self.drawn.map(|(_, whole)| whole) != visible {
+            self.drawn = visible.map(|whole| (Instant::now(), whole));
+        }
     }
 
-    /// The editor or an approval prompt took over. Tab must put the row in front again.
+    /// The editor or an approval took over. Tab must open the card again.
     pub fn clear_focus(&mut self) {
-        self.focused = false;
+        if self.focused {
+            self.focused = false;
+            self.disarm();
+            self.announced = false;
+        }
     }
 
-    /// The revert has to be asked for again.
     pub(crate) fn close_question(&mut self) {
         self.confirm = None;
+        self.disarm();
+        self.announced = false;
     }
 
     pub(crate) fn confirming_revert(&self) -> bool {
@@ -264,12 +243,6 @@ impl LandingView {
         self.running.is_none() && self.current().is_some()
     }
 
-    /// Esc returns to the editor instead of interrupting the lead.
-    pub(crate) fn owns_escape(&self) -> bool {
-        self.running.is_none()
-            && (self.confirming_revert() || self.focused && self.current().is_some())
-    }
-
     /// Whether the row takes `key` now: a revert is waiting for its answer, the row is in
     /// front, or the key is the Tab that puts it there, pressed not while the row had just
     /// appeared mid-typing.
@@ -277,22 +250,35 @@ impl LandingView {
         let guarded = self
             .guard
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE);
-        self.owns_escape() || (key.code == KeyCode::Tab && !guarded && self.offers_actions())
+        self.open() || (key.code == KeyCode::Tab && !guarded && self.offers_actions())
     }
 
-    /// A key for the row. Returns whether it took it, and the lines it writes to the
-    /// transcript.
-    pub fn on_key(&mut self, key: KeyEvent) -> (bool, Vec<String>) {
+    #[cfg(test)]
+    fn on_key(&mut self, key: KeyEvent) -> (bool, Vec<String>) {
+        self.on_key_at(key, Instant::now())
+    }
+
+    /// Consume premature answers without inserting them in the draft.
+    /// Esc can leave a visible card even when it is too small to answer.
+    pub(crate) fn on_key_at(&mut self, key: KeyEvent, read: Instant) -> (bool, Vec<String>) {
+        let seen = self.drawn.filter(|(at, _)| read >= *at);
+        if self.open() && seen.is_none() && matches!(key.code, KeyCode::Esc | KeyCode::Tab) {
+            return (true, Vec::new());
+        }
+        let ready = seen.is_some_and(|(_, whole)| whole);
         if let Some(id) = self.confirm {
             match key.code {
-                KeyCode::Char('y' | 'Y') if self.drawn == Some((id, true)) => {
-                    self.confirm = None;
-                    self.request = Some((id, Resolution::Revert));
+                KeyCode::Char('y' | 'Y') if ready => {
+                    self.request = self
+                        .current()
+                        .filter(|l| l.id == id)
+                        .map(|l| (l.clone(), Resolution::Revert));
+                    self.close_question();
                 }
-                KeyCode::Char('n' | 'N') | KeyCode::Esc => self.confirm = None,
+                KeyCode::Char('n' | 'N') if ready => self.close_question(),
+                KeyCode::Esc => self.close_question(),
                 _ => {}
             }
-            // Until the person answers, no other key does anything.
             return (true, Vec::new());
         }
         let Some(l) = self.current() else {
@@ -300,51 +286,39 @@ impl LandingView {
         };
         let id = l.id;
         if !self.focused {
-            if key.code == KeyCode::Tab {
-                self.focused = true;
-                return (true, Vec::new());
-            }
-            return (false, Vec::new());
+            self.focused = key.code == KeyCode::Tab;
+            self.disarm();
+            return (self.focused, Vec::new());
         }
         match key.code {
-            KeyCode::Char('v') => (true, details(l, true, self.scanner.as_ref())),
-            // Swallowed: the person meant an answer, not text.
-            KeyCode::Char('a') if self.drawn.is_none_or(|(shown, _)| shown != id) => {
-                (true, Vec::new())
-            }
-            KeyCode::Char('a') => {
-                self.focused = false;
-                self.request = Some((id, Resolution::Apply));
-                (true, Vec::new())
-            }
-            KeyCode::Char('r') => {
-                self.focused = false;
-                self.confirm = Some(id);
-                (true, Vec::new())
-            }
+            KeyCode::Char('v' | 'a' | 'r' | 'l') if !ready => return (true, Vec::new()),
+            KeyCode::Char('v') => return (true, details(l, true, self.scanner.as_ref())),
+            KeyCode::Char('a') => self.request = Some((l.clone(), Resolution::Apply)),
+            KeyCode::Char('r') => self.confirm = Some(id),
             KeyCode::Char('l') => {
-                self.focused = false;
+                self.clear_focus();
                 self.later.insert(id);
-                (
+                self.shown = self.current().map(|l| l.id);
+                return (
                     true,
                     vec![format!("{id} left held; /land lists it and shows it again")],
-                )
+                );
             }
-            KeyCode::Esc | KeyCode::Tab => {
-                self.focused = false;
-                (true, Vec::new())
-            }
-            // Any other key goes back to typing, and to the draft.
+            KeyCode::Esc | KeyCode::Tab => {}
             _ => {
-                self.focused = false;
-                (false, Vec::new())
+                self.clear_focus();
+                return (false, Vec::new());
             }
         }
+        self.clear_focus();
+        (true, Vec::new())
     }
 
     #[cfg(test)]
     pub(crate) fn ask_revert(&mut self) {
+        self.clear_focus();
         self.confirm = self.current().map(|l| l.id);
+        self.disarm();
     }
 
     /// As if the person had not pressed a key for [`PAUSE`] since the row appeared.
@@ -354,11 +328,16 @@ impl LandingView {
     }
 
     /// The resolve the person asked for, which the chat starts; marked as running.
-    pub fn take_request(&mut self) -> Option<(LandingId, Resolution)> {
-        let r = self.request.take()?;
+    pub fn take_shown_request(&mut self) -> Option<(LandingInfo, Resolution)> {
+        let (shown, action) = self.request.take()?;
         self.reported = None;
-        self.running = Some(r);
-        Some(r)
+        self.running = Some((shown.id, action));
+        Some((shown, action))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_request(&mut self) -> Option<(LandingId, Resolution)> {
+        self.take_shown_request().map(|(shown, r)| (shown.id, r))
     }
 
     /// The revert worker knows which later landings must be reverted
@@ -418,7 +397,7 @@ impl LandingView {
                 ));
             }
         } else if self.held().next().is_some() {
-            out.push("a held landing's row takes Tab: [v]iew [a]pply [r]evert [l]ater".into());
+            out.push("Tab to answer: view, apply, revert or later".into());
         }
         out
     }
@@ -573,73 +552,6 @@ pub fn journal_lines(
     Some(out)
 }
 
-/// `L1 (t1)`, or `L2 (final)`.
-fn label(l: &LandingInfo) -> String {
-    match &l.kind {
-        LandingKind::Merge { task, .. } => format!("{} ({task})", l.id),
-        LandingKind::Final { .. } => format!("{} (final)", l.id),
-        LandingKind::Revert { of, .. } => format!("{} (revert of {of})", l.id),
-    }
-}
-
-/// Keep names literal and scan before quoting or clipping. A name can itself
-/// contain quotes, brackets or a newline.
-fn shown_reason(reason: &HoldReason, scanner: Option<&Scanner>) -> String {
-    let name = |p: &std::path::Path| shown_text(&p.to_string_lossy(), scanner);
-    match reason {
-        HoldReason::TreeMoved { paths, .. } => {
-            let names: Vec<_> = paths.iter().map(|p| name(p)).collect();
-            format!("the tree changed under it at {names:?}")
-        }
-        HoldReason::Flagged(flags) => {
-            let mut labels = Vec::new();
-            for flag in flags {
-                let mut label = flag_kind(flag);
-                for path in paths_of(flag) {
-                    label.push_str(&format!(" {:?}", name(path)));
-                }
-                labels.push(label);
-            }
-            format!("flagged: {}", labels.join(", "))
-        }
-        _ => shown_text(&hold_reason(reason), scanner),
-    }
-}
-
-fn state_text(s: &LandingState, scanner: Option<&Scanner>) -> String {
-    match s {
-        LandingState::Queued => "queued".into(),
-        LandingState::Held(h) => format!("held: {}", shown_reason(h, scanner)),
-        LandingState::Landed => "landed".into(),
-        LandingState::Reverted => "reverted".into(),
-        LandingState::Interrupted => "interrupted mid-write; a reconcile settles it".into(),
-    }
-}
-
-/// Both `/land` and `v` show the reasons in full. The latter also lists written files.
-fn details(l: &LandingInfo, written: bool, scanner: Option<&Scanner>) -> Vec<String> {
-    let mut out = vec![format!("{} {}", label(l), state_text(&l.state, scanner))];
-    if let LandingState::Held(h) = &l.state {
-        for line in reason_lines(h, &l.flags) {
-            let text = if let Some(json) = line.strip_prefix("flag ")
-                && let Ok(flag) = serde_json::from_str(json)
-            {
-                format!("flag {}", shown_json(flag, scanner))
-            } else {
-                shown_text(&line, scanner)
-            };
-            out.push(format!("    {text}"));
-        }
-    }
-    if written {
-        for path in &l.landed {
-            let name = shown_text(&path.to_string_lossy(), scanner);
-            out.push(format!("    written {name}"));
-        }
-    }
-    out
-}
-
 /// How a resolve ended, in one line.
 pub fn outcome_text(
     id: LandingId,
@@ -668,10 +580,7 @@ pub fn outcome_text(
             s
         }
         Ok(LandingOutcome::Held { reason, .. }) => {
-            let why = match reason {
-                HoldReason::WriteFailed { .. } => hold_text(reason),
-                _ => shown_reason(reason, scanner),
-            };
+            let why = shown_reason(reason, scanner);
             format!("↳ {id} is still held: {why}")
         }
         Ok(LandingOutcome::Reverted(rv)) => match rv {
@@ -682,24 +591,40 @@ pub fn outcome_text(
                 format!("↳ {id} reverted; restored {}", paths(restored))
             }
             RevertOutcome::TreeMoved { paths: p, .. } => format!(
-                "↳ {id} reverted on the integration branch; these files changed since it \
-                 landed and were left as they are: {}",
+                "↳ {id} reverted in Fusor's private copy. Your folder or branch changed, so Fusor left these files as they are: {}",
                 paths(p)
             ),
             RevertOutcome::RestoreFailed {
-                error, unrestored, ..
-            } => format!(
-                "↳ {id} reverted on the integration branch, but restoring failed ({}); \
-                 still as landed: {}",
-                file_error(error, unrestored),
-                paths(unrestored)
-            ),
-            RevertOutcome::RevertFirst { later, .. } => {
-                let l: Vec<String> = later.iter().map(ToString::to_string).collect();
-                format!(
-                    "↳ {id} not reverted: revert {} first, which change the same files",
-                    l.join(", ")
-                )
+                error,
+                restored,
+                unrestored,
+                ..
+            } => {
+                let mut message = format!("↳ {id} reverted in Fusor's private copy.");
+                if !restored.is_empty() {
+                    message.push_str(&format!(" Fusor restored {}.", paths(restored)));
+                }
+                message.push_str(&format!(
+                    " Fusor could not restore {} ({}).",
+                    paths(unrestored),
+                    file_error(error, unrestored)
+                ));
+                message
+            }
+            RevertOutcome::RevertFirst {
+                later,
+                paths: files,
+                ..
+            } => {
+                let mut message = format!("↳ {id} not reverted: the changes conflict");
+                if !files.is_empty() {
+                    message.push_str(&format!(" in {}", paths(files)));
+                }
+                if !later.is_empty() {
+                    let ids = later.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    message.push_str(&format!(". Please revert {} first", ids.join(", ")));
+                }
+                message
             }
         },
     }
@@ -736,6 +661,8 @@ impl Drop for Report {
     }
 }
 
+pub(crate) type DisplayList = (Vec<LandingInfo>, BTreeMap<LandingId, PathBuf>);
+
 /// Runs the person's resolves against the supervisor's landings, one task each.
 pub struct Driver {
     sup: Arc<Supervisor>,
@@ -756,15 +683,20 @@ impl Driver {
     }
 
     /// Every landing of the session now.
+    pub fn list_for_chat(&self) -> DisplayList {
+        self.sup.landings().list_for_chat()
+    }
+
+    #[cfg(test)]
     pub fn list(&self) -> Vec<LandingInfo> {
         self.sup.landings().list()
     }
 
     /// Starts resolving landing `id` as the person asked.
-    pub fn start(&mut self, (id, r): (LandingId, Resolution)) {
-        let (sup, report) = (self.sup.clone(), Report::new(self.tx.clone(), id, r));
+    pub fn start(&mut self, (shown, r): (LandingInfo, Resolution)) {
+        let (sup, report) = (self.sup.clone(), Report::new(self.tx.clone(), shown.id, r));
         self.tasks.spawn(async move {
-            let out = sup.landings().resolve(id, r, Resolver::User).await;
+            let out = sup.landings().resolve_shown(&shown, r).await;
             report.send(out);
         });
     }
@@ -780,3 +712,5 @@ impl Driver {
 
 #[cfg(test)]
 mod tests;
+
+mod display;

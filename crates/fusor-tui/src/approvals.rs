@@ -10,6 +10,8 @@ use fusor_protocol::journal::AnswerSource;
 use tokio::sync::oneshot;
 
 mod display;
+mod merge;
+pub(crate) use display::folder_name;
 
 struct Waiter {
     req: ApprovalRequest,
@@ -304,7 +306,9 @@ pub fn quiet_long_enough(last_key: Option<Instant>, now: Instant) -> bool {
 fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
     // A live scout can be asking about exactly the same path or command as
     // the lead. Keep the scout's reason and identity visible in its own ask.
-    a.tool == b.tool
+    // Two candidates can look identical after redaction or a failed preview.
+    a.tool != "Merge"
+        && a.tool == b.tool
         && a.input == b.input
         && a.cwd == b.cwd
         && a.reason == b.reason

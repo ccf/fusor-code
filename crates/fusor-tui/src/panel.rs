@@ -5,7 +5,7 @@
 //! session's journal, which reads only the entries written since the last poll: the journal
 //! carries no per-task model or spend, and the supervisor has no event bus.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -44,7 +44,7 @@ pub struct Panel {
     rows: Vec<Row>,
     pub scouts: usize,
     /// Ended tasks taken off after a prompt, never shown again.
-    gone: BTreeSet<TaskId>,
+    gone: BTreeMap<TaskId, String>,
 }
 
 impl Panel {
@@ -53,6 +53,8 @@ impl Panel {
             .iter()
             .find(|r| r.task.id == id)
             .map(|r| r.task.title.as_str())
+            // A held change can outlast its task row.
+            .or_else(|| self.gone.get(&id).map(String::as_str))
     }
 
     /// Takes the supervisor's rows as they are now. Returns whether a task has just ended or
@@ -61,7 +63,7 @@ impl Panel {
         let mut rang = false;
         let mut next = Vec::with_capacity(rows.len());
         for task in rows {
-            if self.gone.contains(&task.id) {
+            if self.gone.contains_key(&task.id) {
                 continue;
             }
             let before = self.rows.iter().find(|r| r.task.id == task.id);
@@ -126,7 +128,7 @@ impl Panel {
     fn dismiss(&mut self, before_prompt: impl Fn(&TaskRow) -> bool) {
         self.rows.retain(|row| {
             if row.task.state.is_terminal() && before_prompt(&row.task) {
-                self.gone.insert(row.task.id);
+                self.gone.insert(row.task.id, row.task.title.clone());
                 return false;
             }
             true

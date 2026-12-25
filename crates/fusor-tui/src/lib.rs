@@ -1217,17 +1217,16 @@ impl<B: Backend + Clone> Chat<B> {
 
     /// Reads the supervisor's task rows and its journal's new entries into the app.
     fn poll_tasks(&mut self) {
-        self.poll_tasks_with(landings::Driver::list);
+        self.poll_tasks_with(landings::Driver::list_for_chat);
     }
 
-    fn poll_tasks_with(
-        &mut self,
-        list: impl FnOnce(&landings::Driver) -> Vec<fusor_supervisor::landing::LandingInfo>,
-    ) {
+    fn poll_tasks_with(&mut self, list: impl FnOnce(&landings::Driver) -> landings::DisplayList) {
         // The supervisor journals a hold before publishing it. Read in reverse order
         // so a prompt's first hold note is seen before an apply can suppress a repeat.
         if let Some(d) = &self.landings {
-            self.app.on_landings(list(d));
+            let (held, subjects) = list(d);
+            self.app.landings.subjects = subjects;
+            self.app.on_landings(held);
         }
         // A plan stop closes delegation. Read first, its prompt never shows beside a status
         // that still has delegation open.
@@ -1366,7 +1365,7 @@ impl<B: Backend + Clone> Chat<B> {
                     self.cancelling = Some(tokio::spawn(async move { sup.cancel_tasks().await }));
                 }
                 if let Some(d) = &mut self.landings
-                    && let Some(r) = self.app.landings.take_request()
+                    && let Some(r) = self.app.landings.take_shown_request()
                 {
                     d.start(r);
                 }
@@ -1399,7 +1398,9 @@ impl<B: Backend + Clone> Chat<B> {
             warning.before_draw();
         }
         let result = self.draw_frame();
-        if result.is_ok() {
+        if result.is_err() {
+            self.app.card_draw_failed();
+        } else {
             let area = self.term.get_frame().area();
             if !render::can_draw(area) {
                 // A blank frame clears the landing but doesn't reveal the draft.
@@ -1600,7 +1601,7 @@ impl<B: Backend + Clone> Chat<B> {
             self.app.notice = Some(format!("the picker closed: {e}"));
         }
         let area = self.term.get_frame().area();
-        if self.app.approvals.current().is_some() {
+        if self.app.showing_card() {
             if render::can_draw(area) {
                 self.app.prepare_preview();
                 self.app

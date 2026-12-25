@@ -14,7 +14,7 @@ use crate::{diff, shown_safely};
 /// Locate the cause in the original command before replacing controls. A
 /// hard line break is always a separate row, even an empty one.
 pub(super) fn command(req: &ApprovalRequest) -> Vec<Line<'static>> {
-    if diff::has_diff(&req.tool) {
+    if req.tool == "Merge" || diff::has_diff(&req.tool) {
         return Vec::new();
     }
     let text = subject(req);
@@ -62,13 +62,15 @@ pub(super) fn folder(req: &ApprovalRequest) -> String {
     {
         return format!("Fusor's private copy for {task}");
     }
-    let home = &req.details.home;
+    folder_name(&req.cwd, &req.details.home)
+}
+
+pub(crate) fn folder_name(root: &std::path::Path, home: &std::path::Path) -> String {
     if home.is_absolute()
-        && let Some(rest) = req
-            .cwd
+        && let Some(rest) = root
             .strip_prefix(home)
             .ok()
-            .or_else(|| req.cwd.strip_prefix(home.canonicalize().ok()?).ok())
+            .or_else(|| root.strip_prefix(home.canonicalize().ok()?).ok())
     {
         return if rest.as_os_str().is_empty() {
             "~".into()
@@ -76,7 +78,7 @@ pub(super) fn folder(req: &ApprovalRequest) -> String {
             format!("~/{}", rest.display())
         };
     }
-    req.cwd.display().to_string()
+    root.display().to_string()
 }
 
 fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> {
@@ -129,14 +131,6 @@ fn why(req: &ApprovalRequest, preview: Option<&diff::Preview>) -> Line<'static> 
     why
 }
 
-fn choice(key: &'static str, text: impl Into<String>, packed: impl Into<String>) -> Choice {
-    Choice {
-        key,
-        text: text.into(),
-        packed: packed.into(),
-    }
-}
-
 fn project_yes(skill: &SkillCommand) -> Choice {
     let yes = if skill.lasts {
         "Yes, and don't ask again until that file changes"
@@ -145,9 +139,9 @@ fn project_yes(skill: &SkillCommand) -> Choice {
     };
     if skill.placeholders.is_empty() {
         return if skill.lasts {
-            choice("y", yes, yes)
+            Choice::new("y", yes, yes)
         } else {
-            choice(
+            Choice::new(
                 "y",
                 format!("{yes}. It may still ask next time."),
                 "approve until file changes. It may still ask next time.",
@@ -161,7 +155,7 @@ fn project_yes(skill: &SkillCommand) -> Choice {
     } else {
         format!("approve until file changes. Other {names} values may ask.")
     };
-    choice("y", format!("{yes}. {warning}"), packed)
+    Choice::new("y", format!("{yes}. {warning}"), packed)
 }
 
 fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
@@ -188,7 +182,7 @@ fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
             let scope = format!("the lead about this {which} {effect}");
             let packed = format!("yes, don't ask the lead {effect}");
             return (
-                choice("a", format!("Yes, and stop asking {scope}"), packed),
+                Choice::new("a", format!("Yes, and stop asking {scope}"), packed),
                 Some(format!("Stop asking {scope}")),
             );
         }
@@ -203,7 +197,7 @@ fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
                 format!("Yes, and allow each command on this line from now on{scope}{warning}");
             let packed = format!("{brief}{warning}");
             title = (!lead).then(|| format!("Allow each command on this line.{warning}"));
-            return (choice("a", text, packed), title);
+            return (Choice::new("a", text, packed), title);
         }
         Partial { covered, still_ask } => {
             let names = covered.join(", ");
@@ -247,7 +241,7 @@ fn grant(req: &ApprovalRequest) -> (Choice, Option<String>) {
         (false, _) => ". You choose where.",
     };
     let text = format!("Yes, and stop asking about {which}{scope}{still}");
-    (choice("a", text, packed), title)
+    (Choice::new("a", text, packed), title)
 }
 
 impl App {
@@ -255,9 +249,18 @@ impl App {
         let palette = self.palette();
         if let Some(p) = self.approvals.items.front_mut()
             && p.preview.is_none()
-            && diff::has_diff(&p.request().tool)
         {
-            p.preview = Some(diff::for_request(p.request(), &palette));
+            let req = p.request();
+            if req.tool == "Merge" {
+                p.preview = Some(diff::for_merge(
+                    req.details.merge.as_ref(),
+                    super::merge::paths(req),
+                    self.scanner.as_deref(),
+                    &palette,
+                ));
+            } else if diff::has_diff(&req.tool) {
+                p.preview = Some(diff::for_request(req, &palette));
+            }
         }
     }
 
@@ -266,10 +269,11 @@ impl App {
         let req = p.request();
         let details = &req.details;
         let scanner = self.scanner.as_deref();
+        if req.tool == "Merge" {
+            return Some(super::merge::card(req, &p.folder, scanner));
+        }
         let mut card = Card {
-            command: if req.tool == "Merge"
-                || crate::tool_rows::ToolRows::is_delegation(&req.tool, &req.input)
-            {
+            command: if crate::tool_rows::ToolRows::is_delegation(&req.tool, &req.input) {
                 vec![Line::from(crate::delegation::shown_json(
                     req.input.clone(),
                     scanner,
@@ -371,7 +375,7 @@ impl App {
             }
         }
         let yes = if details.acceptance {
-            choice(
+            Choice::new(
                 "y",
                 "Yes, use this check for the task",
                 "yes, approve this check",
@@ -387,13 +391,13 @@ impl App {
                 "delete the symlink" => "Yes, delete this symlink",
                 _ => "Yes, make this change",
             };
-            choice("y", action, "yes")
+            Choice::new("y", action, "yes")
         } else if details.multiple && !details.skill.as_ref().is_some_and(|s| s.project) {
-            choice("y", "Yes, run the whole line once", "yes, once")
+            Choice::new("y", "Yes, run the whole line once", "yes, once")
         } else if req.tool == "Bash" {
-            choice("y", "Yes, once", "yes, once")
+            Choice::new("y", "Yes, once", "yes, once")
         } else {
-            choice("y", "Yes", "yes")
+            Choice::new("y", "Yes", "yes")
         };
         card.answers.push(yes);
         if self.approvals.offers_grant() {
@@ -401,15 +405,37 @@ impl App {
             card.scope_title = title;
             card.answers.push(answer);
         }
-        card.answers.push(choice("n", "No", "no"));
+        card.answers.push(Choice::new("n", "No", "no"));
         card.answers
-            .push(choice("Tab", "No, and say why", "no, and why"));
+            .push(Choice::new("Tab", "No, and say why", "no, and why"));
         Some(card)
+    }
+
+    /// A failed insertion may already have consumed the rows. Rebuild a
+    /// merge from the immutable request on retry, never from the checkout.
+    pub(crate) fn card_draw_failed(&mut self) {
+        self.landings.draw_failed();
+        if let Some(p) = self.approvals.items.front_mut()
+            && p.request().tool == "Merge"
+            && p.shown.is_none()
+        {
+            p.preview = None;
+            p.announced = None;
+        }
     }
 
     /// An edit's preview appears once. A later resize may independently
     /// require the complete question to be written above the short form.
     pub(crate) fn announce_prompt(&mut self, width: u16, overflow: bool) {
+        if self.approvals.is_empty() {
+            if overflow
+                && self.landings.announce()
+                && let Some(card) = self.folder_card()
+            {
+                self.transcript.prompt_card(None, card.full(self, width));
+            }
+            return;
+        }
         self.prepare_preview();
         if let Some(p) = self.approvals.items.front_mut()
             && let Some(file) = &mut p.preview

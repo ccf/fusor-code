@@ -36,6 +36,14 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Before merging a sidekick's change, Fusor shows the task title, the
+  edits to the files that need your approval and why each one needs it.
+  If a preview is unavailable, Fusor lists the file and says why.
+  This approval covers the merge in Fusor's private copy.
+- Chat counts changes waiting for your folder. You can keep typing or
+  press Tab to review a change, apply it, revert it or leave it for later.
+  The separate revert question explains which files Fusor would try to
+  restore. Each question waits until it is on screen to accept an answer.
 - In chat, the task list now starts just under the input rule or one row
   below a question. It takes space only while tasks are listed, so enabling
   delegation leaves startup notes in view. A bold question mark shows

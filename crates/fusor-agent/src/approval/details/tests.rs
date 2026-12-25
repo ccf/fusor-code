@@ -3,6 +3,32 @@ use fusor_config::{RuleOrigin, Scope};
 use fusor_policy::{PermissionMode, parse_rule};
 use tempfile::TempDir;
 
+#[test]
+fn merge_display_fields_are_redacted_before_the_card_is_queued() {
+    let scanner = Scanner::empty();
+    let secret = ["AKIA", "FAKEEXAMPLE00000"].concat();
+    let mut details = ApprovalDetails {
+        merge: Some(MergeDetails {
+            title: format!("Update {secret}"),
+            files: vec![MergeFile {
+                path: format!("{secret}/build.rs"),
+                causes: vec![MergeCause::InTreeProgram(secret.clone())],
+                before_mode: Some(0o100644),
+                after_mode: Some(0o100755),
+                diff: MergeDiff::Text {
+                    before: format!("before {secret}"),
+                    after: format!("after {secret}"),
+                },
+            }],
+        }),
+        ..Default::default()
+    };
+    details.redact(&scanner, "");
+    let text = format!("{:?}", details.merge.unwrap());
+    assert!(!text.contains(&secret), "{text}");
+    assert_eq!(text.matches("[redacted: aws_access_key_id]").count(), 5);
+}
+
 fn policy() -> (TempDir, Policy) {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();

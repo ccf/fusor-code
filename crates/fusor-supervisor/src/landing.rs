@@ -280,6 +280,9 @@ struct Rec {
     state: LandingState,
     /// Every change written so far, by its first intent (`before` the original).
     landed: Vec<FileChange>,
+    /// A file proved to be in the change by the live hold check. A flag
+    /// alone can survive a rebase which removed that file from the patch.
+    held_file: Option<PathBuf>,
     /// The files of the last intent, until its terminal record (an ended session's journal).
     open_intent: Vec<FileChange>,
     /// The lead-owned step added for it, once.
@@ -747,6 +750,13 @@ pub fn landing_flags(flags: &[Flag], changes: &[FileChange]) -> Vec<Flag> {
         }
     }
     out
+}
+
+fn held_file(flags: &[Flag], changes: &[FileChange]) -> Option<PathBuf> {
+    let mut paths = flags.iter().flat_map(crate::flags::paths_of);
+    let first = paths.next()?;
+    (paths.all(|p| p == first) && changes.iter().any(|c| c.path == first && !gitlink(c)))
+        .then(|| first.to_owned())
 }
 
 fn gitlink(c: &FileChange) -> bool {
@@ -1391,6 +1401,7 @@ impl<'a> Landings<'a> {
                     steps: Vec::new(),
                     state: LandingState::Queued,
                     landed: Vec::new(),
+                    held_file: None,
                     open_intent: Vec::new(),
                     step: None,
                     ready: true,
@@ -1449,6 +1460,22 @@ impl<'a> Landings<'a> {
     /// Every landing, in order.
     pub fn list(&self) -> Vec<LandingInfo> {
         lock_recs(&self.recs).iter().map(Rec::info).collect()
+    }
+
+    /// The chat can name a change for a file only when the comparison
+    /// confirmed that file. Older journal records need no new fields.
+    pub fn list_for_chat(&self) -> (Vec<LandingInfo>, BTreeMap<LandingId, PathBuf>) {
+        let records = lock_recs(&self.recs);
+        let names = records
+            .iter()
+            .filter_map(|r| {
+                if !matches!(r.state, LandingState::Held(HoldReason::Flagged(_))) {
+                    return None;
+                }
+                Some((r.id, r.held_file.clone()?))
+            })
+            .collect();
+        (records.iter().map(Rec::info).collect(), names)
     }
 
     pub(crate) fn private_history(&self) -> bool {
@@ -1579,6 +1606,7 @@ impl<'a> Landings<'a> {
             steps: vec![step],
             state: LandingState::Queued,
             landed: Vec::new(),
+            held_file: None,
             open_intent: Vec::new(),
             step: None,
             ready: false,
@@ -1642,6 +1670,7 @@ impl<'a> Landings<'a> {
             steps,
             state: LandingState::Queued,
             landed: Vec::new(),
+            held_file: None,
             open_intent: Vec::new(),
             step: None,
             ready: true,
@@ -1717,6 +1746,7 @@ impl<'a> Landings<'a> {
             steps: Vec::new(),
             state: LandingState::Held(HoldReason::Flagged(flags)),
             landed: Vec::new(),
+            held_file: None,
             open_intent: Vec::new(),
             step: None,
             ready: true,
@@ -1752,6 +1782,7 @@ impl<'a> Landings<'a> {
                 steps: Vec::new(),
                 state: LandingState::Held(HoldReason::Flagged(flags)),
                 landed: Vec::new(),
+                held_file: None,
                 open_intent: Vec::new(),
                 step: None,
                 ready: true,
@@ -1892,6 +1923,28 @@ impl<'a> Landings<'a> {
         r: Resolution,
         by: Resolver,
     ) -> Result<LandingOutcome, LandingError> {
+        self.resolve_current(id, r, by, None).await
+    }
+
+    /// A live answer belongs to the state on its card. While the
+    /// person was deciding, a retry could have written files or met
+    /// another hold on the same change.
+    pub async fn resolve_shown(
+        &self,
+        shown: &LandingInfo,
+        action: Resolution,
+    ) -> Result<LandingOutcome, LandingError> {
+        self.resolve_current(shown.id, action, Resolver::User, Some(shown))
+            .await
+    }
+
+    async fn resolve_current(
+        &self,
+        id: LandingId,
+        r: Resolution,
+        by: Resolver,
+        shown: Option<&LandingInfo>,
+    ) -> Result<LandingOutcome, LandingError> {
         if self.ctx.get().is_none() {
             return Err(LandingError::Refused(format!(
                 "reopen this session with its private copy before resolving {id}"
@@ -1904,6 +1957,11 @@ impl<'a> Landings<'a> {
         }
         self.host.follow_plan().await;
         let rec = self.rec(id)?;
+        if shown.is_some_and(|seen| *seen != rec.info()) {
+            return Err(LandingError::Refused(format!(
+                "{id} changed while you were deciding. Use /land to review it again."
+            )));
+        }
         let out = match r {
             Resolution::Revert => {
                 if by == Resolver::Lead {
@@ -2136,7 +2194,10 @@ impl<'a> Landings<'a> {
             .filter(|f| !rec.approved.contains(f))
             .collect();
             if !holds.is_empty() {
-                self.update(id, |r| r.flags = rec.flags);
+                self.update(id, |r| {
+                    r.held_file = held_file(&holds, &changes);
+                    r.flags = rec.flags;
+                });
                 return self.hold(id, HoldReason::Flagged(holds), None);
             }
             if matches!(rec.kind, LandingKind::Final { .. })
@@ -2256,7 +2317,10 @@ impl<'a> Landings<'a> {
             .filter(|f| !rec.flags.contains(f) && !rec.approved.contains(f))
             .collect();
         if !unapproved.is_empty() {
-            self.update(id, |r| r.flags.extend(unapproved.iter().cloned()));
+            self.update(id, |r| {
+                r.held_file = held_file(&unapproved, &files);
+                r.flags.extend(unapproved.iter().cloned());
+            });
             return self.hold(id, HoldReason::Flagged(unapproved), None);
         }
         // `land::apply` refuses gitlinks. Leave approved ones out and name them.
@@ -2674,6 +2738,7 @@ impl<'a> Landings<'a> {
             steps: self.task_steps.get(&m.task).copied().into_iter().collect(),
             state: LandingState::Queued,
             landed: Vec::new(),
+            held_file: None,
             open_intent: Vec::new(),
             step: None,
             ready: true,
@@ -4310,6 +4375,7 @@ impl Fold {
                         steps: st,
                         state: LandingState::Queued,
                         landed: Vec::new(),
+                        held_file: None,
                         open_intent: Vec::new(),
                         step: None,
                         ready: true,

@@ -820,11 +820,25 @@ fn delegation_cards_scan_literals_before_json_escaping_without_changing_the_requ
         let (tx, _answer) = oneshot::channel();
         app.on_request(request.clone(), tx);
         let card = app.card().unwrap();
-        let line = card.command[0].to_string();
+        let line = if request.tool == "Merge" {
+            assert!(card.command.is_empty());
+            let facts = card
+                .facts
+                .iter()
+                .map(|(_, row)| row.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(facts.contains("[redacted: SHOWN]"), "{facts}");
+            app.announce_prompt(80, false);
+            let preview = app.transcript.take_pending();
+            assert_eq!(preview.len(), 2);
+            assert!(preview[0].text.contains("[1]  [redacted: TEST]"));
+            assert!(preview[1].text.contains("[redacted: SHOWN]"));
+            facts
+        } else {
+            card.command[0].to_string()
+        };
         assert!(line.contains("[1]  [redacted: TEST]"), "{line}");
-        if request.tool == "Merge" {
-            assert!(line.contains("[redacted: SHOWN]"), "{line}");
-        }
         assert_eq!(app.approvals.current(), Some(&request));
     }
 }
@@ -2088,5 +2102,359 @@ fn a_delegation_permission_names_the_action_without_echoing_its_payload() {
         press_card(&mut a, KeyCode::Char(ch));
         assert_eq!(reply.try_recv().unwrap().answer, answer);
         assert_eq!(a.transcript.take_pending().last().unwrap().text, expected);
+    }
+}
+
+#[test]
+fn replacing_a_merge_never_shares_the_old_answer_even_when_the_preview_is_unavailable() {
+    let (mut app, _rx) = crate::tests::app(&env());
+    let request = req(
+        "Merge",
+        json!({"task":"t1","paths":["Makefile"]}),
+        Asker::Runtime { task: TaskId(1) },
+    );
+    let (first, gone) = oneshot::channel();
+    let (second, mut next) = oneshot::channel();
+    app.on_request(request.clone(), first);
+    app.frame_drawn();
+    app.on_request(request, second);
+    assert_eq!(app.approvals.position(), Some((1, 2)));
+    drop(gone);
+    assert!(app.withdraw());
+    press_card(&mut app, KeyCode::Char('y'));
+    assert!(next.try_recv().is_err());
+    app.pause();
+    app.frame_drawn();
+    press_card(&mut app, KeyCode::Char('n'));
+    assert_eq!(
+        next.try_recv().unwrap().answer,
+        Answer::No { comment: None }
+    );
+}
+
+fn merge(files: Vec<fusor_agent::approval::MergeFile>) -> ApprovalRequest {
+    let mut request = req(
+        "Merge",
+        json!({"task":"t1","paths":files.iter().map(|f| &f.path).collect::<Vec<_>>()}),
+        Asker::Runtime { task: TaskId(1) },
+    );
+    request.cwd = "/home/me/src/orbit".into();
+    request.details.home = "/home/me".into();
+    request.details.merge = Some(fusor_agent::approval::MergeDetails {
+        title: "Add a Makefile with check and lint targets".into(),
+        files,
+    });
+    request
+}
+
+#[test]
+fn private_merge_shows_the_edit_once_and_a_single_question_at_both_widths() {
+    use crate::palette::Background::*;
+    use fusor_agent::approval::{MergeCause, MergeDiff, MergeFile};
+    use fusor_protocol::task::ProtectedClass;
+    use ratatui::style::{Color, Modifier};
+    for (colour, rgb, background, tint) in [
+        (true, true, Dark, Some(Color::Rgb(18, 40, 29))),
+        (true, true, Light, Some(Color::Rgb(218, 251, 225))),
+        (true, false, Dark, None),
+        (false, false, Unknown, None),
+    ] {
+        let (mut app, _rx) = crate::tests::app(&env());
+        app.background = background;
+        app.set_colours(colour, rgb, background == Light);
+        let request = merge(vec![MergeFile {
+            path: "Makefile".into(),
+            causes: vec![MergeCause::Protected(ProtectedClass::BuildScripts)],
+            before_mode: None,
+            after_mode: Some(0o100644),
+            diff: MergeDiff::Text {
+                before: String::new(),
+                after: "check:\n\t./check.sh\nlint:\n\tcargo clippy\n".into(),
+            },
+        }]);
+        let (tx, _answer) = oneshot::channel();
+        app.on_request(request, tx);
+        app.announce_prompt(100, false);
+        let preview = app.transcript.take_pending();
+        let shown = crate::render::row_lines(&preview, 100, &app);
+        let text: Vec<_> = shown
+            .iter()
+            .map(|s| s.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "  Makefile  +4",
+                "  1 +check:",
+                "  2 +    ./check.sh",
+                "  3 +lint:",
+                "  4 +    cargo clippy"
+            ]
+        );
+        assert_eq!(shown[1].spans.iter().find_map(|s| s.style.bg), tint);
+        let card = app.card().unwrap();
+        assert!(card.command.is_empty());
+        assert_eq!(card.title, "Fusor wants to merge a sidekick's change");
+        assert_eq!(
+            card.facts[0].1.to_string(),
+            "t1  Add a Makefile with check and lint targets"
+        );
+        let path = &card.facts[1].1.spans[0];
+        assert_eq!(path.content, "Makefile");
+        assert!(
+            path.style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+        for (width, height) in [(100, 9), (60, 11)] {
+            let lines = card.full(&app, width);
+            let rows: Vec<_> = lines.iter().filter(|l| !l.spans.is_empty()).collect();
+            assert_eq!(rows.len(), height, "{rows:?}");
+            assert!(rows.iter().all(|l| l.spans[0].style == app.palette().need));
+            assert_eq!(
+                rows[0].to_string(),
+                "▌ Fusor wants to merge a sidekick's change"
+            );
+            assert_eq!(
+                rows[2].to_string(),
+                "▌ Change  t1  Add a Makefile with check and lint targets"
+            );
+            if width == 100 {
+                assert_eq!(
+                    rows[3].to_string(),
+                    "▌ Why     Makefile can run commands on your computer, so you decide."
+                );
+                assert_eq!(
+                    rows[4].to_string(),
+                    "▌ Folder  ~/src/orbit. It stays as it is: this merges in Fusor's private copy."
+                );
+            } else {
+                assert_eq!(rows[4].to_string(), "▌         decide.");
+                assert_eq!(rows[6].to_string(), "▌         Fusor's private copy.");
+            }
+            assert_eq!(rows[height - 3].to_string(), "▌ y    Yes, merge it there");
+            assert_eq!(rows[height - 2].to_string(), "▌ n    No");
+            assert_eq!(rows[height - 1].to_string(), "▌ Tab  No, and say why");
+            let low = card.layout(&app, width, 8);
+            assert!(low.fits && low.lines.len() <= 8);
+        }
+        app.announce_prompt(9, true);
+        let copy = app.transcript.take_pending();
+        assert!(!copy.is_empty() && copy.iter().all(|row| row.diff.is_none()));
+        app.announce_prompt(9, true);
+        assert!(app.transcript.take_pending().is_empty());
+    }
+}
+
+#[test]
+fn merge_names_each_actual_cause_and_explains_missing_diffs_without_printing_raw_values() {
+    use fusor_agent::approval::{MergeCause::*, MergeDiff::*, MergeFile};
+    use fusor_protocol::task::ProtectedClass::*;
+    let (mut app, _rx) = crate::tests::app(&env());
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("TEST", "orchard  moonlight");
+    scanner.learn("AFTER", "apple?moonlight");
+    app.scanner = Some(scanner);
+    let file = |path: &str, causes, diff| MergeFile {
+        path: path.into(),
+        causes,
+        before_mode: Some(0o100644),
+        after_mode: Some(0o100644),
+        diff,
+    };
+    let mut request = merge(vec![
+        file(
+            "大  orchard  moonlight",
+            vec![Protected(Ci), InTreeProgram("core.hooksPath".into())],
+            Text {
+                before: "old\n".into(),
+                after: "new\norchard  moonlight\napple\u{202e}moonlight\n".into(),
+            },
+        ),
+        file(".agent", vec![Protected(AgentConfig)], Binary),
+        file(".gitmodules", vec![Protected(GitMeta)], TooLarge),
+        file("settings", vec![Protected(ToolConfig)], Unavailable),
+        file("build.rs", vec![Protected(BuildScripts)], Withheld),
+    ]);
+    request.details.merge.as_mut().unwrap().title = "Write 大  orchard  moonlight".into();
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(request.clone(), tx);
+    app.announce_prompt(60, false);
+    let preview = app.transcript.take_pending();
+    let shown = preview
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for term in [
+        "大  [redacted: TEST]  +3 -1",
+        "-old",
+        "+new",
+        "+[redacted: TEST]",
+        "+[redacted: AFTER]",
+        ".agent",
+        "binary",
+        ".gitmodules",
+        "too large",
+        "settings",
+        "could not read",
+        "build.rs",
+        "withheld",
+    ] {
+        assert!(shown.contains(term), "{term}: {shown}");
+    }
+    let card = app.card().unwrap();
+    let facts: Vec<_> = card.facts.iter().map(|(_, l)| l.to_string()).collect();
+    assert_eq!(facts.len(), 8);
+    for (row, term) in facts.iter().zip([
+        "Write 大  [redacted: TEST]",
+        "automated",
+        "core.hooksPath",
+        "agent",
+        "Git",
+        "tools",
+        "run commands",
+        "private copy",
+    ]) {
+        assert!(row.contains(term), "{term}: {row}");
+    }
+    assert!(
+        facts[1].starts_with("大  [redacted: TEST]")
+            && facts[2].starts_with("大  [redacted: TEST]")
+    );
+    assert!(!format!("{shown} {facts:?}").contains("moonlight"));
+    assert_eq!(app.approvals.current(), Some(&request));
+    for width in [4, 7, 12, 60, 100] {
+        assert!(
+            card.full(&app, width)
+                .iter()
+                .all(|l| crate::words::line_width(l) <= width.into())
+        );
+        assert!(
+            crate::render::row_lines(&preview, width, &app)
+                .iter()
+                .all(|l| crate::words::line_width(l) <= width.into())
+        );
+    }
+}
+
+#[test]
+fn merge_preview_distinguishes_mode_only_empty_deletion_and_too_many_lines() {
+    use fusor_agent::approval::{MergeDiff, MergeFile};
+    let (mut app, _rx) = crate::tests::app(&env());
+    let file = |path: &str, before_mode, after_mode, before: &str, after: &str| MergeFile {
+        path: path.into(),
+        causes: vec![],
+        before_mode,
+        after_mode,
+        diff: MergeDiff::Text {
+            before: before.into(),
+            after: after.into(),
+        },
+    };
+    let regular = Some(0o100644);
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(
+        merge(vec![
+            file("run", regular, Some(0o100755), "run\n", "run\n"),
+            file("empty", None, regular, "", ""),
+            file("delete", regular, None, "old\n", ""),
+            file(
+                "huge",
+                None,
+                regular,
+                "",
+                &"huge line\n".repeat(crate::diff::DIFF_CAP + 1),
+            ),
+        ]),
+        tx,
+    );
+    app.announce_prompt(100, false);
+    let shown = app
+        .transcript
+        .take_pending()
+        .iter()
+        .map(|r| r.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for term in [
+        "run  Becomes executable",
+        "empty  Creates an empty file",
+        "delete  -1",
+        "Deletes the file",
+        "-old",
+        "huge  The diff is too large",
+    ] {
+        assert!(shown.contains(term), "{term}: {shown}");
+    }
+    assert!(!shown.contains("huge line"));
+}
+
+#[test]
+fn a_failed_merge_draw_retries_both_the_preview_and_the_overflow_question() {
+    let (mut app, _rx) = crate::tests::app(&env());
+    let request = req(
+        "Merge",
+        json!({"task":"t1","paths":["Makefile"]}),
+        Asker::Runtime { task: TaskId(1) },
+    );
+    let (tx, _answer) = oneshot::channel();
+    app.on_request(request, tx);
+    app.announce_prompt(60, true);
+    let first = app.transcript.take_pending();
+    assert!(
+        first
+            .iter()
+            .any(|r| r.text.contains("Makefile  Fusor could not read"))
+    );
+    assert!(
+        first
+            .iter()
+            .any(|r| r.text.contains("Fusor wants to merge"))
+    );
+    app.card_draw_failed();
+    app.announce_prompt(60, true);
+    let retry = app.transcript.take_pending();
+    assert!(retry.ends_with(&first));
+    app.frame_drawn();
+    app.announce_prompt(60, true);
+    assert!(app.transcript.take_pending().is_empty());
+}
+
+#[test]
+fn merge_preview_preserves_line_numbers_and_names_a_final_newline_change() {
+    use fusor_agent::approval::{MergeDiff, MergeFile};
+    let file = |path: &str, before: &str, after: &str| MergeFile {
+        path: path.into(),
+        causes: vec![],
+        before_mode: Some(0o100644),
+        after_mode: Some(0o100644),
+        diff: MergeDiff::Text {
+            before: before.into(),
+            after: after.into(),
+        },
+    };
+    let request = merge(vec![
+        file("Makefile", "line\n", "line"),
+        file("build.rs", "abc\rdef\nbefore", "abc\rdef\nafter\n"),
+    ]);
+    let (mut a, _rx) = crate::tests::app(&env());
+    let (tx, _answer) = oneshot::channel();
+    a.on_request(request, tx);
+    a.announce_prompt(60, false);
+    let rows = a.transcript.take_pending();
+    let text = rows
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for part in [
+        "Makefile  +1 -1  Removes the final newline",
+        "build.rs  +1 -1  Adds a final newline",
+        "  1  abc?def",
+        "  2 -before",
+        "  2 +after",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
     }
 }

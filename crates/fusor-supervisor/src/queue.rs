@@ -31,12 +31,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fusor_agent::{Answer, ApprovalRequest, Asker, LeadEvent};
+use fusor_agent::approval::{MergeDetails, MergeDiff, MergeFile};
+use fusor_agent::{Answer, ApprovalDetails, ApprovalRequest, Asker, LeadEvent};
 use fusor_git::merge::{self, MergeOutcome};
 use fusor_git::task_fs::{self, create_private_dir};
 use fusor_git::{CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo, diff};
 use fusor_protocol::AskClass;
-use fusor_protocol::journal::{AnswerSource, ApprovalRecord, JournalEntry, RecordedAnswer};
+use fusor_protocol::journal::{
+    AnswerSource, ApprovalRecord, FileChange, JournalEntry, RecordedAnswer,
+};
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{
     AcceptanceCommand, CheckOutcome, ClaimedStatus, Flag, GitSha, SidekickReport, Status, StepId,
@@ -416,6 +419,97 @@ fn built_on(
 /// `paths`, one per line, for an envelope.
 fn path_lines(paths: &[PathBuf]) -> String {
     paths.iter().map(|p| format!("{}\n", p.display())).collect()
+}
+
+/// The exact comparison that supplied the approval key also supplies the blob IDs.
+/// A failed preview still carries every listed path and the flags that made us ask.
+async fn merge_files(
+    h: Arc<HarnessRepo>,
+    paths: &[PathBuf],
+    flags: &[Flag],
+    changes: Vec<FileChange>,
+    mut budget: u64,
+) -> Vec<MergeFile> {
+    let withheld = diff::withheld(flags);
+    let mut causes = BTreeMap::<_, Vec<_>>::new();
+    for (path, cause) in flags.iter().filter_map(flags::merge_cause) {
+        let list = causes.entry(path).or_default();
+        if !list.contains(&cause) {
+            list.push(cause);
+        }
+    }
+    let mut changes: BTreeMap<_, _> = changes.into_iter().map(|c| (c.path.clone(), c)).collect();
+    let mut files = Vec::with_capacity(paths.len());
+    let mut pending = Vec::new();
+    for path in paths {
+        let mut file = MergeFile {
+            path: path.display().to_string(),
+            causes: causes.remove(path).unwrap_or_default(),
+            before_mode: None,
+            after_mode: None,
+            diff: MergeDiff::Unavailable,
+        };
+        if let Some(change) = changes.remove(path) {
+            file.before_mode = change.before.as_ref().map(|(mode, _)| *mode);
+            file.after_mode = change.after.as_ref().map(|(mode, _)| *mode);
+            if withheld.contains_key(path.as_path()) {
+                file.diff = MergeDiff::Withheld;
+            } else {
+                pending.push((files.len(), change));
+            }
+        }
+        files.push(file);
+    }
+    if let Some(previews) = blocking(move || {
+        pending
+            .into_iter()
+            .filter_map(|(i, c)| read_merge_diff(&h, &c, &mut budget).map(|diff| (i, diff)))
+            .collect::<Vec<_>>()
+    })
+    .await
+    {
+        for (i, diff) in previews {
+            files[i].diff = diff;
+        }
+    }
+    files
+}
+
+/// Read neither side until both fit in the remaining budget. A missing object,
+/// a non-blob (a submodule) or an unreadable exclusion list gives no preview.
+fn read_merge_diff(h: &HarnessRepo, change: &FileChange, budget: &mut u64) -> Option<MergeDiff> {
+    if h.excluded(&change.path).ok()? {
+        return Some(MergeDiff::Withheld);
+    }
+    let sides = [&change.before, &change.after];
+    let ids = sides
+        .into_iter()
+        .flatten()
+        .map(|(_, sha)| GitSha::parse(sha))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let ids: Vec<_> = ids.iter().collect();
+    let bytes = h
+        .blob_sizes(&ids)
+        .ok()?
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)?;
+    if bytes > *budget {
+        return Some(MergeDiff::TooLarge);
+    }
+    *budget -= bytes;
+    let mut blobs = h.read_blobs(&ids).ok()?.into_iter();
+    let [before, after] = sides.map(|side| {
+        if side.is_none() {
+            return Some(String::new());
+        }
+        let bytes = blobs.next()?;
+        String::from_utf8(bytes).ok().filter(|s| !s.contains('\0'))
+    });
+    Some(match (before, after) {
+        (Some(before), Some(after)) => MergeDiff::Text { before, after },
+        _ => MergeDiff::Binary,
+    })
 }
 
 /// An entry as the queue reads it from its task.
@@ -1050,8 +1144,22 @@ impl Supervisor {
             .await;
             return false;
         }
+        let files = tokio::select! {
+            files = merge_files(self.private().harness.clone(), &paths, flags, changes, self.limits.diff_max_bytes) => files,
+            _ = e.token.cancelled() => return false,
+        };
+        if !self.still_queued(id) {
+            return false;
+        }
         let req = ApprovalRequest {
-            details: Default::default(),
+            details: ApprovalDetails {
+                home: self.paths.home.clone(),
+                merge: Some(MergeDetails {
+                    title: e.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
+                    files,
+                }),
+                ..Default::default()
+            },
             tool: "Merge".into(),
             input: serde_json::json!({
                 "task": id.to_string(),

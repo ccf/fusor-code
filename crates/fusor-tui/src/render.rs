@@ -20,7 +20,7 @@ use crate::words;
 pub const LIVE_HEIGHT: u16 = 10;
 
 fn input_border(app: &App, area: Rect) -> u16 {
-    u16::from(app.approvals.current().is_none() && area.height >= LIVE_HEIGHT + app.panel.height())
+    u16::from(!app.showing_card() && area.height >= LIVE_HEIGHT + app.panel.height())
 }
 
 /// Size the whole footer once. The editor (or approval) and both status
@@ -34,7 +34,7 @@ fn render_status(
 ) -> (Rect, u16) {
     let area = frame.area();
     let height = usize::from(area.height);
-    let prompt = app.approvals.current().is_some();
+    let prompt = app.showing_card();
     let border = input_border(app, area);
     let reserved = input + usize::from(2 * border);
     let limit = height.saturating_sub(reserved + controls).max(1);
@@ -167,7 +167,7 @@ pub fn can_draw(area: Rect) -> bool {
 pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let area = frame.area();
     let c = app.palette();
-    app.landings.rendered(false);
+    app.landings.before_draw();
     if !can_draw(area) {
         return None;
     }
@@ -189,11 +189,6 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let (more, count) = app.popup_extensions(usize::from(area.height));
     // The built-in commands keep their rows, and the others share what is left.
     let compact = packed.len() + usize::from(count > 0);
-    let landing = app
-        .landings
-        .row()
-        .map_or_else(Vec::new, |r| wrap(&r, area.width));
-
     let confirm = confirm_lines(app, area);
     let mut lines = Vec::new();
     if prompt.is_none()
@@ -212,6 +207,28 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         lines = wrap_line(&line, area.width, 0);
     }
 
+    let (input, mut chat) = match &prompt {
+        Some(body) => {
+            app.approvals.scope_clipped.set(body.scope_clipped);
+            (body.lines.len(), Vec::new())
+        }
+        None => (editor_rows, chat_lines(app, area.width)),
+    };
+    let landing = if prompt.is_none() && dialog.is_none() {
+        // Keep the task rows, draft and the tail of live output. Fold
+        // the reminder first on a crowded screen.
+        let tasks = app.panel.height();
+        let fixed = 2
+            + usize::from(tasks + u16::from(tasks > 0) + 2 * input_border(app, area))
+            + input
+            + lines.len()
+            + confirm.len()
+            + usize::from(!chat.is_empty());
+        let room = usize::from(area.height).saturating_sub(fixed).max(1);
+        app.reminder_in(area.width, room)
+    } else {
+        Vec::new()
+    };
     // An approval replaces both the editor and its controls.
     let extra = if prompt.is_some() {
         0
@@ -223,13 +240,6 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         compact
     } else {
         landing.len()
-    };
-    let (input, mut chat) = match &prompt {
-        Some(body) => {
-            app.approvals.scope_clipped.set(body.scope_clipped);
-            (body.lines.len(), Vec::new())
-        }
-        None => (editor_rows, chat_lines(app, area.width)),
     };
     // Optional rows must leave room for the unpacked list and its landing hint.
     let mut chat_rows = chat.len();
@@ -247,7 +257,27 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     };
     let (status, border) = render_status(app, frame, reserved, controls, chat_rows);
     let mut available = area.height - status.height - 2 * border;
-    if let Some(body) = prompt {
+    if let Some(mut body) = prompt {
+        if app.landings.open() {
+            // As before, a clipped confirmation can only be closed. A long
+            // first card can put the facts above the complete live controls.
+            let keys_fit = words::width("▌ v a r l Esc") <= usize::from(area.width);
+            let answerable =
+                body.fits || (app.landings.shown_above() && keys_fit && body.lines.len() >= 3);
+            app.landings.rendered(answerable);
+            if !answerable {
+                let hint = [
+                    "window too small to confirm · Esc",
+                    "too small · Esc",
+                    "too small",
+                    "Esc",
+                ]
+                .into_iter()
+                .find(|s| words::width(s) <= area.width.into())
+                .unwrap_or("Esc");
+                body.lines = vec![Line::styled(hint, c.need)];
+            }
+        }
         let top = render_bottom(
             frame,
             Rect {
@@ -297,7 +327,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     if !lines.is_empty() {
         popup_room = popup_room.saturating_sub(lines.len() + landing.len());
     }
-    let mut landing_rows = 0..0;
+    let mut before_rule = 0;
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
     if let Some((selected, mut rows)) = dialog {
         let room = usize::from(content.height);
@@ -317,9 +347,9 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
     } else {
         // A held landing's prompt row, under the rest and above the command popup.
-        landing_rows = lines.len()..lines.len() + landing.len();
-        for l in landing {
-            lines.push(Line::styled(l, c.need));
+        if !landing.is_empty() {
+            lines.extend(landing);
+            before_rule = lines.len();
         }
     }
     // The commands that complete what is typed, nearest the editor.
@@ -374,17 +404,27 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
             lines.push(Line::styled(format!("{mark}{path}"), style));
         }
     }
-    if !landing_rows.is_empty() {
-        // The rows cut are the first ones, which name the landing its keys act on.
-        let cut = lines.len().saturating_sub(usize::from(content.height));
-        let whole = cut <= landing_rows.start;
-        app.landings.rendered(whole);
-        if !whole && let Some(row) = app.landings.too_small(area.width) {
-            let row = Line::styled(row, c.need);
-            lines.splice(landing_rows, [row]);
-        }
-    }
-    let top = render_bottom(frame, content, lines) - border;
+    // The reminder is outside the draft. Its last line and the
+    // completion popup retain priority when only a few lines fit.
+    let cut = lines.len().saturating_sub(usize::from(content.height));
+    let before_rule = before_rule.saturating_sub(cut) as u16;
+    let top = if border > 0 && before_rule > 0 {
+        let first = content.bottom() - (lines.len() - cut) as u16 - border;
+        let rule = first + before_rule;
+        lines.insert(cut + usize::from(before_rule), Line::default());
+        render_bottom(
+            frame,
+            Rect {
+                y: content.y - border,
+                height: content.height + border,
+                ..content
+            },
+            lines,
+        );
+        rule
+    } else {
+        render_bottom(frame, content, lines) - border
+    };
     if border > 0 {
         let block = Block::new()
             .borders(Borders::TOP | Borders::BOTTOM)
@@ -400,7 +440,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     }
 
     // The streaming tail follows scrollback directly.
-    let room = usize::from(top - area.y);
+    let room = usize::from(top - area.y - before_rule * border);
     chat.drain(..chat.len().saturating_sub(room));
     frame.render_widget(
         Paragraph::new(chat),
@@ -497,7 +537,7 @@ fn footer(app: &App, area: Rect, card: &crate::card::Card) -> u16 {
 /// few lines of the preceding conversation visible on a short terminal
 /// when packing the answers can do so without losing any of the question.
 pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
-    let card = app.card()?;
+    let card = app.live_card()?;
     let below = footer(app, area, &card);
     let room = usize::from(area.height.saturating_sub(below));
     let full = card.full_height(app, area.width);
@@ -519,7 +559,7 @@ pub fn approval_height(app: &App, area: Rect) -> Option<u16> {
 }
 
 fn prompt_body(app: &App, area: Rect) -> Option<Layout> {
-    let card = app.card()?;
+    let card = app.live_card()?;
     let room = area.height.saturating_sub(footer(app, area, &card));
     Some(card.layout(app, area.width, usize::from(room)))
 }
@@ -902,7 +942,7 @@ mod tests {
     fn the_confirmation_is_whole_on_a_narrow_and_on_a_short_terminal() {
         let mut a = confirming(8, true);
         a.editor.set("one\ntwo\nthree");
-        assert_eq!(wrap(&a.landings.row().unwrap(), 40).len(), 2);
+        assert_eq!(a.folder_reminder(40).len(), 5);
         let question = a.plan_prompt.row().unwrap();
         assert_eq!(question, "Use metered API key? [y] then Enter [n]o");
         assert!(question.width() <= 40 && question.contains("metered"));
@@ -1148,7 +1188,10 @@ mod tests {
             landed: vec![],
         }]);
         let screen = rows(draw(&a, 2).backend().buffer());
-        assert!(screen[0].contains("[a]pply [r]evert [l]ater"), "{screen:?}");
+        assert!(
+            screen[0].starts_with("│ Held as L1") && screen[0].ends_with("Tab to answer"),
+            "{screen:?}"
+        );
 
         crate::quit::request(&mut a, crate::quit::After::Quit);
         let screen = rows(draw(&a, 2).backend().buffer());
@@ -1656,3 +1699,6 @@ mod tests {
         assert!(rows[3].to_string().contains("Bash"));
     }
 }
+
+#[cfg(test)]
+mod folder_screens;

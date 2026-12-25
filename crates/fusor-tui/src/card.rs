@@ -29,6 +29,16 @@ pub(crate) struct Choice {
     pub packed: String,
 }
 
+impl Choice {
+    pub fn new(key: &'static str, text: impl Into<String>, packed: impl Into<String>) -> Self {
+        Self {
+            key,
+            text: text.into(),
+            packed: packed.into(),
+        }
+    }
+}
+
 pub(crate) struct Layout {
     pub lines: Rows,
     /// Relative to the first line, before bottom alignment.
@@ -397,11 +407,18 @@ impl Card {
                     facts.extend(page.rows(Some(Span::styled(*name, c.dim)), 10, value.clone()));
                 }
                 for answer in &self.answers {
-                    answers.extend(page.rows(
-                        Some(page.key(answer.key)),
-                        7,
-                        Line::from(Span::raw(answer.text.clone())),
-                    ));
+                    let text = if answer.key == "n"
+                        && let Some((before, after)) = answer.text.split_once(" Esc ")
+                    {
+                        Line::from(vec![
+                            Span::raw(format!("{before} ")),
+                            page.key("Esc"),
+                            Span::raw(format!(" {after}")),
+                        ])
+                    } else {
+                        Line::from(Span::raw(answer.text.clone()))
+                    };
+                    answers.extend(page.rows(Some(page.key(answer.key)), 7, text));
                 }
             }
         }

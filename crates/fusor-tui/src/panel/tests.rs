@@ -3179,7 +3179,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let all = s.join("\n");
     assert!(has(&s, "⋅ Bash(cargo test --workspace)"), "{all}");
     assert!(has(&s, "… 3 more"), "{all}");
-    assert!(has(&s, "L1 held: "), "{all}");
+    assert!(has(&s, "Held as L1"), "{all}");
     // The editor scrolls to its cursor's line, above the lower rule and two status rows.
     assert_eq!(a.status_rows(80).len(), 2, "{all}");
     let n = s
@@ -3198,8 +3198,14 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(s[n - 7].starts_with("⋅ t4"), "{all}");
     let bottom = n - 8;
     assert_eq!(s[bottom], "─".repeat(80), "{all}");
-    assert_eq!(s[bottom - 5], "─".repeat(80), "{all}");
-    assert!(s[bottom - 4].starts_with("L1 held: "), "{all}");
+    assert_eq!(s[bottom - 4], "─".repeat(80), "{all}");
+    assert_eq!(
+        s[bottom - 6],
+        "│ This change is not in your folder yet",
+        "{all}"
+    );
+    assert!(s[bottom - 5].starts_with("│ Held as L1"), "{all}");
+    assert!(s[bottom - 5].contains("Tab to answer"), "{all}");
     assert!(
         s[bottom - 1].ends_with("four") && s[bottom - 3].ends_with("two"),
         "{all}"
@@ -3207,6 +3213,8 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     // At 16 rows the reclaimed gap makes room for all six task rows.
     let compact = layout(80, 16)(&a);
     assert_eq!(compact[12], "… 3 more", "{compact:?}");
+    assert!(compact[1].starts_with("│ Held as L1"), "{compact:?}");
+    assert!(compact[1].contains("Tab to answer"), "{compact:?}");
     assert!(compact[7].starts_with("⋅ t4"), "{compact:?}");
     assert!(compact[8].starts_with("⋅ t5"), "{compact:?}");
     // One row shorter, the panel and draft both stay.
@@ -3215,7 +3223,8 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     for text in [
         "⋅ Bash(cargo test --workspace)",
         "… 3 more",
-        "L1 held: ",
+        "Held as L1",
+        "Tab to answer",
         "four",
     ] {
         assert!(has(&short, text), "{short:?}");

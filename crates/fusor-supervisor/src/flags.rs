@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use fusor_agent::approval::MergeCause;
 use fusor_protocol::journal::FileChange;
 use fusor_protocol::task::{Flag, ProtectedClass, TaskBrief};
 use sha2::{Digest, Sha256};
@@ -190,16 +191,26 @@ pub fn paths_of(flag: &Flag) -> Vec<&Path> {
     }
 }
 
+/// Use the same predicate for the approval list and its explanation.
+pub(crate) fn merge_cause(flag: &Flag) -> Option<(&PathBuf, MergeCause)> {
+    match flag {
+        Flag::ProtectedPath { path, class } if class.is_executable() => {
+            Some((path, MergeCause::Protected(*class)))
+        }
+        Flag::InTreeProgram { path, setting } => {
+            Some((path, MergeCause::InTreeProgram(setting.clone())))
+        }
+        _ => None,
+    }
+}
+
 /// The paths whose change needs approval before the merge (Ruling 53): those of every
 /// executable-class `ProtectedPath` and every `InTreeProgram` flag, sorted, each once.
 pub fn needs_merge_approval(flags: &[Flag]) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = flags
         .iter()
-        .filter_map(|f| match f {
-            Flag::ProtectedPath { path, class } if class.is_executable() => Some(path.clone()),
-            Flag::InTreeProgram { path, .. } => Some(path.clone()),
-            _ => None,
-        })
+        .filter_map(merge_cause)
+        .map(|(path, _)| path.clone())
         .collect();
     paths.sort();
     paths.dedup();

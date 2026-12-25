@@ -601,19 +601,25 @@ async fn an_apply_racing_a_plan_result_matches_replay_once() {
             kind: kind.clone(),
         });
         b.chat.poll_tasks_with(|_| {
-            vec![LandingInfo {
-                id: landing,
-                kind,
-                state: LandingState::Held(HoldReason::Requested),
-                flags: vec![],
-                landed: vec![],
-            }]
+            (
+                vec![LandingInfo {
+                    id: landing,
+                    kind,
+                    state: LandingState::Held(HoldReason::Requested),
+                    flags: vec![],
+                    landed: vec![],
+                }],
+                Default::default(),
+            )
         });
+        b.chat
+            .app
+            .on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         b.chat.app.landings.rendered(true);
         b.chat.app.frame_drawn();
-        for code in [KeyCode::Tab, KeyCode::Char('a')] {
-            b.chat.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-        }
+        b.chat
+            .app
+            .on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert_eq!(
             b.chat.app.landings.take_request(),
             Some((landing, Resolution::Apply))

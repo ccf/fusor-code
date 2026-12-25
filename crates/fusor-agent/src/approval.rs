@@ -12,7 +12,10 @@ use tokio::sync::{mpsc, oneshot};
 
 mod details;
 mod parts;
-pub use details::{ApprovalCause, ApprovalCoverage, ApprovalDetails, SkillCommand};
+pub use details::{
+    ApprovalCause, ApprovalCoverage, ApprovalDetails, MergeCause, MergeDetails, MergeDiff,
+    MergeFile, SkillCommand,
+};
 pub use parts::{CommandPart, command_parts};
 
 /// The comment on the `No` given when nobody can answer, with [`AnswerSource::Unavailable`].
