@@ -361,6 +361,10 @@ async fn chat(
         Ok(l) => l,
         Err(code) => return (code, None),
     };
+    let after_clear = !pre.first_chat && resume.is_none();
+    if after_clear {
+        say_starting(false);
+    }
     let plan = launch.plan.clone();
     let plan_hooks = plan
         .as_ref()
@@ -382,7 +386,6 @@ async fn chat(
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
     let personal = policy.fusor_dir.clone();
-    let after_clear = !pre.first_chat && resume.is_none();
     launch.first_run.after_clear = after_clear;
     let tui = TuiLaunch {
         deps: launch.deps,
@@ -487,8 +490,28 @@ async fn chat(
             let _ = writeln!(err, "fusor: {line}");
         }
     }
+    if matches!(next, Some(Target::New)) {
+        say_starting(true);
+    }
     headless::finish_plan(plan).await;
     (end.code, next)
+}
+
+/// Says that the next chat is starting, which can take seconds on a slow network, or erases
+/// that line. The line fills its row without ending it: the terminal puts what a launch
+/// prints on the next row, and until then the cursor is on the row to erase.
+fn say_starting(on: bool) {
+    let mut err = std::io::stderr();
+    if !err.is_terminal() {
+        return;
+    }
+    let _ = if on {
+        let width = rustix::termios::tcgetwinsize(&err).map_or(0, |size| usize::from(size.ws_col));
+        write!(err, "{:<width$.width$}", "Starting a new chat…")
+    } else {
+        write!(err, "\r\x1b[2K")
+    };
+    let _ = err.flush();
 }
 
 /// What the end of the run left for a person, one line each, ending with how to take it up

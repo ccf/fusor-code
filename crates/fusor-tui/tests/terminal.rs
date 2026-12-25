@@ -2102,6 +2102,170 @@ fn a_line_typed_between_chats_is_not_sent() {
     rig.quit();
 }
 
+fn project_notices(home: &TempDir) {
+    let dir = home.path().join("project/.fusor");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("settings.json"),
+        json!({
+            "permissions": {"defaultMode": "acceptEdits"},
+            "effortLevel": "high",
+            "profile": {"level": "standard"},
+            "autoCompactEnabled": true,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn assert_visible_opening(rig: &Rig) {
+    let screen = rig.trimmed_screen();
+    assert!(screen.contains(&SOLO_LAUNCH.join("\n")), "{screen}");
+    for row in SOLO_LAUNCH.into_iter().filter(|row| !row.is_empty()) {
+        rig.assert_launch_row(row);
+    }
+}
+
+#[test]
+fn a_key_during_the_resumed_banner_keeps_the_opening_visible() {
+    let home = banner_home_with_session("animated");
+    project_notices(&home);
+    let mut rig = Rig::launch(
+        open_size(60, 24),
+        false,
+        home,
+        &["--continue"],
+        None,
+        &[("FUSOR_RIG_WAIT", "banner")],
+    );
+    assert!(rig.screen().contains('█') && !rig.screen().contains(TAGLINE));
+    rig.send("x");
+    rig.see("› x");
+    assert_visible_opening(&rig);
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
+fn shrinking_once_keeps_the_opening_visible() {
+    for (cols, rows) in [
+        (60, 24),
+        (60, 25),
+        (100, 20),
+        (100, 21),
+        (100, 22),
+        (60, 14),
+    ] {
+        let home = banner_home("static");
+        project_notices(&home);
+        let height = if rows == 14 { 30 } else { 40 };
+        let mut rig = Rig::spawn_in(open_size(cols, height), false, home, &[]);
+        assert_visible_opening(&rig);
+        rig.resize(cols, rows);
+        rig.settle(Duration::from_millis(900));
+        assert_visible_opening(&rig);
+        if rows == 14 {
+            rig.resize(cols, height);
+            rig.settle(Duration::from_millis(900));
+            assert_visible_opening(&rig);
+        }
+        rig.quit();
+    }
+}
+
+#[test]
+fn a_resumed_chat_shows_where_the_code_goes_next_to_the_input_once() {
+    let answer = (0..20).map(|i| format!("row{i:02}\n")).collect::<String>();
+    let mut rig = Rig::spawn(open_size(60, 24), false, vec![reply(&answer)], false);
+    rig.send("one\r");
+    rig.see("row19");
+    rig.see(READY);
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    rig.output.clear();
+    rig.send("\r");
+    rig.see("resumed session");
+    rig.see(READY);
+    let screen = rig.trimmed_screen();
+    let (above, below) = screen.split_once("  Lead ").expect(&screen);
+    assert!(above.contains("resumed session"), "{screen}");
+    let next = below.split_once("Your code goes to Anthropic.\n");
+    let (_, next) = next.unwrap_or_else(|| panic!("{screen}"));
+    assert!(next.trim_start().starts_with('─'), "{screen}");
+    for rows in [40, 24] {
+        rig.resize(60, rows);
+        // Longer than the chat waits for the size to stay the same, and for a replay.
+        rig.settle(Duration::from_millis(900));
+        assert_eq!(rig.output.matches("row19").count(), 1, "{rows} rows");
+    }
+    rig.quit();
+}
+
+const STARTING: &str = "Starting a new chat…";
+const ERASE: &str = "\r\x1b[2K";
+
+// The next launch can take seconds on a slow network.
+#[test]
+fn clear_says_a_new_chat_is_starting_until_it_has() {
+    let mut rig = Rig::start(100, false, vec![]);
+    assert!(!rig.output.contains(STARTING), "{:?}", rig.output);
+    rig.output.clear();
+    rig.clear_chat();
+    let (before, after) = rig.output.split_once(STARTING).expect(&rig.output);
+    assert!(!before.contains("New chat"), "{before:?}");
+    // Nothing comes between the line and its removal.
+    let after = after.trim_start_matches(' ');
+    assert!(after.starts_with(ERASE), "{after:?}");
+    assert!(after.contains("New chat"), "{after:?}");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("Starting"), "{history}");
+    rig.output.clear();
+    rig.quit();
+    assert!(!rig.output.contains(STARTING), "{:?}", rig.output);
+}
+
+#[test]
+fn a_new_chat_that_cannot_start_keeps_the_line_above_the_reason() {
+    let mut rig = Rig::start(100, false, vec![]);
+    let settings = r#"{"sandbox":{"enabled":true}}"#;
+    fs::write(rig.home.path().join(".fusor/settings.json"), settings).unwrap();
+    rig.send("/clear\r");
+    rig.wait_for_exit(4);
+    let rows: Vec<_> = rig.parser.screen().rows(0, 100).collect();
+    let line = rows.iter().position(|row| row.trim_end() == STARTING);
+    let line = line.unwrap_or_else(|| panic!("{rows:?}"));
+    assert!(rows[line + 1].starts_with("fusor: the sandbox"), "{rows:?}");
+}
+
+#[test]
+fn a_question_before_the_new_chat_replaces_the_starting_line() {
+    let mut rig = Rig::start(100, false, vec![]);
+    let file = rig.home.path().join(".fusor/settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    settings["critic"] = json!({"model": "openai:gpt-6.3-astra"});
+    fs::write(&file, settings.to_string()).unwrap();
+    rig.send("/clear\r");
+    rig.see("None for this session");
+    let history = rig.screen_with_history();
+    assert!(rig.output.contains(STARTING), "{:?}", rig.output);
+    assert!(!history.contains("Starting"), "{history}");
+    rig.send("\x03");
+    rig.wait_for_exit(2);
+}
+
+#[test]
+fn a_redirected_error_output_gets_no_starting_line() {
+    let mut rig = Rig::shell(r#"exec "$@" 2>"$HOME/errors""#, vec![]);
+    rig.clear_chat();
+    rig.quit();
+    let errors = fs::read_to_string(rig.home.path().join("errors")).unwrap();
+    assert!(
+        !errors.contains("Starting") && !errors.contains('\x1b'),
+        "{errors:?}"
+    );
+    assert!(!rig.output.contains("Starting"), "{:?}", rig.output);
+}
+
 fn after_clear_with_parked_work() -> (Rig, fusor_store::SessionId) {
     use fusor_protocol::journal::{BranchState, JournalEntry, LandMode};
     use fusor_protocol::task::{GitSha, TaskId, TaskState};

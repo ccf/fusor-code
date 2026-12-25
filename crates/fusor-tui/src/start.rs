@@ -246,28 +246,42 @@ impl FirstRun {
 }
 
 impl App {
-    pub(super) fn roles_to_move(&self, rows: &[Row], height: u16) -> Option<(usize, usize)> {
-        if self.start_rows <= height.saturating_sub(crate::render::START_FOOTER) {
-            return None;
-        }
+    /// Where the roles start and the destination ends, while notices still follow them.
+    fn roles_to_move(rows: &[Row]) -> Option<(usize, usize)> {
         let lead = rows.iter().position(|r| r.kind == Kind::StartRole)?;
         let route = rows.iter().position(|r| r.kind == Kind::StartRoute)?;
         (route + 1 < rows.len()).then_some((lead, route))
     }
 
-    /// Keep the transcript in its original order so a larger window can restore it.
-    pub(super) fn scrollback_lines(&self, rows: &[Row], width: u16) -> Vec<Line<'static>> {
-        let draw = |rows: &[Row]| crate::row_lines(rows, width, self);
-        if let Some((lead, route)) = self.roles_to_move(rows, self.rows) {
-            let mut lines = draw(&rows[..lead]);
-            let notes = &rows[route + 1..];
-            let gap = usize::from(notes[0].kind == Kind::Blank);
-            lines.extend(draw(&notes[gap..]));
-            lines.push(Line::default());
-            lines.extend(draw(&rows[lead..=route]));
-            return lines;
+    fn overflows(&self, rows: &[Row], width: u16, room: u16) -> bool {
+        crate::row_lines(rows, width, self).len() > usize::from(room)
+    }
+
+    /// Whether rows already drawn in their first order would push the roles off this window.
+    pub(super) fn roles_would_leave(&self, rows: &[Row], area: ratatui::layout::Rect) -> bool {
+        self.start_rows > 0
+            && Self::roles_to_move(rows)
+                .is_some_and(|(lead, _)| self.overflows(&rows[lead..], area.width, area.y))
+    }
+
+    /// Move the notices above the roles when the window cannot hold every row. The rows
+    /// keep that order, so a later change of size need not move them again.
+    pub(super) fn put_roles_last(&self, rows: &mut Vec<Row>, width: u16) {
+        if let Some((lead, route)) = Self::roles_to_move(rows)
+            && self.overflows(
+                rows,
+                width,
+                self.rows
+                    .saturating_sub(crate::live_height(self.rows, self)),
+            )
+        {
+            let roles: Vec<_> = rows.drain(lead..=route).collect();
+            if rows[lead].kind == Kind::Blank {
+                rows.remove(lead);
+            }
+            rows.push(Row::new(Kind::Blank, ""));
+            rows.extend(roles);
         }
-        draw(rows)
     }
 
     /// Only what can change during a chat. A pending switch or a change

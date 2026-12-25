@@ -686,8 +686,8 @@ async fn a_clear_keeps_the_returning_critic_and_route_in_view_across_resizes() {
         }
         let all = c.committed().join("\n");
         let (_, opening) = all.rsplit_once("New chat").unwrap();
-        let (before, after) = opening.split_once("  Lead ").unwrap();
-        let notices = if height == 14 { before } else { after };
+        // They went above the roles in the first window, and a larger one leaves them there.
+        let (notices, _) = opening.split_once("  Lead ").unwrap();
         assert!(notices.contains("Fusor uses your plan"), "{opening}");
         assert!(notices.contains("Your dollar budget"), "{opening}");
         assert!(notices.contains("permission mode acceptEdits"), "{opening}");
@@ -749,6 +749,62 @@ async fn a_height_change_does_not_repeat_an_opening_already_ending_in_the_route(
     c.term.backend_mut().resize(60, 16);
     c.draw().unwrap();
     assert!(c.replay_at.is_none());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn only_a_shorter_window_that_would_hide_the_recipients_replays_the_opening() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.first_run.start = Some(pair());
+    for i in 0..6 {
+        l.first_run.session_note(format!("notice {i}"));
+    }
+    let mut c = chat_sized(l, 60, 30);
+    c.draw().unwrap();
+    // Everything fits at 30 rows. At 26 the roles and recipients would still be on the screen.
+    for (height, copies) in [
+        (26, 1),
+        (30, 1),
+        (14, 2),
+        (30, 2),
+        (26, 2),
+        (14, 2),
+        (12, 2),
+        (30, 2),
+    ] {
+        c.term.backend_mut().resize(60, height);
+        c.draw().unwrap();
+        if let Some(at) = &mut c.replay_at {
+            *at = std::time::Instant::now();
+            c.draw().unwrap();
+        }
+        let all = c.committed();
+        if height == 26 && copies == 1 {
+            let screen = crate::tests::rows(c.term.backend().buffer()).join("\n");
+            for text in [
+                "  Lead ",
+                "  Sidekick ",
+                "  Critic ",
+                "Your code goes to",
+                "in a private copy.",
+            ] {
+                assert!(screen.contains(text), "{text}: {screen}");
+            }
+        }
+        for text in ["  Lead ", "Your code goes to"] {
+            let shown = all.iter().filter(|row| row.contains(text)).count();
+            assert_eq!(shown, copies, "{text} at {height}: {all:?}");
+        }
+        assert!(c.replay_at.is_none(), "{height}");
+        assert!(all.iter().any(|row| row.contains("notice 5")), "{all:?}");
+        if copies == 2 {
+            assert!(
+                all.last().unwrap().contains("in a private copy."),
+                "{all:?}"
+            );
+        }
+    }
     c.quit().await;
 }
 

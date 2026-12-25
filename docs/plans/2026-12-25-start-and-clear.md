@@ -31,8 +31,14 @@ width, wrap between words and give up padding before losing information.
   value cannot pass for a role or a destination. Put file problems before
   the roles at every size. For more than three, show two one-row previews
   and the number left. Keep all current file problems in `/status`, even
-  on a quiet clear. When the opening overflows, put counts and notices
-  above the roles and destination, including after a resize.
+  on a quiet clear. When the window cannot hold the opening, put counts and
+  notices above the roles and destination. In a resumed chat, count the
+  replayed conversation too, and keep it above the notices. Rows moved up
+  stay there. Decide the order on the first draw even if a key or paste
+  ends the animation and restores the full input area. Before the first
+  key or paste, shrink the input area before scrolling the opening. For
+  a change of height alone, replay only if the window got shorter and
+  the rows above the actual input area would lose a role or destination.
 - Preserve launch questions, trust, plan and key notices, folder overrides,
   unavailable roles, missing history, cache warnings and resume reminders.
   Keep them separate from the comparison of the recurring start details.
@@ -49,6 +55,10 @@ width, wrap between words and give up padding before losing information.
   Drop the hint when space runs out or a question or work takes over.
   In a short window, use the room reserved for the answer to show the
   roles until the first key or paste. Keep the cursor on the same row.
+- When `/clear` closes a chat, say `Starting a new chat…` on the error output
+  if it is a terminal. Fill the row, so that anything the launch prints
+  starts on the next one. Erase the line before a question or the new
+  chat, and leave it above the reason when the launch fails.
 - On `/clear`, draw one quiet rule across the window with `New chat` after
   two strokes and a space. Omit the block only if it matches the last
   opening and still described the chat when it ended. Compare active
@@ -69,7 +79,8 @@ width, wrap between words and give up padding before losing information.
   detailed report available to the existing tests of both launch modes.
 - In `crates/fusor-tui/src`, keep the wordmark in `banner.rs`, draw the
   block and rule in `start.rs` and `transcript.rs`, and paint the hint in
-  `render.rs`. Use `lib.rs` and `app.rs` for opening and sizing the chat.
+  `render.rs`. Use `lib.rs` and `app.rs` for opening and sizing the chat,
+  and clear the row a question starts on in `ask.rs`.
   Count restored extensions in `extensions.rs` and show delegation details
   and the full warnings in `commands/report.rs`.
 - Update `docs/assets/fusor-startup.svg`, its display expectations,
@@ -85,6 +96,12 @@ picture against actual rows and retain the checks for a self-contained image.
 Exercise overrides, key and plan accounts, repeated and distinct destinations,
 gateways, private copies, extension counts, redaction and retained notices.
 Check empty input, typing, work, questions, draft, history and cursor.
+Resume a chat in windows that can and cannot hold it. Type during the
+animation on a 60×24 resume. Check the visible roles and destination
+after shrinking from 40 rows to 24 or 25 at 60 columns and to 20, 21
+or 22 at 100 columns. Check 60×30 to 60×26 and one visible opening
+after 60×30 to 60×14 and back. Check the starting line before a chat,
+a question and a failed launch, and with the error output redirected.
 Exercise single and mixed counts, an empty catalog, skipped files,
 repeated clears, changed notices, a changed block and a resume. Check
 saved and temporary model changes, a refused project endpoint and
@@ -93,8 +110,8 @@ by two clears, project cost changes before restart, a folder permission
 notice with ten malformed rules, a resize from 100×24 to 60×14 and
 commands added or removed while a chat is closed. Check the delegation
 sentence in the live scout terminal case. Run both affected suites offline,
-compile terminal cases, and check formatting and both lint configurations.
-Leave the terminal runs for a real terminal.
+run the scripted terminal cases where a pseudoterminal is available,
+and check formatting and both lint configurations.
 
 ## Deferred
 

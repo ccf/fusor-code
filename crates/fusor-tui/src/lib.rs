@@ -1208,7 +1208,7 @@ impl<B: Backend + Clone> Chat<B> {
             Some(session.run(first, c).await)
         });
         app.set_rows(size.height);
-        if !resumed && first_run.start.is_some() {
+        if first_run.start.is_some() {
             let lines = row_lines(app.transcript.pending(), size.width, &app);
             app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         }
@@ -1621,16 +1621,22 @@ impl<B: Backend + Clone> Chat<B> {
             // area that no longer fits into the scrollback. Make the shorter area from
             // the old one's top instead, so only the rows above it scroll. The terminal
             // may have moved its rows, so the top is counted from where the cursor is.
-            let top = if size.height < self.height && old.width == size.width {
+            // Shrink the opening's input area before the old height scrolls the roles away.
+            let given = self.wanted_height(size.height).min(size.height);
+            let shrink_start = self.app.start_rows > 0 && given < self.height;
+            let top = if (size.height < self.height || shrink_start) && old.width == size.width {
                 let at = self.term.get_cursor_position().map_err(io)?;
-                // A row off the screen is not the area's top, and nothing is cleared from it.
                 let row = at.y.checked_sub(self.cursor_row);
-                row.filter(|&row| row < size.height)
+                if shrink_start {
+                    // If the opening filled the new screen, append from its last row.
+                    row.map(|y| y.min(size.height.saturating_sub(1)))
+                } else {
+                    row.filter(|&y| y < size.height)
+                }
             } else {
                 None
             };
             if let Some(row) = top {
-                let given = self.wanted_height(size.height).min(size.height);
                 self.remake(given, Position::new(0, row)).map_err(io)?;
             } else {
                 // insert_before needs the new viewport before draw's automatic resize, which
@@ -1647,8 +1653,11 @@ impl<B: Backend + Clone> Chat<B> {
                 self.app.start_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             }
             let narrowest = self.moved.take().unwrap_or(size.width);
-            let order = |height| self.app.roles_to_move(&self.recent, height);
-            let reorder = order(old.height) != order(size.height);
+            // A taller window leaves the rows as they are. Another copy would only repeat them.
+            let reorder = size.height < old.height
+                && self
+                    .app
+                    .roles_would_leave(&self.recent, self.term.get_frame().area());
             // Back at the old width, only rows that did not fit in between are replayed: some
             // terminals cut them.
             let cut = || {
@@ -1726,6 +1735,8 @@ impl<B: Backend + Clone> Chat<B> {
     fn take_lines(&mut self, width: u16, replay: bool) -> Vec<ratatui::text::Line<'static>> {
         use transcript::Kind;
 
+        // A key can finish the banner before the opening reaches scrollback.
+        let first_draw = self.recent.is_empty();
         // The first finished rows at the new width consume the replay.
         // Old and new evidence then wait for the same journal check.
         if replay
@@ -1757,7 +1768,10 @@ impl<B: Backend + Clone> Chat<B> {
         if pending.is_empty() {
             return Vec::new();
         }
-        let lines = self.app.scrollback_lines(&pending, width);
+        if first_draw || self.app.start_rows > 0 {
+            self.app.put_roles_last(&mut pending, width);
+        }
+        let lines = row_lines(&pending, width, &self.app);
         self.recent.extend(pending);
         resume::retain_tail(&mut self.recent);
         lines
