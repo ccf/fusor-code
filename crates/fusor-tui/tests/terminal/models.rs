@@ -917,7 +917,7 @@ fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal(
         0o640
     );
     let mut again = Rig::bare_fresh(home, &project, &[], &env, READY);
-    assert!(!again.output.contains(CHOOSE));
+    assert!(!again.output.contains(CHOOSE), "{}", again.output);
     again.quit();
 }
 
@@ -2339,7 +2339,7 @@ fn after_no_the_key_step_and_the_launch_question_follow_and_use_nothing_of_the_f
     rig.check_status(&["Trust none (this folder's files are not loaded)"]);
     leave_chat(&mut rig);
     assert!(restored(&rig));
-    assert!(!rig.output.contains(CHOOSE), "{}", rig.output);
+    assert_eq!(rig.model_screens(), 0, "{}", rig.output);
     assert!(others.got_nothing());
     assert!(!rig.output.contains("sk-ant-FAKE") && !rig.output.contains("sk-FOLDER"));
     assert_eq!(stored(&rig), Some(json!({"anthropic":"sk-ant-FAKE-typed"})));
@@ -2954,7 +2954,7 @@ fn esc_at_the_model_screen_is_not_asked_again_after_clear() {
     rig.clear_chat();
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
-    assert_eq!(rig.output.matches(CHOOSE).count(), 1, "{}", rig.output);
+    assert_eq!(rig.model_screens(), 1, "{}", rig.output);
     assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
     assert_eq!(settings_bytes(&rig), before);
 }
@@ -3010,7 +3010,7 @@ fn a_pick_for_one_run_holds_through_clear_until_a_save() {
     );
     assert!(!status.contains("haiku"), "{status}");
     rig.quit();
-    assert_eq!(rig.output.matches(CHOOSE).count(), 1, "{}", rig.output);
+    assert_eq!(rig.model_screens(), 1, "{}", rig.output);
 }
 
 // The flag names a model that cannot run, so Fusor asks once. After that neither the flag nor

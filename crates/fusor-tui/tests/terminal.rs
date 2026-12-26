@@ -265,7 +265,8 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
     assert_eq!(history.matches(SOLO_LAUNCH[0]).count(), 1, "{history}");
     assert_eq!(history.matches(SOLO_LAUNCH[4]).count(), 1, "{history}");
     assert!(!history.contains("› /clear"), "{history}");
-    assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
+    // The input area can grow while the name is typed, which moves the logo up into the history.
+    assert!(rig.screen().contains(SOLO_LAUNCH[0]), "{}", rig.screen());
     rig.quit();
 }
 
@@ -1337,9 +1338,14 @@ fn the_banner_respects_term_and_empty_no_color() {
 fn the_banner_is_not_shown_again_after_clear() {
     let mut rig = Rig::spawn_in(open(100), false, banner_home("static"), &[]);
     assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
-    rig.output.clear();
     rig.clear_chat();
-    rig.assert_no_banner();
+    // The first chat's banner stays above the line, also when the slash menu covered it.
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches(TAGLINE).count(), 1, "{history}");
+    let (_, new) = history.rsplit_once("── New chat ").unwrap();
+    for text in ["█", TAGLINE, "Fusor Code", "~/project"] {
+        assert!(!new.contains(text), "unexpected {text:?} in {history}");
+    }
     rig.quit();
 }
 
@@ -3795,10 +3801,16 @@ impl Rig {
     /// Read only the new report. Its first group can be in scrollback by
     /// the time the bug report identifiers arrive.
     fn status_report(&mut self) -> String {
-        let start = self.output.len();
+        // The slash menu covers earlier rows while the name is typed and gives them back, so an
+        // earlier report can be drawn again before the new one.
+        const END: &str = "For a bug report";
+        let before = self.screen_with_history().matches(END).count();
         self.send("/status\r");
         self.wait_for("the new status report", |r| {
-            r.output[start..].contains("Profile")
+            let history = r.screen_with_history();
+            let new = history.rsplit_once(END).map(|(_, end)| end);
+            history.matches(END).count() == before + 1
+                && new.is_some_and(|end| end.contains("Profile"))
         });
         let history = self.screen_with_history();
         let (_, body) = history
@@ -3822,6 +3834,22 @@ impl Rig {
 
     fn assert_no_chat(&self) {
         assert!(!self.parser.callbacks().saw_chat, "{}", self.output);
+    }
+
+    /// How often the model screen was drawn, by its whole title. The slash menu says "Choose"
+    /// too, and a slow machine draws it while a command is typed.
+    fn model_screens(&self) -> usize {
+        let mut text = String::new();
+        for (i, part) in self.output.split("\x1b[").enumerate() {
+            let end = part.find(|c: char| ('@'..='~').contains(&c));
+            let shown = if i == 0 {
+                0
+            } else {
+                end.map_or(part.len(), |end| end + 1)
+            };
+            text.extend(part[shown..].split_whitespace());
+        }
+        text.matches("Choosemodels").count()
     }
 
     fn clear_chat(&mut self) {
