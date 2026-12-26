@@ -877,11 +877,15 @@ mod tests {
     /// A `sleep 60` that ignores SIGTERM, in `group`, or leading its own when that is 0.
     fn stubborn(group: i32) -> std::process::Command {
         let mut cmd = Command::new("sleep");
-        cmd.arg("60").process_group(group).stdout(Stdio::null());
-        // SAFETY: signal is async-signal-safe.
+        cmd.arg("60").stdout(Stdio::null());
+        // SAFETY: signal and setpgid are async-signal-safe.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                // Before it joins the group, where a SIGTERM can already be on its way.
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                if libc::setpgid(0, group) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
