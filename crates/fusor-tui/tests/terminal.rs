@@ -265,7 +265,8 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
     assert_eq!(history.matches(SOLO_LAUNCH[0]).count(), 1, "{history}");
     assert_eq!(history.matches(SOLO_LAUNCH[4]).count(), 1, "{history}");
     assert!(!history.contains("› /clear"), "{history}");
-    assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
+    // The input area can grow while the name is typed, which moves the logo up into the history.
+    assert!(rig.screen().contains(SOLO_LAUNCH[0]), "{}", rig.screen());
     rig.quit();
 }
 
@@ -830,7 +831,8 @@ fn a_terminal_one_row_taller_than_the_live_region_does_not_tear() {
 
 #[test]
 fn the_picker_opens_and_closes_on_a_real_terminal() {
-    let mut rig = Rig::start(100, false, vec![reply("hello")]);
+    // Room for the opening, the reply and the board with all its gaps.
+    let mut rig = Rig::spawn(open_size(100, 30), false, vec![reply("hello")], false);
     rig.send("start\r");
     rig.see("hello");
     rig.see(READY);
@@ -861,9 +863,9 @@ fn the_picker_lists_the_bundled_models_on_a_real_terminal() {
         &[("ANTHROPIC_API_KEY", "sk-FAKE-anthropic")],
     );
     rig.send("/model\r");
-    rig.see("❯✓ Opus 5.5      $4/$20");
-    rig.see("Sonnet 5.5    $2/$10");
-    rig.see("Fable 5.2     $8/$40");
+    rig.see("❯✓ Opus 5.5       $4/$20");
+    rig.see("Sonnet 5.5     $2/$10");
+    rig.see("Fable 5.2      $8/$40");
     rig.send("\x1b[A\x1b[A ");
     rig.see("❯✓ Fable 5.2");
     rig.send("\r");
@@ -1336,9 +1338,14 @@ fn the_banner_respects_term_and_empty_no_color() {
 fn the_banner_is_not_shown_again_after_clear() {
     let mut rig = Rig::spawn_in(open(100), false, banner_home("static"), &[]);
     assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
-    rig.output.clear();
     rig.clear_chat();
-    rig.assert_no_banner();
+    // The first chat's banner stays above the line, also when the slash menu covered it.
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches(TAGLINE).count(), 1, "{history}");
+    let (_, new) = history.rsplit_once("── New chat ").unwrap();
+    for text in ["█", TAGLINE, "Fusor Code", "~/project"] {
+        assert!(!new.contains(text), "unexpected {text:?} in {history}");
+    }
     rig.quit();
 }
 
@@ -1763,11 +1770,16 @@ fn the_picker_and_chat_accept_late_cursor_replies() {
         } else {
             rig.see("earlier prompt");
             let screen = rig.parser.screen();
+            let gap = screen
+                .rows(0, screen.size().1.get())
+                .nth(usize::from(y))
+                .unwrap();
+            assert!(gap.trim().is_empty(), "{gap}");
             assert_eq!(
                 screen
                     .rows(0, screen.size().1.get())
                     .position(|line| line.starts_with("Resume a session")),
-                Some(usize::from(y)),
+                Some(usize::from(y) + 1),
                 "{}",
                 rig.screen()
             );
@@ -2032,7 +2044,8 @@ fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     // The picker takes keys: down to the first session, then Enter resumes it.
     rig.send("\x1b[B");
     rig.wait_for("the first session selected", |r| {
-        r.screen().contains("› just now · $0 · one")
+        r.screen()
+            .contains(&format!("❯ {:<83}just now  $0.00", "one"))
     });
     rig.send("\r");
     rig.see(READY);
@@ -2718,9 +2731,9 @@ fn closed_over(before: &str, open: &str) -> String {
         let at = at.unwrap_or_else(|| panic!("{text} missing in\n{pane}"));
         pane.lines().count() - at
     };
-    // The chat's area starts under the reply's last line, the picker at its title.
+    // The chat's area starts under the reply's last line, the picker one row above its title.
     let chat = below(before, "line-30.") - 1;
-    let picker = below(open, "Choose models");
+    let picker = below(open, "Choose models") + 1;
     assert!(
         picker > chat,
         "the picker is no taller than the chat:\n{open}"
@@ -2758,25 +2771,108 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
 }
 
 // Closing the picker over a full screen leaves blank rows under the input: as many as the
-// picker is taller than the chat's own 10 rows. The picker takes 14, so 4 at most, however
-// many models it lists.
+// picker is taller than the chat's own 10 rows. The full board in this fixture takes 16 rows.
 #[test]
-fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
+fn a_picker_closed_over_a_full_screen_leaves_at_most_6_blank_rows_in_tmux() {
     let Some((mut rig, _before, open)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     let rows: Vec<_> = open.lines().collect();
     let top = rows.iter().position(|row| row.contains("Choose models"));
-    let picker = rows.len() - top.expect("the picker's title");
-    assert!(picker <= 14, "the picker takes {picker} rows:\n{open}");
-    assert_eq!(picker, 14, "{open}");
+    let gap = top.expect("the picker's title") - 1;
+    assert!(rows[gap].is_empty(), "{open}");
+    let picker = rows.len() - gap;
+    assert!(picker <= 16, "the picker takes {picker} rows:\n{open}");
+    assert_eq!(picker, 16, "{open}");
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
         ready(pane) && !pane.contains("Choose models")
     });
     let pane = rig.pane();
     let blank = pane.lines().rev().take_while(|row| row.is_empty()).count();
-    assert!(blank <= 4, "{blank} blank rows under the chat:\n{pane}");
+    assert!(blank <= 6, "{blank} blank rows under the chat:\n{pane}");
+    rig.quit();
+}
+
+// A person types `/` and looks at the menu before they finish the name. The menu is taller
+// than the picker, and a frame between any two letters must cost the screen nothing.
+#[test]
+fn a_picker_opened_from_the_slash_menu_leaves_no_more_blank_rows_in_tmux() {
+    let Some(mut rig) = Rig::tmux_sized(120, 24, vec![reply(&long_reply())]) else {
+        return;
+    };
+    rig.send("start\r");
+    rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
+    let before = rig.pane();
+    let menu = |pane: &str| pane.contains("/quit ") && pane.contains("› /");
+    rig.send("/");
+    rig.pane_shows("the menu under the end of the reply", |pane| {
+        menu(pane) && pane.contains("line-30.")
+    });
+    rig.send("\x7f");
+    rig.pane_shows("the chat", |pane| ready(pane) && !menu(pane));
+    assert_eq!(rig.pane(), before);
+    assert_one_copy_in_tmux(&rig, "the menu closed");
+    for typed in ["/", "/m", "/mo", "/mod", "/mode", "/model"] {
+        rig.send(&typed[typed.len() - 1..]);
+        let draft = format!("› {typed}\n");
+        rig.pane_shows(typed, |pane| pane.contains(&draft));
+    }
+    rig.send("\r");
+    rig.pane_shows("the picker", |pane| pane.contains("❯✓ Opus 5.5"));
+    let open = rig.pane();
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        ready(pane) && !pane.contains("Choose models")
+    });
+    assert_eq!(rig.pane(), closed_over(&before, &open));
+    assert_one_copy_in_tmux(&rig, "the picker closed");
+    rig.quit();
+}
+
+// `/extensions` is taller than a menu of three names, so the rows the menu covers scroll up
+// when it opens: each one once, and in order.
+#[test]
+fn a_taller_screen_chosen_from_the_slash_menu_keeps_one_copy_of_every_row_in_tmux() {
+    if !Rig::has_tmux() {
+        return;
+    }
+    let home = Rig::home(false, vec![reply(&long_reply())]);
+    let commands = home.path().join(".claude/commands");
+    fs::create_dir_all(&commands).unwrap();
+    fs::write(commands.join("every.md"), "Check it all.").unwrap();
+    let mut rig = Rig::spawn_in(open_size(120, 25), true, home, &[]);
+    assert_eq!(rig.pane_size(), "120x24");
+    rig.send("start\r");
+    rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
+    rig.send("/e");
+    rig.pane_shows("the menu", |pane| {
+        pane.contains("/every") && pane.contains("/effort") && pane.contains("› /e\n")
+    });
+    for _ in 0..3 {
+        if rig.pane().contains("❯ /extensions") {
+            break;
+        }
+        let before = rig.pane();
+        rig.send("\x1b[B");
+        rig.pane_shows("the mark moved", |pane| pane != before);
+    }
+    rig.send("\r");
+    rig.pane_shows("the screen", |pane| pane.contains("Skills and commands"));
+    let in_order = |history: &str| {
+        let lines = history.lines().filter_map(|row| {
+            let at = row.find("line-")?;
+            Some(row[at..].to_owned())
+        });
+        assert!(lines.eq(long_reply().lines()), "{history}");
+    };
+    in_order(&rig.pane_history());
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        ready(pane) && !pane.contains("Skills and commands")
+    });
+    assert_one_copy_in_tmux(&rig, "the screen closed");
+    in_order(&rig.pane_history());
     rig.quit();
 }
 
@@ -2965,12 +3061,20 @@ fn bare_slash_lists_all_commands_in_a_short_live_region() {
         "/land",
         "/clear",
         "/resume",
-        "/compact",
-        "/sandbox",
+        "/extensions",
+        "/effort",
         "/quit",
     ] {
         assert!(popup.contains(name), "{name} missing in {screen}");
     }
+    assert!(
+        popup.contains("  Fusor") && popup.contains("❯ /model"),
+        "{screen}"
+    );
+    assert!(
+        !popup.contains("/compact") && !popup.contains("/sandbox"),
+        "{screen}"
+    );
     rig.send("\x7f");
     rig.quit();
 }
@@ -3697,10 +3801,16 @@ impl Rig {
     /// Read only the new report. Its first group can be in scrollback by
     /// the time the bug report identifiers arrive.
     fn status_report(&mut self) -> String {
-        let start = self.output.len();
+        // The slash menu covers earlier rows while the name is typed and gives them back, so an
+        // earlier report can be drawn again before the new one.
+        const END: &str = "For a bug report";
+        let before = self.screen_with_history().matches(END).count();
         self.send("/status\r");
         self.wait_for("the new status report", |r| {
-            r.output[start..].contains("Profile")
+            let history = r.screen_with_history();
+            let new = history.rsplit_once(END).map(|(_, end)| end);
+            history.matches(END).count() == before + 1
+                && new.is_some_and(|end| end.contains("Profile"))
         });
         let history = self.screen_with_history();
         let (_, body) = history
@@ -3724,6 +3834,22 @@ impl Rig {
 
     fn assert_no_chat(&self) {
         assert!(!self.parser.callbacks().saw_chat, "{}", self.output);
+    }
+
+    /// How often the model screen was drawn, by its whole title. The slash menu says "Choose"
+    /// too, and a slow machine draws it while a command is typed.
+    fn model_screens(&self) -> usize {
+        let mut text = String::new();
+        for (i, part) in self.output.split("\x1b[").enumerate() {
+            let end = part.find(|c: char| ('@'..='~').contains(&c));
+            let shown = if i == 0 {
+                0
+            } else {
+                end.map_or(part.len(), |end| end + 1)
+            };
+            text.extend(part[shown..].split_whitespace());
+        }
+        text.matches("Choosemodels").count()
     }
 
     fn clear_chat(&mut self) {

@@ -13,7 +13,8 @@ use fusor_provider::pairing::suggest;
 use fusor_secrets::Scanner;
 use fusor_supervisor::profile::LevelName;
 use fusor_tui::{
-    FirstAnswer, FirstModels, FirstPicks, FirstRole, ModelChoice, Refusal, Unusable, shown_safely,
+    FirstAnswer, FirstModels, FirstPicks, FirstRole, FirstScreen, ModelChoice, Refusal, Unusable,
+    shown_safely,
 };
 use serde_json::{Value, json};
 
@@ -465,7 +466,7 @@ pub(crate) async fn ask_models(
         (None, source) => source,
     };
     let path = shown_path(&paths.fusor_dir.join("settings.json"), &paths.home);
-    let screen = FirstModels {
+    let models = FirstModels {
         lead,
         sidekick,
         critic: Box::new(critic),
@@ -489,6 +490,7 @@ pub(crate) async fn ask_models(
         starts: running.is_some() && stop.is_none(),
         setup: false,
     };
+    let screen = FirstScreen::new(models).with_scanner(scanner);
     let (picks, save) = match io.pick_models(screen).await {
         FirstAnswer::Interrupt => return Err(exit::INTERRUPTED),
         FirstAnswer::Esc => {
@@ -1054,7 +1056,7 @@ pub(crate) mod tests {
     use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
     use fusor_provider::pricing::PriceTable;
     use fusor_tui::ask::{Answer, Ask, Question, Step};
-    use fusor_tui::{FirstAnswer, FirstModels, FirstScreen};
+    use fusor_tui::{FirstAnswer, FirstScreen};
 
     use crate::headless::{CriticArgs, key_var};
     use crate::held::Held;
@@ -1072,9 +1074,8 @@ pub(crate) mod tests {
     /// The screen as it opens in a window of 100 columns, and its answer to these keys:
     /// `v` and `^` move, `>` is Tab, `u` moves right, a space picks, `!` is Enter and `x` is Esc. `c` is
     /// Ctrl+C.
-    pub(crate) fn pressed(models: FirstModels<'_>, keys: &str) -> (String, FirstAnswer) {
+    pub(crate) fn pressed(mut screen: FirstScreen<'_>, keys: &str) -> (String, FirstAnswer) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut screen = FirstScreen::new(models);
         let shown = |screen: &FirstScreen<'_>| {
             let lines = screen.lines(100, 40, false);
             let lines = lines.iter().map(|l| l.to_string().trim_end().to_owned());
@@ -1113,7 +1114,7 @@ pub(crate) mod tests {
     }
 
     impl Prompts for Script {
-        async fn pick_models(&mut self, models: FirstModels<'_>) -> FirstAnswer {
+        async fn pick_models(&mut self, models: FirstScreen<'_>) -> FirstAnswer {
             if let Some(file) = self.edit.take() {
                 fs::write(
                     file,
@@ -1317,7 +1318,7 @@ pub(crate) mod tests {
                 "Sends code to OpenAI, your {payer}: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra"
             );
             assert!(screen.contains(&sent), "{screen}");
-            assert!(screen.contains("❯✓ GPT-6.3 Astra $8/$40"), "{screen}");
+            assert!(screen.contains("❯✓ GPT-6.3 Astra  $8/$40"), "{screen}");
             assert!(screen.ends_with("Esc quit"), "{screen}");
             let line = "Saved to ~/.fusor/settings.json: lead openai:gpt-6.3-astra, sidekick openai:gpt-6.1-terra. /model changes them in a chat.";
             assert_eq!(chat.io.lines, [line]);
@@ -1336,9 +1337,9 @@ pub(crate) mod tests {
         assert_eq!(settled.models.lead.model.to_string(), OPUS);
         assert!(settled.models.scout_failure.is_some());
         let screen = &chat.io.screens[0];
-        assert!(screen.contains("GPT-6 Luna    not on plan"), "{screen}");
-        assert!(screen.contains("GPT-6.2 Sol   not on plan"), "{screen}");
-        assert!(screen.contains("✓ GPT-6.1 Terra $1/$5"), "{screen}");
+        assert!(screen.contains("GPT-6 Luna     not on plan"), "{screen}");
+        assert!(screen.contains("GPT-6.2 Sol    not on plan"), "{screen}");
+        assert!(screen.contains("✓ GPT-6.1 Terra  $1/$5"), "{screen}");
         assert!(
             screen.contains("Your ChatGPT plan does not list GPT-6 Luna."),
             "{screen}"
@@ -1449,7 +1450,7 @@ pub(crate) mod tests {
             "GPT-6.1 Terra",
             "GPT-6 Luna   ",
         ] {
-            assert!(screen.contains(&format!("{name} unavailable")), "{screen}");
+            assert!(screen.contains(&format!("{name}  unavailable")), "{screen}");
         }
         assert!(
             screen.contains("Could not check the ChatGPT plan model list."),
@@ -1965,8 +1966,8 @@ pub(crate) mod tests {
         models.remove("claude-haiku-5-5");
         chat.run(["x"]).await.unwrap();
         let screen = &chat.io.screens[0];
-        assert!(screen.contains("Haiku 5.5     no price"), "{screen}");
-        assert!(screen.contains("GPT-6 Luna    no key"), "{screen}");
+        assert!(screen.contains("Haiku 5.5      no price"), "{screen}");
+        assert!(screen.contains("GPT-6 Luna     no key"), "{screen}");
         // No pair starts with OpenAI alone, so a lead saved for it works alone unasked.
         let mut chat = Chat::new(&[OpenAi]);
         chat.file(SETTINGS, json!({"lead":{"model":LUNA}}));

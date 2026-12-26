@@ -236,7 +236,7 @@ async fn find_in(
     let mut int = listen(SignalKind::interrupt())?;
     let mut term = listen(SignalKind::terminate())?;
     tokio::select! {
-        picked = fusor_tui::resume::pick(choices, input) => return picked.map_err(|e| {
+        picked = fusor_tui::resume::pick_with_scanner(choices, input, &scanner) => return picked.map_err(|e| {
             eprintln!("fusor: cannot show the session picker: {e}");
             exit::FAILED
         }),

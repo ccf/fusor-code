@@ -300,7 +300,7 @@ async fn a_sidekick_at_a_new_destination_is_asked_about_even_before_the_first_re
     pick(&mut c, "GPT-6 Luna");
     assert!(
         c.live_region()
-            .contains("OpenAI, your API key · new destination")
+            .contains("Uses     OpenAI, your API key · openai:gpt-6-luna · new destination")
     );
     assert_eq!(sup.sidekick_model().model, "claude-sonnet-5-5");
     press(&mut c, KeyCode::Enter);
@@ -1264,7 +1264,7 @@ async fn none_waits_until_no_task_is_unfinished() {
         press(&mut c, KeyCode::Down);
     }
     let screen = c.live_region();
-    assert!(screen.contains("❯  None          busy"), "{screen}");
+    assert!(screen.contains("❯  None           busy"), "{screen}");
     let squeezed: String = screen.split_whitespace().collect();
     assert!(squeezed.contains(&why.split_whitespace().collect::<String>()));
     press(&mut c, KeyCode::Char(' '));

@@ -41,8 +41,8 @@ pub(crate) use menu::Menu;
 pub(crate) use menu::words;
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
-/// The picker's area is never taller than this: a longer list scrolls. Closing the picker
-/// over a full screen leaves its rows past the chat's own blank, so they are kept few.
+/// Usual height for pickers and warnings. The model board also asks
+/// for its separators and any extra rows of detail.
 pub(crate) const PICKER_CAP: u16 = 14;
 pub(crate) const MAX_WIDTH: u16 = 96;
 
@@ -269,6 +269,7 @@ fn read_only(mut rows: Vec<Row>, now: Choice, why: &str) -> Column {
     for row in &mut rows {
         row.usable = false;
         row.dim = row.choice != now;
+        row.account = None;
         row.detail = why.to_owned();
     }
     Column::new(rows, now, None)
@@ -287,10 +288,10 @@ fn lead_column(ctl: &Controls, pick: Option<&Choice>, waiting: Option<&ModelRef>
         } else {
             ctl.roles.usable(&model, key)
         };
-        let (reason, detail, usable) = match access {
-            Err(no) => (no.mark, format!("{} {}.", name(&model), no.why), false),
+        let (reason, detail, account) = match access {
+            Err(no) => (no.mark, format!("{} {}.", name(&model), no.why), None),
             Ok(access) => {
-                let mut detail = format!("{model} · {}", sent_and_paid(&model, access));
+                let mut detail = String::new();
                 if Some(&model) == waiting {
                     detail.push_str(&format!(" · waits for the {}", ctl.change_time(&model)));
                 } else if model == ctl.model && waiting.is_some() {
@@ -319,7 +320,7 @@ fn lead_column(ctl: &Controls, pick: Option<&Choice>, waiting: Option<&ModelRef>
                     None if model == ctl.model && waiting.is_some() => IN_USE,
                     None => "",
                 };
-                (reason, detail, true)
+                (reason, detail, Some(sent_and_paid(&model, access)))
             }
         };
         Row {
@@ -328,8 +329,9 @@ fn lead_column(ctl: &Controls, pick: Option<&Choice>, waiting: Option<&ModelRef>
             choice: Choice::Model(model),
             reason,
             detail,
-            usable,
-            dim: !usable,
+            usable: account.is_some(),
+            dim: account.is_none(),
+            account,
         }
     });
     let rows = rows.collect();
@@ -358,8 +360,8 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
             } else {
                 ctl.roles.usable(&model, key)
             };
-            let (reason, detail, usable) = match access {
-                Err(no) => (no.mark, format!("{} {}.", name(&model), no.why), false),
+            let (reason, detail, account) = match access {
+                Err(no) => (no.mark, format!("{} {}.", name(&model), no.why), None),
                 Ok(access) => {
                     let to = Destination::of(&model);
                     // With no sidekick, code goes where the lead's does.
@@ -369,8 +371,7 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
                     } else {
                         ""
                     };
-                    let sent = sent_and_paid(&model, access);
-                    ("", format!("{model} · {sent}{new}"), true)
+                    ("", new.to_owned(), Some(sent_and_paid(&model, access)))
                 }
             };
             Row {
@@ -379,8 +380,9 @@ fn sidekick_column(ctl: &Controls, pick: Option<&Choice>) -> Column {
                 reason,
                 choice: Choice::Model(model),
                 detail,
-                usable,
-                dim: !usable,
+                usable: account.is_some(),
+                dim: account.is_none(),
+                account,
             }
         })
         .collect();
@@ -414,6 +416,7 @@ fn plain_row(choice: Choice, name: &str, detail: String, usable: bool) -> Row {
         choice,
         name: name.to_owned(),
         price: String::new(),
+        account: None,
         reason: "",
         detail,
         usable,
@@ -430,13 +433,12 @@ fn critic_column(
 ) -> Column {
     let key = ctl.openai_key.is_some();
     let current = ctl.critic.active().map(|c| &c.model);
-    let sent = |model: &ModelRef, access| {
-        let new = if ctl.critic_moves(model) {
+    let new_destination = |model: &ModelRef| {
+        if ctl.critic_moves(model) {
             " · new destination"
         } else {
             ""
-        };
-        format!("{}{new}", sent_and_paid(model, access))
+        }
     };
     let stopped = ctl.critic_switch.stopped();
     // A critic that has stopped reviews nothing, and one that becomes the lead turns off.
@@ -456,7 +458,8 @@ fn critic_column(
     let would = auto.as_ref().map(|model| {
         let access = ctl.roles.usable(model, key);
         let access = access.unwrap_or(ctl.access_for(model));
-        (name(model), sent(model, access))
+        let sent = sent_and_paid(model, access);
+        (name(model), format!("{sent}{}", new_destination(model)))
     });
     // The critic `auto` chose, unless Enter would replace it.
     let chose = ctl.critic_role().filter(|_| now == Choice::Auto && !again);
@@ -506,22 +509,22 @@ fn critic_column(
             } else {
                 None
             };
-            let (reason, detail, usable) = match (leads, ctl.roles.usable(&model, key)) {
+            let (reason, detail, account) = match (leads, ctl.roles.usable(&model, key)) {
                 (Some(leads), _) => {
                     let mut why = own_work(&text, &leads);
                     if stopped.is_none() && current.is_some_and(|c| same_model(c, &model)) {
                         why.push_str(" It is your critic until then.");
                     }
-                    ("lead", why, false)
+                    ("lead", why, None)
                 }
                 (None, Ok(access)) => {
                     let stopped = stopped.filter(|_| Some(&model) == current);
                     let stopped = stopped
                         .map_or_else(String::new, |why| format!(" · your critic, stopped: {why}"));
-                    let sent = sent(&model, access);
-                    ("", format!("{model} · {sent}{stopped}"), true)
+                    let note = format!("{}{stopped}", new_destination(&model));
+                    ("", note, Some(sent_and_paid(&model, access)))
                 }
-                (None, Err(no)) => (no.mark, format!("{text} {}.", no.why), false),
+                (None, Err(no)) => (no.mark, format!("{text} {}.", no.why), None),
             };
             Row {
                 name: text,
@@ -529,8 +532,9 @@ fn critic_column(
                 choice: Choice::Model(model),
                 reason,
                 detail,
-                usable,
-                dim: !usable,
+                usable: account.is_some(),
+                dim: account.is_none(),
+                account,
             }
         })
         .collect();
@@ -1375,6 +1379,42 @@ pub(crate) fn close_answered(app: &mut App) {
     }
 }
 
+/// Ask for the whole model board separately from save, extensions and
+/// confirmation screens. Keep its allocation when a warning covers it,
+/// so a cancelled choice can return to the board in place.
+pub(crate) fn board_rows(app: &App, width: u16) -> Option<u16> {
+    let board = app.picker.as_ref()?;
+    let ctl = app.ctl.as_ref()?;
+    let (columns, scale) = shown_board(app, ctl, board, ctl.waiting().as_ref());
+    let rows = board.chat_rows(
+        &columns,
+        &scale,
+        usize::from(width.min(board::BOARD_WIDTH)),
+        app.scanner.as_deref(),
+    );
+    Some(u16::try_from(rows).unwrap_or(u16::MAX))
+}
+
+/// The board as it is measured and drawn. Display copies are scanned before a custom name
+/// is clipped or a detail wraps. The actual choices are also used for navigation and stay
+/// untouched.
+fn shown_board(
+    app: &App,
+    ctl: &Controls,
+    board: &Board,
+    waiting: Option<&ModelRef>,
+) -> (Columns, board::Scale) {
+    let mut columns = columns(ctl, board, waiting);
+    let mut scale = scale(ctl, app.has_answered);
+    let safe = |text: &str| crate::words::Typed::Command.show(text, app.scanner.as_deref());
+    for row in columns.iter_mut().flat_map(|c| &mut c.rows) {
+        row.name = safe(&row.name);
+        row.detail = safe(&row.detail);
+    }
+    scale.detail = safe(&scale.detail);
+    (columns, scale)
+}
+
 pub(crate) fn render(app: &App, frame: &mut Frame) {
     let (Some(ctl), Some(height)) = (&app.ctl, app.overlay_rows()) else {
         return;
@@ -1382,7 +1422,14 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     let area = frame.area();
     // Once for the whole draw, so the columns and the question agree.
     let waiting = ctl.waiting();
-    let height = height.min(area.height);
+    let height = if app.picker.is_some() && app.warning.is_none() {
+        // Spare board gaps yield to the panel before taking any of the
+        // rows that previously belonged to it.
+        height.max(area.height.saturating_sub(app.panel.height()))
+    } else {
+        height
+    }
+    .min(area.height);
     let colours = app.palette();
     let panel = app.panel.lines(
         area.width,
@@ -1393,7 +1440,11 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
     draw_lines(&panel, frame.buffer_mut());
     let rect = Rect {
         y: area.y + panel.len() as u16,
-        width: area.width.min(MAX_WIDTH),
+        width: if app.warning.is_some() || app.menu.is_some() {
+            area.width.min(MAX_WIDTH)
+        } else {
+            area.width
+        },
         height,
         ..area
     };
@@ -1422,17 +1473,23 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         return;
     }
     if let (Some(screen), Some(shared)) = (&app.extensions, &ctl.extensions) {
-        let lines = screen.lines(&shared.view(), (rect.width, rect.height), style);
+        let lines = screen.lines(
+            &shared.view(),
+            (rect.width, rect.height),
+            style,
+            &ctl.policy.home,
+            app.scanner.as_deref(),
+        );
         draw(lines);
         return;
     }
     let Some(board) = &app.picker else { return };
-    let columns = columns(ctl, board, waiting.as_ref());
+    let (columns, scale) = shown_board(app, ctl, board, waiting.as_ref());
     let size = (usize::from(rect.width), usize::from(rect.height));
-    let scale = scale(ctl, app.has_answered);
-    let lines = board.lines(&columns, &scale, vec![], size, style);
+    let scanner = app.scanner.as_deref();
+    let lines = board.lines(&columns, &scale, vec![], size, style, scanner);
     draw(lines);
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

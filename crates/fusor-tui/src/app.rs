@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use fusor_agent::extensions::{Typable, typed_command};
+use fusor_agent::extensions::typed_command;
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
@@ -75,6 +75,7 @@ pub struct App {
     pub tools: ToolRows,
     pub editor: Editor,
     pub files: Files,
+    pub(crate) slash: crate::slash::Slash,
     /// Session reads belong to this chat and finish before it hands off the terminal.
     pub costs: tokio::task::JoinSet<Result<Vec<Row>, String>>,
     /// A one-line message under the transcript, such as why a message was not sent.
@@ -158,6 +159,8 @@ pub struct App {
     after_answer: AfterAnswer,
     /// A folder question hides the draft from every edit, including paste.
     after_folder: AfterAnswer,
+    /// A draft that came back by itself is on the screen before a key sends it.
+    after_return: AfterAnswer,
     /// When the person last pressed a key.
     last_key: Option<Instant>,
     /// Set when a prompt appears while the person types: until they pause for [`PAUSE`]
@@ -204,6 +207,7 @@ impl App {
             tools: ToolRows::new(colours, scanner.as_deref()),
             editor: Editor::default(),
             files: Files::default(),
+            slash: Default::default(),
             costs: Default::default(),
             notice: None,
             update_notice: None,
@@ -246,6 +250,7 @@ impl App {
             callers_changed_in_comment: false,
             after_answer: AfterAnswer::None,
             after_folder: AfterAnswer::None,
+            after_return: AfterAnswer::None,
             last_key: None,
             guard: None,
             keys_back: None,
@@ -452,10 +457,14 @@ impl App {
                 return;
             }
             self.files.close();
+            let before = self.editor.text().len();
             match key.code {
                 KeyCode::Char(c) if !ctrl => self.editor.insert(c),
                 KeyCode::Backspace => self.editor.backspace(),
                 _ => {}
+            }
+            if self.editor.text().len() != before {
+                self.slash = Default::default();
             }
             return;
         }
@@ -511,9 +520,23 @@ impl App {
             }
         }
         let hidden = self.landings.open() || self.after_folder.blocks(read);
+        // Both send-now shortcuts must use the same marked name as Enter.
+        let slash_key = if ctrl && chord && key.code == KeyCode::Char('s') {
+            KeyCode::Enter
+        } else {
+            key.code
+        };
+        if slash_key == KeyCode::Enter && self.after_return.blocks(read) {
+            return;
+        }
+        if !hidden && self.slash_key(slash_key, read) {
+            return;
+        }
+        let before = self.editor.text().len();
         match key.code {
             KeyCode::Char('c') if ctrl => {
                 if !hidden && !self.editor.is_empty() {
+                    self.slash = Default::default();
                     self.editor.take();
                     self.notice = None;
                 } else if armed {
@@ -562,6 +585,13 @@ impl App {
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
             _ => {}
+        }
+        // A history walk stays a walk even when it recalls a command.
+        // All other editor keys insert or remove text, or leave it alone.
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.slash.dismiss();
+        } else if self.editor.text().len() != before {
+            self.slash = Default::default();
         }
         self.files.edit(
             &self.editor,
@@ -814,11 +844,16 @@ impl App {
 
     /// The frame just drawn reached the terminal: the question it shows can be answered.
     pub fn frame_drawn(&mut self) {
+        self.slash.drawn();
         self.after_answer.drawn();
         if self.landings.open() && self.showing_card() {
             self.after_folder = AfterAnswer::WaitingForFrame;
         } else {
             self.after_folder.drawn();
+        }
+        // A card or a list covers the draft.
+        if !self.showing_card() && self.overlay_rows().is_none() {
+            self.after_return.drawn();
         }
         self.approvals.drawn();
         if matches!(self.prompt, PromptInput::Lasting { .. }) && !self.approvals.scope_clipped.get()
@@ -837,6 +872,7 @@ impl App {
     /// The window changed size or could not be drawn in: the questions that cost money or
     /// send code somewhere new are answered only after they are drawn again.
     pub fn disarm(&mut self) {
+        self.slash.disarm();
         self.landings.disarm();
         self.scope_from = None;
         self.plan_prompt.confirm_drawn = false;
@@ -1070,7 +1106,16 @@ impl App {
         }
         // Over a prompt it goes into the draft, which waits behind it.
         self.files.close();
+        self.slash = Default::default();
         self.editor.paste(&text);
+    }
+
+    /// Puts messages that were not sent back into the editor, before any draft.
+    fn give_back(&mut self, texts: &[String]) {
+        self.files.close();
+        self.slash = Default::default();
+        self.editor.prepend_messages(texts);
+        self.after_return = AfterAnswer::WaitingForFrame;
     }
 
     /// Keep the status line and `/status` on the same model and window.
@@ -1235,8 +1280,7 @@ impl App {
                 // (Ruling T7).
                 let back = self.steer.take_back();
                 if !back.is_empty() {
-                    self.files.close();
-                    self.editor.prepend_messages(&back);
+                    self.give_back(&back);
                 }
                 if let Some(text) = self.send_after.take() {
                     self.send(text);
@@ -1262,8 +1306,7 @@ impl App {
                 waiting,
                 more,
             } => {
-                self.files.close();
-                self.editor.prepend_messages(&texts);
+                self.give_back(&texts);
                 let why = format!("not sent: {reason}");
                 if self.plan_prompt.lead_paused().is_some() {
                     // The plan stop takes the notice back.
@@ -1552,23 +1595,6 @@ impl App {
     pub(crate) fn away(&mut self) {
         self.last_key = None;
         self.guard = None;
-    }
-
-    /// The commands the popup offers for what is typed, while no prompt is on screen.
-    pub fn popup(&self) -> Vec<(&'static str, &'static str)> {
-        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.overlay_open() {
-            return Vec::new();
-        }
-        commands::popup(self)
-    }
-
-    /// The skills and commands the popup offers after those: the first `most` and the count
-    /// of all.
-    pub(crate) fn popup_extensions(&self, most: usize) -> (Vec<Typable>, usize) {
-        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.overlay_open() {
-            return (Vec::new(), 0);
-        }
-        commands::popup_extensions(self, most)
     }
 
     pub(crate) fn showing_card(&self) -> bool {

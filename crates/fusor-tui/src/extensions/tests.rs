@@ -23,7 +23,7 @@ fn omitted_details_mark_the_word_end_without_a_space() {
     assert_eq!(cut("one… another", 8, 1), ["one…"]);
 }
 
-fn put(base: &Path, path: &str, text: &str) {
+pub(crate) fn put(base: &Path, path: &str, text: &str) {
     let path = base.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
@@ -41,7 +41,7 @@ fn catalog(e: &Env) -> SkillCatalog {
 }
 
 /// A chat over the files under `home` and `project`, with no rule for `Skill`.
-fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
+pub(crate) fn with_skills(e: &Env, provider: Arc<dyn Provider>) -> TuiLaunch {
     let mut l = launch(e, provider, None);
     let home = e.base.join("home");
     let now = l.deps.clock.utc_now();
@@ -95,13 +95,153 @@ fn row(screen: &str, text: &str) -> String {
 }
 
 #[tokio::test]
-async fn one_cell_for_the_name_marks_an_extension_too_narrow_to_show() {
+async fn extension_rows_and_selected_details_follow_the_width_and_palette() {
+    use crate::palette::Background::{Dark, Light, Unknown};
+    use ratatui::style::{Color, Modifier};
+
+    let e = env();
+    for (path, text) in [
+        (
+            "home/.claude/commands/standup.md",
+            "Draft today's stand-up note.",
+        ),
+        (
+            "project/.claude/skills/changelog/SKILL.md",
+            "Summarise the commits since the last tag, grouped by area.",
+        ),
+        (
+            "project/.claude/skills/release/SKILL.md",
+            "Write the release notes for a version.",
+        ),
+        (
+            "project/.fusor/commands/review/links.md",
+            "Check every link in the docs and report the broken ones.",
+        ),
+    ] {
+        put(&e.base, path, text);
+    }
+    let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 100, 30);
+    c.send("/extensions");
+    for (width, height) in [(100, 30), (60, 30), (60, 14)] {
+        c.term.backend_mut().resize(width, height);
+        for (enabled, rgb, background) in [
+            (true, true, Dark),
+            (true, true, Light),
+            (true, true, Unknown),
+            (true, false, Unknown),
+            (false, false, Unknown),
+        ] {
+            c.app.colour_enabled = enabled;
+            c.app.true_colour = rgb;
+            c.app.background = background;
+            c.draw().unwrap();
+            let screen = c.live_region();
+            let heading = format!(
+                "{:<w$}2 skills and 2 commands on",
+                "Skills and commands",
+                w = usize::from(width) - 26
+            );
+            assert!(screen.starts_with(&format!("\n{heading}\n")), "{screen}");
+            let standup = if width == 100 {
+                "Draft today's stand-up note."
+            } else {
+                "Draft today's stand-up…"
+            };
+            assert_eq!(
+                row(&screen, "/standup"),
+                format!("❯ ● on   /standup       command  {standup}")
+            );
+            assert!(
+                screen.contains("  ● on   /changelog     skill    Summarise the commits"),
+                "{screen}"
+            );
+            assert!(
+                screen.contains("  ● on   /review:links  command  Check every link in the"),
+                "{screen}"
+            );
+            assert!(screen.contains("Draft today's stand-up note.\nOn for you and the lead · ~/.claude/commands/standup.md"), "{screen}");
+            let keys = "↑↓ move · Space turn off · r look for changes · Esc close";
+            assert!(screen.contains(keys), "{screen}");
+            if height > 14 {
+                assert!(
+                    screen.contains("\n\n  Personal\n") && screen.contains("\n\n  This project\n"),
+                    "{screen}"
+                );
+                assert!(
+                    screen.contains("\n\nDraft today's stand-up note.")
+                        && screen.contains(&format!("\n\n{keys}")),
+                    "{screen}"
+                );
+            }
+            let buf = c.term.backend().buffer();
+            let rows = crate::tests::rows(buf);
+            let at = |part: &str| rows.iter().position(|row| row.contains(part)).unwrap() as u16;
+            let y = at("❯");
+            let act = c.app.palette().act.fg.unwrap_or(Color::Reset);
+            for cell in [&buf[(0, y)], &buf[(10, at(keys))], &buf[(48, at(keys))]] {
+                assert_eq!(cell.fg, act);
+                assert!(cell.modifier.contains(Modifier::BOLD));
+            }
+            assert!(buf[(9, y)].modifier.contains(Modifier::BOLD));
+            assert!(!buf[(9, at("/changelog"))].modifier.contains(Modifier::BOLD));
+            assert_eq!(
+                buf[(2, y)].fg,
+                if enabled { Color::Green } else { Color::Reset }
+            );
+            assert_eq!(
+                buf[(33, y)].fg,
+                c.app.palette().muted().fg.unwrap_or(Color::Reset)
+            );
+        }
+    }
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_extension_screen_scans_joined_fields_and_home_relative_paths() {
+    let e = env();
+    put(
+        &e.base,
+        "home/.claude/commands/standup.md",
+        "Orchard moonlight.",
+    );
+    let mut launch = with_skills(&e, Arc::new(FakeProvider::default()));
+    let scanner = Arc::new(fusor_secrets::Scanner::empty());
+    scanner.learn("ROW", "/standup  command  Orchard");
+    scanner.learn("HOME", "~/.claude/commands/standup.md");
+    launch.deps.scanner = Some(scanner.clone());
+    let mut c = chat_sized(launch, 60, 14);
+    c.send("/extensions");
+    let screen = c.live_region();
+    assert!(
+        screen.contains("[redacted: ROW]") && screen.contains("[redacted: HOME]"),
+        "{screen}"
+    );
+    assert!(scanner.scan(&screen).is_empty());
+    // The snapshot predates this secret. Shortening or wrapping must not split it.
+    scanner.learn("LATER", "Orchard moonlight.");
+    c.draw().unwrap();
+    let screen = c.live_region();
+    assert!(
+        screen.contains("[redacted: LATER]") && !screen.contains("moonlight"),
+        "{screen}"
+    );
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn one_or_two_cells_for_the_name_mark_an_extension_too_narrow_to_show() {
     let e = env();
     put(&e.base, "home/.claude/commands/standup.md", "What changed?");
     let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 20, 14);
     c.send("/extensions");
     let screen = c.live_region();
-    assert_eq!(row(&screen, "❯"), "❯ …  command      on");
+    assert_eq!(row(&screen, "❯"), "❯ ● on   /…  command");
+    c.term.backend_mut().resize(19, 14);
+    c.draw().unwrap();
+    assert_eq!(row(&c.live_region(), "❯"), "❯ ● on   …  command");
     press(&mut c, KeyCode::Esc);
     c.quit().await;
 }
@@ -161,12 +301,128 @@ fn a_narrow_extension_row_keeps_the_type_and_a_shortened_status() {
         entries: vec![entry],
         ..Default::default()
     };
-    let rows = Screen::default().lines(&view, (21, 14), Style::new());
+    let rows = Screen::default().lines(&view, (21, 14), Style::new(), Path::new(""), None);
     let selected = rows
         .iter()
         .find(|row| row.to_string().starts_with('❯'))
         .unwrap();
-    assert_eq!(selected.to_string(), "❯ …  commandoverridd…");
+    assert_eq!(selected.to_string(), "❯ ○ over…  …  command");
+}
+
+#[test]
+fn a_scrolled_extension_keeps_its_full_detail_and_file() {
+    let text = "Check the page title and broken links after each change. ".repeat(4);
+    let mut view = View::default();
+    for i in 0..22 {
+        view.entries.push(Entry {
+            kind: Kind::Skill,
+            name: format!("界面{i}"),
+            description: text.trim_end().to_owned(),
+            tools: "Without asking: edit files.".into(),
+            source: format!("skills/界面{i}/SKILL.md"),
+            scope: Some(Scope::User),
+            state: State::On,
+            reach: Some(Reach::Listed),
+        });
+    }
+    let screen = Screen {
+        cursor: 19,
+        ..Default::default()
+    };
+    for width in 1..=100 {
+        let lines = screen.lines(&view, (width, 14), Style::new(), Path::new(""), None);
+        assert!(lines.len() <= 14);
+        assert!(
+            lines
+                .iter()
+                .all(|l| crate::words::line_width(l) <= usize::from(width))
+        );
+        let shown = lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains('❯'), "{width}: {shown}");
+        if width >= 60 {
+            assert!(shown.contains("20 of 22"), "{shown}");
+            assert!(shown.contains("22 skills and 0 commands on"), "{shown}");
+            assert!(
+                shown.contains("❯ ● on   /界面19  skill    Check"),
+                "{shown}"
+            );
+            let detail = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                detail.contains(&format!("{text}Without asking: edit files.")),
+                "{shown}"
+            );
+            assert!(shown.contains("skills/界面19/SKILL.md"), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_scrolling_title_keeps_its_place_and_the_refresh_message_in_a_narrow_window() {
+    let mut view = View::default();
+    for i in 0..22 {
+        view.entries.push(Entry {
+            kind: Kind::Skill,
+            name: format!("skill-{i:02}"),
+            description: "Checks a page.".into(),
+            tools: String::new(),
+            source: format!("skills/{i}/SKILL.md"),
+            scope: Some(Scope::User),
+            state: State::On,
+            reach: Some(Reach::Listed),
+        });
+    }
+    let screen = Screen {
+        cursor: 19,
+        refreshed: true,
+        ..Default::default()
+    };
+    let title = |width| {
+        let lines = screen.lines(&view, (width, 14), Style::new(), Path::new(""), None);
+        lines[1].to_string()
+    };
+    let wide = "20 of 22 · Read again: 22 skills and 0 commands on";
+    assert!(title(100).ends_with(wide), "{}", title(100));
+    assert_eq!(
+        title(60),
+        format!("{:<39}20 of 22 · Read again", "Skills and commands")
+    );
+    // The place comes first where both do not fit.
+    assert_eq!(title(30), format!("{:<22}20 of 22", "Skills and commands"));
+}
+
+#[test]
+fn an_unbroken_description_uses_its_own_cells_and_scans_the_ellipsis() {
+    let view = View {
+        entries: vec![Entry {
+            kind: Kind::Command,
+            name: "check".into(),
+            description: "界".repeat(32),
+            tools: String::new(),
+            source: "check.md".into(),
+            scope: Some(Scope::User),
+            state: State::On,
+            reach: Some(Reach::Listed),
+        }],
+        ..Default::default()
+    };
+    let scanner = Scanner::empty();
+    let screen = Screen::default();
+    let selected = || {
+        screen
+            .lines(&view, (60, 14), Style::new(), Path::new(""), Some(&scanner))
+            .iter()
+            .map(Line::to_string)
+            .find(|row| row.starts_with('❯'))
+            .unwrap()
+    };
+    let text = format!("❯ ● on   /check  command  {}…", "界".repeat(16));
+    assert_eq!(selected(), text);
+    scanner.learn("CLIPPED", &format!("{}…", "界".repeat(16)));
+    assert_eq!(selected(), "❯ ● on   /check  command  [redacted: CLIPPED]");
 }
 
 #[test]
@@ -176,13 +432,13 @@ fn path_tail_survives_the_final_fit() {
         ("prefix/👩‍💻x", 4, "…👩‍💻x"),
         ("prefix/…file", 5, "…file"),
     ] {
-        let line = fit(Line::from(tail(path, width)), width);
+        let line = crate::models::fit(Line::from(tail(path, width)), width);
         assert_eq!(line.to_string(), expected, "{path} at {width}");
     }
 }
 
 #[tokio::test]
-async fn skills_follow_the_built_in_commands_in_the_menu() {
+async fn skills_precede_the_built_in_commands_in_the_menu() {
     let e = env();
     files(&e);
     // The broken personal one keeps its place, so take it away for this menu.
@@ -198,14 +454,37 @@ async fn skills_follow_the_built_in_commands_in_the_menu() {
                 .find(s)
                 .unwrap_or_else(|| panic!("{s} missing in\n{screen}"))
         };
-        assert!(at("/help") < at("/quit") && at("/quit") < at("/release"));
-        assert!(row(&screen, "/release").contains("[day] Write the release notes"));
+        assert!(at("  Yours") < at("❯ /release") && at("/release") < at("/review:links"));
+        assert!(at("/standup") < at("  Fusor") && at("  Fusor") < at("/model"));
+        assert!(at("/model") < at("/help") && at("/help") < at("/quit"));
+        assert!(screen.contains("Summarise yesterday.\n\n  Fusor\n"));
+        assert!(screen.contains("End the session.\n\n› /"));
+        let release = row(&screen, "/release");
+        assert_eq!(
+            release.find("Write the release notes"),
+            Some(if cut { 17 } else { 23 } + '❯'.len_utf8() - 1)
+        );
+        assert_eq!(release.contains("[day]"), !cut);
         assert_eq!(row(&screen, "/release").ends_with('…'), cut);
         c.type_str("re");
         c.draw().unwrap();
         let screen = c.live_region();
-        assert!(row(&screen, "/resume").contains("pick one to continue"));
-        assert!(screen.contains("/review:links"));
+        let resume = row(&screen, "/resume");
+        assert_eq!(
+            resume.find("End this session and open an earlier one."),
+            Some(if cut { 17 } else { 18 })
+        );
+        assert_eq!(
+            row(&screen, "/review:links"),
+            if cut {
+                "  /review:links  Check every link in the docs."
+            } else {
+                "  /review:links   Check every link in the docs."
+            }
+        );
+        assert!(
+            screen.contains("  Yours\n❯ /release") && screen.contains("\n\n  Fusor\n  /resume")
+        );
         press(&mut c, KeyCode::Char('v'));
         press(&mut c, KeyCode::Tab);
         assert_eq!(c.app.editor.text(), "/review:links ");
@@ -231,7 +510,11 @@ async fn many_skills_never_push_the_built_in_commands_away() {
     let screen = c.live_region();
     for (name, _) in crate::commands::COMMANDS {
         assert!(
-            name == "/sidekick" || screen.contains(name),
+            if matches!(name, "/sidekick" | "/compact" | "/sandbox") {
+                !screen.contains(name)
+            } else {
+                screen.contains(name)
+            },
             "{name} missing in\n{screen}"
         );
     }
@@ -260,10 +543,10 @@ async fn the_extensions_screen_switches_and_refreshes() {
         c.type_str("/extensions");
         press(&mut c, KeyCode::Enter);
         let screen = c.live_region();
-        assert!(row(&screen, "/standup").ends_with("on, you only"));
-        assert!(row(&screen, "/review:links").ends_with("on"));
+        assert!(row(&screen, "/standup").contains("● on, you only"));
+        assert!(row(&screen, "/review:links").contains("● on "));
         assert!(screen.contains("Personal") && screen.contains("This project"));
-        assert!(screen.contains("space turn off"));
+        assert!(screen.contains("Space turn off"));
         // The first is the one whose settings cannot be saved.
         press(&mut c, KeyCode::Char(' '));
         assert!(c.live_region().contains("Not changed: the disk is full"));
@@ -287,19 +570,19 @@ async fn the_extensions_screen_switches_and_refreshes() {
         }
         // Enter chooses in the other lists, so it switches nothing here.
         press(&mut c, KeyCode::Enter);
-        assert!(row(&c.live_region(), "/standup").ends_with("on, you only"));
+        assert!(row(&c.live_region(), "/standup").contains("● on, you only"));
         press(&mut c, KeyCode::Char(' '));
         let screen = c.live_region();
-        assert!(row(&screen, "/standup").ends_with("off"), "{screen}");
+        assert!(row(&screen, "/standup").contains("○ off "), "{screen}");
         assert!(row(&screen, "❯").contains("/standup"));
-        assert!(screen.contains("space turn on"));
+        assert!(screen.contains("Space turn on"));
         press(&mut c, KeyCode::Char(' '));
-        assert!(row(&c.live_region(), "/standup").ends_with("on, you only"));
+        assert!(row(&c.live_region(), "/standup").contains("● on, you only"));
         put(&e.base, "home/.claude/commands/added.md", "New here.");
         press(&mut c, KeyCode::Char('r'));
         let screen = c.live_region();
         assert!(screen.contains("Read again: "), "{screen}");
-        assert!(row(&screen, "/added").ends_with("on, new"), "{screen}");
+        assert!(row(&screen, "/added").contains("● on, new"), "{screen}");
         assert!(row(&screen, "❯").contains("/standup"));
         press(&mut c, KeyCode::Esc);
         assert!(c.app.extensions.is_none());
@@ -1477,4 +1760,365 @@ async fn status_counts_only_enabled_skills_and_commands_including_lead_only_entr
         c.screen()
     );
     c.quit().await;
+}
+
+#[tokio::test]
+async fn the_slash_menu_drops_the_blank_above_its_rule_before_packing_commands() {
+    let e = env();
+    files(&e);
+    fs::remove_dir_all(e.base.join("home/.claude/skills")).unwrap();
+    put(
+        &e.base,
+        "home/.claude/commands/changelog.md",
+        "List changes.",
+    );
+    for width in [100, 60] {
+        let mut c = chat_sized(
+            with_skills(&e, Arc::new(FakeProvider::default())),
+            width,
+            32,
+        );
+        let rule = "─".repeat(usize::from(width));
+        for (typed, height) in [("/", 26), ("/re", 13)] {
+            c.app.editor.set(typed);
+            c.term.backend_mut().resize(width, 32);
+            c.draw().unwrap();
+            let roomy = c.live_region();
+            assert_eq!(c.height, height, "{roomy}");
+            let full = roomy.trim_end().strip_prefix('\n').unwrap();
+            assert!(
+                full.starts_with(&format!("{rule}\n  Yours\n❯ /")),
+                "{roomy}"
+            );
+            assert!(full.contains(&format!("\n\n› {typed}\n{rule}")), "{roomy}");
+            assert!(full.contains("\n\n  Fusor\n"), "{roomy}");
+            c.term.backend_mut().resize(width, height - 1);
+            c.draw().unwrap();
+            assert_eq!(c.live_region().trim_end(), full);
+            if typed == "/" {
+                c.term.backend_mut().resize(width, 14);
+                c.draw().unwrap();
+                let short = c.live_region();
+                assert!(
+                    short.contains("/help    /stats    /quit") && short.contains("❯ /changelog"),
+                    "{short}"
+                );
+            }
+        }
+        c.app.editor.take();
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn slash_menu_redraws_the_mark_by_name_and_underlines_just_the_prefix() {
+    use crate::palette::Background::{Dark, Light, Unknown};
+    use ratatui::style::{Color, Modifier};
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/skills/release/SKILL.md",
+        "---\nargument-hint: '[version]'\ndescription: Write the release notes for a version.\n---\nRelease $0.",
+    );
+    let path = "project/.fusor/commands/review/links.md";
+    put(
+        &e.base,
+        path,
+        "Check every link in the docs and report the broken ones.",
+    );
+    let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 100, 30);
+    c.type_str("/re");
+    c.draw().unwrap();
+    press(&mut c, KeyCode::Down);
+    for (width, height) in [(100, 30), (60, 14)] {
+        c.term.backend_mut().resize(width, height);
+        for (enabled, rgb, bg, blue) in [
+            (true, true, Dark, Color::Rgb(59, 157, 255)),
+            (true, true, Light, Color::Rgb(0, 85, 170)),
+            (true, true, Unknown, Color::Rgb(59, 157, 255)),
+            (true, false, Unknown, Color::Blue),
+            (false, false, Unknown, Color::Reset),
+        ] {
+            c.app.colour_enabled = enabled;
+            c.app.true_colour = rgb;
+            c.app.light_background = false;
+            c.app.background = bg;
+            c.draw().unwrap();
+            let buf = c.term.backend().buffer();
+            let rows = crate::tests::rows(buf);
+            let marked = rows
+                .iter()
+                .position(|r| r.starts_with("❯ /review:links"))
+                .unwrap();
+            let col = if width == 100 { 22 } else { 17 };
+            assert_eq!(buf[(0, marked as u16)].fg, blue);
+            for (i, first) in [(marked - 1, "W"), (marked, "C"), (marked + 3, "E")] {
+                let y = i as u16;
+                for x in 2..5 {
+                    assert!(
+                        buf[(x, y)]
+                            .modifier
+                            .contains(Modifier::BOLD | Modifier::UNDERLINED)
+                    );
+                }
+                assert_eq!(buf[(5, y)].fg, blue);
+                assert!(!buf[(5, y)].modifier.contains(Modifier::UNDERLINED));
+                assert_eq!(buf[(col, y)].symbol(), first);
+            }
+            assert_eq!(rows[marked - 1].contains("[version]"), width == 100);
+            assert_eq!(rows[marked].ends_with("report…"), width == 60);
+        }
+    }
+    // Refresh can remove the chosen command and move /resume into its place.
+    fs::remove_file(e.base.join(path)).unwrap();
+    c.app
+        .ctl
+        .as_ref()
+        .unwrap()
+        .extensions
+        .as_ref()
+        .unwrap()
+        .refresh();
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(c.app.editor.text(), "/re");
+    assert!(!c.app.resume && !c.app.quitting);
+    press(&mut c, KeyCode::Esc);
+    c.app.editor.take();
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn slash_menu_checks_long_hints_and_wide_descriptions_before_and_after_fitting() {
+    let e = env();
+    let hint = "a".repeat(120);
+    let wide = "界".repeat(50);
+    put(
+        &e.base,
+        "project/.claude/skills/release/SKILL.md",
+        &format!("---\nargument-hint: '[{hint}]'\ndescription: {wide}\n---\nRelease $0."),
+    );
+    let scanner = Arc::new(Scanner::empty());
+    let mut l = with_skills(&e, Arc::new(FakeProvider::default()));
+    l.deps.scanner = Some(scanner.clone());
+    let mut c = chat_sized(l, 100, 30);
+    c.type_str("/rel");
+    c.draw().unwrap();
+    for w in [100, 60] {
+        let shown = || crate::slash::Menu::new(&c.app).lines(&c.app, w, 12)[1].to_string();
+        let clipped = format!("{}…", "界".repeat((w - 13) / 2));
+        assert_eq!(shown(), format!("❯ /release  {clipped}"));
+        scanner.learn("CUT", &clipped);
+        assert_eq!(shown(), "❯ /release  [redacted: CUT]");
+    }
+    scanner.learn("FULL", &wide);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("[redacted: FULL]"));
+    c.app.editor.take();
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_exact_name_is_marked_even_below_a_longer_extension() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/commands/helpdesk.md",
+        "Help with tickets.",
+    );
+    let mut c = chat_sized(with_skills(&e, Arc::new(FakeProvider::default())), 60, 14);
+    c.type_str("/help");
+    c.draw().unwrap();
+    let screen = c.live_region();
+    assert!(
+        screen.contains("  /helpdesk") && screen.contains("❯ /help "),
+        "{screen}"
+    );
+    press(&mut c, KeyCode::Enter);
+    assert!(has(&c.committed(), "commands:"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn slash_menu_scrolls_to_a_personal_command_and_submits_the_marked_name_once() {
+    let e = env();
+    for n in 0..25 {
+        put(
+            &e.base,
+            &format!("home/.claude/commands/task{n:02}.md"),
+            &format!("Do number {n}."),
+        );
+    }
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 60, 14);
+    c.type_str("/");
+    c.draw().unwrap();
+    assert_eq!(c.height, 14);
+    for i in 0..25 {
+        let screen = c.live_region();
+        let shown = screen.matches("/task").count();
+        assert!(screen.contains(&format!("❯ /task{i:02}")), "{screen}");
+        assert!(
+            screen.contains(&format!("+{} more", 25 - shown)),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("/quit") && screen.contains("/model"),
+            "{screen}"
+        );
+        if i != 24 {
+            press(&mut c, KeyCode::Down);
+        }
+    }
+    c.term.backend_mut().resize(100, 45);
+    c.draw().unwrap();
+    let screen = c.live_region();
+    assert!(
+        screen.contains("❯ /task24") && !screen.contains("more, type to narrow"),
+        "{screen}"
+    );
+    press(&mut c, KeyCode::Enter);
+    c.idle().await;
+    assert_eq!(c.height, crate::render::LIVE_HEIGHT);
+    assert_eq!(prompts(&mut c), ["› /task24"]);
+    assert_eq!(fake.requests().len(), 1);
+    let messages = format!("{:?}", fake.requests()[0].messages);
+    assert!(messages.contains("Do number 24."), "{messages}");
+    assert!(!messages.contains("Do number 0."));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_moved_mark_holds_for_the_definition_that_was_on_the_screen() {
+    let e = env();
+    put(
+        &e.base,
+        "project/.claude/commands/review.md",
+        "---\ndescription: The project's review.\n---\nFrom the project.",
+    );
+    put(&e.base, "project/.claude/commands/audit.md", "Audit it.");
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut c = chat_sized(with_skills(&e, fake.clone()), 100, 30);
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    c.type_str("/");
+    press(&mut c, KeyCode::Down);
+    assert!(row(&c.live_region(), "❯").contains("The project's review."));
+    let shared = c.app.ctl.as_ref().unwrap().extensions.clone().unwrap();
+    put(
+        &e.base,
+        "home/.claude/skills/review/SKILL.md",
+        "---\ndescription: Another review.\n---\nFrom home.",
+    );
+    shared.refresh();
+    let queued = std::time::Instant::now();
+    c.on_event(enter.clone());
+    assert_eq!(c.app.editor.text(), "/");
+    c.draw().unwrap();
+    assert!(row(&c.live_region(), "❯").contains("Another review."));
+    // Read before that draw, though handled after it.
+    c.on_event_at(enter.clone(), queued);
+    assert_eq!(c.app.editor.text(), "/");
+    // A change to another name takes nothing away from the mark.
+    put(&e.base, "project/.claude/commands/audit2.md", "Audit more.");
+    shared.refresh();
+    c.on_event(enter);
+    assert!(c.app.editor.is_empty());
+    c.idle().await;
+    let messages = format!("{:?}", fake.requests()[0].messages);
+    assert!(messages.contains("From home."), "{messages}");
+    c.quit().await;
+}
+
+#[test]
+fn names_keep_their_room_before_descriptions_at_every_width() {
+    let entry = |name: &str, reach| Entry {
+        kind: Kind::Command,
+        name: name.into(),
+        description: "Check the build and say what is missing.".into(),
+        tools: String::new(),
+        source: format!("{name}.md"),
+        scope: Some(Scope::User),
+        state: State::On,
+        reach: Some(reach),
+    };
+    let long = "review:every-link-in-the-docs";
+    let view = View {
+        entries: vec![
+            entry("ship", Reach::Listed),
+            entry("check", Reach::LeadOnly),
+            entry(long, Reach::Listed),
+        ],
+        ..Default::default()
+    };
+    let short = View {
+        entries: view.entries[..2].to_vec(),
+        ..Default::default()
+    };
+    let shown = |view: &View, width| {
+        let rows = Screen::default().lines(view, (width, 14), Style::new(), Path::new(""), None);
+        let rows: Vec<_> = rows.iter().map(Line::to_string).collect();
+        assert!(rows.iter().all(|r| words::width(r) <= usize::from(width)));
+        rows.join("\n")
+    };
+    // The state, the kind and the spaces between take 28 cells.
+    for width in 34..=120 {
+        let rows = shown(&short, width);
+        assert!(
+            rows.contains("/ship ") && rows.contains("/check "),
+            "{width}: {rows}"
+        );
+        let rows = shown(&view, width);
+        let whole = rows.contains(&format!("/{long}  command"));
+        assert_eq!(whole, width >= 58, "{width}: {rows}");
+    }
+    assert!(shown(&short, 60).contains("/check  command  Check the build"));
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_details_of_the_marked_entry() {
+    let e = env();
+    put(
+        &e.base,
+        "home/.claude/commands/standup.md",
+        "Summarise yesterday.",
+    );
+    put(&e.base, "project/.claude/commands/check.md", "Check it.");
+    for (cols, rows) in [(100, 30), (60, 30), (60, 14), (34, 14)] {
+        let fake = Arc::new(FakeProvider::default());
+        let mut c = chat_sized(with_skills(&e, fake), cols, rows);
+        c.send("/extensions");
+        // The list can grow, so compare what follows it.
+        let details = |c: &mut Chat<TestBackend>| {
+            let screen = c.live_region();
+            screen[screen.rfind("Summarise yesterday.\n").unwrap()..].to_owned()
+        };
+        let before = details(&mut c);
+        press(&mut c, KeyCode::Char('r'));
+        assert_eq!(details(&mut c), before);
+        let title = row(&c.live_region(), "Skills and commands");
+        if cols >= 60 {
+            assert!(
+                title.ends_with("Read again: 0 skills and 2 commands on"),
+                "{title}"
+            );
+        } else {
+            assert!(title.ends_with("Read again"), "{title}");
+        }
+        press(&mut c, KeyCode::Down);
+        assert!(!c.live_region().contains("Read again"));
+        press(&mut c, KeyCode::Up);
+        put(
+            &e.base,
+            "home/.claude/commands/standup.md",
+            "Summarise today.",
+        );
+        press(&mut c, KeyCode::Char('r'));
+        assert!(c.live_region().contains("\nSummarise today."));
+        put(
+            &e.base,
+            "home/.claude/commands/standup.md",
+            "Summarise yesterday.",
+        );
+        press(&mut c, KeyCode::Esc);
+        c.quit().await;
+    }
 }

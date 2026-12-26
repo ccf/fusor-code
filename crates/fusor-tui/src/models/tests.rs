@@ -26,7 +26,8 @@ use crate::tests::{
 };
 use crate::{Chat, TuiLaunch};
 
-const TITLE: &str = "Choose models · List rates in USD per million tokens, input/output";
+const TITLE: &str =
+    "Choose models                                     USD per million tokens, in/out";
 
 #[test]
 fn plain_and_styled_text_stop_at_the_same_word_end() {
@@ -142,7 +143,8 @@ async fn the_model_command_opens_the_picker_and_esc_closes_it() {
     let before = c.committed();
     c.send("/model");
     let live = c.live_region();
-    assert_eq!(live.lines().next(), Some(TITLE));
+    assert_eq!(live.lines().next(), Some(""));
+    assert_eq!(live.lines().nth(1), Some(TITLE));
     assert!(live.contains("❯✓ Opus 5.5"));
     assert!(!live.contains("────────") && !live.contains("Ready  "));
     c.on_event(key(KeyCode::Esc));
@@ -463,7 +465,7 @@ fn close_picker(c: &mut Chat<TestBackend>) {
 #[tokio::test]
 async fn the_picker_takes_its_rows_and_gives_them_back() {
     for delegating in [false, true] {
-        let (usual, picker) = (10, 14);
+        let (usual, picker) = (10, 16);
         let e = env();
         let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
         let mut c = chat(launch(&e, fake, None));
@@ -475,13 +477,14 @@ async fn the_picker_takes_its_rows_and_gives_them_back() {
         let original = area(&mut c, usual);
         c.send("/model");
         assert_eq!(area(&mut c, picker).y, original.y);
-        assert_eq!(c.live_region().lines().next(), Some(TITLE));
+        assert_eq!(c.live_region().lines().next(), Some(""));
+        assert_eq!(c.live_region().lines().nth(1), Some(TITLE));
         assert_eq!(c.committed(), before);
         close_picker(&mut c);
         assert_eq!(area(&mut c, usual), original);
         let screen = rows(c.term.backend().buffer());
         let bottom = usize::from(original.bottom());
-        assert_eq!(screen[bottom..bottom + 4], [""; 4]);
+        assert_eq!(screen[bottom..bottom + 6], [""; 6]);
         assert_eq!(c.live_region().matches(&"─".repeat(80)).count(), 2);
         assert_eq!(c.committed(), before);
         c.quit().await;
@@ -538,7 +541,7 @@ async fn a_short_terminal_that_grows_gets_the_usual_height_back() {
 
     let mut c = start(30);
     c.send("/model");
-    area(&mut c, 14);
+    area(&mut c, 16);
     resize(&mut c, 9);
     area(&mut c, 9);
     assert!(c.app.picker.is_none());
@@ -586,7 +589,7 @@ async fn a_resize_under_an_open_picker_re_creates_its_rows_and_closes_it_under_1
     c.send("/model");
     resize(&mut c, 20);
     assert!(c.app.picker.is_some());
-    assert_eq!(area(&mut c, 14).y, 0);
+    assert_eq!(area(&mut c, 16).y, 0);
     assert!(!has(&c.committed(), "Choose models"));
     assert_eq!(c.live_region().matches("Choose models").count(), 1);
     resize(&mut c, 9);
@@ -623,10 +626,11 @@ async fn the_task_panel_stays_above_the_open_picker() {
     c.app.delegating = true;
     c.app.on_tasks(vec![task(1, "first task")], vec![]);
     c.send("/model");
-    area(&mut c, 15);
+    area(&mut c, 17);
     let live = c.live_region();
     assert!(live.lines().next().unwrap().contains("first task"));
-    assert_eq!(live.lines().nth(1), Some(TITLE));
+    assert_eq!(live.lines().nth(1), Some(""));
+    assert_eq!(live.lines().nth(2), Some(TITLE));
     c.app.on_tasks(vec![task(1, "updated task")], vec![]);
     c.draw().unwrap();
     assert!(
@@ -640,7 +644,7 @@ async fn the_task_panel_stays_above_the_open_picker() {
     c.app
         .on_tasks((1..=6).map(|id| task(id, "task")).collect(), vec![]);
     c.draw().unwrap();
-    area(&mut c, 20);
+    area(&mut c, 22);
     let mut term = ratatui::Terminal::new(TestBackend::new(80, 10)).unwrap();
     term.draw(|f| crate::render(&c.app, f)).unwrap();
     let screen = rows(term.backend().buffer());
@@ -661,10 +665,10 @@ async fn closing_the_picker_over_a_full_chat_returns_only_its_extra_rows() {
     c.draw().unwrap();
     let before = c.committed();
     c.send("/model");
-    assert_eq!(area(&mut c, 14).bottom(), 24);
+    assert_eq!(area(&mut c, 16).bottom(), 24);
     close_picker(&mut c);
     assert_eq!(c.committed(), before);
-    assert_eq!(24 - c.term.get_frame().area().bottom(), 4);
+    assert_eq!(24 - c.term.get_frame().area().bottom(), 6);
     c.quit().await;
 }
 
@@ -695,15 +699,15 @@ async fn a_closed_picker_leaves_nothing_in_the_scrollback() {
 
 /// A terminal that can stop answering where its cursor is, as a real one's query times out.
 #[derive(Clone)]
-struct Flaky {
-    inner: TestBackend,
-    silent: Arc<AtomicBool>,
+pub(crate) struct Flaky {
+    pub(crate) inner: TestBackend,
+    pub(crate) silent: Arc<AtomicBool>,
     /// How many more times it answers before it stops.
-    answers: Arc<AtomicU64>,
+    pub(crate) answers: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
-struct NoAnswer;
+pub(crate) struct NoAnswer;
 
 impl std::fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -837,7 +841,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     silent.store(true, Ordering::Relaxed);
     assert!(c.draw().is_err());
     assert_eq!(screen(&c), open);
-    assert_eq!(c.height, 14);
+    assert_eq!(c.height, 16);
     silent.store(false, Ordering::Relaxed);
     c.draw().unwrap();
     assert_eq!(c.height, 10);
@@ -890,7 +894,7 @@ fn shorten(term: &mut TestBackend, rows: u16) {
     term.set_cursor_position((at.x, rows - 1)).unwrap();
 }
 
-fn everything(term: &TestBackend) -> Vec<String> {
+pub(crate) fn everything(term: &TestBackend) -> Vec<String> {
     let mut all = rows(term.scrollback());
     all.extend(rows(term.buffer()));
     all
@@ -1009,7 +1013,7 @@ async fn a_shrink_with_the_cursor_reported_off_the_screen_is_left_to_the_library
         c.send("first");
         c.idle().await;
         c.send("/model");
-        area(&mut c, 14);
+        area(&mut c, 16);
         // The picker parks the cursor on its top row, so the report is the top itself.
         assert_eq!(c.cursor_row, 0);
         let term = c.term.backend_mut();
@@ -1061,11 +1065,20 @@ fn rendered(app: &App, width: u16, height: u16) -> Vec<String> {
     let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|frame| crate::render(app, frame)).unwrap();
     let screen = rows(term.backend().buffer());
-    assert!(
-        screen
-            .iter()
-            .all(|s| s.width() <= usize::from(width.min(96)))
-    );
+    for row in &screen {
+        if row.starts_with("Choose models") && width > 96 {
+            assert_eq!(
+                row,
+                &format!(
+                    "{:<1$}USD per million tokens, in/out",
+                    "Choose models",
+                    usize::from(width) - 30
+                )
+            );
+        } else {
+            assert!(row.width() <= usize::from(width.min(96)), "{row}");
+        }
+    }
     screen
 }
 
@@ -2117,14 +2130,15 @@ async fn a_too_large_entry_opens_the_warning_with_compact_first_only() {
     c.send("/model");
     pick(&mut c, "Fable 5.2");
     let picker = rendered(&c.app, 96, 14).join(" ");
-    assert!(picker.contains("Fable 5.2     too large"), "{picker}");
-    let detail = "claude-fable-5-2 · Anthropic, your API key · too large (30,021 of 25,000 tokens)";
+    assert!(picker.contains("Fable 5.2      too large"), "{picker}");
+    let detail = "Uses     Anthropic, your API key · anthropic:claude-fable-5-2 · too large (30,021 of 25,000 tokens)";
     assert!(picker.contains(detail), "{picker}");
     assert!(picker.contains("compacted first"), "{picker}");
     assert!(picker.contains("$8/$40 per million"), "{picker}");
-    let before = area(&mut c, 14);
+    // Its two rows of detail take the blank row above the keys, as every other row's could.
+    let before = area(&mut c, 16);
     press(&mut c, KeyCode::Enter);
-    assert_eq!(area(&mut c, 14), before);
+    assert_eq!(area(&mut c, 16), before);
     c.app.pause();
     let screen = rendered(&c.app, 80, 12);
     assert_eq!(
@@ -3386,7 +3400,7 @@ async fn a_refusal_of_a_pick_is_the_pickers_and_goes_at_the_next_key() {
         panic!("{refused:#?}")
     };
     assert_eq!(refused[at], "not switched: client unavailable");
-    assert!(before[at].starts_with("openai:gpt-6.3-astra · "));
+    assert!(before[at].starts_with("Uses     OpenAI, your API key · openai:gpt-6.3-astra · "));
     assert_eq!(c.app.notice, None);
     go_to(&mut c, "GPT-6.3 Astra");
     assert_eq!(rendered(&c.app, 100, 14), before);

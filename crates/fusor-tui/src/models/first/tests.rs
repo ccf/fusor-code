@@ -107,21 +107,22 @@ fn the_screen_names_where_every_mark_sends_code_and_who_pays() {
     let mut screen = FirstScreen::new(first(&prices, OPENAI, free("astra"), free("terra")));
     assert_eq!(
         shown(&screen, 80),
-        "\
-Choose models · List rates in USD per million tokens, input/output
+        "
+Choose models                                     USD per million tokens, in/out
 Enter saves your picks to ~/.fusor/settings.json. s uses them for this run only.
 
 Lead                          Sidekick                 Critic
-   Fable 5.2     no key          Sonnet 5.5             ✓ None
-❯✓ GPT-6.3 Astra $8/$40        ✓ GPT-6.1 Terra            Auto
-   Opus 5.5      no key          Haiku 5.5                Fable 5.2
-   GPT-6.2 Sol   $2/$10          GPT-6 Luna               GPT-6.3 Astra
+   Fable 5.2      no key         Sonnet 5.5             ✓ None
+❯✓ GPT-6.3 Astra  $8/$40       ✓ GPT-6.1 Terra            Auto
+   Opus 5.5       no key         Haiku 5.5                Fable 5.2
+   GPT-6.2 Sol    $2/$10         GPT-6 Luna               GPT-6.3 Astra
                                  None                     Opus 5.5
                                                           GPT-6.2 Sol
 
-Effort     low ───── [medium] ───── high
+Effort   low ───── [medium] ───── high
 Sends code to OpenAI, your API key: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra
-openai:gpt-6.3-astra · OpenAI, your API key
+Uses     OpenAI, your API key · openai:gpt-6.3-astra
+
 ↑↓ move · Tab next · Space pick · Enter save · s just once · Esc quit"
     );
     // One, two and three models are all possible, and the text follows each mark.
@@ -205,7 +206,12 @@ fn every_size_that_takes_an_answer_shows_the_picks_the_places_and_the_payers_who
             }
             assert!(screen.rows(width) >= screen.least(width));
             let all = screen.lines(width, screen.rows(width), false);
-            assert!(!all[0].to_string().contains(" of "), "{width}: {}", all[0]);
+            assert!(all[0].to_string().is_empty());
+            let title = all[1].to_string();
+            assert!(
+                title.starts_with("Choose models") && !title.contains(" of "),
+                "{width}: {title}"
+            );
         }
         press(&mut screen, &[KeyCode::Tab]);
     }
@@ -440,7 +446,7 @@ fn a_critic_that_launch_cannot_replace_cannot_be_picked_as_the_lead() {
     assert!(text.contains("❯✓ GPT-6.2 Sol"), "{text}");
     let roles = "lead GPT-6.2 Sol, sidekick GPT-6.1 Terra, critic GPT-6.3 Astra";
     assert!(text.replace('\n', " ").contains(roles), "{text}");
-    assert!(text.contains("GPT-6.3 Astra critic"), "{text}");
+    assert!(text.contains("GPT-6.3 Astra  critic"), "{text}");
 }
 
 #[test]
@@ -452,7 +458,7 @@ fn a_solo_lead_from_outside_the_column_has_a_row_of_its_own() {
     // It keeps the row when another is picked.
     press(&mut screen, &[KeyCode::Down, KeyCode::Down, SPACE]);
     let text = shown(&screen, 100);
-    assert!(text.contains("❯✓ GPT-6.3 Astra") && text.contains("   GPT-6 Luna    $0.10"));
+    assert!(text.contains("❯✓ GPT-6.3 Astra") && text.contains("   GPT-6 Luna     $0.10"));
 }
 
 /// Launch asks for another critic, so the lead stays free and nothing says that this one
@@ -465,7 +471,7 @@ fn a_critic_that_launch_replaces_leaves_the_lead_to_pick() {
     models.critic = beside(astra, Some(Refusal::Asks));
     let mut screen = FirstScreen::new(models);
     let text = shown(&screen, 100);
-    assert!(text.contains("❯✓ GPT-6.3 Astra $8/$40"), "{text}");
+    assert!(text.contains("❯✓ GPT-6.3 Astra  $8/$40"), "{text}");
     assert!(!text.contains(", critic"), "{text}");
     // Beside another lead it reviews.
     press(&mut screen, &[KeyCode::Down, KeyCode::Down, SPACE]);
@@ -481,7 +487,7 @@ fn enter_and_s_on_a_row_that_cannot_run_say_what_they_take() {
         let mut screen = FirstScreen::new(first(&prices, OPENAI, free("astra"), free("terra")));
         press(&mut screen, &[KeyCode::Up]);
         let text = shown(&screen, 100);
-        assert!(text.contains("❯  Fable 5.2     no key"), "{text}");
+        assert!(text.contains("❯  Fable 5.2      no key"), "{text}");
         assert!(text.contains("Enter save · s just once"), "{text}");
         assert_eq!(press(&mut screen, &[enter]), None);
         let text = shown(&screen, 100);
@@ -602,4 +608,93 @@ fn only_a_pick_replaces_a_saved_role_even_one_that_cannot_run() {
     );
     assert!(flat.contains("It stays unless you pick another."), "{text}");
     assert!(!flat.contains("Sends code to OpenAI"), "{text}");
+}
+
+#[test]
+fn full_board_keeps_first_run_facts_and_keys_with_the_shared_layout() {
+    use ratatui::style::Modifier;
+    let prices = prices();
+    for models in [
+        first(&prices, BOTH, free("opus"), free("haiku")),
+        setup(&prices, free("opus"), free("haiku")),
+    ] {
+        let setup = models.setup;
+        let screen = FirstScreen::new(models);
+        for width in [100, 60] {
+            let lines = screen.lines(width, screen.rows(width), false);
+            let text = lines
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.starts_with("\nChoose models"), "{text}");
+            assert!(
+                text.contains("Uses     Anthropic, your API key · anthropic:claude-opus-5-5\n\n"),
+                "{text}"
+            );
+            assert_eq!(text.contains("Tab opens them"), width == 60);
+            for key in ["Tab", "Space", "Enter", "Esc"]
+                .into_iter()
+                .chain((!setup).then_some("s"))
+            {
+                assert!(
+                    lines
+                        .last()
+                        .unwrap()
+                        .spans
+                        .iter()
+                        .any(|span| span.content == key
+                            && span.style.add_modifier.contains(Modifier::BOLD)),
+                    "{key}: {text}"
+                );
+            }
+            let waiting = screen.lines(width, screen.rows(width), true);
+            assert_eq!(
+                waiting.last().unwrap().to_string(),
+                "keys active in a moment"
+            );
+        }
+    }
+}
+
+#[test]
+fn first_run_scans_the_joined_account_and_keys_without_changing_a_pick() {
+    let prices = prices();
+    let models = first(&prices, BOTH, free("opus"), free("haiku"));
+    let scanner = fusor_secrets::Scanner::empty();
+    scanner.learn("JOINED", "your API key · anthropic:");
+    scanner.learn("KEYS", "Enter save · s just once");
+    scanner.learn("WAIT", "keys active");
+    let mut screen = FirstScreen::new(models).with_scanner(&scanner);
+    let waiting = screen.lines(100, screen.rows(100), true);
+    assert_eq!(
+        waiting.last().unwrap().to_string(),
+        "[redacted: WAIT] in a moment"
+    );
+    let rows = shown(&screen, 100);
+    for kind in ["JOINED", "KEYS"] {
+        assert!(rows.contains(&format!("[redacted: {kind}]")), "{rows}");
+    }
+    let Some(FirstAnswer::Once(picks)) = press(&mut screen, &[KeyCode::Char('s')]) else {
+        panic!("expected a one-run pick")
+    };
+    assert_eq!(picks.lead, Some(model("opus")));
+}
+
+#[test]
+fn first_run_counts_the_terminal_cells_of_every_fact_before_accepting() {
+    let prices = prices();
+    let mut models = first(&prices, BOTH, free("opus"), free("haiku"));
+    let word = "x".repeat(38);
+    models.notes.push(format!("{word} لا"));
+    let screen = FirstScreen::new(models);
+    let least = screen.least(40);
+    let lines = screen.lines(40, least, false);
+    assert!(lines.len() <= usize::from(least));
+    let text = lines
+        .iter()
+        .map(Line::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains(&format!("{word}\nلا")), "{text}");
 }

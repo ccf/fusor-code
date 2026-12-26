@@ -818,6 +818,31 @@ fn chat_with_held_row(e: &crate::tests::Env) -> Chat<TestBackend> {
 }
 
 #[tokio::test]
+async fn the_slash_menu_gap_follows_the_held_change_and_yields_to_it() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.type_str("/");
+    c.draw().unwrap();
+    let roomy = c.live_region();
+    let rule = "─".repeat(80);
+    assert!(
+        roomy.contains(&format!("{TAB_HINT}\n\n{rule}\n  Fusor")),
+        "{roomy}"
+    );
+    let exact = c.height - 1;
+    c.term.backend_mut().resize(80, exact);
+    c.draw().unwrap();
+    assert_eq!(
+        c.live_region().trim_end(),
+        roomy
+            .trim_end()
+            .replace(&format!("\n\n{rule}"), &format!("\n{rule}"))
+    );
+    c.app.editor.take();
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn neither_folder_question_lets_keys_or_paste_reach_the_hidden_draft() {
     for confirm in [false, true] {
         for busy in [false, true] {

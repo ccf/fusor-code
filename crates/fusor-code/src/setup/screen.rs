@@ -7,8 +7,8 @@ use fusor_protocol::Access;
 use fusor_protocol::critic::Depth;
 use fusor_provider::catalogue::Tier;
 use fusor_tui::{
-    CriticRole, FirstAnswer, FirstCritic, FirstModels, FirstPicks, FirstRole, Input, ModelChoice,
-    Unusable, model_name, shown_safely,
+    CriticRole, FirstAnswer, FirstCritic, FirstModels, FirstPicks, FirstRole, FirstScreen, Input,
+    ModelChoice, Unusable, model_name, shown_safely,
 };
 
 use super::*;
@@ -425,12 +425,12 @@ impl<'a> Screen<'a> {
     }
 
     /// `None` without a price table, which the screen needs.
-    pub fn models(&self) -> Option<FirstModels<'_>> {
+    pub fn models(&self) -> Option<FirstScreen<'_>> {
         let settings = self.settings;
         let effort = self.suggested_effort();
         let fixed = managed(settings.lead_effort()) || managed(settings.sidekick_effort());
         let saved = settings.lead_effort().is_some();
-        Some(FirstModels {
+        let models = FirstModels {
             lead: copy(&self.lead.screen),
             sidekick: copy(&self.sidekick.screen),
             critic: Box::new(|lead| self.critic(lead)),
@@ -452,7 +452,8 @@ impl<'a> Screen<'a> {
             file: self.file(),
             starts: false,
             setup: true,
-        })
+        };
+        Some(FirstScreen::new(models).with_scanner(&self.reach.scanner))
     }
 
     /// The settings from Claude Code that the screen does not ask about. They are answered

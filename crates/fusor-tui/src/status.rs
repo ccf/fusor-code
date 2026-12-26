@@ -162,6 +162,15 @@ impl App {
                 };
                 return Line::from(Span::styled(state, c.need.add_modifier(Modifier::BOLD)));
             }
+            (None, false, true) if self.menu_open() => &[
+                (
+                    "Working",
+                    &[("", SEP), ("Esc", " closes · "), ("Ctrl+C", " stops")],
+                ),
+                ("", &[("Esc", " closes · "), ("Ctrl+C", " stops")]),
+                ("Working", &[("", SEP), ("Esc", " closes")]),
+                ("", &[("Esc", " closes")]),
+            ],
             (None, false, true) => &[
                 (
                     "Working",
@@ -438,22 +447,6 @@ pub fn usd(d: Decimal) -> String {
     } else {
         format!("${:.2}", d.round_dp(2))
     }
-}
-
-/// `parts` joined with ` · ` into rows of at most `width` columns, breaking only between
-/// parts; a part wider than `width` takes a row of its own.
-pub fn pack(parts: &[String], width: usize) -> Vec<String> {
-    let mut rows: Vec<String> = Vec::new();
-    for p in parts {
-        match rows.last_mut() {
-            Some(row) if cells(row) + cells(SEP) + cells(p) <= width => {
-                row.push_str(SEP);
-                row.push_str(p);
-            }
-            _ => rows.push(p.clone()),
-        }
-    }
-    rows
 }
 
 #[cfg(test)]

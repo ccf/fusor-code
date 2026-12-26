@@ -213,8 +213,20 @@ fn blue_is_where_the_person_can_act() {
             for c in "/mod".chars() {
                 a.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
             }
-            let blue = drawn_in(&live(&a, width), s.blue);
-            assert!(blue.contains(&"/model".to_owned()), "{case}: {blue:?}");
+            let buf = live(&a, width);
+            assert_eq!(drawn_in(&buf, s.blue), ["❯", "el", "›"], "{case}");
+            let y = rows(&buf)
+                .iter()
+                .position(|r| r.starts_with("❯ /model "))
+                .unwrap() as u16;
+            for x in 2..6 {
+                assert!(
+                    buf[(x, y)]
+                        .modifier
+                        .contains(Modifier::BOLD | Modifier::UNDERLINED)
+                );
+                assert_eq!(buf[(x, y)].fg, Color::Reset);
+            }
 
             // Keys that do not act yet are not blue.
             let mut a = app_in(s);

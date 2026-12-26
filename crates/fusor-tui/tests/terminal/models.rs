@@ -268,7 +268,7 @@ fn a_critic_picked_in_chat_reviews_from_the_next_request_and_returns_on_resume()
     rig.send("/model critic\r");
     rig.see("❯✓ None");
     rig.send("\x1b[B\x1b[B\x1b[B");
-    rig.see("OpenAI, your API key · new destination");
+    rig.see("Uses     OpenAI, your API key · openai:gpt-6.3-astra · new destination");
     rig.send(" ");
     rig.see("❯✓ GPT-6.3 Astra");
     rig.send("\r");
@@ -917,7 +917,7 @@ fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal(
         0o640
     );
     let mut again = Rig::bare_fresh(home, &project, &[], &env, READY);
-    assert!(!again.output.contains(CHOOSE));
+    assert!(!again.output.contains(CHOOSE), "{}", again.output);
     again.quit();
 }
 
@@ -1674,8 +1674,8 @@ fn sign_in(rig: &mut Rig, failed: bool, keep: bool) {
     answer(rig, "1", "❯ 1. Yes, keep this sign-in");
     rig.see(FIRST_MODELS_NEEDED);
     rig.see("Sends code to OpenAI, your ChatGPT plan: lead GPT-6 Luna");
-    rig.see("GPT-6.3 Astra not on plan");
-    rig.see("Opus 5.5      no key");
+    rig.see("GPT-6.3 Astra  not on plan");
+    rig.see("Opus 5.5       no key");
     assert!(
         rig.output.contains(&format!("{SIGNED_IN}\r\n{NOTICE}\r\n")),
         "{}",
@@ -2339,7 +2339,7 @@ fn after_no_the_key_step_and_the_launch_question_follow_and_use_nothing_of_the_f
     rig.check_status(&["Trust none (this folder's files are not loaded)"]);
     leave_chat(&mut rig);
     assert!(restored(&rig));
-    assert!(!rig.output.contains(CHOOSE), "{}", rig.output);
+    assert_eq!(rig.model_screens(), 0, "{}", rig.output);
     assert!(others.got_nothing());
     assert!(!rig.output.contains("sk-ant-FAKE") && !rig.output.contains("sk-FOLDER"));
     assert_eq!(stored(&rig), Some(json!({"anthropic":"sk-ant-FAKE-typed"})));
@@ -2954,7 +2954,7 @@ fn esc_at_the_model_screen_is_not_asked_again_after_clear() {
     rig.clear_chat();
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
-    assert_eq!(rig.output.matches(CHOOSE).count(), 1, "{}", rig.output);
+    assert_eq!(rig.model_screens(), 1, "{}", rig.output);
     assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
     assert_eq!(settings_bytes(&rig), before);
 }
@@ -3010,7 +3010,7 @@ fn a_pick_for_one_run_holds_through_clear_until_a_save() {
     );
     assert!(!status.contains("haiku"), "{status}");
     rig.quit();
-    assert_eq!(rig.output.matches(CHOOSE).count(), 1, "{}", rig.output);
+    assert_eq!(rig.model_screens(), 1, "{}", rig.output);
 }
 
 // The flag names a model that cannot run, so Fusor asks once. After that neither the flag nor
@@ -3314,7 +3314,7 @@ fn first_run_with_an_openai_key_starts_a_chat_on_astra_with_terra() {
     let mut rig = Rig::bare_fresh(home.clone(), &project, &[], &env, TRUST_FOOTER);
     yes(&mut rig);
     rig.see(FIRST_MODELS_NEEDED);
-    rig.see("❯✓ GPT-6.3 Astra $8/$40");
+    rig.see("❯✓ GPT-6.3 Astra  $8/$40");
     rig.see("✓ GPT-6.1 Terra");
     rig.see("Sends code to OpenAI, your API key: lead GPT-6.3 Astra, sidekick GPT-6.1 Terra");
     rig.assert_no_chat();

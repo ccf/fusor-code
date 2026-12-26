@@ -265,6 +265,15 @@ pub(crate) fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
 }
 
 impl<B: Backend + Clone> Chat<B> {
+    pub(crate) fn type_str(&mut self, s: &str) {
+        for c in s.chars() {
+            self.on_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        }
+    }
+
     pub(crate) async fn run_loop(self, events: impl Stream<Item = Timed> + Unpin) -> Ended {
         self.run_with_history(events, &mut StartHistory::default())
             .await
@@ -339,15 +348,6 @@ pub(crate) fn rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
 }
 
 impl Chat<TestBackend> {
-    pub(crate) fn type_str(&mut self, s: &str) {
-        for c in s.chars() {
-            self.on_event(Event::Key(KeyEvent::new(
-                KeyCode::Char(c),
-                KeyModifiers::NONE,
-            )));
-        }
-    }
-
     pub(crate) fn send(&mut self, s: &str) {
         self.type_str(s);
         self.on_event(Event::Key(KeyEvent::new(
@@ -2431,6 +2431,8 @@ async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
     assert!(a.interrupting);
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
     assert!(!a.busy);
+    // The draft that came back is on the screen before the next Enter.
+    a.frame_drawn();
     assert_eq!(a.editor.take(), "more");
     // The resume was the one turn: the next end of turn with nothing queued is idle.
     type_into(&mut a, "next");
