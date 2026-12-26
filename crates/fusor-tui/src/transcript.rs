@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::delegation::NoticeKind;
 use crate::keys;
 use crate::markdown::{AnswerLine, Markdown, trim_end};
-use crate::palette::{Code, Palette};
+use crate::palette::Palette;
 use crate::tool_rows::ToolRows;
 
 /// What a row is, which sets how it is drawn.
@@ -508,15 +508,14 @@ impl Transcript {
             _ => format!("Done in {}m {:02}s", seconds / 60, seconds % 60),
         };
         let dim = self.colours.muted();
-        let star = if self.colours.code == Code::Dark {
-            Style::new().fg(crate::banner::spark(Duration::ZERO).1)
-        } else {
-            dim
-        };
-        let line = Line::from(vec![
-            Span::styled("✦", star),
+        let (star, _) = crate::banner::RESTING_SPARK;
+        let mut line = Line::from(vec![
+            Span::styled(star.to_string(), self.colours.resting_spark()),
             Span::styled(format!(" {label}"), dim),
         ]);
+        if let Some(scanner) = &self.scanner {
+            crate::words::mask_line(&mut line, scanner);
+        }
         self.block([Row::styled(Kind::Note, line)]);
     }
 

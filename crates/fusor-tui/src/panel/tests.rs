@@ -1688,6 +1688,7 @@ pub(crate) async fn delegating_with(
         update_notice: None,
         version: "test",
         banner: None,
+        motion: true,
         fresh_screen: false,
         first_run: Default::default(),
         switch_extension: Arc::new(|_, _| Ok(())),

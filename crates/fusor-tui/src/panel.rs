@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span};
 use crate::app::App;
 use crate::delegation::{Notice, Progress, Timeline};
 use crate::models;
+use crate::motion::Activity;
 use crate::palette::Palette;
 use crate::status::usd;
 use crate::words;
@@ -41,6 +42,8 @@ struct Row {
 /// The tasks on show.
 #[derive(Default)]
 pub struct Panel {
+    /// The task list can also be shown by an overlay that hides the status.
+    pub(crate) activity: std::cell::Cell<Activity>,
     rows: Vec<Row>,
     pub scouts: usize,
     /// Ended tasks taken off after a prompt, never shown again.
@@ -48,6 +51,12 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(crate) fn changed(&self, tasks: &[TaskRow]) -> bool {
+        self.rows.iter().map(|r| &r.task).ne(tasks
+            .iter()
+            .filter(|task| !self.gone.contains_key(&task.id)))
+    }
+
     pub(crate) fn title(&self, id: TaskId) -> Option<&str> {
         self.rows
             .iter()
@@ -157,6 +166,7 @@ impl Panel {
         now: SystemTime,
         app: &App,
     ) -> Vec<Line<'static>> {
+        self.activity.set(Activity::default());
         let limit = usize::from(capacity.min(self.height()));
         if limit == 0 {
             return Vec::new();
@@ -189,7 +199,16 @@ impl Panel {
             .map(|r| Fields::new(r, now, app, sidekick.as_ref()))
             .collect();
         let c = app.palette();
-        let mut out = table(&fields, usize::from(width), &c, app.spark.0);
+        let (mut out, timed) = table(&fields, usize::from(width), &c, app.spark.0);
+        let next = shown
+            .iter()
+            .filter(|r| timed && r.ended.is_none())
+            .map(|r| {
+                let time = elapsed(&r.task, now);
+                let step = if time.as_secs() >= 3600 { 60 } else { 1 };
+                Duration::from_secs(time.as_secs() / step * step + step) - time
+            })
+            .min();
         if shown.len() < self.rows.len() {
             let count = format!("… {} more", self.rows.len() - shown.len());
             let count = if words::width(&count) > usize::from(width) {
@@ -202,6 +221,15 @@ impl Panel {
                 usize::from(width),
             ));
         }
+        if let Some(scanner) = &app.scanner {
+            for row in &mut out {
+                words::mask_line(row, scanner);
+            }
+        }
+        self.activity.set(Activity {
+            spark: app.motion && out.iter().any(|row| Activity::has_spark(row, app.spark.0)),
+            clock: next.map(|delay| std::time::Instant::now() + delay),
+        });
         out
     }
 }
@@ -387,7 +415,7 @@ impl Fields {
 
 /// Count cells only on the rows in view. Leave a useful title before
 /// spending space on a clock, a price or an unusually long model name.
-fn table(rows: &[Fields], width: usize, c: &Palette, spark: char) -> Vec<Line<'static>> {
+fn table(rows: &[Fields], width: usize, c: &Palette, spark: char) -> (Vec<Line<'static>>, bool) {
     let widest = |field: fn(&Fields) -> &str| {
         rows.iter()
             .map(|r| words::width(field(r)))
@@ -414,7 +442,8 @@ fn table(rows: &[Fields], width: usize, c: &Palette, spark: char) -> Vec<Line<'s
     let end_state = end_time - if timed { time + 2 } else { 0 };
     let start_state = end_state.saturating_sub(state).max(title);
     let model = widest(|r| &r.model).min(start_state.saturating_sub(title + useful + 4));
-    rows.iter()
+    let lines = rows
+        .iter()
         .map(|r| {
             let style = match r.mark {
                 '?' => c.plain.add_modifier(Modifier::BOLD),
@@ -458,7 +487,8 @@ fn table(rows: &[Fields], width: usize, c: &Palette, spark: char) -> Vec<Line<'s
             }
             line
         })
-        .collect()
+        .collect();
+    (lines, timed)
 }
 
 /// A state as the panel names it, with the provider's pause when there is one.

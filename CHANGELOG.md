@@ -58,6 +58,11 @@ Entries are written for people who use Fusor or script against it.
   effort and keys are blue. In a narrow window, press <kbd>Tab</kbd> to
   see the other roles. Short windows give up blank rows first. In chat the
   list and the keys stay in place while you move between models.
+- The bar beside a new question draws down once in about a tenth of a
+  second. The question and its keys appear immediately. In
+  `~/.fusor/settings.json`, `"launchBanner": "static"` now stops motion
+  in the logo, the working spark and the question bar. `"off"` also hides
+  the logo.
 - A new chat shows which models are working, who pays and where your code
   goes, including the host of any configured gateway. Project model choices
   and explicit overrides stay visible. The empty prompt suggests how to

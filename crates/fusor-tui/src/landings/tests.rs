@@ -843,6 +843,48 @@ async fn the_slash_menu_gap_follows_the_held_change_and_yields_to_it() {
 }
 
 #[tokio::test]
+async fn motion_needs_only_one_refresh_when_the_quit_keys_become_ready() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    // Without colour a key that works is bold.
+    for colours in [true, false] {
+        c.app.set_colours(colours, true, false);
+        crate::quit::request(&mut c.app, crate::quit::After::Quit);
+        assert!(c.redraw(&mut 0));
+        assert!(!c.redraw(&mut 0));
+        assert!(!c.activity.spark && c.activity.clock.is_none());
+        c.on_event(key(KeyCode::Esc));
+    }
+    c.app.on_landings(vec![]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn motion_belongs_to_the_folder_and_revert_questions_once_each() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    assert!(!c.redraw(&mut 0));
+    assert!(!c.bar.active());
+    assert!(c.live_region().contains("│ Tab"));
+    for first in [true, false] {
+        c.on_event(key(KeyCode::Tab));
+        assert!(!c.redraw(&mut 0));
+        assert_eq!(c.bar.active(), first);
+        assert!(c.live_region().contains("Esc  Back to typing"));
+        c.on_event(key(KeyCode::Char('r')));
+        assert!(!c.redraw(&mut 0));
+        assert_eq!(c.bar.active(), first);
+        assert!(c.live_region().contains("y    Yes, revert it"));
+        c.on_event(key(KeyCode::Char('n')));
+        assert!(!c.redraw(&mut 0));
+        assert!(!c.bar.active());
+        assert!(!c.app.landings.open());
+    }
+    c.app.on_landings(vec![]);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn neither_folder_question_lets_keys_or_paste_reach_the_hidden_draft() {
     for confirm in [false, true] {
         for busy in [false, true] {

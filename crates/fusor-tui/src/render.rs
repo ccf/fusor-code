@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::app::App;
 use crate::card::Layout;
 use crate::markdown::wrap_line;
+use crate::motion::{Activity, Bar};
 use crate::tool_rows;
 use crate::transcript::{Kind, Row};
 use crate::words;
@@ -39,6 +40,7 @@ fn render_status(
     input: usize,
     controls: usize,
     chat: usize,
+    activity: &mut Activity,
 ) -> (Rect, u16) {
     let area = frame.area();
     let height = usize::from(area.height);
@@ -47,7 +49,8 @@ fn render_status(
     let reserved = input + usize::from(2 * border);
     let limit = height.saturating_sub(reserved + controls).max(1);
     let mut rows = app.status_lines(area.width);
-    if rows.len() > limit {
+    let truncated = rows.len() > limit;
+    if truncated {
         rows.truncate(limit);
         let last = &mut rows[limit - 1];
         if words::line_width(last) < usize::from(area.width)
@@ -55,7 +58,13 @@ fn render_status(
         {
             last.push_span("…");
         }
-    } else {
+    }
+    if let Some(scanner) = &app.scanner {
+        for row in &mut rows {
+            words::mask_line(row, scanner);
+        }
+    }
+    if !truncated {
         // Keep the controls and the tail of a live response above the editor.
         let capacity = panel_capacity(
             area.height - rows.len() as u16,
@@ -73,6 +82,7 @@ fn render_status(
             std::time::SystemTime::now(),
             app,
         );
+        *activity = app.panel.activity.get();
         if !tasks.is_empty() {
             let above = (prompt && gaps > 0).then(Line::default);
             let below = (gaps > u16::from(prompt)).then(Line::default);
@@ -85,6 +95,7 @@ fn render_status(
             rows.push(Line::styled(format!("  {notice}"), c.muted()));
         }
     }
+    activity.spark |= app.motion && rows.iter().any(|row| Activity::has_spark(row, app.spark.0));
     let height = u16::try_from(rows.len()).unwrap_or(1);
     let status = Rect {
         y: area.bottom() - height,
@@ -131,21 +142,21 @@ fn notice_lines(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 /// Chat rows above the editor, in display order, wrapped before sizing the update notice.
-fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+fn chat_lines(app: &App, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
     let live = app.transcript.live_rows();
     let mut lines = row_lines(&live, width, app);
     let mut starts_delegation = live.first().is_some_and(|r| r.kind == Kind::Planned);
     let mut previous = starts_delegation;
+    let mut calls = Vec::new();
     for (header, delegation) in app.tools.running_calls(app.spark.0, app.palette().spark) {
         if lines.is_empty() {
             starts_delegation = delegation;
         } else if !delegation || !previous {
             lines.push(Line::default());
         }
+        calls.push(lines.len());
         let fitted = tool_rows::fit(&header, width);
-        if let Some(scanner) = &app.scanner
-            && !delegation
-        {
+        if let Some(scanner) = &app.scanner {
             lines.push(crate::models::fit(
                 words::redact_line(fitted, scanner),
                 usize::from(width),
@@ -170,8 +181,11 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     block(notice_lines(app, width));
     if !lines.is_empty() && app.transcript.live_starts_block(starts_delegation) {
         lines.insert(0, Line::default());
+        for index in &mut calls {
+            *index += 1;
+        }
     }
-    lines
+    (lines, calls)
 }
 
 /// Draws the live region into `frame`'s whole area.
@@ -214,13 +228,25 @@ pub(super) fn slash_height(app: &App, area: Rect) -> u16 {
     // Ask for the gap outside the menu. The bottom-aligned list can
     // then use that row before packing any commands in a short window.
     let height = menu + usize::from(START_FOOTER) + tasks + usize::from(tasks > 0) + plan + held;
-    let height = height + chat_lines(app, area.width).len();
+    let height = height + chat_lines(app, area.width).0.len();
     u16::try_from(height).unwrap_or(u16::MAX)
+}
+
+#[cfg(test)]
+pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
+    live_frame(app, frame, &mut Bar::default(), &mut Activity::default())
 }
 
 /// Draws the live region, and returns the row where the frame places the cursor: in the
 /// editor or in a prompt's comment.
-pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
+pub fn live_frame(
+    app: &App,
+    frame: &mut Frame,
+    bar: &mut Bar,
+    activity: &mut Activity,
+) -> Option<u16> {
+    *activity = Activity::default();
+    app.dimmed.borrow_mut().clear();
     let area = frame.area();
     let c = app.palette();
     app.landings.before_draw();
@@ -229,6 +255,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     }
     if app.approvals.current().is_none() && app.overlay_rows().is_some() {
         crate::models::render(app, frame);
+        *activity = app.panel.activity.get();
         return None;
     }
     let draft = app.editor.display();
@@ -251,10 +278,10 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         Vec::new()
     };
 
-    let (input, mut chat) = match &prompt {
+    let (input, (mut chat, calls)) = match &prompt {
         Some(body) => {
             app.approvals.scope_clipped.set(body.scope_clipped);
-            (body.lines.len(), Vec::new())
+            (body.lines.len(), Default::default())
         }
         None => (editor_rows, chat_lines(app, area.width)),
     };
@@ -299,7 +326,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         chat_rows -= held;
         (input + lines.len() + confirm.len() + extra + held, 0)
     };
-    let (status, border) = render_status(app, frame, reserved, controls, chat_rows);
+    let (status, border) = render_status(app, frame, reserved, controls, chat_rows, activity);
     let mut available = area.height - status.height - 2 * border;
     if let Some(mut body) = prompt {
         if app.landings.open() {
@@ -321,6 +348,14 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
                 .unwrap_or("Esc");
                 body.lines = vec![Line::styled(hint, c.need)];
             }
+        }
+        if let Some(scanner) = &app.scanner {
+            for row in &mut body.lines {
+                crate::card::mask_row(row, scanner);
+            }
+        }
+        if bar.active() {
+            bar.paint(&mut body.lines, std::time::Instant::now());
         }
         let top = render_bottom(
             frame,
@@ -478,7 +513,25 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
 
     // The streaming tail follows scrollback directly.
     let room = usize::from(top - area.y - before_rule * border);
-    chat.drain(..chat.len().saturating_sub(room));
+    let skip = chat.len().saturating_sub(room);
+    // A secret match can cover the mark. Track the actual fitted rows
+    // so the time still advances and ordinary chat text cannot wake us.
+    let visible = &calls[calls.partition_point(|&row| row < skip)..];
+    if !visible.is_empty() {
+        if app.motion {
+            activity.spark |= visible
+                .iter()
+                .any(|&row| Activity::has_spark(&chat[row], app.spark.0));
+        }
+        if !activity.spark {
+            activity.refresh_at(app.tools.next_clock(
+                visible.len(),
+                area.width,
+                std::time::Instant::now(),
+            ));
+        }
+    }
+    chat.drain(..skip);
     frame.render_widget(
         Paragraph::new(chat),
         Rect {
@@ -815,10 +868,20 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                 continue;
             }
             if row.kind == Kind::Prompt {
-                if words::line_width(line) <= usize::from(width) {
-                    out.push(line.clone());
+                let mut line = line.clone();
+                if let Some(scanner) = &app.scanner {
+                    crate::card::mask_row(&mut line, scanner);
+                }
+                if words::line_width(&line) <= usize::from(width) {
+                    out.push(line);
                 } else {
-                    out.extend(words::wrap_line(line, width));
+                    let mut wrapped = words::wrap_line(&line, width);
+                    if let Some(scanner) = &app.scanner {
+                        for row in &mut wrapped {
+                            words::mask_line(row, scanner);
+                        }
+                    }
+                    out.extend(wrapped);
                 }
                 continue;
             }
@@ -850,7 +913,13 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                     let prefix = Line::from(vec![mark, Span::raw(" ")]);
                     if row.kind != Kind::User {
                         let shown = crate::models::shorten(text, usize::from(width - 2));
-                        out.push(prefix + Span::styled(shown, body));
+                        let mut shown = prefix + Span::styled(shown, body);
+                        if row.kind == Kind::Prompt
+                            && let Some(scanner) = &app.scanner
+                        {
+                            words::mask_line(&mut shown, scanner);
+                        }
+                        out.push(shown);
                         continue;
                     }
                     prefix + Span::styled(text, body)
@@ -2008,7 +2077,8 @@ mod tests {
                 std::path::Path::new("/"),
             );
         }
-        let rows = chat_lines(&a, 60);
+        let (rows, calls) = chat_lines(&a, 60);
+        assert_eq!(calls, [0, 1, 3]);
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert!(rows[0].to_string().contains("Checking task status"));
         assert!(rows[1].to_string().contains("Reviewing the task"));

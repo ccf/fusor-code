@@ -114,6 +114,32 @@ pub(crate) fn menu_line(
     fit(redact_line(fit(line, width), &scanner), width)
 }
 
+/// Keep the positions of keys, the cursor and the other columns intact
+/// when a match crosses styled spans or includes a changing mark.
+pub(crate) fn mask_line(line: &mut Line<'_>, scanner: &Scanner) {
+    let hits = scanner.scan(&line.to_string());
+    if hits.is_empty() {
+        return;
+    }
+    let mut offset = 0;
+    for span in &mut line.spans {
+        let mut text = String::new();
+        for glyph in span.styled_graphemes(Style::new()) {
+            let end = offset + glyph.symbol.len();
+            if hits.iter().any(|h| h.start < end && offset < h.end) {
+                text.extend(std::iter::repeat_n(
+                    '*',
+                    usize::from(glyph.symbol.cell_width()),
+                ));
+            } else {
+                text.push_str(glyph.symbol);
+            }
+            offset = end;
+        }
+        span.content = text.into();
+    }
+}
+
 fn expanded_tabs(text: &str) -> impl Iterator<Item = char> {
     text.chars().flat_map(|c| {
         let (c, n) = if c == '\t' { (' ', 4) } else { (c, 1) };

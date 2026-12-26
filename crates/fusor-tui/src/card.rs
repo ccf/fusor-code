@@ -12,6 +12,22 @@ use crate::words::{line_width, width as cells, wrap_line};
 
 type Rows = Vec<Line<'static>>;
 
+/// Scan both renderings so the same text stays hidden throughout the
+/// reveal. The first span is a fixed-width decoration, never user input.
+pub(crate) fn mask_row(row: &mut Line<'static>, scanner: &fusor_secrets::Scanner) {
+    let mark = match row.spans.first().map(|s| s.content.as_ref()) {
+        Some("▌") => Some(("▌", " ")),
+        Some("▌ ") => Some(("▌ ", "  ")),
+        _ => None,
+    };
+    crate::words::mask_line(row, scanner);
+    if let Some((bar, space)) = mark {
+        row.spans[0].content = space.into();
+        crate::words::mask_line(row, scanner);
+        row.spans[0].content = bar.into();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Card {
     pub title: String,
@@ -51,12 +67,13 @@ pub(crate) struct Layout {
     pub scope_clipped: bool,
 }
 
-struct Page {
+struct Page<'a> {
+    scanner: Option<&'a fusor_secrets::Scanner>,
     width: u16,
     c: Palette,
 }
 
-impl Page {
+impl Page<'_> {
     fn bar(&self) -> Line<'static> {
         Line::from(Span::styled("▌", self.c.need))
     }
@@ -73,6 +90,9 @@ impl Page {
         let mut column = column;
         for span in &mut value.spans {
             span.content = shown_safely(&span.content).into();
+        }
+        if let Some(scanner) = self.scanner {
+            crate::words::mask_line(&mut value, scanner);
         }
         let widest = value
             .styled_graphemes(Style::new())
@@ -110,6 +130,7 @@ impl Page {
             self.width.saturating_sub(cells(&s.content) as u16 + 1)
         });
         let header = Page {
+            scanner: self.scanner,
             width: if width >= 4 { width } else { self.width },
             c: self.c,
         };
@@ -233,6 +254,13 @@ impl Page {
             let prefix = glyph.chars().count() - (chars - editor.cursor());
             before = before - size + cells(&glyph.chars().take(prefix).collect::<String>());
         }
+        // The editor keeps the original text and cursor. A secret may
+        // straddle the edge of the part that fits on this row.
+        let hidden = self
+            .scanner
+            .map(|s| s.scan(&text.content))
+            .unwrap_or_default();
+        let mut offset = glyphs[..first].iter().map(|(g, _)| g.len()).sum::<usize>();
         let mut field = String::new();
         let mut used = 0;
         for (symbol, size) in &glyphs[first..] {
@@ -240,7 +268,13 @@ impl Page {
             if used > room {
                 break;
             }
-            field.push_str(symbol);
+            let end = offset + symbol.len();
+            if hidden.iter().any(|h| h.start < end && offset < h.end) {
+                field.extend(std::iter::repeat_n('*', *size));
+            } else {
+                field.push_str(symbol);
+            }
+            offset = end;
         }
         let mut row = self.bar();
         if margin == 2 {
@@ -254,8 +288,8 @@ impl Page {
 
 /// The middle section holds facts, a refusal field, or the scope choices.
 /// A subview replaces the answers with its own keys.
-struct Sections {
-    page: Page,
+struct Sections<'a> {
+    page: Page<'a>,
     title: Rows,
     command: Rows,
     facts: Rows,
@@ -340,9 +374,10 @@ impl Card {
         parts.join(0, false, fits)
     }
 
-    fn sections(&self, app: &App, width: u16, prompt: &PromptInput) -> Sections {
+    fn sections<'a>(&self, app: &'a App, width: u16, prompt: &PromptInput) -> Sections<'a> {
         let c = app.palette();
         let page = Page {
+            scanner: app.scanner.as_deref(),
             width: width.max(4),
             c,
         };
@@ -448,7 +483,7 @@ impl Card {
     }
 }
 
-impl Sections {
+impl Sections<'_> {
     fn height(&self) -> usize {
         self.title.len() + self.command.len() + self.facts.len() + self.answers.len()
     }
@@ -642,6 +677,7 @@ mod tests {
         let page = Page {
             width: 20,
             c: Palette::default(),
+            scanner: None,
         };
         let cells = |line: &Line<'_>| {
             line.spans
@@ -696,6 +732,7 @@ mod tests {
         let page = Page {
             width: 18,
             c: Palette::default(),
+            scanner: None,
         };
         let mut editor = Editor::default();
         editor.set("Xｶﾞ");
@@ -1007,6 +1044,7 @@ mod tests {
         let page = Page {
             width: 40,
             c: Palette::default(),
+            scanner: None,
         };
         let mut editor = Editor::default();
         editor.set("ｶﾞ");
@@ -1081,6 +1119,7 @@ mod tests {
         let page = Page {
             width: 60,
             c: Palette::default(),
+            scanner: None,
         };
         let numbered = page.title("Ask", Some((2, 3)));
         assert_eq!(numbered[0].width(), 60);

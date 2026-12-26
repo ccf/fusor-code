@@ -2,6 +2,7 @@
 //! keeps its own wording, including reasons that would crowd out the other facts.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crossterm::event::KeyCode;
 use fusor_agent::{ContextReading, EffortSwitch, SpendMeter};
@@ -98,6 +99,12 @@ impl Status {
         (usd(spent), note)
     }
 
+    /// What the cost in the status row says, and whether it is marked as used up.
+    pub(crate) fn cost(&self) -> (String, bool) {
+        let exhausted = self.meter.as_ref().is_some_and(|m| m.exhausted());
+        (self.spend(), exhausted)
+    }
+
     /// The session's spend so far, in dollars and cents.
     pub fn spend(&self) -> String {
         let (amount, note) = self.spend_parts();
@@ -134,6 +141,30 @@ fn aligned(mut left: Line<'static>, right: Line<'static>, width: usize) -> Line<
 }
 
 impl App {
+    /// Whether a key named in the status row does nothing yet.
+    fn key_waits(&self, key: &str, now: Instant) -> bool {
+        match key {
+            "p" | "c" => self.quit_dialog.as_ref().is_some_and(|q| !q.drawn),
+            "Esc" => {
+                self.repeat_blocked(KeyCode::Esc, false, now)
+                    || self.plan_prompt.in_front()
+                        && !self.plan_prompt.confirming()
+                        && self.answers_wait(now)
+            }
+            "Enter" => {
+                self.repeat_blocked(KeyCode::Enter, false, now) || self.approval_enter_blocked(now)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the last frame dims a key that works by now, as when that frame is
+    /// what the key waited for.
+    pub(crate) fn dims_a_working_key(&self) -> bool {
+        let now = Instant::now();
+        self.dimmed.borrow().iter().any(|k| !self.key_waits(k, now))
+    }
+
     /// Leave room for the state before its spark and for the keys before the facts.
     fn state(&self, width: usize, exhausted: bool, c: &Palette) -> Line<'static> {
         let prompt = self.status_hints();
@@ -203,24 +234,11 @@ impl App {
             let style = if needed { c.need } else { c.plain };
             line.push_span(Span::styled(state, style.add_modifier(Modifier::BOLD)));
         }
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         for &(key, words) in keys {
             if !key.is_empty() {
-                let waiting = match key {
-                    "p" | "c" => self.quit_dialog.as_ref().is_some_and(|q| !q.drawn),
-                    "Esc" => {
-                        self.repeat_blocked(KeyCode::Esc, false, now)
-                            || self.plan_prompt.in_front()
-                                && !self.plan_prompt.confirming()
-                                && self.answers_wait(now)
-                    }
-                    "Enter" => {
-                        self.repeat_blocked(KeyCode::Enter, false, now)
-                            || self.approval_enter_blocked(now)
-                    }
-                    _ => false,
-                };
-                let style = if waiting {
+                let style = if self.key_waits(key, now) {
+                    self.dimmed.borrow_mut().push(key);
                     c.dim
                 } else {
                     c.act.add_modifier(Modifier::BOLD)
@@ -233,13 +251,17 @@ impl App {
     }
 
     pub(crate) fn palette(&self) -> Palette {
-        Palette::new(
+        let mut palette = Palette::new(
             self.colour_enabled,
             self.true_colour,
             self.light_background,
             self.background,
             self.spark.1,
-        )
+        );
+        if !self.motion {
+            palette.spark = palette.resting_spark();
+        }
+        palette
     }
 
     fn context_fact(&self, c: &Palette) -> Line<'static> {

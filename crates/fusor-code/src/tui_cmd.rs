@@ -325,18 +325,26 @@ fn picker_destination(
     }))
 }
 
-/// The interactive launch has already checked that both streams are terminals.
-fn banner(setting: LaunchBanner) -> Option<Banner> {
-    if setting == LaunchBanner::Off || std::env::var("TERM").as_deref() == Ok("dumb") {
-        return None;
+/// A plain logo or a later chat still honours the user's motion preference.
+fn banner_and_motion(
+    setting: LaunchBanner,
+    show_logo: bool,
+    term: Option<&str>,
+    true_colour: bool,
+) -> (Option<Banner>, bool) {
+    if setting == LaunchBanner::Off || term == Some("dumb") {
+        return (None, false);
     }
-    if !fusor_tui::true_colour() {
+    let banner = if !show_logo {
+        None
+    } else if !true_colour {
         Some(Banner::Plain)
     } else if setting == LaunchBanner::Static {
         Some(Banner::Static)
     } else {
         Some(Banner::Animated)
-    }
+    };
+    (banner, setting == LaunchBanner::Animated)
 }
 
 /// One chat, new or resuming `resume`, to its end: its exit code, and the session to run
@@ -387,6 +395,12 @@ async fn chat(
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
     let personal = policy.fusor_dir.clone();
     launch.first_run.after_clear = after_clear;
+    let (banner, motion) = banner_and_motion(
+        launch.launch_banner,
+        pre.first_chat || after_clear,
+        std::env::var("TERM").ok().as_deref(),
+        fusor_tui::true_colour(),
+    );
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -422,11 +436,8 @@ async fn chat(
         delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
         fresh_screen: pre.first_chat,
         version: env!("CARGO_PKG_VERSION"),
-        banner: if pre.first_chat || after_clear {
-            banner(launch.launch_banner)
-        } else {
-            None
-        },
+        banner,
+        motion,
         update_notice,
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
@@ -560,6 +571,25 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn chat_motion_follows_the_setting_even_without_a_moving_logo() {
+        use LaunchBanner::{Animated, Off, Static};
+        let term = Some("xterm");
+        for (setting, show, colour, logo, motion) in [
+            (Animated, true, true, Some(Banner::Animated), true),
+            (Animated, true, false, Some(Banner::Plain), true),
+            (Animated, false, true, None, true),
+            (Static, true, true, Some(Banner::Static), false),
+            (Static, true, false, Some(Banner::Plain), false),
+            (Static, false, true, None, false),
+            (Off, true, true, None, false),
+        ] {
+            let actual = banner_and_motion(setting, show, term, colour);
+            assert!(actual == (logo, motion), "{setting:?} {show} {colour}");
+        }
+        assert!(banner_and_motion(Animated, true, Some("dumb"), true) == (None, false));
+    }
 
     #[test]
     fn picker_counts_a_sign_in_without_an_openai_key() {

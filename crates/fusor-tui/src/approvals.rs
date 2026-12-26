@@ -34,6 +34,8 @@ struct Pending {
     accept_from: Option<Instant>,
     /// First frame of the choices still on screen.
     shown: Option<Instant>,
+    /// Changing the choices can reset the key guard, but never the bar.
+    new: bool,
 }
 
 impl Pending {
@@ -95,6 +97,7 @@ impl ApprovalQueue {
             announced: None,
             accept_from: None,
             shown: None,
+            new: true,
         });
         if self.items.len() == 1 {
             QueueChange::Front
@@ -147,6 +150,12 @@ impl ApprovalQueue {
     /// The prompt on screen: the oldest.
     pub fn current(&self) -> Option<&ApprovalRequest> {
         self.items.front().map(Pending::request)
+    }
+
+    pub(crate) fn first_draw(&mut self) -> bool {
+        self.items
+            .front_mut()
+            .is_some_and(|p| std::mem::take(&mut p.new))
     }
 
     /// Include joined callers and questions behind the one on screen.

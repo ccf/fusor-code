@@ -187,6 +187,7 @@ pub(crate) fn launch(
         update_notice: None,
         version: "test",
         banner: None,
+        motion: true,
         fresh_screen: false,
         first_run: Default::default(),
         switch_extension: Arc::new(|_, _| Ok(())),
@@ -3105,6 +3106,7 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
 
 mod colours;
 mod conversation;
+mod redraws;
 
 #[tokio::test]
 async fn a_line_the_launch_says_later_becomes_a_note() {
